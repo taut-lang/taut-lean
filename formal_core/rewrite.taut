@@ -1,0 +1,722 @@
+// formal_core/rewrite.taut
+// Lean-independent, proof-producing Term Rewriter (`simp`-grade normalizer).
+//
+// Features:
+//   - Hash-consed term DAG (`RwArena`) with O(1) structural equality by `RwTermId`
+//   - Directed `RewriteRule`s (`lhs -> rhs`) with pattern variables & side-condition guards
+//   - Builtin algebraic, bitwise, and boolean simplification rules + exact `BigInt` const folding
+//   - Bottom-up congruence rewriting emitting an explicit, independently checkable `RewriteProof`
+//     (`RwRefl`, `RwSymm`, `RwTrans`, `RwCongr`, `RwRuleApp`, `RwConstFold`)
+
+import std.ffi
+import std.text
+
+/// Hash-consed term handle inside `RwArena`.
+@derive(Eq, Ord, Hash, Display)
+pub type RwTermId = Int where self >= 0
+
+/// Well-known builtin operator IDs (user symbols may use `>= 100`).
+pub const RW_OP_ADD Int = 1
+pub const RW_OP_SUB Int = 2
+pub const RW_OP_MUL Int = 3
+pub const RW_OP_BAND Int = 4
+pub const RW_OP_BOR Int = 5
+pub const RW_OP_BXOR Int = 6
+pub const RW_OP_NOT Int = 7
+pub const RW_OP_AND Int = 8
+pub const RW_OP_OR Int = 9
+pub const RW_OP_ITE Int = 10
+pub const RW_OP_EQ Int = 11
+
+// =========================================================================
+// 1. Hash-Consed Term DAG (`RwArena`)
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum RwNodeKind {
+    RwVar    = 0
+    RwPatVar = 1
+    RwInt    = 2
+    RwBool   = 3
+    RwApp    = 4
+}
+
+pub record RwNode {
+    pub kind     RwNodeKind
+    pub op       Int
+    pub int_val  BigInt
+    pub bool_val Bool
+    pub args     List[RwTermId]
+}
+
+pure fn rw_hash_node(kind RwNodeKind, op Int, int_val BigInt, bool_val Bool, args List[RwTermId]) Int {
+    var h = wrapping { (kind.tag().as(Int) + 1) * 11400714819323198485 ^ (op * 1099511628211) }
+    if kind == RwInt {
+        let sign_m = if int_val.is_neg() { 3 } else { 1 }
+        h = wrapping { (h ^ int_val.abs_nat().hash_val() ^ sign_m) * 1099511628211 }
+    } else if kind == RwBool {
+        h = wrapping { (h ^ if bool_val { 7 } else { 5 }) * 1099511628211 }
+    }
+    for _, a in args {
+        h = wrapping { (h ^ a.raw()) * 1099511628211 }
+    }
+    h
+}
+
+pure fn rw_node_eq(nd RwNode, kind RwNodeKind, op Int, int_val BigInt, bool_val Bool, args List[RwTermId]) Bool {
+    if nd.kind != kind || nd.op != op || nd.args.len() != args.len() { return false }
+    match kind {
+        RwInt => if !nd.int_val.eq(int_val) { return false }
+        RwBool => if nd.bool_val != bool_val { return false }
+        _ => {}
+    }
+    for i, a in args {
+        if nd.args[i] != a { return false }
+    }
+    true
+}
+
+pub record RwArena {
+    pub nodes List[RwNode]
+    slots     List[Int]
+    mask      Int
+    count     Int
+}
+
+impl RwArena {
+    pub pure fn new() RwArena {
+        let cap = 256
+        var slots List[Int] = []
+        var i = 0
+        while i < cap {
+            slots.push(-1)
+            i = wrapping { i + 1 }
+        }
+        RwArena { nodes = [], slots, mask = wrapping { cap - 1 }, count = 0 }
+    }
+
+    pure fn grow(inout self) {
+        let ncap = wrapping { self.slots.len() * 2 }
+        let nmask = wrapping { ncap - 1 }
+        var ns List[Int] = []
+        var i = 0
+        while i < ncap {
+            ns.push(-1)
+            i = wrapping { i + 1 }
+        }
+        for nid, nd in self.nodes {
+            var sl = rw_hash_node(nd.kind, nd.op, nd.int_val, nd.bool_val, nd.args) & nmask
+            while ns[sl] >= 0 { sl = wrapping { sl + 1 } & nmask }
+            ns[sl] = nid
+        }
+        self.slots = ns
+        self.mask = nmask
+    }
+
+    pure fn intern(inout self, kind RwNodeKind, op Int, int_val BigInt, bool_val Bool, args List[RwTermId]) RwTermId {
+        let h = rw_hash_node(kind, op, int_val, bool_val, args)
+        var sl = h & self.mask
+        while true {
+            let cand = self.slots[sl]
+            if cand < 0 { break }
+            if rw_node_eq(self.nodes[cand], kind, op, int_val, bool_val, args) {
+                return RwTermId.from(cand)
+            }
+            sl = wrapping { sl + 1 } & self.mask
+        }
+        let nid = self.nodes.len()
+        self.nodes.push(RwNode { kind, op, int_val, bool_val, args })
+        self.slots[sl] = nid
+        self.count = wrapping { self.count + 1 }
+        if wrapping { self.count * 10 } >= wrapping { self.slots.len() * 7 } { self.grow() }
+        RwTermId.from(nid)
+    }
+
+    pub pure fn mk_var(inout self, id Int) RwTermId { self.intern(RwVar, id, BigInt.zero(), false, []) }
+    pub pure fn mk_pat(inout self, id Int) RwTermId { self.intern(RwPatVar, id, BigInt.zero(), false, []) }
+    pub pure fn mk_int(inout self, v BigInt) RwTermId { self.intern(RwInt, 0, v, false, []) }
+    pub pure fn mk_i64(inout self, v Int) RwTermId { self.intern(RwInt, 0, BigInt.from_int(v), false, []) }
+    pub pure fn mk_bool(inout self, b Bool) RwTermId { self.intern(RwBool, 0, BigInt.zero(), b, []) }
+    pub pure fn mk_app(inout self, op Int, args List[RwTermId]) RwTermId {
+        self.intern(RwApp, op, BigInt.zero(), false, args)
+    }
+    pub pure fn mk_add(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_ADD, [a, b]) }
+    pub pure fn mk_sub(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_SUB, [a, b]) }
+    pub pure fn mk_mul(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_MUL, [a, b]) }
+    pub pure fn mk_band(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_BAND, [a, b]) }
+    pub pure fn mk_bor(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_BOR, [a, b]) }
+    pub pure fn mk_bxor(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_BXOR, [a, b]) }
+    pub pure fn mk_not(inout self, a RwTermId) RwTermId { self.mk_app(RW_OP_NOT, [a]) }
+    pub pure fn mk_and(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_AND, [a, b]) }
+    pub pure fn mk_or(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_OR, [a, b]) }
+    pub pure fn mk_ite(inout self, c RwTermId, t RwTermId, e RwTermId) RwTermId { self.mk_app(RW_OP_ITE, [c, t, e]) }
+    pub pure fn mk_eq(inout self, a RwTermId, b RwTermId) RwTermId { self.mk_app(RW_OP_EQ, [a, b]) }
+}
+
+// =========================================================================
+// 2. Rewrite Rules, Side-Condition Guards & Pattern Matching
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum GuardKind {
+    GuardNone    = 0
+    GuardNonZero = 1
+    GuardPos     = 2
+    GuardIsConst = 3
+    GuardNeqInt  = 4
+}
+
+pub record RewriteGuard {
+    pub kind   GuardKind
+    pub pat_id Int
+    pub val    BigInt
+}
+
+impl RewriteGuard {
+    pub pure fn none() RewriteGuard { RewriteGuard { kind = GuardNone, pat_id = -1, val = BigInt.zero() } }
+    pub pure fn non_zero(pat_id Int) RewriteGuard { RewriteGuard { kind = GuardNonZero, pat_id, val = BigInt.zero() } }
+    pub pure fn pos(pat_id Int) RewriteGuard { RewriteGuard { kind = GuardPos, pat_id, val = BigInt.zero() } }
+    pub pure fn is_const(pat_id Int) RewriteGuard { RewriteGuard { kind = GuardIsConst, pat_id, val = BigInt.zero() } }
+    pub pure fn neq_int(pat_id Int, val BigInt) RewriteGuard { RewriteGuard { kind = GuardNeqInt, pat_id, val } }
+}
+
+pub record RewriteRule {
+    pub lhs   RwTermId
+    pub rhs   RwTermId
+    pub guard RewriteGuard
+}
+
+impl RewriteRule {
+    pub pure fn new(lhs RwTermId, rhs RwTermId) RewriteRule {
+        RewriteRule { lhs, rhs, guard = RewriteGuard.none() }
+    }
+
+    pub pure fn guarded(lhs RwTermId, rhs RwTermId, guard RewriteGuard) RewriteRule {
+        RewriteRule { lhs, rhs, guard }
+    }
+}
+
+pub record RwBinding {
+    pub pat_id Int
+    pub term   RwTermId
+}
+
+pure fn rw_lookup_subst(subst List[RwBinding], pat_id Int) Option[RwTermId] {
+    for _, b in subst {
+        if b.pat_id == pat_id { return Some(b.term) }
+    }
+    None
+}
+
+enum FoldVal {
+    FoldInt(BigInt)
+    FoldBool(Bool)
+    FoldNone
+}
+
+impl RwArena {
+    pure fn check_guard(self, guard RewriteGuard, subst List[RwBinding]) Bool {
+        if guard.kind == GuardNone { return true }
+        let tid = match rw_lookup_subst(subst, guard.pat_id) {
+            Some(t) => t
+            None => return false
+        }
+        if tid.raw() >= self.nodes.len() { return false }
+        let nd = self.nodes[tid.raw()]
+        match guard.kind {
+            GuardNone => true
+            GuardNonZero => nd.kind == RwInt && !nd.int_val.is_zero()
+            GuardPos => nd.kind == RwInt && nd.int_val.is_pos()
+            GuardIsConst => nd.kind == RwInt || nd.kind == RwBool
+            GuardNeqInt => nd.kind == RwInt && !nd.int_val.eq(guard.val)
+        }
+    }
+
+    pure fn match_pat(self, pat RwTermId, target RwTermId, inout subst List[RwBinding], depth Int) Bool {
+        if depth > 64 || pat.raw() >= self.nodes.len() || target.raw() >= self.nodes.len() { return false }
+        let pn = self.nodes[pat.raw()]
+        if pn.kind == RwPatVar {
+            match rw_lookup_subst(subst, pn.op) {
+                Some(prev) => return prev == target
+                None => {
+                    subst.push(RwBinding { pat_id = pn.op, term = target })
+                    return true
+                }
+            }
+        }
+        if pat == target { return true }
+        let tn = self.nodes[target.raw()]
+        if pn.kind != tn.kind || pn.op != tn.op || pn.args.len() != tn.args.len() { return false }
+        match pn.kind {
+            RwInt => return pn.int_val.eq(tn.int_val)
+            RwBool => return pn.bool_val == tn.bool_val
+            RwVar | RwPatVar => return true
+            RwApp => {
+                for i, pa in pn.args {
+                    if !self.match_pat(pa, tn.args[i], subst, wrapping { depth + 1 }) { return false }
+                }
+                true
+            }
+        }
+    }
+
+    pure fn instantiate(inout self, pat RwTermId, subst List[RwBinding], depth Int) Option[RwTermId] {
+        if depth > 64 || pat.raw() >= self.nodes.len() { return None }
+        let pn = self.nodes[pat.raw()]
+        match pn.kind {
+            RwPatVar => rw_lookup_subst(subst, pn.op)
+            RwVar | RwInt | RwBool => Some(pat)
+            RwApp => {
+                var nargs List[RwTermId] = []
+                for _, pa in pn.args {
+                    let inst = self.instantiate(pa, subst, wrapping { depth + 1 })?
+                    nargs.push(inst)
+                }
+                Some(self.mk_app(pn.op, nargs))
+            }
+        }
+    }
+
+    /// Read-only verification that `subst(pat)` structurally equals `target`.
+    pure fn verify_inst(self, pat RwTermId, target RwTermId, subst List[RwBinding], depth Int) Bool {
+        if depth > 64 || pat.raw() >= self.nodes.len() || target.raw() >= self.nodes.len() { return false }
+        let pn = self.nodes[pat.raw()]
+        if pn.kind == RwPatVar {
+            return match rw_lookup_subst(subst, pn.op) {
+                Some(bound) => bound == target
+                None => false
+            }
+        }
+        let tn = self.nodes[target.raw()]
+        if pn.kind != tn.kind || pn.op != tn.op || pn.args.len() != tn.args.len() { return false }
+        match pn.kind {
+            RwInt => pn.int_val.eq(tn.int_val)
+            RwBool => pn.bool_val == tn.bool_val
+            RwVar | RwPatVar => true
+            RwApp => {
+                for i, pa in pn.args {
+                    if !self.verify_inst(pa, tn.args[i], subst, wrapping { depth + 1 }) { return false }
+                }
+                true
+            }
+        }
+    }
+
+    pure fn eval_const_fold(self, tid RwTermId) FoldVal {
+        if tid.raw() >= self.nodes.len() { return FoldNone }
+        let nd = self.nodes[tid.raw()]
+        if nd.kind != RwApp { return FoldNone }
+        let ar = nd.args.len()
+        if nd.op == RW_OP_NOT && ar == 1 {
+            let a = self.nodes[nd.args[0].raw()]
+            return if a.kind == RwBool { FoldBool(!a.bool_val) } else { FoldNone }
+        }
+        if nd.op == RW_OP_ITE && ar == 3 {
+            let c = self.nodes[nd.args[0].raw()]
+            let t = self.nodes[nd.args[1].raw()]
+            let e = self.nodes[nd.args[2].raw()]
+            if c.kind == RwBool {
+                let pick = if c.bool_val { t } else { e }
+                if pick.kind == RwInt { return FoldInt(pick.int_val) }
+                if pick.kind == RwBool { return FoldBool(pick.bool_val) }
+            }
+            return FoldNone
+        }
+        if ar != 2 { return FoldNone }
+        let a = self.nodes[nd.args[0].raw()]
+        let b = self.nodes[nd.args[1].raw()]
+        if a.kind == RwInt && b.kind == RwInt {
+            if nd.op == RW_OP_ADD { return FoldInt(a.int_val.add(b.int_val)) }
+            if nd.op == RW_OP_SUB { return FoldInt(a.int_val.sub(b.int_val)) }
+            if nd.op == RW_OP_MUL { return FoldInt(a.int_val.mul(b.int_val)) }
+            if nd.op == RW_OP_EQ { return FoldBool(a.int_val.eq(b.int_val)) }
+            if !a.int_val.is_neg() && !b.int_val.is_neg() {
+                if nd.op == RW_OP_BAND {
+                    return FoldInt(BigInt.from_bignat(a.int_val.abs_nat().bit_and(b.int_val.abs_nat())))
+                }
+                if nd.op == RW_OP_BOR {
+                    return FoldInt(BigInt.from_bignat(a.int_val.abs_nat().bit_or(b.int_val.abs_nat())))
+                }
+                if nd.op == RW_OP_BXOR {
+                    return FoldInt(BigInt.from_bignat(a.int_val.abs_nat().bit_xor(b.int_val.abs_nat())))
+                }
+            }
+        }
+        if a.kind == RwBool && b.kind == RwBool {
+            if nd.op == RW_OP_AND { return FoldBool(a.bool_val && b.bool_val) }
+            if nd.op == RW_OP_OR { return FoldBool(a.bool_val || b.bool_val) }
+            if nd.op == RW_OP_EQ { return FoldBool(a.bool_val == b.bool_val) }
+        }
+        FoldNone
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum RwProofKind {
+    RwRefl      = 0
+    RwSymm      = 1
+    RwTrans     = 2
+    RwCongr     = 3
+    RwRuleApp   = 4
+    RwConstFold = 5
+}
+
+pub record RwProofStep {
+    pub kind      RwProofKind
+    pub lhs       RwTermId
+    pub rhs       RwTermId
+    pub ref_a     Int
+    pub ref_b     Int
+    pub arg_steps List[Int]
+    pub rule_id   Int
+    pub subst     List[RwBinding]
+}
+
+impl RwProofStep {
+    pub pure fn refl(t RwTermId) RwProofStep {
+        RwProofStep { kind = RwRefl, lhs = t, rhs = t, ref_a = -1, ref_b = -1, arg_steps = [], rule_id = -1, subst = [] }
+    }
+
+    pub pure fn symm(lhs RwTermId, rhs RwTermId, prev Int) RwProofStep {
+        RwProofStep { kind = RwSymm, lhs, rhs, ref_a = prev, ref_b = -1, arg_steps = [], rule_id = -1, subst = [] }
+    }
+
+    pub pure fn trans(lhs RwTermId, rhs RwTermId, prev_a Int, prev_b Int) RwProofStep {
+        RwProofStep { kind = RwTrans, lhs, rhs, ref_a = prev_a, ref_b = prev_b, arg_steps = [], rule_id = -1, subst = [] }
+    }
+
+    pub pure fn congr(lhs RwTermId, rhs RwTermId, arg_steps List[Int]) RwProofStep {
+        RwProofStep { kind = RwCongr, lhs, rhs, ref_a = -1, ref_b = -1, arg_steps, rule_id = -1, subst = [] }
+    }
+
+    pub pure fn rule_app(lhs RwTermId, rhs RwTermId, rule_id Int, subst List[RwBinding]) RwProofStep {
+        RwProofStep { kind = RwRuleApp, lhs, rhs, ref_a = -1, ref_b = -1, arg_steps = [], rule_id, subst }
+    }
+
+    pub pure fn const_fold(lhs RwTermId, rhs RwTermId) RwProofStep {
+        RwProofStep { kind = RwConstFold, lhs, rhs, ref_a = -1, ref_b = -1, arg_steps = [], rule_id = -1, subst = [] }
+    }
+}
+
+pub record RewriteProof {
+    pub steps List[RwProofStep]
+}
+
+impl RewriteProof {
+    pub pure fn new(steps List[RwProofStep]) RewriteProof { RewriteProof { steps } }
+
+    /// Independently checks every step of the rewrite equality chain from `start` to `end`.
+    pub pure fn verify(
+        self,
+        arena RwArena,
+        rules List[RewriteRule],
+        start RwTermId,
+        end RwTermId,
+    ) Result[Bool, CertErr] {
+        let nn = arena.nodes.len()
+        if start.raw() >= nn || end.raw() >= nn {
+            return Err(CertErr.new(CertBadIndex, 0, "RewriteProof start/end term out of bounds"))
+        }
+        let nsteps = self.steps.len()
+        if nsteps == 0 {
+            return Err(CertErr.new(CertEmpty, 0, "RewriteProof has no steps"))
+        }
+        var d_lhs List[RwTermId] = []
+        var d_rhs List[RwTermId] = []
+        for si, st in self.steps {
+            if st.lhs.raw() >= nn || st.rhs.raw() >= nn {
+                return Err(CertErr.new(CertBadIndex, si, "RewriteProof step term out of bounds"))
+            }
+            match st.kind {
+                RwRefl => {
+                    if st.lhs != st.rhs { return Err(CertErr.new(CertBadStep, si, "RwRefl requires lhs == rhs")) }
+                }
+                RwSymm => {
+                    if st.ref_a < 0 || st.ref_a >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "RwSymm ref out of bounds"))
+                    }
+                    if d_lhs[st.ref_a] != st.rhs || d_rhs[st.ref_a] != st.lhs {
+                        return Err(CertErr.new(CertBadStep, si, "RwSymm endpoints mismatch"))
+                    }
+                }
+                RwTrans => {
+                    if st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0 || st.ref_b >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "RwTrans ref out of bounds"))
+                    }
+                    if d_lhs[st.ref_a] != st.lhs || d_rhs[st.ref_a] != d_lhs[st.ref_b] || d_rhs[st.ref_b] != st.rhs {
+                        return Err(CertErr.new(CertBadStep, si, "RwTrans chain mismatch"))
+                    }
+                }
+                RwCongr => {
+                    let tl = arena.nodes[st.lhs.raw()]
+                    let tr = arena.nodes[st.rhs.raw()]
+                    if tl.kind != RwApp || tr.kind != RwApp || tl.op != tr.op
+                        || tl.args.len() != tr.args.len() || st.arg_steps.len() != tl.args.len()
+                    {
+                        return Err(CertErr.new(CertBadCongruence, si, "RwCongr op/arity mismatch"))
+                    }
+                    for k, ps in st.arg_steps {
+                        if ps < 0 || ps >= si {
+                            return Err(CertErr.new(CertBadIndex, si, "RwCongr arg step out of bounds"))
+                        }
+                        if d_lhs[ps] != tl.args[k] || d_rhs[ps] != tr.args[k] {
+                            return Err(CertErr.new(CertBadCongruence, si, "RwCongr argument proof mismatch"))
+                        }
+                    }
+                }
+                RwRuleApp => {
+                    if st.rule_id < 0 || st.rule_id >= rules.len() {
+                        return Err(CertErr.new(CertBadIndex, si, "RwRuleApp rule index out of bounds"))
+                    }
+                    let rule = rules[st.rule_id]
+                    if !arena.check_guard(rule.guard, st.subst) {
+                        return Err(CertErr.new(CertBadStep, si, "RwRuleApp guard failed"))
+                    }
+                    if !arena.verify_inst(rule.lhs, st.lhs, st.subst, 0)
+                        || !arena.verify_inst(rule.rhs, st.rhs, st.subst, 0)
+                    {
+                        return Err(CertErr.new(CertBadStep, si, "RwRuleApp instantiation mismatch"))
+                    }
+                }
+                RwConstFold => {
+                    let rhs_nd = arena.nodes[st.rhs.raw()]
+                    let ok = match arena.eval_const_fold(st.lhs) {
+                        FoldInt(v) => rhs_nd.kind == RwInt && rhs_nd.int_val.eq(v)
+                        FoldBool(b) => rhs_nd.kind == RwBool && rhs_nd.bool_val == b
+                        FoldNone => false
+                    }
+                    if !ok { return Err(CertErr.new(CertBadStep, si, "RwConstFold evaluation mismatch")) }
+                }
+            }
+            d_lhs.push(st.lhs)
+            d_rhs.push(st.rhs)
+        }
+        let last = wrapping { nsteps - 1 }
+        if d_lhs[last] != start || d_rhs[last] != end {
+            return Err(CertErr.new(CertNotContradiction, last, "RewriteProof final step does not match (start, end)"))
+        }
+        Ok(true)
+    }
+}
+
+// =========================================================================
+// 4. Proof-Producing `Rewriter` Engine (with Builtin `simp` Ruleset)
+// =========================================================================
+
+pub record Rewriter {
+    pub arena RwArena
+    pub rules List[RewriteRule]
+}
+
+impl Rewriter {
+    pub pure fn new() Rewriter {
+        Rewriter { arena = RwArena.new(), rules = [] }
+    }
+
+    pub pure fn add_rule(inout self, lhs RwTermId, rhs RwTermId) Int {
+        let id = self.rules.len()
+        self.rules.push(RewriteRule.new(lhs, rhs))
+        id
+    }
+
+    pub pure fn add_guarded_rule(inout self, lhs RwTermId, rhs RwTermId, guard RewriteGuard) Int {
+        let id = self.rules.len()
+        self.rules.push(RewriteRule.guarded(lhs, rhs, guard))
+        id
+    }
+
+    /// Creates a `Rewriter` pre-populated with verified algebraic, bitwise & boolean `simp` rules.
+    pub pure fn with_builtin_rules() Rewriter {
+        var rw = Rewriter.new()
+        let x = rw.arena.mk_pat(0)
+        let m = rw.arena.mk_pat(1)
+        let c = rw.arena.mk_pat(2)
+        let z0 = rw.arena.mk_i64(0)
+        let z1 = rw.arena.mk_i64(1)
+        let bt = rw.arena.mk_bool(true)
+        let bf = rw.arena.mk_bool(false)
+        // Arithmetic identities
+        let add_x0 = rw.arena.mk_add(x, z0)
+        discard rw.add_rule(add_x0, x)
+        let add_0x = rw.arena.mk_add(z0, x)
+        discard rw.add_rule(add_0x, x)
+        let mul_x1 = rw.arena.mk_mul(x, z1)
+        discard rw.add_rule(mul_x1, x)
+        let mul_1x = rw.arena.mk_mul(z1, x)
+        discard rw.add_rule(mul_1x, x)
+        let mul_x0 = rw.arena.mk_mul(x, z0)
+        discard rw.add_rule(mul_x0, z0)
+        let mul_0x = rw.arena.mk_mul(z0, x)
+        discard rw.add_rule(mul_0x, z0)
+        let sub_x0 = rw.arena.mk_sub(x, z0)
+        discard rw.add_rule(sub_x0, x)
+        let sub_xx = rw.arena.mk_sub(x, x)
+        discard rw.add_rule(sub_xx, z0)
+        // Bitwise identities
+        let band_x0 = rw.arena.mk_band(x, z0)
+        discard rw.add_rule(band_x0, z0)
+        let band_0x = rw.arena.mk_band(z0, x)
+        discard rw.add_rule(band_0x, z0)
+        let bor_x0 = rw.arena.mk_bor(x, z0)
+        discard rw.add_rule(bor_x0, x)
+        let bor_0x = rw.arena.mk_bor(z0, x)
+        discard rw.add_rule(bor_0x, x)
+        let bxor_x0 = rw.arena.mk_bxor(x, z0)
+        discard rw.add_rule(bxor_x0, x)
+        let bxor_0x = rw.arena.mk_bxor(z0, x)
+        discard rw.add_rule(bxor_0x, x)
+        let bxor_xx = rw.arena.mk_bxor(x, x)
+        discard rw.add_rule(bxor_xx, z0)
+        let xm = rw.arena.mk_band(x, m)
+        let xmm = rw.arena.mk_band(xm, m)
+        discard rw.add_rule(xmm, xm)
+        let xom = rw.arena.mk_bor(x, m)
+        let xomm = rw.arena.mk_bor(xom, m)
+        discard rw.add_rule(xomm, xom)
+        // Boolean & ITE identities
+        let nx = rw.arena.mk_not(x)
+        let nnx = rw.arena.mk_not(nx)
+        discard rw.add_rule(nnx, x)
+        let and_tx = rw.arena.mk_and(bt, x)
+        discard rw.add_rule(and_tx, x)
+        let and_xt = rw.arena.mk_and(x, bt)
+        discard rw.add_rule(and_xt, x)
+        let and_fx = rw.arena.mk_and(bf, x)
+        discard rw.add_rule(and_fx, bf)
+        let and_xf = rw.arena.mk_and(x, bf)
+        discard rw.add_rule(and_xf, bf)
+        let or_fx = rw.arena.mk_or(bf, x)
+        discard rw.add_rule(or_fx, x)
+        let or_xf = rw.arena.mk_or(x, bf)
+        discard rw.add_rule(or_xf, x)
+        let or_tx = rw.arena.mk_or(bt, x)
+        discard rw.add_rule(or_tx, bt)
+        let or_xt = rw.arena.mk_or(x, bt)
+        discard rw.add_rule(or_xt, bt)
+        let ite_t = rw.arena.mk_ite(bt, x, m)
+        discard rw.add_rule(ite_t, x)
+        let ite_f = rw.arena.mk_ite(bf, x, m)
+        discard rw.add_rule(ite_f, m)
+        let ite_same = rw.arena.mk_ite(c, x, x)
+        discard rw.add_rule(ite_same, x)
+        let eq_xx = rw.arena.mk_eq(x, x)
+        discard rw.add_rule(eq_xx, bt)
+        rw
+    }
+
+    pure fn simp_rec(
+        inout self,
+        tid RwTermId,
+        inout steps List[RwProofStep],
+        inout fuel Int,
+        depth Int
+    ) (RwTermId, Int) {
+        if fuel <= 0 || depth > 48 || tid.raw() >= self.arena.nodes.len() {
+            let sid = steps.len()
+            steps.push(RwProofStep.refl(tid))
+            return (tid, sid)
+        }
+        var cur = tid
+        var cur_step = -1
+        // 1. Bottom-up congruence simplification of arguments.
+        let nd0 = self.arena.nodes[cur.raw()]
+        if nd0.kind == RwApp && nd0.args.len() > 0 {
+            var new_args List[RwTermId] = []
+            var arg_steps List[Int] = []
+            var any_changed = false
+            for _, a in nd0.args {
+                let (na, astep) = self.simp_rec(a, steps, fuel, wrapping { depth + 1 })
+                if na != a { any_changed = true }
+                new_args.push(na)
+                arg_steps.push(astep)
+            }
+            if any_changed {
+                let next_t = self.arena.mk_app(nd0.op, new_args)
+                let csid = steps.len()
+                steps.push(RwProofStep.congr(cur, next_t, arg_steps))
+                cur = next_t
+                cur_step = csid
+            }
+        }
+        // 2. Root constant folding & rule rewriting until fixpoint (bounded by fuel).
+        while fuel > 0 {
+            // Try exact constant folding first.
+            let folded = match self.arena.eval_const_fold(cur) {
+                FoldInt(v) => Some(self.arena.mk_int(v))
+                FoldBool(b) => Some(self.arena.mk_bool(b))
+                FoldNone => None
+            }
+            match folded {
+                Some(ft) => {
+                    if ft != cur {
+                        fuel = wrapping { fuel - 1 }
+                        let fsid = steps.len()
+                        steps.push(RwProofStep.const_fold(cur, ft))
+                        if cur_step < 0 {
+                            cur_step = fsid
+                        } else {
+                            let tsid = steps.len()
+                            steps.push(RwProofStep.trans(tid, ft, cur_step, fsid))
+                            cur_step = tsid
+                        }
+                        cur = ft
+                        continue
+                    }
+                }
+                None => {}
+            }
+            // Try rewrite rules in registration order.
+            var applied = false
+            for ri, rule in self.rules {
+                var subst List[RwBinding] = []
+                if self.arena.match_pat(rule.lhs, cur, subst, 0) && self.arena.check_guard(rule.guard, subst) {
+                    match self.arena.instantiate(rule.rhs, subst, 0) {
+                        Some(nxt) => {
+                            if nxt != cur {
+                                fuel = wrapping { fuel - 1 }
+                                let rsid = steps.len()
+                                steps.push(RwProofStep.rule_app(cur, nxt, ri, subst))
+                                if cur_step < 0 {
+                                    cur_step = rsid
+                                } else {
+                                    let tsid = steps.len()
+                                    steps.push(RwProofStep.trans(tid, nxt, cur_step, rsid))
+                                    cur_step = tsid
+                                }
+                                cur = nxt
+                                // Re-simplify the newly instantiated subtree and chain proof.
+                                let (sub_t, sub_step) = self.simp_rec(cur, steps, fuel, wrapping { depth + 1 })
+                                let tsid2 = steps.len()
+                                steps.push(RwProofStep.trans(tid, sub_t, cur_step, sub_step))
+                                cur_step = tsid2
+                                cur = sub_t
+                                applied = true
+                                break
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if !applied { break }
+        }
+        if cur_step < 0 {
+            let sid = steps.len()
+            steps.push(RwProofStep.refl(cur))
+            return (cur, sid)
+        }
+        (cur, cur_step)
+    }
+
+    /// Simplifies `term` within `max_steps` rewrite steps, returning `(simplified, proof)`
+    /// where `proof.verify(self.arena, self.rules, term, simplified)` ALWAYS succeeds!
+    pub pure fn simplify(inout self, term RwTermId, max_steps Int) (RwTermId, RewriteProof) {
+        var steps List[RwProofStep] = []
+        var fuel = if max_steps < 0 { 0 } else { max_steps }
+        let (out, _) = self.simp_rec(term, steps, fuel, 0)
+        (out, RewriteProof.new(steps))
+    }
+}

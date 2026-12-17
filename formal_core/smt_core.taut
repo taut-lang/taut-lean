@@ -1,0 +1,884 @@
+// formal_core/smt_core.taut
+// Lean-independent, self-certifying `CDCL(T)` SMT Core with Nelson-Oppen EUF+LIA
+// equality propagation and QF_BV integration.
+//
+// Architecture (Zero Trust in Search):
+//   - Propositional backbone: deterministic Tseitin CNF + `SatSolver` (`LratCert`)
+//   - Theory engines: `EGraph` (`EufCert`), `OmegaSolver` (`OmegaCert`), `BvSolver` (`BvCert`)
+//   - Nelson-Oppen EUF <-> LIA equality sharing via explicit certified `SmtBridgeStep`s
+//   - `SmtCert.verify(prob)` independently re-encodes `prob`, verifies EVERY theory lemma
+//     and bridge step, and verifies the final `LratCert` over the augmented CNF.
+//   - `SmtCore.verify_model(prob, model)` independently validates Boolean, EUF, LIA, BV,
+//     and shared EUF<->LIA semantics on every SAT model.
+
+import std.ffi
+import std.text
+
+/// Theory atom handle inside `SmtProblem`.
+@derive(Eq, Ord, Hash, Display)
+pub type SmtAtomId = Int where self >= 0
+
+/// Boolean formula handle inside `SmtProblem`.
+@derive(Eq, Ord, Hash, Display)
+pub type SmtFormId = Int where self >= 0
+
+// =========================================================================
+// 1. SMT Atoms, Boolean Formulas & OOP Problem Builder (`SmtProblem`)
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum SmtAtomKind {
+    SmtAtomEq  = 0
+    SmtAtomNeq = 1
+    SmtAtomLe  = 2
+    SmtAtomLt  = 3
+    SmtAtomBv  = 4
+}
+
+pub record SmtAtom {
+    pub kind    SmtAtomKind
+    pub euf_lhs TermId
+    pub euf_rhs TermId
+    pub terms   List[LinearTerm]
+    pub rhs     BigInt
+    pub bv_atom BvAtom
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum SmtFormKind {
+    SmtBoolConst = 0
+    SmtBoolVar   = 1
+    SmtAtomRef   = 2
+    SmtNot       = 3
+    SmtAnd       = 4
+    SmtOr        = 5
+    SmtImplies   = 6
+    SmtIte       = 7
+}
+
+pub record SmtForm {
+    pub kind     SmtFormKind
+    pub bool_val Bool
+    pub idx      Int
+    pub a        SmtFormId
+    pub b        SmtFormId
+    pub c        SmtFormId
+    pub args     List[SmtFormId]
+}
+
+pub record SmtProblem {
+    pub num_bool_vars Int
+    pub num_lia_vars  Int
+    pub euf_terms     List[EufTerm]
+    pub term_lia_var  List[Int]
+    pub bv_query      BvQuery
+    pub atoms         List[SmtAtom]
+    pub forms         List[SmtForm]
+    pub assertions    List[SmtFormId]
+}
+
+pure fn smt_dummy_bv_atom() BvAtom {
+    BvAtom.new(BvPredEq, BvTermId.from(0), BvTermId.from(0))
+}
+
+impl SmtProblem {
+    pub pure fn new() SmtProblem {
+        SmtProblem {
+            num_bool_vars = 0,
+            num_lia_vars = 0,
+            euf_terms = [],
+            term_lia_var = [],
+            bv_query = BvQuery.new(),
+            atoms = [],
+            forms = [],
+            assertions = [],
+        }
+    }
+
+    pure fn push_form(inout self, f SmtForm) SmtFormId {
+        let id = self.forms.len()
+        self.forms.push(f)
+        SmtFormId.from(id)
+    }
+
+    pure fn push_atom_form(inout self, at SmtAtom) SmtFormId {
+        let aid = self.atoms.len()
+        self.atoms.push(at)
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtAtomRef, bool_val = false, idx = aid, a = z, b = z, c = z, args = [] })
+    }
+
+    pub pure fn mk_bool_const(inout self, v Bool) SmtFormId {
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtBoolConst, bool_val = v, idx = 0, a = z, b = z, c = z, args = [] })
+    }
+
+    pub pure fn mk_bool_var(inout self) SmtFormId {
+        let vid = self.num_bool_vars
+        self.num_bool_vars = wrapping { self.num_bool_vars + 1 }
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtBoolVar, bool_val = false, idx = vid, a = z, b = z, c = z, args = [] })
+    }
+
+    pub pure fn mk_lia_var(inout self) VarId {
+        let vid = self.num_lia_vars
+        self.num_lia_vars = wrapping { self.num_lia_vars + 1 }
+        if vid >= 0 { VarId.from(vid) } else { VarId.from(0) }
+    }
+
+    pub pure fn mk_euf_const(inout self, sym Int) TermId {
+        self.mk_euf_app(sym, [])
+    }
+
+    pub pure fn mk_euf_app(inout self, sym Int, args List[TermId]) TermId {
+        for i, ex in self.euf_terms {
+            if ex.sym == sym && ex.args.len() == args.len() {
+                var same = true
+                for k, a in args {
+                    if ex.args[k] != a {
+                        same = false
+                        break
+                    }
+                }
+                if same { return TermId.from(i) }
+            }
+        }
+        let tid = self.euf_terms.len()
+        self.euf_terms.push(EufTerm { sym, args })
+        self.term_lia_var.push(-1)
+        TermId.from(tid)
+    }
+
+    pub pure fn link_euf_lia(inout self, tid TermId, vid VarId) {
+        let idx = tid.raw()
+        if idx < self.term_lia_var.len() {
+            self.term_lia_var[idx] = vid.raw()
+        }
+        let need = wrapping { vid.raw() + 1 }
+        if need > self.num_lia_vars { self.num_lia_vars = need }
+    }
+
+    pub pure fn mk_shared_const(inout self, sym Int) (TermId, VarId) {
+        let t = self.mk_euf_const(sym)
+        let v = self.mk_lia_var()
+        self.link_euf_lia(t, v)
+        (t, v)
+    }
+
+    pub pure fn mk_shared_app(inout self, sym Int, args List[TermId]) (TermId, VarId) {
+        let t = self.mk_euf_app(sym, args)
+        let v = self.mk_lia_var()
+        self.link_euf_lia(t, v)
+        (t, v)
+    }
+
+    pub pure fn mk_eq(inout self, lhs TermId, rhs TermId) SmtFormId {
+        self.push_atom_form(SmtAtom { kind = SmtAtomEq, euf_lhs = lhs, euf_rhs = rhs, terms = [], rhs = BigInt.zero(), bv_atom = smt_dummy_bv_atom() })
+    }
+
+    pub pure fn mk_neq(inout self, lhs TermId, rhs TermId) SmtFormId {
+        self.push_atom_form(SmtAtom { kind = SmtAtomNeq, euf_lhs = lhs, euf_rhs = rhs, terms = [], rhs = BigInt.zero(), bv_atom = smt_dummy_bv_atom() })
+    }
+
+    pure fn bump_lia_terms(inout self, terms List[LinearTerm]) {
+        for _, t in terms {
+            let need = wrapping { t.var_id.raw() + 1 }
+            if need > self.num_lia_vars { self.num_lia_vars = need }
+        }
+    }
+
+    pub pure fn mk_le(inout self, terms List[LinearTerm], rhs BigInt) SmtFormId {
+        self.bump_lia_terms(terms)
+        let z = TermId.from(0)
+        self.push_atom_form(SmtAtom { kind = SmtAtomLe, euf_lhs = z, euf_rhs = z, terms = lia_canon_terms(terms), rhs, bv_atom = smt_dummy_bv_atom() })
+    }
+
+    pub pure fn mk_lt(inout self, terms List[LinearTerm], rhs BigInt) SmtFormId {
+        self.bump_lia_terms(terms)
+        let z = TermId.from(0)
+        self.push_atom_form(SmtAtom { kind = SmtAtomLt, euf_lhs = z, euf_rhs = z, terms = lia_canon_terms(terms), rhs, bv_atom = smt_dummy_bv_atom() })
+    }
+
+    pub pure fn mk_ge(inout self, terms List[LinearTerm], rhs BigInt) SmtFormId {
+        self.mk_le(lia_negate_terms(terms), rhs.negate())
+    }
+
+    pub pure fn mk_gt(inout self, terms List[LinearTerm], rhs BigInt) SmtFormId {
+        self.mk_lt(lia_negate_terms(terms), rhs.negate())
+    }
+
+    pub pure fn mk_bv_atom(inout self, bv_atom BvAtom) SmtFormId {
+        let z = TermId.from(0)
+        self.push_atom_form(SmtAtom { kind = SmtAtomBv, euf_lhs = z, euf_rhs = z, terms = [], rhs = BigInt.zero(), bv_atom })
+    }
+
+    pub pure fn mk_not(inout self, a SmtFormId) SmtFormId {
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtNot, bool_val = false, idx = 0, a, b = z, c = z, args = [] })
+    }
+
+    pub pure fn mk_and(inout self, args List[SmtFormId]) SmtFormId {
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtAnd, bool_val = false, idx = 0, a = z, b = z, c = z, args })
+    }
+
+    pub pure fn mk_or(inout self, args List[SmtFormId]) SmtFormId {
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtOr, bool_val = false, idx = 0, a = z, b = z, c = z, args })
+    }
+
+    pub pure fn mk_implies(inout self, a SmtFormId, b SmtFormId) SmtFormId {
+        let z = SmtFormId.from(0)
+        self.push_form(SmtForm { kind = SmtImplies, bool_val = false, idx = 0, a, b, c = z, args = [] })
+    }
+
+    pub pure fn mk_ite(inout self, cond SmtFormId, then_f SmtFormId, else_f SmtFormId) SmtFormId {
+        self.push_form(SmtForm { kind = SmtIte, bool_val = false, idx = 0, a = cond, b = then_f, c = else_f, args = [] })
+    }
+
+    pub pure fn assert_form(inout self, f SmtFormId) { self.assertions.push(f) }
+
+    /// Deterministically Tseitin-encodes `self` into `(CnfFormula, atom_base)`.
+    pure fn encode_cnf(self) Result[(CnfFormula, Int), CertErr] {
+        if self.num_bool_vars < 0 {
+            return Err(CertErr.new(CertBadIndex, 0, "negative num_bool_vars in SmtProblem"))
+        }
+        let atom_base = wrapping { 2 + self.num_bool_vars }
+        var next_v = wrapping { atom_base + self.atoms.len() }
+        var clauses List[List[Int]] = [[1]]
+        var flits List[Int] = []
+        for fi, f in self.forms {
+            let lit = match f.kind {
+                SmtBoolConst => if f.bool_val { 1 } else { -1 }
+                SmtBoolVar => {
+                    if f.idx < 0 || f.idx >= self.num_bool_vars {
+                        return Err(CertErr.new(CertBadIndex, fi, "SmtBoolVar out of bounds"))
+                    }
+                    wrapping { 2 + f.idx }
+                }
+                SmtAtomRef => {
+                    if f.idx < 0 || f.idx >= self.atoms.len() {
+                        return Err(CertErr.new(CertBadIndex, fi, "SmtAtomRef out of bounds"))
+                    }
+                    wrapping { atom_base + f.idx }
+                }
+                SmtNot => {
+                    if f.a.raw() >= flits.len() {
+                        return Err(CertErr.new(CertBadIndex, fi, "SmtNot child out of bounds"))
+                    }
+                    wrapping { 0 - flits[f.a.raw()] }
+                }
+                SmtAnd | SmtOr => {
+                    let is_and = f.kind == SmtAnd
+                    let z = next_v
+                    next_v = wrapping { next_v + 1 }
+                    let nz = wrapping { 0 - z }
+                    var big List[Int] = [if is_and { z } else { nz }]
+                    for _, ch in f.args {
+                        if ch.raw() >= flits.len() {
+                            return Err(CertErr.new(CertBadIndex, fi, "SmtAnd/Or child out of bounds"))
+                        }
+                        let cl = flits[ch.raw()]
+                        let ncl = wrapping { 0 - cl }
+                        clauses.push(if is_and { [nz, cl] } else { [z, ncl] })
+                        big.push(if is_and { ncl } else { cl })
+                    }
+                    clauses.push(big)
+                    z
+                }
+                SmtImplies => {
+                    if f.a.raw() >= flits.len() || f.b.raw() >= flits.len() {
+                        return Err(CertErr.new(CertBadIndex, fi, "SmtImplies child out of bounds"))
+                    }
+                    let la = flits[f.a.raw()]
+                    let lb = flits[f.b.raw()]
+                    let z = next_v
+                    next_v = wrapping { next_v + 1 }
+                    clauses.push([wrapping { 0 - z }, wrapping { 0 - la }, lb])
+                    clauses.push([z, la])
+                    clauses.push([z, wrapping { 0 - lb }])
+                    z
+                }
+                SmtIte => {
+                    if f.a.raw() >= flits.len() || f.b.raw() >= flits.len() || f.c.raw() >= flits.len() {
+                        return Err(CertErr.new(CertBadIndex, fi, "SmtIte child out of bounds"))
+                    }
+                    let lc = flits[f.a.raw()]
+                    let lt = flits[f.b.raw()]
+                    let le = flits[f.c.raw()]
+                    let z = next_v
+                    next_v = wrapping { next_v + 1 }
+                    let nlc = wrapping { 0 - lc }
+                    clauses.push([nlc, wrapping { 0 - lt }, z])
+                    clauses.push([nlc, lt, wrapping { 0 - z }])
+                    clauses.push([lc, wrapping { 0 - le }, z])
+                    clauses.push([lc, le, wrapping { 0 - z }])
+                    z
+                }
+            }
+            flits.push(lit)
+        }
+        for ai, af in self.assertions {
+            if af.raw() >= flits.len() {
+                return Err(CertErr.new(CertBadIndex, ai, "SMT assertion FormId out of bounds"))
+            }
+            clauses.push([flits[af.raw()]])
+        }
+        Ok((CnfFormula { num_vars = wrapping { next_v - 1 }, clauses }, atom_base))
+    }
+}
+
+// =========================================================================
+// 3. Self-Certifying `SmtCert` & Fail-Closed Checker
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum SmtBridgeKind {
+    BridgeEufToLia = 0
+    BridgeLiaToEuf = 1
+}
+
+pub record SmtBridgeStep {
+    pub kind  SmtBridgeKind
+    pub lhs   TermId
+    pub rhs   TermId
+    pub euf   EufCert
+    pub omega OmegaCert
+}
+
+impl SmtBridgeStep {
+    pub pure fn euf_to_lia(lhs TermId, rhs TermId, euf EufCert) SmtBridgeStep {
+        SmtBridgeStep { kind = BridgeEufToLia, lhs, rhs, euf, omega = OmegaCert.new([], 0) }
+    }
+
+    pub pure fn lia_to_euf(lhs TermId, rhs TermId, omega OmegaCert) SmtBridgeStep {
+        SmtBridgeStep { kind = BridgeLiaToEuf, lhs, rhs, euf = EufCert.new([]), omega }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum SmtLemmaKind {
+    ProofEuf   = 0
+    ProofOmega = 1
+    ProofBv    = 2
+}
+
+pub record SmtLemmaProof {
+    pub kind  SmtLemmaKind
+    pub lhs   TermId
+    pub rhs   TermId
+    pub euf   EufCert
+    pub omega OmegaCert
+    pub bv    BvCert
+}
+
+impl SmtLemmaProof {
+    pub pure fn euf(lhs TermId, rhs TermId, euf EufCert) SmtLemmaProof {
+        SmtLemmaProof { kind = ProofEuf, lhs, rhs, euf, omega = OmegaCert.new([], 0), bv = BvCert.from_lrat(LratCert.new([])) }
+    }
+
+    pub pure fn omega(omega OmegaCert) SmtLemmaProof {
+        let z = TermId.from(0)
+        SmtLemmaProof { kind = ProofOmega, lhs = z, rhs = z, euf = EufCert.new([]), omega, bv = BvCert.from_lrat(LratCert.new([])) }
+    }
+
+    pub pure fn bv(bv BvCert) SmtLemmaProof {
+        let z = TermId.from(0)
+        SmtLemmaProof { kind = ProofBv, lhs = z, rhs = z, euf = EufCert.new([]), omega = OmegaCert.new([], 0), bv }
+    }
+}
+
+pub record SmtTheoryLemma {
+    pub clause  List[Int]
+    pub bridges List[SmtBridgeStep]
+    pub final_p SmtLemmaProof
+}
+
+pub record SmtCert {
+    pub lemmas List[SmtTheoryLemma]
+    pub lrat   LratCert
+}
+
+pure fn smt_add_atom_to_theories(
+    atom SmtAtom,
+    pos Bool,
+    inout euf_eqs List[(TermId, TermId)],
+    inout euf_neqs List[(TermId, TermId)],
+    inout lia_prob OmegaProblem,
+    inout bv_q BvQuery,
+) {
+    match atom.kind {
+        SmtAtomEq => if pos { euf_eqs.push((atom.euf_lhs, atom.euf_rhs)) } else { euf_neqs.push((atom.euf_lhs, atom.euf_rhs)) }
+        SmtAtomNeq => if pos { euf_neqs.push((atom.euf_lhs, atom.euf_rhs)) } else { euf_eqs.push((atom.euf_lhs, atom.euf_rhs)) }
+        SmtAtomLe => if pos { lia_prob.add_le(atom.terms, atom.rhs) } else { lia_prob.add_gt(atom.terms, atom.rhs) }
+        SmtAtomLt => if pos { lia_prob.add_lt(atom.terms, atom.rhs) } else { lia_prob.add_ge(atom.terms, atom.rhs) }
+        SmtAtomBv => bv_q.assert_atom(if pos { atom.bv_atom } else { atom.bv_atom.negate() })
+    }
+}
+
+pure fn smt_verify_euf_bridge(
+    terms List[EufTerm],
+    eqs List[(TermId, TermId)],
+    br SmtBridgeStep,
+) Result[Bool, CertErr] {
+    let ep = EufProblem { terms, asserted_eqs = eqs, goal_lhs = br.lhs, goal_rhs = br.rhs }
+    br.euf.verify(ep)
+}
+
+impl SmtCert {
+    pub pure fn new(lemmas List[SmtTheoryLemma], lrat LratCert) SmtCert {
+        SmtCert { lemmas, lrat }
+    }
+
+    pure fn verify_lemma(prob SmtProblem, atom_base Int, lem SmtTheoryLemma, lem_idx Int) Result[Bool, CertErr] {
+        if lem.clause.len() == 0 {
+            return Err(CertErr.new(CertEmpty, lem_idx, "empty theory lemma clause rejected"))
+        }
+        var euf_eqs List[(TermId, TermId)] = []
+        var euf_neqs List[(TermId, TermId)] = []
+        var lia_prob = if prob.num_lia_vars >= 0 { OmegaProblem.with_vars(prob.num_lia_vars) } else { OmegaProblem.new() }
+        var bv_q = BvQuery { num_vars = prob.bv_query.num_vars, terms = prob.bv_query.terms, atoms = [] }
+        for _, lit in lem.clause {
+            let v = if lit > 0 { lit } else { wrapping { 0 - lit } }
+            let aid = wrapping { v - atom_base }
+            if lit == 0 || aid < 0 || aid >= prob.atoms.len() {
+                return Err(CertErr.new(CertBadIndex, lem_idx, "theory lemma literal is not a theory atom"))
+            }
+            smt_add_atom_to_theories(prob.atoms[aid], lit < 0, euf_eqs, euf_neqs, lia_prob, bv_q)
+        }
+        for _, br in lem.bridges {
+            let i1 = br.lhs.raw()
+            let i2 = br.rhs.raw()
+            if i1 >= prob.term_lia_var.len() || i2 >= prob.term_lia_var.len() {
+                return Err(CertErr.new(CertBadIndex, lem_idx, "SmtBridge term out of bounds"))
+            }
+            let v1 = prob.term_lia_var[i1]
+            let v2 = prob.term_lia_var[i2]
+            if v1 < 0 || v2 < 0 {
+                return Err(CertErr.new(CertBadStep, lem_idx, "SmtBridge on unlinked EUF term"))
+            }
+            let eq_t = [LinearTerm { var_id = VarId.from(v1), coeff = BigInt.one() }, LinearTerm { var_id = VarId.from(v2), coeff = BigInt.from_int(-1) }]
+            match br.kind {
+                BridgeEufToLia => {
+                    match smt_verify_euf_bridge(prob.euf_terms, euf_eqs, br) {
+                        Err(e) => return Err(e)
+                        Ok(_) => {}
+                    }
+                    lia_prob.add_eq(eq_t, BigInt.zero())
+                }
+                BridgeLiaToEuf => {
+                    var tmp = lia_prob
+                    tmp.add_neq(eq_t, BigInt.zero())
+                    match br.omega.verify(tmp) {
+                        Err(e) => return Err(e)
+                        Ok(_) => {}
+                    }
+                    euf_eqs.push((br.lhs, br.rhs))
+                }
+            }
+        }
+        match lem.final_p.kind {
+            ProofEuf => {
+                let gl = lem.final_p.lhs
+                let gr = lem.final_p.rhs
+                var has_neq = false
+                for _, neq in euf_neqs {
+                    let (nl, nr) = neq
+                    if (nl == gl && nr == gr) || (nl == gr && nr == gl) {
+                        has_neq = true
+                        break
+                    }
+                }
+                if !has_neq {
+                    return Err(CertErr.new(CertNotContradiction, lem_idx, "ProofEuf goal not in active disequalities"))
+                }
+                let ep = EufProblem { terms = prob.euf_terms, asserted_eqs = euf_eqs, goal_lhs = gl, goal_rhs = gr }
+                lem.final_p.euf.verify(ep)
+            }
+            ProofOmega => lem.final_p.omega.verify(lia_prob)
+            ProofBv => lem.final_p.bv.verify(bv_q)
+        }
+    }
+
+    /// Independently re-encodes `prob`, verifies every learned theory lemma + Nelson-Oppen
+    /// bridge step, and verifies the top-level LRAT refutation over the augmented CNF.
+    pub pure fn verify(self, prob SmtProblem) Result[Bool, CertErr] {
+        let (base_cnf, atom_base) = prob.encode_cnf()?
+        var aug_clauses = base_cnf.clauses
+        for li, lem in self.lemmas {
+            match SmtCert.verify_lemma(prob, atom_base, lem, li) {
+                Err(e) => return Err(e)
+                Ok(_) => {}
+            }
+            aug_clauses.push(lem.clause)
+        }
+        self.lrat.verify(CnfFormula { num_vars = base_cnf.num_vars, clauses = aug_clauses })
+    }
+}
+
+// =========================================================================
+// 4. Models, Independent Model Checker & `CDCL(T)` Solver (`SmtCore`)
+// =========================================================================
+
+pub record SmtModel {
+    pub bool_vals List[Bool]
+    pub lia_vals  List[BigInt]
+    pub bv_vals   List[BigNat]
+    pub euf_vals  List[Int]
+}
+
+pub enum SmtResult {
+    SmtSat(SmtModel)
+    SmtUnsat(SmtCert)
+    SmtUnknown(Text)
+}
+
+enum TheoryCheckOutcome {
+    TheoryOk(List[BigInt], List[BigNat], List[Int])
+    TheoryConflict(SmtTheoryLemma)
+    TheoryUnknown(Text)
+}
+
+impl SmtProblem {
+    pure fn eval_atom(self, at SmtAtom, model SmtModel) Option[Bool] {
+        match at.kind {
+            SmtAtomEq | SmtAtomNeq => {
+                let li = at.euf_lhs.raw()
+                let ri = at.euf_rhs.raw()
+                if li >= model.euf_vals.len() || ri >= model.euf_vals.len() { return None }
+                let eq = model.euf_vals[li] == model.euf_vals[ri]
+                Some(if at.kind == SmtAtomEq { eq } else { !eq })
+            }
+            SmtAtomLe | SmtAtomLt => {
+                if model.lia_vals.len() < self.num_lia_vars { return None }
+                let s = lia_eval_terms(at.terms, model.lia_vals)
+                Some(if at.kind == SmtAtomLe { s.le(at.rhs) } else { s.lt(at.rhs) })
+            }
+            SmtAtomBv => {
+                let bq = BvQuery { num_vars = self.bv_query.num_vars, terms = self.bv_query.terms, atoms = [at.bv_atom] }
+                Some(BvSolver.verify_model(bq, model.bv_vals))
+            }
+        }
+    }
+
+    pure fn build_egraph(self, eqs List[(TermId, TermId)]) EGraph {
+        var eg = EGraph.new()
+        for _, t in self.euf_terms {
+            var eargs List[ENodeId] = []
+            for _, a in t.args { eargs.push(ENodeId.from(a.raw())) }
+            discard eg.add_term(t.sym, eargs)
+        }
+        for _, eq in eqs {
+            let (l, r) = eq
+            discard eg.assert_eq(ENodeId.from(l.raw()), ENodeId.from(r.raw()))
+        }
+        eg.rebuild()
+        eg
+    }
+
+    pure fn check_theories(self, atom_base Int, sat_model List[Bool], theory_budget Int) TheoryCheckOutcome {
+        var euf_eqs List[(TermId, TermId)] = []
+        var euf_neqs List[(TermId, TermId)] = []
+        var lia_prob = if self.num_lia_vars >= 0 { OmegaProblem.with_vars(self.num_lia_vars) } else { OmegaProblem.new() }
+        var bv_q = BvQuery { num_vars = self.bv_query.num_vars, terms = self.bv_query.terms, atoms = [] }
+        var euf_lits List[Int] = []
+        var lia_lits List[Int] = []
+        var bv_lits List[Int] = []
+        for aid, at in self.atoms {
+            let pv = wrapping { atom_base + aid }
+            let pos = pv < sat_model.len() && sat_model[pv]
+            let bl = if pos { wrapping { 0 - pv } } else { pv }
+            smt_add_atom_to_theories(at, pos, euf_eqs, euf_neqs, lia_prob, bv_q)
+            match at.kind {
+                SmtAtomEq | SmtAtomNeq => euf_lits.push(bl)
+                SmtAtomLe | SmtAtomLt => lia_lits.push(bl)
+                SmtAtomBv => bv_lits.push(bl)
+            }
+        }
+        var bv_model List[BigNat] = []
+        var bi = 0
+        while bi < self.bv_query.num_vars {
+            bv_model.push(BigNat.zero())
+            bi = wrapping { bi + 1 }
+        }
+        if bv_q.atoms.len() > 0 {
+            match BvSolver.new(theory_budget).solve(bv_q) {
+                BvUnsat(bcert) => return TheoryConflict(SmtTheoryLemma { clause = bv_lits, bridges = [], final_p = SmtLemmaProof.bv(bcert) })
+                BvSat(m) => { bv_model = m }
+                BvUnknown => return TheoryUnknown("BV theory solver budget exhausted")
+            }
+        }
+        var eg = self.build_egraph(euf_eqs)
+        var shared List[TermId] = []
+        for ti, lv in self.term_lia_var {
+            if lv >= 0 { shared.push(TermId.from(ti)) }
+        }
+        var bridges List[SmtBridgeStep] = []
+        var bridged_e2l = IntPairCache.new(64)
+        var separable = IntPairCache.new(64)
+        var model_lia = lia_prob
+        var no_iter = 0
+        while no_iter < 24 {
+            no_iter = wrapping { no_iter + 1 }
+            for _, neq in euf_neqs {
+                let (gl, gr) = neq
+                if eg.are_equal(EClassId.from(gl.raw()), EClassId.from(gr.raw())) {
+                    match eg.explain(ENodeId.from(gl.raw()), ENodeId.from(gr.raw())) {
+                        Ok(ecert) => {
+                            var cl = euf_lits
+                            if bridges.len() > 0 {
+                                for _, l in lia_lits { cl.push(l) }
+                            }
+                            return TheoryConflict(SmtTheoryLemma { clause = cl, bridges, final_p = SmtLemmaProof.euf(gl, gr, ecert) })
+                        }
+                        Err(_) => return TheoryUnknown("EUF certificate extraction failed")
+                    }
+                }
+            }
+            var any_e2l = false
+            for i, t1 in shared {
+                let i1 = t1.raw()
+                var j = wrapping { i + 1 }
+                while j < shared.len() {
+                    let t2 = shared[j]
+                    let i2 = t2.raw()
+                    if bridged_e2l.get(i1, i2) < 0 && eg.are_equal(EClassId.from(i1), EClassId.from(i2)) {
+                        match eg.explain(ENodeId.from(i1), ENodeId.from(i2)) {
+                            Ok(ecert) => {
+                                let v1 = self.term_lia_var[i1]
+                                let v2 = self.term_lia_var[i2]
+                                if v1 >= 0 && v2 >= 0 {
+                                    bridges.push(SmtBridgeStep.euf_to_lia(t1, t2, ecert))
+                                    let eq_t = [LinearTerm { var_id = VarId.from(v1), coeff = BigInt.one() }, LinearTerm { var_id = VarId.from(v2), coeff = BigInt.from_int(-1) }]
+                                    lia_prob.add_eq(eq_t, BigInt.zero())
+                                    model_lia.add_eq(eq_t, BigInt.zero())
+                                    bridged_e2l.set(i1, i2, 1)
+                                    any_e2l = true
+                                }
+                            }
+                            Err(_) => return TheoryUnknown("EUF bridge certificate extraction failed")
+                        }
+                    }
+                    j = wrapping { j + 1 }
+                }
+            }
+            match OmegaSolver.new(theory_budget).solve(lia_prob) {
+                OmegaUnsat(ocert) => {
+                    var cl = lia_lits
+                    if bridges.len() > 0 {
+                        for _, l in euf_lits { cl.push(l) }
+                    }
+                    return TheoryConflict(SmtTheoryLemma { clause = cl, bridges, final_p = SmtLemmaProof.omega(ocert) })
+                }
+                OmegaUnknown => return TheoryUnknown("LIA theory solver budget exhausted")
+                OmegaSat(base_m) => {
+                    let lia_m = if separable.count > 0 {
+                        match OmegaSolver.new(theory_budget).solve(model_lia) {
+                            OmegaSat(sm) => sm
+                            _ => base_m
+                        }
+                    } else {
+                        base_m
+                    }
+                    var found_pair = false
+                    var pt1 = TermId.from(0)
+                    var pt2 = TermId.from(0)
+                    for i, t1 in shared {
+                        let i1 = t1.raw()
+                        var j = wrapping { i + 1 }
+                        while j < shared.len() {
+                            let t2 = shared[j]
+                            let i2 = t2.raw()
+                            if !eg.are_equal(EClassId.from(i1), EClassId.from(i2)) {
+                                let v1 = self.term_lia_var[i1]
+                                let v2 = self.term_lia_var[i2]
+                                if v1 >= 0 && v2 >= 0 && v1 < lia_m.len() && v2 < lia_m.len()
+                                    && lia_m[v1].eq(lia_m[v2]) {
+                                    found_pair = true
+                                    pt1 = t1
+                                    pt2 = t2
+                                    break
+                                }
+                            }
+                            j = wrapping { j + 1 }
+                        }
+                        if found_pair { break }
+                    }
+                    if !found_pair {
+                        var euf_vals List[Int] = []
+                        for ti, _ in self.euf_terms { euf_vals.push(eg.find_ro(ti)) }
+                        return TheoryOk(lia_m, bv_model, euf_vals)
+                    }
+                    let pi1 = pt1.raw()
+                    let pi2 = pt2.raw()
+                    let v1 = self.term_lia_var[pi1]
+                    let v2 = self.term_lia_var[pi2]
+                    if v1 >= 0 && v2 >= 0 {
+                        var tmp = lia_prob
+                        let diff_t = [LinearTerm { var_id = VarId.from(v1), coeff = BigInt.one() }, LinearTerm { var_id = VarId.from(v2), coeff = BigInt.from_int(-1) }]
+                        tmp.add_neq(diff_t, BigInt.zero())
+                        match OmegaSolver.new(theory_budget).solve(tmp) {
+                            OmegaUnsat(ocert) => {
+                                bridges.push(SmtBridgeStep.lia_to_euf(pt1, pt2, ocert))
+                                discard eg.assert_eq(ENodeId.from(pi1), ENodeId.from(pi2))
+                                eg.rebuild()
+                            }
+                            OmegaSat(_) => {
+                                if separable.get(pi1, pi2) < 0 {
+                                    separable.set(pi1, pi2, 1)
+                                    model_lia.add_neq(diff_t, BigInt.zero())
+                                } else if !any_e2l {
+                                    return TheoryUnknown("Nelson-Oppen finite-domain arrangement exhausted")
+                                }
+                            }
+                            OmegaUnknown => return TheoryUnknown("LIA equality-entailment budget exhausted")
+                        }
+                    }
+                }
+            }
+        }
+        TheoryUnknown("Nelson-Oppen round budget exhausted")
+    }
+}
+
+/// Self-certifying `CDCL(T)` SMT solver combining SAT, EUF, LIA, and QF_BV.
+pub record SmtCore {
+    pub max_rounds    Int
+    pub sat_budget    Int
+    pub theory_budget Int
+}
+
+impl SmtCore {
+    pub pure fn new(max_rounds Int, sat_budget Int, theory_budget Int) SmtCore {
+        SmtCore { max_rounds, sat_budget, theory_budget }
+    }
+    pub pure fn with_default_budgets() SmtCore {
+        SmtCore { max_rounds = 64, sat_budget = 50000, theory_budget = 20000 }
+    }
+
+    /// Independently checks that `model` satisfies every assertion, EUF congruence,
+    /// LIA inequality, BV predicate, and shared EUF<->LIA consistency of `prob`.
+    pub pure fn verify_model(prob SmtProblem, model SmtModel) Bool {
+        if model.bool_vals.len() < prob.num_bool_vars || model.euf_vals.len() < prob.euf_terms.len() { return false }
+        for i, t1 in prob.euf_terms {
+            var j = wrapping { i + 1 }
+            while j < prob.euf_terms.len() {
+                let t2 = prob.euf_terms[j]
+                if t1.sym == t2.sym && t1.args.len() == t2.args.len() {
+                    var eq = true
+                    for k, a1 in t1.args {
+                        let a2 = t2.args[k]
+                        if a1.raw() >= model.euf_vals.len() || a2.raw() >= model.euf_vals.len()
+                            || model.euf_vals[a1.raw()] != model.euf_vals[a2.raw()] {
+                            eq = false
+                            break
+                        }
+                    }
+                    if eq && model.euf_vals[i] != model.euf_vals[j] { return false }
+                }
+                j = wrapping { j + 1 }
+            }
+        }
+        for i, lv1 in prob.term_lia_var {
+            if lv1 >= 0 {
+                if lv1 >= model.lia_vals.len() { return false }
+                var j = wrapping { i + 1 }
+                while j < prob.term_lia_var.len() {
+                    let lv2 = prob.term_lia_var[j]
+                    if lv2 >= 0 {
+                        if lv2 >= model.lia_vals.len()
+                            || (model.euf_vals[i] == model.euf_vals[j]) != model.lia_vals[lv1].eq(model.lia_vals[lv2]) {
+                            return false
+                        }
+                    }
+                    j = wrapping { j + 1 }
+                }
+            }
+        }
+        var atom_vals List[Bool] = []
+        for _, at in prob.atoms {
+            match prob.eval_atom(at, model) { Some(b) => atom_vals.push(b) None => return false }
+        }
+        var fvals List[Bool] = []
+        for _, f in prob.forms {
+            let v = match f.kind {
+                SmtBoolConst => f.bool_val
+                SmtBoolVar => f.idx >= 0 && f.idx < model.bool_vals.len() && model.bool_vals[f.idx]
+                SmtAtomRef => f.idx >= 0 && f.idx < atom_vals.len() && atom_vals[f.idx]
+                SmtNot => f.a.raw() < fvals.len() && !fvals[f.a.raw()]
+                SmtAnd => {
+                    var ok = true
+                    for _, ch in f.args { if ch.raw() >= fvals.len() || !fvals[ch.raw()] { ok = false; break } }
+                    ok
+                }
+                SmtOr => {
+                    var ok = false
+                    for _, ch in f.args { if ch.raw() < fvals.len() && fvals[ch.raw()] { ok = true; break } }
+                    ok
+                }
+                SmtImplies => f.a.raw() < fvals.len() && f.b.raw() < fvals.len()
+                    && (!fvals[f.a.raw()] || fvals[f.b.raw()])
+                SmtIte => {
+                    if f.a.raw() >= fvals.len() || f.b.raw() >= fvals.len() || f.c.raw() >= fvals.len() { return false }
+                    if fvals[f.a.raw()] { fvals[f.b.raw()] } else { fvals[f.c.raw()] }
+                }
+            }
+            fvals.push(v)
+        }
+        for _, af in prob.assertions {
+            if af.raw() >= fvals.len() || !fvals[af.raw()] { return false }
+        }
+        true
+    }
+
+    /// Runs the lazy `CDCL(T)` loop returning a verified `SmtSat(model)`,
+    /// a self-certified `SmtUnsat(SmtCert)`, or fail-closed `SmtUnknown(reason)`.
+    pub pure fn solve(self, prob SmtProblem) SmtResult {
+        if self.max_rounds <= 0 || self.sat_budget <= 0 || self.theory_budget <= 0 {
+            return SmtUnknown("non-positive solver budget")
+        }
+        let (base_cnf, atom_base) = match prob.encode_cnf() {
+            Ok(pair) => pair
+            Err(e) => return SmtUnknown("encoding error: " ++ e.format())
+        }
+        var lemmas List[SmtTheoryLemma] = []
+        var cur_clauses = base_cnf.clauses
+        var round = 0
+        while round < self.max_rounds {
+            round = wrapping { round + 1 }
+            let cnf = CnfFormula { num_vars = base_cnf.num_vars, clauses = cur_clauses }
+            match SatSolver.solve(cnf, self.sat_budget) {
+                Unsat(lrat) => return SmtUnsat(SmtCert.new(lemmas, lrat))
+                Unknown => return SmtUnknown("SAT backbone budget exhausted")
+                Sat(sat_model) => {
+                    match prob.check_theories(atom_base, sat_model, self.theory_budget) {
+                        TheoryConflict(lem) => {
+                            cur_clauses.push(lem.clause)
+                            lemmas.push(lem)
+                        }
+                        TheoryUnknown(msg) => return SmtUnknown(msg)
+                        TheoryOk(lia_vals, bv_vals, euf_vals) => {
+                            var bool_vals List[Bool] = []
+                            var bi = 0
+                            while bi < prob.num_bool_vars {
+                                let pv = wrapping { 2 + bi }
+                                bool_vals.push(pv < sat_model.len() && sat_model[pv])
+                                bi = wrapping { bi + 1 }
+                            }
+                            let model = SmtModel { bool_vals, lia_vals, bv_vals, euf_vals }
+                            if SmtCore.verify_model(prob, model) {
+                                return SmtSat(model)
+                            }
+                            return SmtUnknown("constructed SMT model failed independent verification")
+                        }
+                    }
+                }
+            }
+        }
+        SmtUnknown("CDCL(T) round budget exhausted")
+    }
+}
