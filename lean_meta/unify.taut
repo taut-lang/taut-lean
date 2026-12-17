@@ -1,0 +1,879 @@
+// lean_meta/unify.taut
+// Higher-Order Pattern Unification, Universe-Level Metavariable Solving,
+// Meta-Aware WHNF/Type Inference, and Postponed-Constraint `is_def_eq_meta`.
+
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    BinderInfo, LevelTag,
+}
+import taut_lean.lean_kernel.{
+    ExprTag, DeclKind, HintKind, KernelState,
+}
+
+// =========================================================================
+// 1. Meta-Aware WHNF & Type Inference Extensions on `MetavarContext`
+// =========================================================================
+
+impl MetavarContext {
+    /// WHNF without delta unfolding of `DeclDef` / let-FVars (meta-safe).
+    pub pure fn whnf_meta_core(self, inout ks KernelState, e0 ExprId, depth Int) ExprId {
+        if depth > 64 { return e0 }
+        var cur = self.instantiate_mvars(ks, e0)
+        let (_, has_un) = self.instantiate_mvars_checked(ks, cur)
+        if !has_un {
+            match ks.whnf_core(cur) {
+                Ok(w) => return w
+                Err(_) => {}
+            }
+        }
+        var steps = 0
+        while steps < 256 {
+            steps = wrapping { steps + 1 }
+            cur = self.instantiate_mvars(ks, cur)
+            let nd = ks.exprs.node(cur)
+            match nd.tag {
+                LetE => {
+                    let val = ExprId.from(nd.b.as(Int))
+                    let body = ExprId.from(nd.c.as(Int))
+                    cur = ks.exprs.instantiate1(body, val)
+                }
+                App => {
+                    let (h0, args) = ks.exprs.unwind_app(cur)
+                    let h = self.whnf_meta_core(ks, h0, wrapping { depth + 1 })
+                    let hnd = ks.exprs.node(h)
+                    if hnd.tag == Lam {
+                        var lc = h
+                        var sub List[ExprId] = []
+                        var k = 0
+                        while k < args.len() && ks.exprs.node(lc).tag == Lam {
+                            sub.push(args[k])
+                            let lnd = ks.exprs.node(lc)
+                            lc = ExprId.from(lnd.b.as(Int))
+                            k = wrapping { k + 1 }
+                        }
+                        var next_e = ks.exprs.instantiate_rev(lc, sub)
+                        var ri = k
+                        while ri < args.len() {
+                            next_e = ks.exprs.mk_app(next_e, args[ri])
+                            ri = wrapping { ri + 1 }
+                        }
+                        cur = next_e
+                        continue
+                    }
+                    return if h == h0 { cur } else { ks.exprs.mk_apps(h, args) }
+                }
+                _ => return cur
+            }
+        }
+        cur
+    }
+
+    /// Full meta-safe WHNF (beta, zeta, iota, proj, Nat-lit, and delta unfolding).
+    pub pure fn whnf_meta(self, inout ks KernelState, e0 ExprId) ExprId {
+        var cur = self.instantiate_mvars(ks, e0)
+        let (_, has_un) = self.instantiate_mvars_checked(ks, cur)
+        if !has_un {
+            match ks.whnf(cur) {
+                Ok(w) => return w
+                Err(_) => {}
+            }
+        }
+        var steps = 0
+        while steps < 256 {
+            steps = wrapping { steps + 1 }
+            let t = self.whnf_meta_core(ks, cur, 0)
+            match ks.unfold_definition_step(t) {
+                Some(next_e) => { cur = next_e }
+                None => return t
+            }
+        }
+        cur
+    }
+
+    pure fn infer_meta_rec(self, inout ks KernelState, e0 ExprId, depth Int) Result[ExprId, MetaError] {
+        if depth > 256 { return Err(MetaError.new(MetaFuelExhausted, "infer_type_meta depth exceeded")) }
+        let e = self.instantiate_mvars(ks, e0)
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            BVar => Err(MetaError.new(MetaKernelErr, "loose bvar in infer_type_meta"))
+            FVar => match self.expr_to_mvar(ks, e) {
+                Some(mid) => Ok(self.instantiate_mvars(ks, self.decls[mid.raw()].ty))
+                None => {
+                    let fv = FVarId.from(nd.a.as(Int))
+                    match ks.lctx.get_type(fv) {
+                        Some(t) => Ok(self.instantiate_mvars(ks, t))
+                        None => Err(MetaError.new(MetaKernelErr, "unknown fvar " ++ text.from_int(fv.raw())))
+                    }
+                }
+            }
+            Sort => {
+                let u1 = ks.levels.mk_succ(LevelId.from(nd.a.as(Int)))
+                Ok(ks.exprs.mk_sort(u1, ks.levels))
+            }
+            Const => {
+                let nm = NameId.from(nd.a.as(Int))
+                let didx = ks.env.lookup_idx(nm)
+                if didx < 0 { return Err(MetaError.new(MetaKernelErr, "unknown const: " ++ ks.names.format(nm))) }
+                let decl = ks.env.get_decl(didx)
+                let us = ks.exprs.const_levels(e)
+                if us.len() != decl.level_params.len() {
+                    return Err(MetaError.new(MetaKernelErr, "const level arity mismatch"))
+                }
+                Ok(ks.exprs.subst_level_params(decl.ty, decl.level_params, us, ks.levels))
+            }
+            NatVal => Ok(ks.exprs.mk_const0(ks.wk.nat))
+            StrVal => Ok(ks.exprs.mk_const0(ks.wk.string_ty))
+            App => {
+                let (head, args) = ks.exprs.unwind_app(e)
+                var f_ty = self.infer_meta_rec(ks, head, d1)?
+                var subst List[ExprId] = []
+                for _, arg in args {
+                    if ks.exprs.node(f_ty).tag != ForallE {
+                        f_ty = ks.exprs.instantiate_rev(f_ty, subst)
+                        subst = []
+                        f_ty = self.whnf_meta(ks, f_ty)
+                        if ks.exprs.node(f_ty).tag != ForallE {
+                            return Err(MetaError.new(MetaKernelErr, "application to non-function"))
+                        }
+                    }
+                    let fnd = ks.exprs.node(f_ty)
+                    subst.push(arg)
+                    f_ty = ExprId.from(fnd.b.as(Int))
+                }
+                Ok(ks.exprs.instantiate_rev(f_ty, subst))
+            }
+            Lam => {
+                let dom = ExprId.from(nd.a.as(Int))
+                let body0 = ExprId.from(nd.b.as(Int))
+                let nm = NameId.from(nd.c.as(Int))
+                let bi = ks.exprs.binder_info(e)
+                let fv = ks.lctx.push_decl(dom)
+                let fve = ks.exprs.mk_fvar(fv)
+                let body = ks.exprs.instantiate1(body0, fve)
+                let bty = self.infer_meta_rec(ks, body, d1)?
+                let abs_bty = ks.exprs.abstract_fvars(bty, [fv])
+                Ok(ks.exprs.mk_forall(nm, dom, abs_bty, bi))
+            }
+            ForallE => {
+                let dom = ExprId.from(nd.a.as(Int))
+                let body0 = ExprId.from(nd.b.as(Int))
+                let dom_ty = self.infer_meta_rec(ks, dom, d1)?
+                let dom_w = self.whnf_meta(ks, dom_ty)
+                let dnd = ks.exprs.node(dom_w)
+                if dnd.tag != Sort { return Err(MetaError.new(MetaKernelErr, "expected Sort for ForallE domain")) }
+                let u1 = LevelId.from(dnd.a.as(Int))
+                let fv = ks.lctx.push_decl(dom)
+                let fve = ks.exprs.mk_fvar(fv)
+                let body = ks.exprs.instantiate1(body0, fve)
+                let bty = self.infer_meta_rec(ks, body, d1)?
+                let bw = self.whnf_meta(ks, bty)
+                let bnd = ks.exprs.node(bw)
+                if bnd.tag != Sort { return Err(MetaError.new(MetaKernelErr, "expected Sort for ForallE body")) }
+                let im = ks.levels.mk_imax(u1, LevelId.from(bnd.a.as(Int)))
+                Ok(ks.exprs.mk_sort(im, ks.levels))
+            }
+            LetE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let val = ExprId.from(nd.b.as(Int))
+                let body0 = ExprId.from(nd.c.as(Int))
+                let nm = NameId.from(nd.d.as(Int))
+                let nondep = ks.exprs.is_nondep(e)
+                let fv = ks.lctx.push_let(ty, val)
+                let fve = ks.exprs.mk_fvar(fv)
+                let body = ks.exprs.instantiate1(body0, fve)
+                let bty = self.infer_meta_rec(ks, body, d1)?
+                if !ks.exprs.has_fvar(bty) { return Ok(bty) }
+                let abs = ks.exprs.abstract_fvars(bty, [fv])
+                Ok(ks.exprs.mk_let(nm, ty, val, abs, nondep))
+            }
+            Proj => match ks.infer_type_only(e) {
+                Ok(t) => Ok(t)
+                Err(ke) => Err(MetaError.from_kernel(ke))
+            }
+        }
+    }
+
+    pub pure fn infer_type_meta(self, inout ks KernelState, e ExprId) Result[ExprId, MetaError] {
+        self.infer_meta_rec(ks, e, 0)
+    }
+
+    pub pure fn ensure_sort_meta(self, inout ks KernelState, ty ExprId) Result[LevelId, MetaError] {
+        let t = self.infer_type_meta(ks, ty)?
+        let w = self.whnf_meta(ks, t)
+        let nd = ks.exprs.node(w)
+        if nd.tag != Sort { return Err(MetaError.new(MetaKernelErr, "expected Sort in ensure_sort_meta")) }
+        Ok(LevelId.from(nd.a.as(Int)))
+    }
+}
+
+// =========================================================================
+// 2. Postponed Constraints & Higher-Order Pattern `Unifier`
+// =========================================================================
+
+pub record PostponedEq {
+    pub lhs ExprId
+    pub rhs ExprId
+}
+
+pub record Unifier {
+    pub postponed  List[PostponedEq]
+    pub fuel       Int
+    pub last_error Option[MetaError]
+}
+
+pure fn meta_delta_priority(ks KernelState, e ExprId) (Int, Int) {
+    let head = ks.exprs.app_head(e)
+    let hnd = ks.exprs.node(head)
+    if hnd.tag == FVar {
+        let raw = hnd.a.as(Int)
+        if raw < MVAR_FVAR_BASE {
+            match ks.lctx.get_val(FVarId.from(raw)) {
+                Some(_) => return (4, 0)
+                None => return (0, 0)
+            }
+        }
+        return (0, 0)
+    }
+    if hnd.tag == Const {
+        let didx = ks.env.lookup_idx(NameId.from(hnd.a.as(Int)))
+        if didx >= 0 {
+            let decl = ks.env.get_decl(didx)
+            if decl.kind == DeclDef {
+                return match decl.hint_kind {
+                    HintAbbrev => (3, 0)
+                    HintRegular => (2, decl.hint_height)
+                    HintOpaque => (1, 0)
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+pure fn peel_nat_succ_meta(inout ks KernelState, e ExprId) Option[ExprId] {
+    let nd = ks.exprs.node(e)
+    if nd.tag == NatVal {
+        let v = ks.exprs.nat_val(e)
+        return if !v.is_zero() { Some(ks.exprs.mk_nat_val(v.pred())) } else { None }
+    }
+    if nd.tag == App {
+        let f = ExprId.from(nd.a.as(Int))
+        let fnd = ks.exprs.node(f)
+        if fnd.tag == Const && NameId.from(fnd.a.as(Int)) == ks.wk.nat_succ {
+            return Some(ExprId.from(nd.b.as(Int)))
+        }
+    }
+    None
+}
+
+impl Unifier {
+    pub pure fn new(fuel Int) Unifier {
+        Unifier { postponed = [], fuel, last_error = None }
+    }
+
+    pub pure fn default() Unifier {
+        Unifier.new(4096)
+    }
+
+    pure fn truncate_postponed(inout self, n Int) {
+        while self.postponed.len() > n {
+            discard self.postponed.pop()
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Universe-Level Unification (`?u =?= l`, `succ`, `max`, `imax`)
+    // ---------------------------------------------------------------------
+
+    pub pure fn unify_level(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        u0 LevelId,
+        v0 LevelId,
+        depth Int,
+    ) Bool {
+        if depth > 48 { return false }
+        let u1 = mctx.instantiate_level_mvars(ks, u0)
+        let v1 = mctx.instantiate_level_mvars(ks, v0)
+        let u = ks.levels.normalize(u1)
+        let v = ks.levels.normalize(v1)
+        if ks.levels.is_def_eq(u, v) { return true }
+        match mctx.level_to_lmvar(ks, u) {
+            Some(lu) => if !mctx.is_lmvar_assigned(lu) {
+                return match mctx.assign_lmvar(ks, lu, v) { Ok(_) => true Err(_) => false }
+            }
+            None => {}
+        }
+        match mctx.level_to_lmvar(ks, v) {
+            Some(lv) => if !mctx.is_lmvar_assigned(lv) {
+                return match mctx.assign_lmvar(ks, lv, u) { Ok(_) => true Err(_) => false }
+            }
+            None => {}
+        }
+        let (bu, ku) = ks.levels.peel_succ(u)
+        let (bv, kv) = ks.levels.peel_succ(v)
+        let d1 = wrapping { depth + 1 }
+        if ku > 0 && kv > 0 {
+            let m = if ku <= kv { ku } else { kv }
+            let nu = ks.levels.add_offset(bu, wrapping { ku - m })
+            let nv = ks.levels.add_offset(bv, wrapping { kv - m })
+            return self.unify_level(mctx, ks, nu, nv, d1)
+        }
+        if ku > 0 && kv >= ku {
+            let nv = ks.levels.add_offset(bv, wrapping { kv - ku })
+            return self.unify_level(mctx, ks, bu, nv, d1)
+        }
+        let nu = ks.levels.node(u)
+        let nv = ks.levels.node(v)
+        if nu.tag == Max && nv.tag == Max {
+            let snap = mctx.save()
+            if self.unify_level(mctx, ks, LevelId.from(nu.a.as(Int)), LevelId.from(nv.a.as(Int)), d1)
+                && self.unify_level(mctx, ks, LevelId.from(nu.b.as(Int)), LevelId.from(nv.b.as(Int)), d1)
+            {
+                return true
+            }
+            mctx.restore(snap)
+            let snap2 = mctx.save()
+            if self.unify_level(mctx, ks, LevelId.from(nu.a.as(Int)), LevelId.from(nv.b.as(Int)), d1)
+                && self.unify_level(mctx, ks, LevelId.from(nu.b.as(Int)), LevelId.from(nv.a.as(Int)), d1)
+            {
+                return true
+            }
+            mctx.restore(snap2)
+        }
+        if nu.tag == IMax && nv.tag == IMax {
+            let snap = mctx.save()
+            if self.unify_level(mctx, ks, LevelId.from(nu.a.as(Int)), LevelId.from(nv.a.as(Int)), d1)
+                && self.unify_level(mctx, ks, LevelId.from(nu.b.as(Int)), LevelId.from(nv.b.as(Int)), d1)
+            {
+                return true
+            }
+            mctx.restore(snap)
+        }
+        if nu.tag == IMax && ks.levels.is_zero(v) {
+            return self.unify_level(mctx, ks, LevelId.from(nu.b.as(Int)), v, d1)
+        }
+        if nv.tag == IMax && ks.levels.is_zero(u) {
+            return self.unify_level(mctx, ks, LevelId.from(nv.b.as(Int)), u, d1)
+        }
+        if nu.tag == Max {
+            let a = LevelId.from(nu.a.as(Int))
+            let b = LevelId.from(nu.b.as(Int))
+            if mctx.level_to_lmvar(ks, a).is_some() && ks.levels.is_geq(v, b) {
+                return self.unify_level(mctx, ks, a, v, d1)
+            }
+            if mctx.level_to_lmvar(ks, b).is_some() && ks.levels.is_geq(v, a) {
+                return self.unify_level(mctx, ks, b, v, d1)
+            }
+        }
+        if nv.tag == Max {
+            let a = LevelId.from(nv.a.as(Int))
+            let b = LevelId.from(nv.b.as(Int))
+            if mctx.level_to_lmvar(ks, a).is_some() && ks.levels.is_geq(u, b) {
+                return self.unify_level(mctx, ks, a, u, d1)
+            }
+            if mctx.level_to_lmvar(ks, b).is_some() && ks.levels.is_geq(u, a) {
+                return self.unify_level(mctx, ks, b, u, d1)
+            }
+        }
+        false
+    }
+
+    pub pure fn unify_level_list(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        xs List[LevelId],
+        ys List[LevelId],
+    ) Bool {
+        if xs.len() != ys.len() { return false }
+        for i, x in xs {
+            if !self.unify_level(mctx, ks, x, ys[i], 0) { return false }
+        }
+        true
+    }
+
+    // ---------------------------------------------------------------------
+    // Higher-Order Miller Pattern Assignment (`?m x_1 ... x_k =?= rhs`)
+    // ---------------------------------------------------------------------
+
+    pure fn try_pattern_assign(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        mid MVarId,
+        args List[ExprId],
+        rhs0 ExprId,
+    ) Result[Bool, MetaError] {
+        let rhs = mctx.instantiate_mvars(ks, rhs0)
+        if args.len() == 0 {
+            match mctx.assign_mvar(ks, mid, rhs) {
+                Ok(_) => return Ok(true)
+                Err(e) => {
+                    self.last_error = Some(e)
+                    return Ok(false)
+                }
+            }
+        }
+        // Check Miller pattern condition: all args are pairwise distinct non-let local FVars.
+        var fvs List[FVarId] = []
+        var doms List[ExprId] = []
+        for _, raw_a in args {
+            let a = mctx.instantiate_mvars(ks, raw_a)
+            let and = ks.exprs.node(a)
+            if and.tag != FVar { return Ok(false) }
+            let raw = and.a.as(Int)
+            if raw >= MVAR_FVAR_BASE { return Ok(false) }
+            let fv = FVarId.from(raw)
+            if ks.lctx.get_val(fv).is_some() { return Ok(false) }
+            if list_contains_fvar(fvs, fv) { return Ok(false) }
+            let fty = match ks.lctx.get_type(fv) {
+                Some(t) => mctx.instantiate_mvars(ks, t)
+                None => return Ok(false)
+            }
+            fvs.push(fv)
+            doms.push(fty)
+        }
+        // Abstract `fvs` right-to-left into `fun (x_0 : T_0) ... (x_{k-1} : T_{k-1}) => rhs`.
+        let anon = ks.names.anon()
+        var lam = rhs
+        var i = wrapping { fvs.len() - 1 }
+        while i >= 0 {
+            let abs = ks.exprs.abstract_fvars(lam, [fvs[i]])
+            lam = ks.exprs.mk_lam(anon, doms[i], abs, Default)
+            i = wrapping { i - 1 }
+        }
+        match mctx.assign_mvar(ks, mid, lam) {
+            Ok(_) => Ok(true)
+            Err(e) => {
+                self.last_error = Some(e)
+                Ok(false)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Core `is_def_eq_meta` Engine
+    // ---------------------------------------------------------------------
+
+    pure fn unify_args(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        xs List[ExprId],
+        ys List[ExprId],
+        depth Int,
+    ) Result[Bool, MetaError] {
+        if xs.len() != ys.len() { return Ok(false) }
+        for i, x in xs {
+            if !self.is_def_eq_rec(mctx, ks, x, ys[i], depth)? { return Ok(false) }
+        }
+        Ok(true)
+    }
+
+    pure fn unify_binding(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        a0 ExprId,
+        b0 ExprId,
+        depth Int,
+    ) Result[Bool, MetaError] {
+        let tag = ks.exprs.node(a0).tag
+        var a = a0
+        var b = b0
+        var subst List[ExprId] = []
+        let d1 = wrapping { depth + 1 }
+        while ks.exprs.node(a).tag == tag && ks.exprs.node(b).tag == tag {
+            let na = ks.exprs.node(a)
+            let nb = ks.exprs.node(b)
+            let dom_a = ks.exprs.instantiate_rev(ExprId.from(na.a.as(Int)), subst)
+            let dom_b = ks.exprs.instantiate_rev(ExprId.from(nb.a.as(Int)), subst)
+            if !self.is_def_eq_rec(mctx, ks, dom_a, dom_b, d1)? { return Ok(false) }
+            let fv = ks.lctx.push_decl(dom_a)
+            let fve = ks.exprs.mk_fvar(fv)
+            subst.push(fve)
+            a = ExprId.from(na.b.as(Int))
+            b = ExprId.from(nb.b.as(Int))
+        }
+        let body_a = ks.exprs.instantiate_rev(a, subst)
+        let body_b = ks.exprs.instantiate_rev(b, subst)
+        self.is_def_eq_rec(mctx, ks, body_a, body_b, d1)
+    }
+
+    pure fn try_eta_fn_meta(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        lam_e ExprId,
+        other_e ExprId,
+        depth Int,
+    ) Result[Bool, MetaError] {
+        let oty0 = match mctx.infer_type_meta(ks, other_e) {
+            Ok(t) => t
+            Err(_) => return Ok(false)
+        }
+        let oty = mctx.whnf_meta(ks, oty0)
+        let ond = ks.exprs.node(oty)
+        if ond.tag != ForallE { return Ok(false) }
+        let lnd = ks.exprs.node(lam_e)
+        let dom = ExprId.from(ond.a.as(Int))
+        let bv0 = ks.exprs.mk_bvar(0)
+        let app_body = ks.exprs.mk_app(other_e, bv0)
+        let expanded = ks.exprs.mk_lam(NameId.from(lnd.c.as(Int)), dom, app_body, ks.exprs.binder_info(lam_e))
+        self.unify_binding(mctx, ks, lam_e, expanded, depth)
+    }
+
+    pure fn is_def_eq_rec(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        a_in ExprId,
+        b_in ExprId,
+        depth Int,
+    ) Result[Bool, MetaError] {
+        if self.fuel <= 0 || depth > 128 {
+            return Err(MetaError.new(MetaFuelExhausted, "unifier fuel/depth exhausted"))
+        }
+        self.fuel = wrapping { self.fuel - 1 }
+        let a0 = mctx.instantiate_mvars(ks, a_in)
+        let b0 = mctx.instantiate_mvars(ks, b_in)
+        if a0 == b0 { return Ok(true) }
+
+        // Fast path: when both sides are completely mvar-free, delegate directly to kernel `is_def_eq`!
+        let (_, ua) = mctx.instantiate_mvars_checked(ks, a0)
+        let (_, ub) = mctx.instantiate_mvars_checked(ks, b0)
+        if !ua && !ub {
+            match ks.is_def_eq(a0, b0) {
+                Ok(eq) => return Ok(eq)
+                Err(_) => {}
+            }
+        }
+
+        let na0 = ks.exprs.node(a0)
+        let nb0 = ks.exprs.node(b0)
+        let d1 = wrapping { depth + 1 }
+
+        if na0.tag == Sort && nb0.tag == Sort {
+            return Ok(self.unify_level(mctx, ks, LevelId.from(na0.a.as(Int)), LevelId.from(nb0.a.as(Int)), 0))
+        }
+        if (na0.tag == Lam && nb0.tag == Lam) || (na0.tag == ForallE && nb0.tag == ForallE) {
+            return self.unify_binding(mctx, ks, a0, b0, d1)
+        }
+        if na0.tag == NatVal && nb0.tag == NatVal {
+            return Ok(ks.exprs.nat_val(a0).eq(ks.exprs.nat_val(b0)))
+        }
+        if na0.tag == StrVal && nb0.tag == StrVal {
+            return Ok(ks.exprs.str_val(a0) == ks.exprs.str_val(b0))
+        }
+
+        // Lazy delta reduction loop with metavariable interception!
+        var a = a0
+        var b = b0
+        var steps = 0
+        while steps < 256 {
+            steps = wrapping { steps + 1 }
+            a = mctx.whnf_meta_core(ks, a, 0)
+            b = mctx.whnf_meta_core(ks, b, 0)
+            if a == b { return Ok(true) }
+
+            // Direct unassigned MVar assignment before unfolding!
+            match mctx.expr_to_mvar(ks, a) {
+                Some(ma) => if !mctx.is_mvar_assigned(ma) {
+                    return self.try_pattern_assign(mctx, ks, ma, [], b)
+                }
+                None => {}
+            }
+            match mctx.expr_to_mvar(ks, b) {
+                Some(mb) => if !mctx.is_mvar_assigned(mb) {
+                    return self.try_pattern_assign(mctx, ks, mb, [], a)
+                }
+                None => {}
+            }
+
+            // Check for flexible-head applications (`?m args =?= rhs` or `lhs =?= ?m args`).
+            let (ha, args_a) = ks.exprs.unwind_app(a)
+            let (hb, args_b) = ks.exprs.unwind_app(b)
+            let ma_opt = mctx.expr_to_mvar(ks, ha)
+            let mb_opt = mctx.expr_to_mvar(ks, hb)
+            let a_flex = match ma_opt { Some(m) => !mctx.is_mvar_assigned(m) None => false }
+            let b_flex = match mb_opt { Some(m) => !mctx.is_mvar_assigned(m) None => false }
+            if a_flex {
+                let ma = ma_opt ?? MVarId.from(0)
+                if args_a.len() > 0 {
+                    let snap = mctx.save()
+                    let pn = self.postponed.len()
+                    if self.try_pattern_assign(mctx, ks, ma, args_a, b)? { return Ok(true) }
+                    mctx.restore(snap)
+                    self.truncate_postponed(pn)
+                }
+                if !b_flex && args_a.len() == args_b.len() && args_a.len() > 0 {
+                    let snap = mctx.save()
+                    let pn = self.postponed.len()
+                    if self.is_def_eq_rec(mctx, ks, ha, hb, d1)? && self.unify_args(mctx, ks, args_a, args_b, d1)? {
+                        return Ok(true)
+                    }
+                    mctx.restore(snap)
+                    self.truncate_postponed(pn)
+                }
+                if b_flex {
+                    let mb = mb_opt ?? MVarId.from(0)
+                    if args_b.len() > 0 {
+                        let snap = mctx.save()
+                        let pn = self.postponed.len()
+                        if self.try_pattern_assign(mctx, ks, mb, args_b, a)? { return Ok(true) }
+                        mctx.restore(snap)
+                        self.truncate_postponed(pn)
+                    }
+                    self.postponed.push(PostponedEq { lhs = a, rhs = b })
+                    return Ok(true)
+                }
+                return Ok(false)
+            }
+            if b_flex {
+                let mb = mb_opt ?? MVarId.from(0)
+                if args_b.len() > 0 {
+                    let snap = mctx.save()
+                    let pn = self.postponed.len()
+                    if self.try_pattern_assign(mctx, ks, mb, args_b, a)? { return Ok(true) }
+                    mctx.restore(snap)
+                    self.truncate_postponed(pn)
+                }
+                if args_a.len() == args_b.len() && args_a.len() > 0 {
+                    let snap = mctx.save()
+                    let pn = self.postponed.len()
+                    if self.is_def_eq_rec(mctx, ks, ha, hb, d1)? && self.unify_args(mctx, ks, args_a, args_b, d1)? {
+                        return Ok(true)
+                    }
+                    mctx.restore(snap)
+                    self.truncate_postponed(pn)
+                }
+                return Ok(false)
+            }
+
+            // Peel `Nat.succ` / `NatVal(k+1)` offsets.
+            match peel_nat_succ_meta(ks, a) {
+                Some(pa) => match peel_nat_succ_meta(ks, b) {
+                    Some(pb) => {
+                        a = pa
+                        b = pb
+                        continue
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+
+            // Same-head structural match BEFORE delta unfolding (with rollback!).
+            let han = ks.exprs.node(ha)
+            let hbn = ks.exprs.node(hb)
+            let (ra, hta) = meta_delta_priority(ks, a)
+            let (rb, htb) = meta_delta_priority(ks, b)
+            if ra > 0 && rb > 0 && args_a.len() == args_b.len() {
+                let same_c = han.tag == Const && hbn.tag == Const && han.a == hbn.a
+                let same_fv = han.tag == FVar && hbn.tag == FVar && han.a == hbn.a
+                if same_c || same_fv {
+                    let snap = mctx.save()
+                    let pn = self.postponed.len()
+                    let lv_ok = if same_c {
+                        self.unify_level_list(mctx, ks, ks.exprs.const_levels(ha), ks.exprs.const_levels(hb))
+                    } else {
+                        true
+                    }
+                    if lv_ok && self.unify_args(mctx, ks, args_a, args_b, d1)? {
+                        return Ok(true)
+                    }
+                    mctx.restore(snap)
+                    self.truncate_postponed(pn)
+                }
+            }
+            if ra == 0 && rb == 0 { break }
+            var unfold_a = false
+            var unfold_b = false
+            if ra > rb {
+                unfold_a = true
+            } else if rb > ra {
+                unfold_b = true
+            } else if ra == 2 && hta != htb {
+                if hta > htb { unfold_a = true } else { unfold_b = true }
+            } else {
+                unfold_a = true
+                unfold_b = true
+            }
+            if unfold_a {
+                match ks.unfold_definition_step(a) { Some(na) => { a = na } None => { unfold_a = false } }
+            }
+            if unfold_b {
+                match ks.unfold_definition_step(b) { Some(nb) => { b = nb } None => { unfold_b = false } }
+            }
+            if !unfold_a && !unfold_b { break }
+        }
+
+        if a == b { return Ok(true) }
+        let na = ks.exprs.node(a)
+        let nb = ks.exprs.node(b)
+
+        // Nat / String literal vs constructor expansion.
+        if na.tag == NatVal && nb.tag != NatVal {
+            let ea = ks.nat_lit_to_ctor(a)
+            return self.is_def_eq_rec(mctx, ks, ea, b, d1)
+        }
+        if nb.tag == NatVal && na.tag != NatVal {
+            let eb = ks.nat_lit_to_ctor(b)
+            return self.is_def_eq_rec(mctx, ks, a, eb, d1)
+        }
+        if na.tag == StrVal && nb.tag != StrVal {
+            let ea = ks.str_lit_to_ctor(a)
+            return self.is_def_eq_rec(mctx, ks, ea, b, d1)
+        }
+        if nb.tag == StrVal && na.tag != StrVal {
+            let eb = ks.str_lit_to_ctor(b)
+            return self.is_def_eq_rec(mctx, ks, a, eb, d1)
+        }
+
+        // Post-WHNF structural comparison.
+        if na.tag == nb.tag {
+            match na.tag {
+                Sort => return Ok(self.unify_level(mctx, ks, LevelId.from(na.a.as(Int)), LevelId.from(nb.a.as(Int)), 0))
+                FVar => return Ok(na.a == nb.a)
+                Const => if na.a == nb.a {
+                    return Ok(self.unify_level_list(mctx, ks, ks.exprs.const_levels(a), ks.exprs.const_levels(b)))
+                }
+                NatVal => return Ok(ks.exprs.nat_val(a).eq(ks.exprs.nat_val(b)))
+                StrVal => return Ok(ks.exprs.str_val(a) == ks.exprs.str_val(b))
+                Lam | ForallE => return self.unify_binding(mctx, ks, a, b, d1)
+                Proj => if na.b == nb.b && na.c == nb.c {
+                    return self.is_def_eq_rec(mctx, ks, ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
+                }
+                App => {
+                    let (h1, args1) = ks.exprs.unwind_app(a)
+                    let (h2, args2) = ks.exprs.unwind_app(b)
+                    if args1.len() == args2.len() {
+                        let snap = mctx.save()
+                        let pn = self.postponed.len()
+                        if self.is_def_eq_rec(mctx, ks, h1, h2, d1)? && self.unify_args(mctx, ks, args1, args2, d1)? {
+                            return Ok(true)
+                        }
+                        mctx.restore(snap)
+                        self.truncate_postponed(pn)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Function eta expansion.
+        if na.tag == Lam && nb.tag != Lam {
+            if self.try_eta_fn_meta(mctx, ks, a, b, d1)? { return Ok(true) }
+        }
+        if nb.tag == Lam && na.tag != Lam {
+            if self.try_eta_fn_meta(mctx, ks, b, a, d1)? { return Ok(true) }
+        }
+
+        // Proof irrelevance fallback for Prop-typed terms.
+        match mctx.infer_type_meta(ks, a) {
+            Ok(ta) => match mctx.ensure_sort_meta(ks, ta) {
+                Ok(ua_s) => {
+                    let ua_inst = mctx.instantiate_level_mvars(ks, ua_s)
+                    let ua_n = ks.levels.normalize(ua_inst)
+                    if ks.levels.is_zero(ua_n) {
+                        match mctx.infer_type_meta(ks, b) {
+                            Ok(tb) => return self.is_def_eq_rec(mctx, ks, ta, tb, d1)
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            Err(_) => {}
+        }
+        Ok(false)
+    }
+
+    /// Retries all postponed constraints to fixpoint; returns `false` if any remain unsolvable.
+    pub pure fn solve_postponed(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+    ) Result[Bool, MetaError] {
+        var round = 0
+        while self.postponed.len() > 0 && round < 16 {
+            round = wrapping { round + 1 }
+            let pending = self.postponed
+            let prev_trail = mctx.trail_kind.len()
+            self.postponed = []
+            for _, eq in pending {
+                if !self.is_def_eq_rec(mctx, ks, eq.lhs, eq.rhs, 0)? {
+                    return Ok(false)
+                }
+            }
+            if self.postponed.len() == 0 { return Ok(true) }
+            if mctx.trail_kind.len() == prev_trail {
+                return Ok(false)
+            }
+        }
+        Ok(self.postponed.len() == 0)
+    }
+
+    /// Speculative higher-order unification with full `MetaSnapshot` rollback on failure.
+    pub pure fn is_def_eq_meta(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        a ExprId,
+        b ExprId,
+    ) Result[Bool, MetaError] {
+        let snap = mctx.save()
+        let pn = self.postponed.len()
+        self.last_error = None
+        let ok = match self.is_def_eq_rec(mctx, ks, a, b, 0) {
+            Ok(v) => v
+            Err(e) => {
+                mctx.restore(snap)
+                self.truncate_postponed(pn)
+                return Err(e)
+            }
+        }
+        if !ok {
+            mctx.restore(snap)
+            self.truncate_postponed(pn)
+            return Ok(false)
+        }
+        let solved = match self.solve_postponed(mctx, ks) {
+            Ok(v) => v
+            Err(e) => {
+                mctx.restore(snap)
+                self.truncate_postponed(pn)
+                return Err(e)
+            }
+        }
+        if !solved {
+            mctx.restore(snap)
+            self.truncate_postponed(pn)
+            return Ok(false)
+        }
+        Ok(true)
+    }
+
+    /// Convenience top-level unification (rolls back on failure; returns `Err` with exact cause).
+    pub pure fn unify(
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        a ExprId,
+        b ExprId,
+    ) Result[Bool, MetaError] {
+        var u = Unifier.default()
+        let ok = u.is_def_eq_meta(mctx, ks, a, b)?
+        if ok {
+            Ok(true)
+        } else {
+            match u.last_error {
+                Some(e) => Err(e)
+                None => Err(MetaError.new(MetaUnifyFailed, "unification failed"))
+            }
+        }
+    }
+}

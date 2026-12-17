@@ -1,0 +1,881 @@
+// lean_meta/mctx.taut
+// Lean 4 Metavariable Context (`MetavarContext`, `MVarId`, `LMVarId`, `MetaLocalCtx`,
+// `MetaSnapshot`):
+//   - Zero-collision encoding over `lean_kernel.ExprArena` (`FVar >= MVAR_FVAR_BASE`)
+//     and `formal_core.LevelArena` (`Param "_lmvar.<id>"`) so any leaked unassigned
+//     metavariable is automatically rejected fail-closed by `lean_kernel/typecheck.taut`.
+//   - O(delta) trail-based `save()` / `restore(snap)` backtracking.
+//   - Strict occurs check, local-context scope check, delayed abstraction assignments,
+//     and O(DAG) memoized `instantiate_mvars`.
+
+import std.ffi
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    BinderInfo, KernelError, LevelTag, IntCache,
+}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, KernelState}
+
+// =========================================================================
+// 1. Nominal Metavariable IDs (`D-54`), Reserved Sentinel & Error Types
+// =========================================================================
+
+/// Expression metavariable handle inside `MetavarContext`.
+@derive(Eq, Ord, Hash, Display)
+pub type MVarId = Int where self >= 0
+
+/// Universe-level metavariable handle inside `MetavarContext`.
+@derive(Eq, Ord, Hash, Display)
+pub type LMVarId = Int where self >= 0
+
+/// Sentinel base offset for expression metavariables encoded as `ExprTag.FVar`.
+/// Normal `LocalCtx` FVars are small dense indices (`0, 1, ...`); `lean_kernel`
+/// rejects any `FVar >= MVAR_FVAR_BASE` with `UnknownFVar` / `LooseBVar` fail-closed.
+pub const MVAR_FVAR_BASE Int = 1073741824
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum MetaErrKind {
+    MetaOccursCheck     = 0
+    MetaScopeEscape     = 1
+    MetaAlreadyAssigned = 2
+    MetaUnassignedMVar  = 3
+    MetaUnifyFailed     = 4
+    MetaSynthFailed     = 5
+    MetaTacticFailed    = 6
+    MetaOpenGoals       = 7
+    MetaKernelErr       = 8
+    MetaCertFailed      = 9
+    MetaFuelExhausted   = 10
+    MetaAxiomViolation  = 11
+}
+
+pub record MetaError {
+    pub kind   MetaErrKind
+    pub detail Text
+}
+
+impl MetaError {
+    pub pure fn new(kind MetaErrKind, detail Text) MetaError { MetaError { kind, detail } }
+    pub pure fn from_kernel(err KernelError) MetaError { MetaError { kind = MetaKernelErr, detail = err.format() } }
+
+    pub pure fn kind_name(self) Text {
+        match self.kind {
+            MetaOccursCheck => "MetaOccursCheck"
+            MetaScopeEscape => "MetaScopeEscape"
+            MetaAlreadyAssigned => "MetaAlreadyAssigned"
+            MetaUnassignedMVar => "MetaUnassignedMVar"
+            MetaUnifyFailed => "MetaUnifyFailed"
+            MetaSynthFailed => "MetaSynthFailed"
+            MetaTacticFailed => "MetaTacticFailed"
+            MetaOpenGoals => "MetaOpenGoals"
+            MetaKernelErr => "MetaKernelErr"
+            MetaCertFailed => "MetaCertFailed"
+            MetaFuelExhausted => "MetaFuelExhausted"
+            MetaAxiomViolation => "MetaAxiomViolation"
+        }
+    }
+
+    pub pure fn format(self) Text { "[" ++ self.kind_name() ++ "] " ++ self.detail }
+}
+
+// =========================================================================
+// 2. Per-Goal Local Context (`LocalDecl`, `MetaLocalCtx`)
+// =========================================================================
+
+pub record LocalDecl {
+    pub fvar_id   FVarId
+    pub user_name NameId
+    pub ty        ExprId
+    pub has_val   Bool
+    pub val       ExprId
+    pub bi        BinderInfo
+}
+
+pub record MetaLocalCtx {
+    pub decls List[LocalDecl]
+}
+
+impl MetaLocalCtx {
+    pub pure fn new() MetaLocalCtx { MetaLocalCtx { decls = [] } }
+    pub pure fn len(self) Int ensures result >= 0 { self.decls.len() }
+
+    pub pure fn push_decl(inout self, fv FVarId, user_name NameId, ty ExprId, bi BinderInfo) {
+        self.decls.push(LocalDecl { fvar_id = fv, user_name, ty, has_val = false, val = ExprId.from(0), bi })
+    }
+
+    pub pure fn push_let(inout self, fv FVarId, user_name NameId, ty ExprId, val ExprId) {
+        self.decls.push(LocalDecl { fvar_id = fv, user_name, ty, has_val = true, val, bi = Default })
+    }
+
+    pub pure fn contains_fvar(self, fv FVarId) Bool {
+        for _, d in self.decls { if d.fvar_id == fv { return true } }
+        false
+    }
+    pub pure fn find_by_fvar(self, fv FVarId) Option[LocalDecl] {
+        var i = wrapping { self.decls.len() - 1 }
+        while i >= 0 {
+            if self.decls[i].fvar_id == fv { return Some(self.decls[i]) }
+            i = wrapping { i - 1 }
+        }
+        None
+    }
+    pub pure fn find_by_name(self, nm NameId) Option[LocalDecl] {
+        var i = wrapping { self.decls.len() - 1 }
+        while i >= 0 {
+            if self.decls[i].user_name == nm { return Some(self.decls[i]) }
+            i = wrapping { i - 1 }
+        }
+        None
+    }
+    pub pure fn remove_fvar(self, fv FVarId) MetaLocalCtx {
+        var out List[LocalDecl] = []
+        for _, d in self.decls { if d.fvar_id != fv { out.push(d) } }
+        MetaLocalCtx { decls = out }
+    }
+}
+
+// =========================================================================
+// 3. Metavariable Declarations, Snapshots & `MetavarContext`
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum MVarState {
+    MVarUnassigned = 0
+    MVarAssigned   = 1
+    MVarDelayed    = 2
+}
+
+pub record MetavarDecl {
+    pub id        MVarId
+    pub user_name NameId
+    pub lctx      MetaLocalCtx
+    pub ty        ExprId
+    pub depth     Int
+}
+
+pub record MetaSnapshot {
+    pub num_mvars  Int
+    pub num_lmvars Int
+    pub trail_len  Int
+}
+
+const TRAIL_MVAR  UInt8 = 0u8
+const TRAIL_LMVAR UInt8 = 1u8
+
+pub record MetavarContext {
+    pub decls          List[MetavarDecl]
+    mvar_state         List[MVarState]
+    mvar_val           List[ExprId]
+    mvar_delay_fvs     List[List[FVarId]]
+    mvar_delay_pending List[MVarId]
+    pub lmvar_names    List[NameId]
+    lmvar_assigned     List[UInt8]
+    lmvar_val          List[LevelId]
+    name_to_lmvar      IntCache
+    trail_kind         List[UInt8]
+    trail_id           List[Int]
+    pub depth          Int
+}
+
+pure fn list_contains_fvar(xs List[FVarId], target FVarId) Bool {
+    for _, x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+impl MetavarContext {
+    pub pure fn new() MetavarContext {
+        MetavarContext {
+            decls = [],
+            mvar_state = [],
+            mvar_val = [],
+            mvar_delay_fvs = [],
+            mvar_delay_pending = [],
+            lmvar_names = [],
+            lmvar_assigned = [],
+            lmvar_val = [],
+            name_to_lmvar = IntCache.new(128),
+            trail_kind = [],
+            trail_id = [],
+            depth = 0,
+        }
+    }
+
+    pub pure fn save(self) MetaSnapshot {
+        MetaSnapshot { num_mvars = self.decls.len(), num_lmvars = self.lmvar_names.len(), trail_len = self.trail_kind.len() }
+    }
+
+    pub pure fn restore(inout self, snap MetaSnapshot) {
+        while self.trail_kind.len() > snap.trail_len {
+            let kind = self.trail_kind.pop() ?? TRAIL_MVAR
+            let idx = self.trail_id.pop() ?? -1
+            if kind == TRAIL_MVAR {
+                if idx >= 0 && idx < self.mvar_state.len() {
+                    self.mvar_state[idx] = MVarUnassigned
+                    self.mvar_val[idx] = ExprId.from(0)
+                    self.mvar_delay_fvs[idx] = []
+                    self.mvar_delay_pending[idx] = MVarId.from(0)
+                }
+            } else if idx >= 0 && idx < self.lmvar_assigned.len() {
+                self.lmvar_assigned[idx] = 0u8
+                self.lmvar_val[idx] = LevelId.from(0)
+            }
+        }
+        while self.decls.len() > snap.num_mvars {
+            discard self.decls.pop()
+            discard self.mvar_state.pop()
+            discard self.mvar_val.pop()
+            discard self.mvar_delay_fvs.pop()
+            discard self.mvar_delay_pending.pop()
+        }
+        if self.lmvar_names.len() > snap.num_lmvars {
+            while self.lmvar_names.len() > snap.num_lmvars {
+                discard self.lmvar_names.pop()
+                discard self.lmvar_assigned.pop()
+                discard self.lmvar_val.pop()
+            }
+            self.name_to_lmvar.clear()
+            for i, nm in self.lmvar_names {
+                self.name_to_lmvar.set(nm.raw(), i)
+            }
+        }
+    }
+
+    pub pure fn mk_mvar_expr(inout ks KernelState, id MVarId) ExprId {
+        let raw_fv = wrapping { MVAR_FVAR_BASE + id.raw() }
+        let fv = if raw_fv >= 0 { FVarId.from(raw_fv) } else { FVarId.from(MVAR_FVAR_BASE) }
+        ks.exprs.mk_fvar(fv)
+    }
+
+    pub pure fn mk_mvar(
+        inout self,
+        inout ks KernelState,
+        user_name NameId,
+        lctx MetaLocalCtx,
+        ty ExprId,
+    ) (MVarId, ExprId) {
+        let idx = self.decls.len()
+        let id = MVarId.from(idx)
+        self.decls.push(MetavarDecl { id, user_name, lctx, ty, depth = self.depth })
+        self.mvar_state.push(MVarUnassigned)
+        self.mvar_val.push(ExprId.from(0))
+        self.mvar_delay_fvs.push([])
+        self.mvar_delay_pending.push(MVarId.from(0))
+        (id, MetavarContext.mk_mvar_expr(ks, id))
+    }
+
+    pub pure fn mk_lmvar(inout self, inout ks KernelState) (LMVarId, LevelId) {
+        let idx = self.lmvar_names.len()
+        let id = LMVarId.from(idx)
+        let nm = ks.names.intern_dotted("_lmvar." ++ text.from_int(idx))
+        let lvl = ks.levels.mk_param(nm)
+        self.lmvar_names.push(nm)
+        self.lmvar_assigned.push(0u8)
+        self.lmvar_val.push(LevelId.from(0))
+        self.name_to_lmvar.set(nm.raw(), idx)
+        (id, lvl)
+    }
+
+    pub pure fn expr_to_mvar(self, ks KernelState, e ExprId) Option[MVarId] {
+        let nd = ks.exprs.node(e)
+        if nd.tag != FVar { return None }
+        let raw = nd.a.as(Int)
+        if raw < MVAR_FVAR_BASE { return None }
+        let idx = wrapping { raw - MVAR_FVAR_BASE }
+        if idx >= 0 && idx < self.decls.len() { Some(MVarId.from(idx)) } else { None }
+    }
+
+    pub pure fn is_any_mvar_fvar(ks KernelState, e ExprId) Bool {
+        let nd = ks.exprs.node(e)
+        nd.tag == FVar && nd.a.as(Int) >= MVAR_FVAR_BASE
+    }
+
+    pub pure fn level_to_lmvar(self, ks KernelState, u LevelId) Option[LMVarId] {
+        let nd = ks.levels.node(u)
+        if nd.tag != Param { return None }
+        let idx = self.name_to_lmvar.get(nd.a.as(Int))
+        if idx >= 0 && idx < self.lmvar_names.len() { Some(LMVarId.from(idx)) } else { None }
+    }
+
+    pub pure fn get_decl(self, id MVarId) Option[MetavarDecl] {
+        if id.raw() < self.decls.len() { Some(self.decls[id.raw()]) } else { None }
+    }
+
+    pub pure fn is_mvar_assigned(self, id MVarId) Bool {
+        id.raw() < self.mvar_state.len() && self.mvar_state[id.raw()] != MVarUnassigned
+    }
+
+    pub pure fn is_lmvar_assigned(self, id LMVarId) Bool {
+        id.raw() < self.lmvar_assigned.len() && self.lmvar_assigned[id.raw()] != 0u8
+    }
+
+    pub pure fn get_mvar_val(self, id MVarId) Option[ExprId] {
+        let idx = id.raw()
+        if idx < self.mvar_state.len()
+            && self.mvar_state[idx] == MVarAssigned { Some(self.mvar_val[idx]) } else { None }
+    }
+
+    // =========================================================================
+    // 4. Universe-Level Metavariable Assignment & Instantiation
+    // =========================================================================
+
+    pure fn lmvar_occurs_rec(self, ks KernelState, target LMVarId, u LevelId, depth Int) Bool {
+        if depth > 64 { return true }
+        let nd = ks.levels.node(u)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            Zero => false
+            Param => match self.level_to_lmvar(ks, u) {
+                Some(id) => if id == target {
+                    true
+                } else if self.is_lmvar_assigned(id) {
+                    self.lmvar_occurs_rec(ks, target, self.lmvar_val[id.raw()], d1)
+                } else {
+                    false
+                }
+                None => false
+            }
+            Succ => self.lmvar_occurs_rec(ks, target, LevelId.from(nd.a.as(Int)), d1)
+            Max | IMax => self.lmvar_occurs_rec(ks, target, LevelId.from(nd.a.as(Int)), d1)
+                || self.lmvar_occurs_rec(ks, target, LevelId.from(nd.b.as(Int)), d1)
+        }
+    }
+
+    pub pure fn assign_lmvar(inout self, ks KernelState, id LMVarId, val LevelId) Result[Bool, MetaError] {
+        let idx = id.raw()
+        if idx >= self.lmvar_names.len() { return Err(MetaError.new(MetaUnassignedMVar, "invalid LMVarId")) }
+        if self.lmvar_assigned[idx] != 0u8 { return Err(MetaError.new(MetaAlreadyAssigned, "LMVar already assigned")) }
+        match self.level_to_lmvar(ks, val) {
+            Some(other) => if other == id { return Ok(true) }
+            None => {}
+        }
+        if self.lmvar_occurs_rec(ks, id, val, 0) {
+            return Err(MetaError.new(MetaOccursCheck, "cyclic universe level metavar assignment"))
+        }
+        self.lmvar_assigned[idx] = 1u8
+        self.lmvar_val[idx] = val
+        self.trail_kind.push(TRAIL_LMVAR)
+        self.trail_id.push(idx)
+        Ok(true)
+    }
+
+    pure fn inst_level_rec(self, inout ks KernelState, u LevelId, depth Int) LevelId {
+        if depth > 64 || !ks.levels.has_param(u) { return u }
+        let nd = ks.levels.node(u)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            Zero => u
+            Param => match self.level_to_lmvar(ks, u) {
+                Some(id) => if self.is_lmvar_assigned(id) { self.inst_level_rec(ks, self.lmvar_val[id.raw()], d1) } else { u }
+                None => u
+            }
+            Succ => {
+                let inner = LevelId.from(nd.a.as(Int))
+                let ni = self.inst_level_rec(ks, inner, d1)
+                if ni == inner { u } else { ks.levels.mk_succ(ni) }
+            }
+            Max => {
+                let a = LevelId.from(nd.a.as(Int))
+                let b = LevelId.from(nd.b.as(Int))
+                let na = self.inst_level_rec(ks, a, d1)
+                let nb = self.inst_level_rec(ks, b, d1)
+                if na == a && nb == b { u } else { ks.levels.mk_max(na, nb) }
+            }
+            IMax => {
+                let a = LevelId.from(nd.a.as(Int))
+                let b = LevelId.from(nd.b.as(Int))
+                let na = self.inst_level_rec(ks, a, d1)
+                let nb = self.inst_level_rec(ks, b, d1)
+                if na == a && nb == b { u } else { ks.levels.mk_imax(na, nb) }
+            }
+        }
+    }
+
+    pub pure fn instantiate_level_mvars(self, inout ks KernelState, u LevelId) LevelId {
+        if self.lmvar_names.len() == 0 || !ks.levels.has_param(u) { return u }
+        self.inst_level_rec(ks, u, 0)
+    }
+
+    pub pure fn has_unassigned_lmvars(self, ks KernelState, u LevelId) Bool {
+        if !ks.levels.has_param(u) { return false }
+        let nd = ks.levels.node(u)
+        match nd.tag {
+            Zero => false
+            Param => match self.level_to_lmvar(ks, u) {
+                Some(id) => if self.is_lmvar_assigned(id) { self.has_unassigned_lmvars(ks, self.lmvar_val[id.raw()]) } else { true }
+                None => false
+            }
+            Succ => self.has_unassigned_lmvars(ks, LevelId.from(nd.a.as(Int)))
+            Max | IMax => self.has_unassigned_lmvars(ks, LevelId.from(nd.a.as(Int)))
+                || self.has_unassigned_lmvars(ks, LevelId.from(nd.b.as(Int)))
+        }
+    }
+
+    // =========================================================================
+    // 5. Expression Metavariable Occurs Check, Scope Check & Assignment
+    // =========================================================================
+
+    pure fn occurs_rec(self, ks KernelState, target MVarId, e ExprId, inout vis IntCache, depth Int) Bool {
+        if depth > 256 { return true }
+        if !ks.exprs.has_fvar(e) || vis.get(e.raw()) >= 0 { return false }
+        vis.set(e.raw(), 1)
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FVar => match self.expr_to_mvar(ks, e) {
+                Some(m) => {
+                    if m == target { return true }
+                    let st = self.mvar_state[m.raw()]
+                    if st == MVarAssigned { return self.occurs_rec(ks, target, self.mvar_val[m.raw()], vis, d1) }
+                    if st == MVarDelayed {
+                        let pend = self.mvar_delay_pending[m.raw()]
+                        if pend == target { return true }
+                        let pst = self.mvar_state[pend.raw()]
+                        if pst == MVarAssigned {
+                            return self.occurs_rec(ks, target, self.mvar_val[pend.raw()], vis, d1)
+                        }
+                        if pst == MVarDelayed { return self.mvar_delay_pending[pend.raw()] == target }
+                    }
+                    false
+                }
+                None => false
+            }
+            App | Lam | ForallE => self.occurs_rec(ks, target, ExprId.from(nd.a.as(Int)), vis, d1)
+                || self.occurs_rec(ks, target, ExprId.from(nd.b.as(Int)), vis, d1)
+            LetE => self.occurs_rec(ks, target, ExprId.from(nd.a.as(Int)), vis, d1)
+                || self.occurs_rec(ks, target, ExprId.from(nd.b.as(Int)), vis, d1)
+                || self.occurs_rec(ks, target, ExprId.from(nd.c.as(Int)), vis, d1)
+            Proj => self.occurs_rec(ks, target, ExprId.from(nd.a.as(Int)), vis, d1)
+            _ => false
+        }
+    }
+
+    pub pure fn occurs_in_expr(self, ks KernelState, target MVarId, e ExprId) Bool {
+        var vis = IntCache.new(64)
+        self.occurs_rec(ks, target, e, vis, 0)
+    }
+
+    pure fn check_scope_rec(
+        self,
+        ks KernelState,
+        allowed MetaLocalCtx,
+        extra List[FVarId],
+        e ExprId,
+        inout vis IntCache,
+        depth Int,
+    ) Result[Bool, MetaError] {
+        if depth > 256 { return Err(MetaError.new(MetaFuelExhausted, "scope check depth exceeded")) }
+        if !ks.exprs.has_fvar(e) || (extra.len() == 0 && vis.get(e.raw()) >= 0) { return Ok(true) }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FVar => {
+                let raw = nd.a.as(Int)
+                if raw < MVAR_FVAR_BASE {
+                    let fv = FVarId.from(raw)
+                    if !allowed.contains_fvar(fv) && !list_contains_fvar(extra, fv) {
+                        return Err(MetaError.new(MetaScopeEscape, "fvar " ++ text.from_int(raw) ++ " escapes mvar scope"))
+                    }
+                    return Ok(true)
+                }
+                let mid = match self.expr_to_mvar(ks, e) {
+                    Some(m) => m
+                    None => return Err(MetaError.new(MetaUnassignedMVar, "unknown mvar id in scope check"))
+                }
+                let st = self.mvar_state[mid.raw()]
+                if st == MVarAssigned {
+                    discard self.check_scope_rec(ks, allowed, extra, self.mvar_val[mid.raw()], vis, d1)?
+                } else if st == MVarDelayed {
+                    var ext2 = extra
+                    for _, fv in self.mvar_delay_fvs[mid.raw()] { ext2.push(fv) }
+                    let pend = self.mvar_delay_pending[mid.raw()]
+                    let pst = self.mvar_state[pend.raw()]
+                    if pst == MVarAssigned {
+                        discard self.check_scope_rec(ks, allowed, ext2, self.mvar_val[pend.raw()], vis, d1)?
+                    } else if pst == MVarUnassigned {
+                        for _, pd in self.decls[pend.raw()].lctx.decls {
+                            if !allowed.contains_fvar(pd.fvar_id) && !list_contains_fvar(ext2, pd.fvar_id) {
+                                return Err(MetaError.new(MetaScopeEscape, "delayed mvar context escapes target scope"))
+                            }
+                        }
+                    }
+                } else {
+                    for _, md in self.decls[mid.raw()].lctx.decls {
+                        if !allowed.contains_fvar(md.fvar_id) && !list_contains_fvar(extra, md.fvar_id) {
+                            return Err(MetaError.new(MetaScopeEscape, "mvar ?" ++ text.from_int(mid.raw()) ++ " has larger scope"))
+                        }
+                    }
+                }
+            }
+            App | Lam | ForallE => {
+                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
+                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.b.as(Int)), vis, d1)?
+            }
+            LetE => {
+                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
+                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.b.as(Int)), vis, d1)?
+                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.c.as(Int)), vis, d1)?
+            }
+            Proj => {
+                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
+            }
+            _ => {}
+        }
+        if extra.len() == 0 { vis.set(e.raw(), 1) }
+        Ok(true)
+    }
+
+    /// Assigns `?id := val` after enforcing occurs check and local-context scope containment.
+    pub pure fn assign_mvar(inout self, ks KernelState, id MVarId, val ExprId) Result[Bool, MetaError] {
+        let idx = id.raw()
+        if idx >= self.decls.len() { return Err(MetaError.new(MetaUnassignedMVar, "invalid MVarId")) }
+        if self.mvar_state[idx] != MVarUnassigned {
+            return Err(MetaError.new(MetaAlreadyAssigned, "mvar ?" ++ text.from_int(idx) ++ " already assigned"))
+        }
+        match self.expr_to_mvar(ks, val) {
+            Some(other) => if other == id { return Ok(true) }
+            None => {}
+        }
+        if self.occurs_in_expr(ks, id, val) {
+            return Err(MetaError.new(MetaOccursCheck, "occurs check failed for ?" ++ text.from_int(idx)))
+        }
+        var vis = IntCache.new(64)
+        discard self.check_scope_rec(ks, self.decls[idx].lctx, [], val, vis, 0)?
+        self.mvar_state[idx] = MVarAssigned
+        self.mvar_val[idx] = val
+        self.trail_kind.push(TRAIL_MVAR)
+        self.trail_id.push(idx)
+        Ok(true)
+    }
+
+    /// Assigns a delayed abstraction `?id := abstract(fvars, ?pending)` (used by `intro`/`have`/`let`/`induction`).
+    pub pure fn assign_delayed(inout self, id MVarId, fvars List[FVarId], pending MVarId) Result[Bool, MetaError] {
+        let idx = id.raw()
+        if idx >= self.decls.len() || pending.raw() >= self.decls.len() {
+            return Err(MetaError.new(MetaUnassignedMVar, "invalid MVarId in assign_delayed"))
+        }
+        if self.mvar_state[idx] != MVarUnassigned {
+            return Err(MetaError.new(MetaAlreadyAssigned, "mvar already assigned in assign_delayed"))
+        }
+        if id == pending { return Err(MetaError.new(MetaOccursCheck, "self-referential delayed assignment")) }
+        self.mvar_state[idx] = MVarDelayed
+        self.mvar_delay_fvs[idx] = fvars
+        self.mvar_delay_pending[idx] = pending
+        self.trail_kind.push(TRAIL_MVAR)
+        self.trail_id.push(idx)
+        Ok(true)
+    }
+
+    // =========================================================================
+    // 6. O(DAG) Memoized Instantiation & Unassigned-Metavariable Queries
+    // =========================================================================
+
+    pure fn inst_expr_rec(self, inout ks KernelState, e ExprId, inout memo IntCache, depth Int) (ExprId, Bool) {
+        if depth > 256 { return (e, true) }
+        if !ks.exprs.has_fvar(e) && !ks.exprs.has_lparam(e) { return (e, false) }
+        let cached = memo.get(e.raw())
+        if cached >= 0 { return (ExprId.from(cached >> 1), (cached & 1) != 0) }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        var res = e
+        var has_un = false
+        match nd.tag {
+            FVar => match self.expr_to_mvar(ks, e) {
+                Some(mid) => {
+                    let st = self.mvar_state[mid.raw()]
+                    if st == MVarUnassigned {
+                        has_un = true
+                    } else if st == MVarAssigned {
+                        let (r, u) = self.inst_expr_rec(ks, self.mvar_val[mid.raw()], memo, d1)
+                        res = r
+                        has_un = u
+                    } else {
+                        let pe = MetavarContext.mk_mvar_expr(ks, self.mvar_delay_pending[mid.raw()])
+                        let (body, bu) = self.inst_expr_rec(ks, pe, memo, d1)
+                        if bu {
+                            res = e
+                            has_un = true
+                        } else {
+                            res = ks.exprs.abstract_fvars(body, self.mvar_delay_fvs[mid.raw()])
+                            has_un = false
+                        }
+                    }
+                }
+                None => {}
+            }
+            Sort => {
+                let u = LevelId.from(nd.a.as(Int))
+                let nu = self.instantiate_level_mvars(ks, u)
+                res = if nu == u { e } else { ks.exprs.mk_sort(nu, ks.levels) }
+                has_un = self.has_unassigned_lmvars(ks, nu)
+            }
+            Const => {
+                let nm = NameId.from(nd.a.as(Int))
+                let us = ks.exprs.const_levels(e)
+                var changed = false
+                var nus List[LevelId] = []
+                for _, u in us {
+                    let nu = self.instantiate_level_mvars(ks, u)
+                    if nu != u { changed = true }
+                    if self.has_unassigned_lmvars(ks, nu) { has_un = true }
+                    nus.push(nu)
+                }
+                res = if changed { ks.exprs.mk_const(nm, nus, ks.levels) } else { e }
+            }
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                let (nf, uf) = self.inst_expr_rec(ks, f, memo, d1)
+                let (na, ua) = self.inst_expr_rec(ks, a, memo, d1)
+                res = if nf == f && na == a { e } else { ks.exprs.mk_app(nf, na) }
+                has_un = uf || ua
+            }
+            Lam | ForallE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let body = ExprId.from(nd.b.as(Int))
+                let nm = NameId.from(nd.c.as(Int))
+                let bi = ks.exprs.binder_info(e)
+                let (nty, ut) = self.inst_expr_rec(ks, ty, memo, d1)
+                let (nbody, ub) = self.inst_expr_rec(ks, body, memo, d1)
+                if nty != ty || nbody != body {
+                    res = if nd.tag == Lam { ks.exprs.mk_lam(nm, nty, nbody, bi) } else { ks.exprs.mk_forall(nm, nty, nbody, bi) }
+                }
+                has_un = ut || ub
+            }
+            LetE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let val = ExprId.from(nd.b.as(Int))
+                let body = ExprId.from(nd.c.as(Int))
+                let nm = NameId.from(nd.d.as(Int))
+                let nondep = ks.exprs.is_nondep(e)
+                let (nty, ut) = self.inst_expr_rec(ks, ty, memo, d1)
+                let (nval, uv) = self.inst_expr_rec(ks, val, memo, d1)
+                let (nbody, ub) = self.inst_expr_rec(ks, body, memo, d1)
+                if nty != ty || nval != val || nbody != body {
+                    res = ks.exprs.mk_let(nm, nty, nval, nbody, nondep)
+                }
+                has_un = ut || uv || ub
+            }
+            Proj => {
+                let s = ExprId.from(nd.a.as(Int))
+                let (ns, us) = self.inst_expr_rec(ks, s, memo, d1)
+                res = if ns == s { e } else { ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ns) }
+                has_un = us
+            }
+            _ => {}
+        }
+        memo.set(e.raw(), (res.raw() << 1) | (if has_un { 1 } else { 0 }))
+        (res, has_un)
+    }
+
+    pub pure fn instantiate_mvars(self, inout ks KernelState, e ExprId) ExprId {
+        if self.decls.len() == 0 && self.lmvar_names.len() == 0 { return e }
+        var memo = IntCache.new(128)
+        let (res, _) = self.inst_expr_rec(ks, e, memo, 0)
+        res
+    }
+
+    pub pure fn instantiate_mvars_checked(self, inout ks KernelState, e ExprId) (ExprId, Bool) {
+        var memo = IntCache.new(128)
+        self.inst_expr_rec(ks, e, memo, 0)
+    }
+
+    pure fn collect_unassigned_rec(
+        self,
+        ks KernelState,
+        e ExprId,
+        inout vis IntCache,
+        inout out List[MVarId],
+        depth Int
+    ) {
+        if depth > 256 || !ks.exprs.has_fvar(e) || vis.get(e.raw()) >= 0 { return }
+        vis.set(e.raw(), 1)
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FVar => match self.expr_to_mvar(ks, e) {
+                Some(mid) => {
+                    let st = self.mvar_state[mid.raw()]
+                    if st == MVarUnassigned {
+                        out.push(mid)
+                    } else if st == MVarAssigned {
+                        self.collect_unassigned_rec(ks, self.mvar_val[mid.raw()], vis, out, d1)
+                    } else {
+                        let pend = self.mvar_delay_pending[mid.raw()]
+                        let pst = self.mvar_state[pend.raw()]
+                        if pst == MVarUnassigned {
+                            out.push(pend)
+                        } else if pst == MVarAssigned {
+                            self.collect_unassigned_rec(ks, self.mvar_val[pend.raw()], vis, out, d1)
+                        }
+                    }
+                }
+                None => {}
+            }
+            App | Lam | ForallE => {
+                self.collect_unassigned_rec(ks, ExprId.from(nd.a.as(Int)), vis, out, d1)
+                self.collect_unassigned_rec(ks, ExprId.from(nd.b.as(Int)), vis, out, d1)
+            }
+            LetE => {
+                self.collect_unassigned_rec(ks, ExprId.from(nd.a.as(Int)), vis, out, d1)
+                self.collect_unassigned_rec(ks, ExprId.from(nd.b.as(Int)), vis, out, d1)
+                self.collect_unassigned_rec(ks, ExprId.from(nd.c.as(Int)), vis, out, d1)
+            }
+            Proj => self.collect_unassigned_rec(ks, ExprId.from(nd.a.as(Int)), vis, out, d1)
+            _ => {}
+        }
+    }
+
+    pub pure fn collect_unassigned_mvars(self, ks KernelState, e ExprId) List[MVarId] {
+        var vis = IntCache.new(64)
+        var out List[MVarId] = []
+        self.collect_unassigned_rec(ks, e, vis, out, 0)
+        out
+    }
+
+    /// Instantiates a constant `nm` from `ks.env` with fresh `LMVarId`s for every universe parameter.
+    pub pure fn mk_const_fresh_levels(
+        inout self,
+        inout ks KernelState,
+        nm NameId
+    ) Result[(ExprId, List[LevelId]), MetaError] {
+        let didx = ks.env.lookup_idx(nm)
+        if didx < 0 { return Err(MetaError.new(MetaTacticFailed, "unknown constant: " ++ ks.names.format(nm))) }
+        let decl = ks.env.get_decl(didx)
+        var us List[LevelId] = []
+        var i = 0
+        while i < decl.level_params.len() {
+            let (_, lv) = self.mk_lmvar(ks)
+            us.push(lv)
+            i = wrapping { i + 1 }
+        }
+        Ok((ks.exprs.mk_const(nm, us, ks.levels), us))
+    }
+}
+
+pure fn expr_mentions_fvar_rec(ks KernelState, e ExprId, target FVarId, inout vis IntCache, depth Int) Bool {
+    if depth > 256 || !ks.exprs.has_fvar(e) || vis.get(e.raw()) >= 0 { return false }
+    vis.set(e.raw(), 1)
+    let nd = ks.exprs.node(e)
+    let d1 = wrapping { depth + 1 }
+    match nd.tag {
+        FVar => nd.a.as(Int) == target.raw()
+        App | Lam | ForallE => expr_mentions_fvar_rec(ks, ExprId.from(nd.a.as(Int)), target, vis, d1)
+            || expr_mentions_fvar_rec(ks, ExprId.from(nd.b.as(Int)), target, vis, d1)
+        LetE => expr_mentions_fvar_rec(ks, ExprId.from(nd.a.as(Int)), target, vis, d1)
+            || expr_mentions_fvar_rec(ks, ExprId.from(nd.b.as(Int)), target, vis, d1)
+            || expr_mentions_fvar_rec(ks, ExprId.from(nd.c.as(Int)), target, vis, d1)
+        Proj => expr_mentions_fvar_rec(ks, ExprId.from(nd.a.as(Int)), target, vis, d1)
+        _ => false
+    }
+}
+
+pub pure fn expr_mentions_fvar(ks KernelState, e ExprId, target FVarId) Bool {
+    var vis = IntCache.new(64)
+    expr_mentions_fvar_rec(ks, e, target, vis, 0)
+}
+
+/// Fail-closed transitive axiom check for an extracted closed proof expression.
+pub pure fn check_proof_axioms(ks KernelState, root_expr ExprId) Result[Bool, MetaError] {
+    var vis_e = IntCache.new(256)
+    var vis_d = IntCache.new(128)
+    var es List[ExprId] = [root_expr]
+    var ds List[NameId] = []
+    while es.len() > 0 || ds.len() > 0 {
+        while es.len() > 0 {
+            let e = es.pop() ?? ExprId.from(0)
+            if vis_e.get(e.raw()) >= 0 { continue }
+            vis_e.set(e.raw(), 1)
+            let nd = ks.exprs.node(e)
+            match nd.tag {
+                Const => ds.push(NameId.from(nd.a.as(Int)))
+                App | Lam | ForallE => {
+                    es.push(ExprId.from(nd.a.as(Int)))
+                    es.push(ExprId.from(nd.b.as(Int)))
+                }
+                LetE => {
+                    es.push(ExprId.from(nd.a.as(Int)))
+                    es.push(ExprId.from(nd.b.as(Int)))
+                    es.push(ExprId.from(nd.c.as(Int)))
+                }
+                Proj => {
+                    ds.push(NameId.from(nd.b.as(Int)))
+                    es.push(ExprId.from(nd.a.as(Int)))
+                }
+                _ => {}
+            }
+        }
+        while ds.len() > 0 {
+            let nm = ds.pop() ?? NameId.from(0)
+            let didx = ks.env.lookup_idx(nm)
+            if didx < 0 || vis_d.get(didx) >= 0 { continue }
+            vis_d.set(didx, 1)
+            let decl = ks.env.get_decl(didx)
+            if decl.kind == DeclAxiom && !ks.is_axiom_permitted(nm) {
+                return Err(MetaError.new(MetaAxiomViolation, "unpermitted axiom: " ++ ks.names.format(nm)))
+            }
+            es.push(decl.ty)
+            if decl.has_val { es.push(decl.val) }
+        }
+    }
+    Ok(true)
+}
+
+impl MetavarContext {
+    pub pure fn extract_eq(self, inout ks KernelState, ty ExprId) Option[(LevelId, ExprId, ExprId, ExprId)] {
+        let w = self.whnf_meta(ks, ty)
+        let (h, args) = ks.exprs.unwind_app(w)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag != Const || NameId.from(hnd.a.as(Int)) != ks.wk.eq_ty || args.len() != 3 { return None }
+        let us = ks.exprs.const_levels(h)
+        if us.len() != 1 { None } else { Some((us[0], args[0], args[1], args[2])) }
+    }
+}
+pub pure fn meta_mk_eq_refl(inout ks KernelState, u LevelId, alpha ExprId, a ExprId) ExprId {
+    let c = ks.exprs.mk_const(ks.wk.eq_refl, [u], ks.levels)
+    ks.exprs.mk_apps(c, [alpha, a])
+}
+pub pure fn meta_mk_eq_rec_app(
+    inout ks KernelState, u LevelId, v LevelId, alpha ExprId, a ExprId,
+    z_fv FVarId, body_with_z ExprId, minor ExprId, b ExprId, eq_h ExprId,
+) ExprId {
+    let anon = ks.names.anon()
+    let z_e = ks.exprs.mk_fvar(z_fv)
+    let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+    let eq_a_z = ks.exprs.mk_apps(eq_c, [alpha, a, z_e])
+    let h_fv = ks.lctx.push_decl(eq_a_z)
+    let inner_abs = ks.exprs.abstract_fvars(body_with_z, [h_fv])
+    let inner_lam = ks.exprs.mk_lam(anon, eq_a_z, inner_abs, Default)
+    let outer_abs = ks.exprs.abstract_fvars(inner_lam, [z_fv])
+    let motive = ks.exprs.mk_lam(anon, alpha, outer_abs, Default)
+    let rec_nm = ks.names.intern_dotted("Eq.rec")
+    let rec_c = ks.exprs.mk_const(rec_nm, [v, u], ks.levels)
+    ks.exprs.mk_apps(rec_c, [alpha, a, motive, minor, b, eq_h])
+}
+pub pure fn meta_mk_eq_symm(inout ks KernelState, u LevelId, alpha ExprId, a ExprId, b ExprId, h ExprId) ExprId {
+    let z_fv = ks.lctx.push_decl(alpha)
+    let z_e = ks.exprs.mk_fvar(z_fv)
+    let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+    let body = ks.exprs.mk_apps(eq_c, [alpha, z_e, a])
+    let minor = meta_mk_eq_refl(ks, u, alpha, a)
+    meta_mk_eq_rec_app(ks, u, ks.levels.zero(), alpha, a, z_fv, body, minor, b, h)
+}
+pub pure fn meta_mk_eq_trans(
+    inout ks KernelState,
+    u LevelId,
+    alpha ExprId,
+    a ExprId,
+    b ExprId,
+    c ExprId,
+    h1 ExprId,
+    h2 ExprId
+) ExprId {
+    let z_fv = ks.lctx.push_decl(alpha)
+    let z_e = ks.exprs.mk_fvar(z_fv)
+    let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+    let body = ks.exprs.mk_apps(eq_c, [alpha, a, z_e])
+    meta_mk_eq_rec_app(ks, u, ks.levels.zero(), alpha, b, z_fv, body, h1, c, h2)
+}

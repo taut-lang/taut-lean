@@ -1,0 +1,895 @@
+// lean_meta/tactic_auto.taut
+// Automated Proof-Producing Tactics bridging `formal_core/` engines & `lean_kernel/`:
+//   - Pure 0-axiom kernel tactics: `dsimp`, `simp`, `decide`, `congr`, `cc` (via `EGraph` + `EufCert`
+//     reconstructed into `Eq.refl`/`Eq.symm`/`Eq.trans`/`Eq.rec` congruence), `tauto`.
+//   - Certified solver tactics with mandatory independent certificate checking & counterexample
+//     model verification: `omega`/`linarith` (`OmegaSolver` + `OmegaCert.verify`),
+//     `bv_decide` (`BvSolver` + `BvCert.verify`), and `Rewriter` (`RewriteProof.verify`).
+
+import std.ffi
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId, VarId, ENodeId, TermId,
+    BinderInfo, BigNat, BigInt,
+    LinearTerm, EufStepKind, EufProblem, EufCert, EGraph,
+    OmegaProblem, OmegaCert, OmegaResult, OmegaSolver,
+    BvTermId, BvAtom, BvPredKind, BvQuery, BvCert, BvResult, BvSolver,
+    RwTermId, RewriteProof, Rewriter,
+}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, KernelState}
+
+// --- 1. Certified-Reflection Types & Subterm Helpers ---
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum CertKind {
+    CertNone  = 0
+    CertOmega = 1
+    CertBv    = 2
+    CertEuf   = 3
+    CertSmt   = 4
+}
+
+pub record CertifiedObligation {
+    pub kind      CertKind
+    pub goal_expr ExprId
+    pub detail    Text
+}
+
+pub enum OmegaDecision {
+    OmegaDecProved(OmegaProblem, OmegaCert)
+    OmegaDecCounterexample(List[BigInt])
+}
+
+pub enum BvDecision {
+    BvDecProved(BvQuery, BvCert)
+    BvDecCounterexample(List[BigNat])
+}
+
+impl MetavarContext {
+    pub pure fn find_matching_subterm(
+        inout self,
+        inout ks KernelState,
+        e ExprId,
+        pat ExprId,
+        depth Int
+    ) Option[ExprId] {
+        if depth > 128 { return None }
+        if !ks.exprs.has_loose_bvars(e) {
+            var u = Unifier.default()
+            match u.is_def_eq_meta(self, ks, e, pat) { Ok(b) => if b { return Some(e) } Err(_) => {} }
+        }
+        let nd = ks.exprs.node(e)
+        let kids List[ExprId] = match nd.tag {
+            App | Lam | ForallE => [ExprId.from(nd.a.as(Int)), ExprId.from(nd.b.as(Int))]
+            LetE => [ExprId.from(nd.a.as(Int)), ExprId.from(nd.b.as(Int)), ExprId.from(nd.c.as(Int))]
+            Proj => [ExprId.from(nd.a.as(Int))]
+            _ => []
+        }
+        let d1 = wrapping { depth + 1 }
+        for _, c in kids {
+            match self.find_matching_subterm(ks, c, pat, d1) { Some(h) => return Some(h) None => {} }
+        }
+        None
+    }
+
+    pub pure fn mk_congr_nary(
+        self,
+        inout ks KernelState,
+        head ExprId,
+        lhs_args List[ExprId],
+        rhs_args List[ExprId],
+        arg_proofs List[ExprId],
+        res_ty ExprId,
+        res_u LevelId,
+    ) Result[ExprId, MetaError] {
+        var cur_args = lhs_args
+        let init_term = ks.exprs.mk_apps(head, cur_args)
+        var cur_proof = meta_mk_eq_refl(ks, res_u, res_ty, init_term)
+        var cur_term = init_term
+        let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [res_u], ks.levels)
+        for i, a_i in lhs_args {
+            let b_i = rhs_args[i]
+            if a_i == b_i { continue }
+            let aty = self.infer_type_meta(ks, a_i)?
+            let au = self.ensure_sort_meta(ks, aty)?
+            let z_fv = ks.lctx.push_decl(aty)
+            let z_e = ks.exprs.mk_fvar(z_fv)
+            var ctx_args = cur_args
+            ctx_args[i] = z_e
+            let ctx_term = ks.exprs.mk_apps(head, ctx_args)
+            let body_z = ks.exprs.mk_apps(eq_c, [res_ty, cur_term, ctx_term])
+            let minor = meta_mk_eq_refl(ks, res_u, res_ty, cur_term)
+            let step = meta_mk_eq_rec_app(ks, au, ks.levels.zero(), aty, a_i, z_fv, body_z, minor, b_i, arg_proofs[i])
+            cur_args[i] = b_i
+            let next_term = ks.exprs.mk_apps(head, cur_args)
+            cur_proof = if cur_term == init_term { step } else { meta_mk_eq_trans(ks, res_u, res_ty, init_term, cur_term, next_term, cur_proof, step) }
+            cur_term = next_term
+        }
+        Ok(cur_proof)
+    }
+
+    pure fn dsimp_expr_rec(self, inout ks KernelState, e0 ExprId, unfold List[NameId], depth Int) ExprId {
+        if depth > 64 { return e0 }
+        let cur = self.whnf_meta_core(ks, e0, 0)
+        let (h0, args0) = ks.exprs.unwind_app(cur)
+        let hnd = ks.exprs.node(h0)
+        let d1 = wrapping { depth + 1 }
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            if name_in_list(unfold, nm) {
+                match ks.unfold_definition_step(cur) { Some(u) => return self.dsimp_expr_rec(ks, u, unfold, d1) None => {} }
+            } else if unfold.len() == 0 && args0.len() > 0 {
+                let didx = ks.env.lookup_idx(nm)
+                if didx >= 0 && ks.env.get_decl(didx).kind == DeclDef {
+                    match ks.unfold_definition_step(cur) {
+                        Some(u) => {
+                            let red = self.whnf_meta_core(ks, u, 0)
+                            let rhnd = ks.exprs.node(ks.exprs.app_head(red))
+                            if rhnd.tag.match(NatVal | StrVal) { return red }
+                            if rhnd.tag == Const {
+                                let rd = ks.env.lookup_idx(NameId.from(rhnd.a.as(Int)))
+                                if rd >= 0 && ks.env.get_decl(rd).kind == DeclCtor {
+                                    return self.dsimp_expr_rec(ks, red, unfold, d1)
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let nd = ks.exprs.node(cur)
+        match nd.tag {
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                let nf = self.dsimp_expr_rec(ks, f, unfold, d1)
+                let na = self.dsimp_expr_rec(ks, a, unfold, d1)
+                if nf == f && na == a { cur } else { let r = ks.exprs.mk_app(nf, na); self.whnf_meta_core(ks, r, 0) }
+            }
+            Lam | ForallE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let body = ExprId.from(nd.b.as(Int))
+                let nty = self.dsimp_expr_rec(ks, ty, unfold, d1)
+                if nty == ty { cur } else if nd.tag == Lam {
+                    ks.exprs.mk_lam(NameId.from(nd.c.as(Int)), nty, body, ks.exprs.binder_info(cur))
+                } else { ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), nty, body, ks.exprs.binder_info(cur)) }
+            }
+            _ => cur
+        }
+    }
+
+    pure fn extract_nat_small(self, inout ks KernelState, e ExprId) Option[Int] {
+        let w = self.whnf_meta(ks, e)
+        let nd = ks.exprs.node(w)
+        if nd.tag == NatVal { return ks.exprs.nat_val(w).to_small_opt() }
+        if nd.tag == Const && NameId.from(nd.a.as(Int)) == ks.wk.nat_zero { return Some(0) }
+        if nd.tag == App {
+            let fnd = ks.exprs.node(ExprId.from(nd.a.as(Int)))
+            if fnd.tag == Const && NameId.from(fnd.a.as(Int)) == ks.wk.nat_succ {
+                return match self.extract_nat_small(ks, ExprId.from(nd.b.as(Int))) { Some(k) => Some(wrapping { k + 1 }) None => None }
+            }
+        }
+        None
+    }
+
+    pure fn extract_bv_width(self, inout ks KernelState, ty ExprId) Option[Int] {
+        let w = self.whnf_meta(ks, ty)
+        let (h, args) = ks.exprs.unwind_app(w)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag == Const && ks.names.format(NameId.from(hnd.a.as(Int))) == "BitVec" && args.len() == 1 {
+            return self.extract_nat_small(ks, args[0])
+        }
+        None
+    }
+}
+
+pub pure fn replace_expr_id(
+    inout ks KernelState,
+    e ExprId,
+    target ExprId,
+    repl ExprId,
+    inout count Int,
+    depth Int
+) ExprId {
+    if depth > 128 { return e }
+    if e == target {
+        count = wrapping { count + 1 }
+        return repl
+    }
+    let nd = ks.exprs.node(e)
+    let d1 = wrapping { depth + 1 }
+    match nd.tag {
+        App => {
+            let f = ExprId.from(nd.a.as(Int)); let a = ExprId.from(nd.b.as(Int))
+            let nf = replace_expr_id(ks, f, target, repl, count, d1)
+            let na = replace_expr_id(ks, a, target, repl, count, d1)
+            if nf == f && na == a { e } else { ks.exprs.mk_app(nf, na) }
+        }
+        Lam | ForallE => {
+            let ty = ExprId.from(nd.a.as(Int)); let body = ExprId.from(nd.b.as(Int))
+            let nty = replace_expr_id(ks, ty, target, repl, count, d1)
+            let nbody = replace_expr_id(ks, body, target, repl, count, d1)
+            if nty == ty && nbody == body { e } else if nd.tag == Lam {
+                ks.exprs.mk_lam(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(e))
+            } else { ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(e)) }
+        }
+        LetE => {
+            let ty = ExprId.from(nd.a.as(Int)); let val = ExprId.from(nd.b.as(Int)); let body = ExprId.from(nd.c.as(Int))
+            let nty = replace_expr_id(ks, ty, target, repl, count, d1)
+            let nval = replace_expr_id(ks, val, target, repl, count, d1)
+            let nbody = replace_expr_id(ks, body, target, repl, count, d1)
+            if nty == ty && nval == val && nbody == body { e } else {
+                ks.exprs.mk_let(NameId.from(nd.d.as(Int)), nty, nval, nbody, ks.exprs.is_nondep(e))
+            }
+        }
+        Proj => {
+            let s = ExprId.from(nd.a.as(Int)); let ns = replace_expr_id(ks, s, target, repl, count, d1)
+            if ns == s { e } else { ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ns) }
+        }
+        _ => e
+    }
+}
+
+/// Runs M2 `Rewriter.simplify` with mandatory independent `RewriteProof.verify`.
+pub pure fn simp_rewriter_certified(
+    inout rw Rewriter,
+    term RwTermId,
+    max_steps Int
+) Result[(RwTermId, RewriteProof), MetaError] {
+    let (out, proof) = rw.simplify(term, max_steps)
+    match proof.verify(rw.arena, rw.rules, term, out) {
+        Ok(_) => Ok((out, proof))
+        Err(ce) => Err(MetaError.new(MetaCertFailed, "RewriteProof failed: " ++ ce.format()))
+    }
+}
+
+// --- 2. Pure Kernel N-ary Congruence & `dsimp` Helpers ---
+
+pure fn name_in_list(xs List[NameId], nm NameId) Bool {
+    for _, x in xs { if x == nm { return true } }
+    false
+}
+
+// --- 3. `EGraph` <-> Lean `ExprId` Bridge (0-Axiom `cc`) ---
+
+record CcContext {
+    eg         EGraph
+    node_exprs List[ExprId]
+    head_exprs List[ExprId]
+    assert_pfs List[ExprId]
+}
+
+pure fn expr_eq_cached(inout ks KernelState, a ExprId, b ExprId) Bool {
+    if a == b { return true }
+    if ks.exprs.node(a).hash != ks.exprs.node(b).hash { return false }
+    match ks.is_def_eq(a, b) { Ok(eq) => eq Err(_) => false }
+}
+
+impl CcContext {
+    pure fn new() CcContext { CcContext { eg = EGraph.new(), node_exprs = [], head_exprs = [], assert_pfs = [] } }
+
+    pure fn intern_head(inout self, inout ks KernelState, h ExprId) Int {
+        for i, ex in self.head_exprs { if expr_eq_cached(ks, ex, h) { return i } }
+        let id = self.head_exprs.len()
+        self.head_exprs.push(h)
+        id
+    }
+
+    pure fn intern_expr(inout self, inout ks KernelState, e ExprId, depth Int) ENodeId {
+        for i, ex in self.node_exprs { if expr_eq_cached(ks, ex, e) { return ENodeId.from(i) } }
+        if depth > 48 || ks.exprs.node(e).tag != App {
+            let sym = self.intern_head(ks, e)
+            let nid = self.eg.add_const(sym)
+            while self.node_exprs.len() <= nid.raw() { self.node_exprs.push(e) }
+            self.node_exprs[nid.raw()] = e
+            return nid
+        }
+        let (head, args) = ks.exprs.unwind_app(e)
+        var eargs List[ENodeId] = []
+        for _, a in args { eargs.push(self.intern_expr(ks, a, wrapping { depth + 1 })) }
+        let sym = self.intern_head(ks, head)
+        let nid = self.eg.add_term(sym, eargs)
+        while self.node_exprs.len() <= nid.raw() { self.node_exprs.push(e) }
+        self.node_exprs[nid.raw()] = e
+        nid
+    }
+}
+
+// --- 4. `OmegaProblem` (LIA) & `BvQuery` Extractors ---
+
+record LinForm {
+    terms List[LinearTerm]
+    cval  BigInt
+}
+
+impl LinForm {
+    pure fn const_bi(v BigInt) LinForm { LinForm { terms = [], cval = v } }
+    pure fn single_var(v VarId) LinForm {
+        LinForm { terms = [LinearTerm { var_id = v, coeff = BigInt.one() }], cval = BigInt.zero() }
+    }
+    pure fn add(self, o LinForm) LinForm {
+        var ts = self.terms
+        for _, t in o.terms { ts.push(t) }
+        LinForm { terms = ts, cval = self.cval.add(o.cval) }
+    }
+    pure fn scale(self, k BigInt) LinForm {
+        var ts List[LinearTerm] = []
+        for _, t in self.terms { ts.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.mul(k) }) }
+        LinForm { terms = ts, cval = self.cval.mul(k) }
+    }
+    pure fn sub(self, o LinForm) LinForm { self.add(o.scale(BigInt.from_int(-1))) }
+}
+
+record LiaExtractor {
+    prob      OmegaProblem
+    var_exprs List[ExprId]
+    var_ids   List[VarId]
+}
+
+impl LiaExtractor {
+    pure fn new() LiaExtractor { LiaExtractor { prob = OmegaProblem.new(), var_exprs = [], var_ids = [] } }
+
+    pure fn intern_var(inout self, mctx MetavarContext, inout ks KernelState, e ExprId) VarId {
+        for i, ex in self.var_exprs { if expr_eq_cached(ks, ex, e) { return self.var_ids[i] } }
+        let v = self.prob.fresh_var()
+        self.var_exprs.push(e)
+        self.var_ids.push(v)
+        match mctx.infer_type_meta(ks, e) {
+            Ok(ty) => {
+                let wty = mctx.whnf_meta(ks, ty)
+                let wnd = ks.exprs.node(wty)
+                if wnd.tag == Const && NameId.from(wnd.a.as(Int)) == ks.wk.nat {
+                    self.prob.add_ge([LinearTerm { var_id = v, coeff = BigInt.one() }], BigInt.zero())
+                }
+            }
+            Err(_) => {}
+        }
+        v
+    }
+
+    pure fn extract_lin(inout self, mctx MetavarContext, inout ks KernelState, e0 ExprId, depth Int) LinForm {
+        let e = mctx.instantiate_mvars(ks, e0)
+        if depth > 48 { return LinForm.single_var(self.intern_var(mctx, ks, e)) }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        if nd.tag == NatVal { return LinForm.const_bi(BigInt.from_bignat(ks.exprs.nat_val(e))) }
+        if nd.tag == Const && NameId.from(nd.a.as(Int)) == ks.wk.nat_zero { return LinForm.const_bi(BigInt.zero()) }
+        let (head, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            let ns = ks.names.format(nm)
+            if nm == ks.wk.nat_succ && args.len() == 1 {
+                return self.extract_lin(mctx, ks, args[0], d1).add(LinForm.const_bi(BigInt.one()))
+            }
+            if ns == "Int.ofNat" && args.len() == 1 { return self.extract_lin(mctx, ks, args[0], d1) }
+            if ns == "Int.negSucc" && args.len() == 1 {
+                return self.extract_lin(
+                    mctx,
+                    ks,
+                    args[0],
+                    d1
+                ).add(LinForm.const_bi(BigInt.one())).scale(BigInt.from_int(-1))
+            }
+            if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+                return self.extract_lin(mctx, ks, args[wrapping { args.len() - 1 }], d1).scale(BigInt.from_int(-1))
+            }
+            let n = args.len()
+            if n >= 2 {
+                let a = args[wrapping { n - 2 }]
+                let b = args[wrapping { n - 1 }]
+                if nm == ks.wk.nat_add || ns.match("Int.add" | "HAdd.hAdd" | "Add.add") {
+                    return self.extract_lin(mctx, ks, a, d1).add(self.extract_lin(mctx, ks, b, d1))
+                }
+                if nm == ks.wk.nat_sub || ns.match("Int.sub" | "HSub.hSub" | "Sub.sub") {
+                    return self.extract_lin(mctx, ks, a, d1).sub(self.extract_lin(mctx, ks, b, d1))
+                }
+                if nm == ks.wk.nat_mul || ns.match("Int.mul" | "HMul.hMul" | "Mul.mul") {
+                    let la = self.extract_lin(mctx, ks, a, d1)
+                    let lb = self.extract_lin(mctx, ks, b, d1)
+                    if la.terms.len() == 0 { return lb.scale(la.cval) }
+                    if lb.terms.len() == 0 { return la.scale(lb.cval) }
+                }
+            }
+        }
+        LinForm.single_var(self.intern_var(mctx, ks, e))
+    }
+
+    pure fn assert_prop(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        prop0 ExprId,
+        negated Bool,
+        depth Int
+    ) Bool {
+        if depth > 24 { return false }
+        let p_inst = mctx.instantiate_mvars(ks, prop0)
+        let prop = mctx.whnf_meta_core(ks, p_inst, 0)
+        let (head, args) = ks.exprs.unwind_app(prop)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag != Const { return false }
+        let nm = NameId.from(hnd.a.as(Int))
+        let ns = ks.names.format(nm)
+        let d1 = wrapping { depth + 1 }
+        if ns == "Not" && args.len() == 1 { return self.assert_prop(mctx, ks, args[0], !negated, d1) }
+        if ns == "False" {
+            if !negated { self.prob.add_le([], BigInt.from_int(-1)) }
+            return true
+        }
+        if args.len() == 2 && ((ns == "And" && !negated) || (ns == "Or" && negated)) {
+            let a = self.assert_prop(mctx, ks, args[0], negated, d1)
+            let b = self.assert_prop(mctx, ks, args[1], negated, d1)
+            return a || b
+        }
+        if nm == ks.wk.eq_ty && args.len() == 3 {
+            let ty_w = mctx.whnf_meta(ks, args[0])
+            let ty_nd = ks.exprs.node(ty_w)
+            if ty_nd.tag != Const { return false }
+            let tn = NameId.from(ty_nd.a.as(Int))
+            if tn != ks.wk.nat && ks.names.format(tn) != "Int" { return false }
+            let diff = self.extract_lin(mctx, ks, args[1], 0).sub(self.extract_lin(mctx, ks, args[2], 0))
+            if negated { self.prob.add_neq(diff.terms, diff.cval.negate()) } else { self.prob.add_eq(diff.terms, diff.cval.negate()) }
+            return true
+        }
+        let n = args.len()
+        if ns == "Dvd.dvd" && n >= 2 && !negated {
+            let dl = self.extract_lin(mctx, ks, args[wrapping { n - 2 }], 0)
+            let el = self.extract_lin(mctx, ks, args[wrapping { n - 1 }], 0)
+            if dl.terms.len() == 0 && !dl.cval.is_zero() {
+                discard self.prob.add_divisible(dl.cval, el.terms, el.cval)
+                return true
+            }
+            return false
+        }
+        if n >= 2 && ns.match("Nat.le" | "Int.le" | "LE.le" | "Nat.lt" | "Int.lt" | "LT.lt" | "GE.ge" | "GT.gt") {
+            let is_ge = ns.match("GE.ge" | "GT.gt")
+            let is_strict = ns.match("Nat.lt" | "Int.lt" | "LT.lt" | "GT.gt")
+            let la = self.extract_lin(mctx, ks, args[wrapping { n - 2 }], 0)
+            let lb = self.extract_lin(mctx, ks, args[wrapping { n - 1 }], 0)
+            let d = if is_ge { lb.sub(la) } else { la.sub(lb) }
+            let c = d.cval.negate()
+            if negated {
+                if is_strict { self.prob.add_ge(d.terms, c) } else { self.prob.add_gt(d.terms, c) }
+            } else {
+                if is_strict { self.prob.add_lt(d.terms, c) } else { self.prob.add_le(d.terms, c) }
+            }
+            return true
+        }
+        false
+    }
+}
+
+record BvExtractor {
+    query      BvQuery
+    term_exprs List[ExprId]
+    term_ids   List[BvTermId]
+}
+
+impl BvExtractor {
+    pure fn new() BvExtractor { BvExtractor { query = BvQuery.new(), term_exprs = [], term_ids = [] } }
+
+    pure fn record_term(inout self, e ExprId, tid BvTermId) BvTermId {
+        self.term_exprs.push(e)
+        self.term_ids.push(tid)
+        tid
+    }
+
+    pure fn extract_bv(inout self, mctx MetavarContext, inout ks KernelState, e0 ExprId, depth Int) Option[BvTermId] {
+        let e = mctx.instantiate_mvars(ks, e0)
+        for i, ex in self.term_exprs { if expr_eq_cached(ks, ex, e) { return Some(self.term_ids[i]) } }
+        if depth > 48 { return None }
+        let d1 = wrapping { depth + 1 }
+        let (head, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag == Const {
+            let ns = ks.names.format(NameId.from(hnd.a.as(Int)))
+            let n = args.len()
+            if ns == "BitVec.ofNat" && n == 2 {
+                let w = mctx.extract_nat_small(ks, args[0])?
+                let vw = mctx.whnf_meta(ks, args[1])
+                if w >= 1 && ks.exprs.node(vw).tag == NatVal {
+                    let tid = self.query.mk_const(w, ks.exprs.nat_val(vw))
+                    return Some(self.record_term(e, tid))
+                }
+            }
+            if n >= 1 && ns.match("BitVec.not" | "Complement.complement" | "BitVec.neg" | "Neg.neg") {
+                let a = self.extract_bv(mctx, ks, args[wrapping { n - 1 }], d1)?
+                let tid = if ns.match("BitVec.not" | "Complement.complement") { self.query.mk_not(a) } else { self.query.mk_neg(a) }
+                return Some(self.record_term(e, tid))
+            }
+            if n >= 2 {
+                let op = match ns {
+                    "BitVec.add" | "HAdd.hAdd" => 1
+                    "BitVec.sub" | "HSub.hSub" => 2
+                    "BitVec.and" | "HAnd.hAnd" => 3
+                    "BitVec.or" | "HOr.hOr" => 4
+                    "BitVec.xor" | "HXor.hXor" => 5
+                    "BitVec.shiftLeft" | "HShiftLeft.hShiftLeft" => 6
+                    "BitVec.ushiftRight" | "HShiftRight.hShiftRight" => 7
+                    "BitVec.sshiftRight" => 8
+                    _ => 0
+                }
+                if op > 0 {
+                    let a = self.extract_bv(mctx, ks, args[wrapping { n - 2 }], d1)?
+                    let b = self.extract_bv(mctx, ks, args[wrapping { n - 1 }], d1)?
+                    let tid = match op {
+                        1 => self.query.mk_add(a, b)
+                        2 => self.query.mk_sub(a, b)
+                        3 => self.query.mk_and(a, b)
+                        4 => self.query.mk_or(a, b)
+                        5 => self.query.mk_xor(a, b)
+                        6 => self.query.mk_shl(a, b)
+                        7 => self.query.mk_lshr(a, b)
+                        _ => self.query.mk_ashr(a, b)
+                    }
+                    return Some(self.record_term(e, tid))
+                }
+            }
+        }
+        let ty = match mctx.infer_type_meta(ks, e) { Ok(t) => t Err(_) => return None }
+        let w = mctx.extract_bv_width(ks, ty)?
+        if w < 1 { return None }
+        let tid = self.query.mk_var(w)
+        Some(self.record_term(e, tid))
+    }
+
+    pure fn assert_bv_prop(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        prop0 ExprId,
+        negated Bool,
+        depth Int
+    ) Bool {
+        if depth > 24 { return false }
+        let p_inst = mctx.instantiate_mvars(ks, prop0)
+        let prop = mctx.whnf_meta_core(ks, p_inst, 0)
+        let (head, args) = ks.exprs.unwind_app(prop)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag != Const { return false }
+        let nm = NameId.from(hnd.a.as(Int))
+        let ns = ks.names.format(nm)
+        if ns == "Not" && args.len() == 1 {
+            return self.assert_bv_prop(mctx, ks, args[0], !negated, wrapping { depth + 1 })
+        }
+        if nm == ks.wk.eq_ty && args.len() == 3 && mctx.extract_bv_width(ks, args[0]).is_some() {
+            let l = match self.extract_bv(mctx, ks, args[1], 0) { Some(t) => t None => return false }
+            let r = match self.extract_bv(mctx, ks, args[2], 0) { Some(t) => t None => return false }
+            let atom = BvAtom.new(BvPredEq, l, r)
+            self.query.assert_atom(if negated { atom.negate() } else { atom })
+            return true
+        }
+        let n = args.len()
+        if n >= 2 && ns.match(
+            "BitVec.ult" | "LT.lt" | "BitVec.ule" | "LE.le" | "BitVec.slt" | "BitVec.sle"
+            | "BitVec.ugt" | "GT.gt" | "BitVec.uge" | "GE.ge"
+        ) {
+            let swap = ns.match("BitVec.ugt" | "GT.gt" | "BitVec.uge" | "GE.ge")
+            let pk = if ns.match("BitVec.ult" | "LT.lt" | "BitVec.ugt" |
+                "GT.gt") { BvPredUlt } else if ns.match("BitVec.ule" |
+                "LE.le" | "BitVec.uge" | "GE.ge") { BvPredUle } else if ns == "BitVec.slt" { BvPredSlt } else { BvPredSle }
+            let l = match self.extract_bv(mctx, ks, args[wrapping { n - 2 }], 0) { Some(t) => t None => return false }
+            let r = match self.extract_bv(mctx, ks, args[wrapping { n - 1 }], 0) { Some(t) => t None => return false }
+            let atom = if swap { BvAtom.new(pk, r, l) } else { BvAtom.new(pk, l, r) }
+            self.query.assert_atom(if negated { atom.negate() } else { atom })
+            return true
+        }
+        false
+    }
+}
+
+// --- 5. Automated Tactics on `TacticState` ---
+
+impl TacticState {
+    pub pure fn dsimp(inout self, inout ks KernelState, unfold_names List[Text]) Result[Bool, MetaError] {
+        let (_, _, goal_ty) = self.goal_ctx(ks)?
+        var nms List[NameId] = []
+        for _, s in unfold_names { nms.push(ks.names.intern_dotted(s)) }
+        let simp_ty = self.mctx.dsimp_expr_rec(ks, goal_ty, nms, 0)
+        if simp_ty == goal_ty { return Ok(false) }
+        self.change(ks, simp_ty)
+    }
+
+    pub pure fn simp(inout self, inout ks KernelState, lemmas List[ExprId], max_steps Int) Result[Bool, MetaError] {
+        var steps = 0
+        var any_prog = false
+        while steps < max_steps && self.goals.len() > 0 {
+            if self.rfl(ks).is_ok() || self.apply_const(ks, "True.intro").is_ok() || self.assumption(ks).is_ok() {
+                return Ok(true)
+            }
+            var prog = false
+            match self.dsimp(ks, []) { Ok(ch) => if ch { prog = true; any_prog = true } Err(_) => {} }
+            for _, lem in lemmas {
+                if self.rw(ks, lem, false).is_ok() {
+                    prog = true; any_prog = true; break
+                }
+            }
+            if !prog { break }
+            steps = wrapping { steps + 1 }
+        }
+        if self.goals.len() > 0
+            && (self.rfl(ks).is_ok() || self.apply_const(ks, "True.intro").is_ok() || self.assumption(ks).is_ok()) {
+            return Ok(true)
+        }
+        Ok(any_prog || self.goals.len() == 0)
+    }
+
+    pub pure fn decide(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        if self.rfl(ks).is_ok() { return Ok(true) }
+        let snap = self.save()
+        let res = self.decide_inner(ks)
+        self.rollback_res(snap, res)
+    }
+
+    pure fn decide_inner(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (_, decl, goal_ty) = self.goal_ctx(ks)?
+        let dec_nm = ks.names.intern_dotted("Decidable")
+        if !ks.env.has_decl(dec_nm) { return Err(MetaError.new(MetaTacticFailed, "decide: Decidable not declared")) }
+        let dec_c0 = ks.exprs.mk_const0(dec_nm)
+        let dec_ty = ks.exprs.mk_app(dec_c0, goal_ty)
+        var synth = InstanceSynth.default()
+        let inst = synth.synth(self.tc_env, self.mctx, ks, decl.lctx, dec_ty)?
+        let of_dec_nm = ks.names.intern_dotted("of_decide_eq_true")
+        let dec_fn_nm = ks.names.intern_dotted("decide")
+        if ks.env.has_decl(of_dec_nm) && ks.env.has_decl(dec_fn_nm) {
+            let dec_fn_c = ks.exprs.mk_const0(dec_fn_nm)
+            let dec_app = ks.exprs.mk_apps(dec_fn_c, [goal_ty, inst])
+            let btrue = ks.exprs.mk_const0(ks.wk.bool_true)
+            let is_t = match ks.is_def_eq(dec_app, btrue) { Ok(b) => b Err(_) => false }
+            if !is_t { return Err(MetaError.new(MetaTacticFailed, "decide: evaluated to false")) }
+            let l1 = ks.levels.mk_nat(1)
+            let bool_c = ks.exprs.mk_const0(ks.wk.bool_ty)
+            let refl_t = meta_mk_eq_refl(ks, l1, bool_c, btrue)
+            let of_dec_c = ks.exprs.mk_const0(of_dec_nm)
+            let proof = ks.exprs.mk_apps(of_dec_c, [goal_ty, inst, refl_t])
+            return self.exact(ks, proof)
+        }
+        let inst_w = self.mctx.whnf_meta(ks, inst)
+        let (ch, cargs) = ks.exprs.unwind_app(inst_w)
+        let cnd = ks.exprs.node(ch)
+        if cnd.tag == Const && ks.names.format(NameId.from(cnd.a.as(Int))) == "Decidable.isTrue" && cargs.len() == 2 {
+            return self.exact(ks, cargs[1])
+        }
+        Err(MetaError.new(MetaTacticFailed, "decide: instance did not reduce to true"))
+    }
+
+    pub pure fn congr(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.congr_inner(ks)
+        self.rollback_res(snap, res)
+    }
+
+    pure fn congr_inner(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (g, decl, u, alpha, lhs, rhs) = self.goal_eq(ks)?
+        let (hl, al) = ks.exprs.unwind_app(lhs)
+        let (hr, ar) = ks.exprs.unwind_app(rhs)
+        if al.len() == 0 || al.len() != ar.len() || Unifier.unify(self.mctx, ks, hl, hr).is_err() {
+            return Err(MetaError.new(MetaTacticFailed, "congr: head/arity mismatch"))
+        }
+        var arg_pfs List[ExprId] = []
+        var new_goals List[MVarId] = []
+        let anon = ks.names.anon()
+        for i, ai in al {
+            let bi = ar[i]
+            let aty = self.mctx.infer_type_meta(ks, ai)?
+            let au = self.mctx.ensure_sort_meta(ks, aty)?
+            let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [au], ks.levels)
+            let eq_ty = ks.exprs.mk_apps(eq_c, [aty, ai, bi])
+            let (sg, sge) = self.mctx.mk_mvar(ks, anon, decl.lctx, eq_ty)
+            arg_pfs.push(sge); new_goals.push(sg)
+        }
+        let proof = self.mctx.mk_congr_nary(ks, hl, al, ar, arg_pfs, alpha, u)?
+        discard self.mctx.assign_mvar(ks, g, proof)?
+        self.replace_head_goal(new_goals)
+        Ok(true)
+    }
+
+    /// Congruence closure via M2 `EGraph` + `EufCert.verify`, reconstructing a 0-axiom `lean_kernel` proof term!
+    pub pure fn cc(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.cc_inner(ks)
+        self.rollback_res(snap, res)
+    }
+
+    pure fn cc_inner(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (_, decl, _, _, lhs_g, rhs_g) = self.goal_eq(ks)?
+        var cc_ctx = CcContext.new()
+        for _, ld in decl.lctx.decls {
+            match self.mctx.extract_eq(ks, ld.ty) {
+                Some((_, _, l, r)) => {
+                    let nl = cc_ctx.intern_expr(ks, l, 0)
+                    let nr = cc_ctx.intern_expr(ks, r, 0)
+                    discard cc_ctx.eg.assert_eq(nl, nr)
+                    cc_ctx.assert_pfs.push(ks.exprs.mk_fvar(ld.fvar_id))
+                }
+                None => {}
+            }
+        }
+        let n_lhs = cc_ctx.intern_expr(ks, lhs_g, 0)
+        let n_rhs = cc_ctx.intern_expr(ks, rhs_g, 0)
+        let (prob, cert) = match cc_ctx.eg.certify_eq(n_lhs, n_rhs) {
+            Ok(p) => p
+            Err(ce) => return Err(MetaError.new(MetaTacticFailed, "cc: " ++ ce.format()))
+        }
+        match cert.verify(prob) {
+            Ok(_) => {}
+            Err(ce) => return Err(MetaError.new(MetaCertFailed, "EufCert failed: " ++ ce.format()))
+        }
+        var step_pfs List[ExprId] = []
+        for _, st in cert.steps {
+            let le = cc_ctx.node_exprs[st.lhs.raw()]
+            let re = cc_ctx.node_exprs[st.rhs.raw()]
+            let ty = self.mctx.infer_type_meta(ks, le)?
+            let u = self.mctx.ensure_sort_meta(ks, ty)?
+            let pf = match st.kind {
+                EufAssertEq => cc_ctx.assert_pfs[st.ref_a]
+                EufRefl => meta_mk_eq_refl(ks, u, ty, le)
+                EufSymm => meta_mk_eq_symm(ks, u, ty, re, le, step_pfs[st.ref_a])
+                EufTrans => {
+                    let mid = cc_ctx.node_exprs[cert.steps[st.ref_a].rhs.raw()]
+                    meta_mk_eq_trans(ks, u, ty, le, mid, re, step_pfs[st.ref_a], step_pfs[st.ref_b])
+                }
+                EufCongr => {
+                    let (hl, al) = ks.exprs.unwind_app(le)
+                    let (_, ar) = ks.exprs.unwind_app(re)
+                    var apfs List[ExprId] = []
+                    for _, ps in st.arg_steps { apfs.push(step_pfs[ps]) }
+                    self.mctx.mk_congr_nary(ks, hl, al, ar, apfs, ty, u)?
+                }
+            }
+            step_pfs.push(pf)
+        }
+        self.exact(ks, step_pfs[wrapping { step_pfs.len() - 1 }])
+    }
+
+    pure fn tauto_subgoals(inout self, inout ks KernelState, n Int, d1 Int) Bool {
+        var k = 0
+        while k < n {
+            if self.tauto_rec(ks, d1).is_err() { return false }
+            k = wrapping { k + 1 }
+        }
+        true
+    }
+
+    pure fn tauto_rec(inout self, inout ks KernelState, depth Int) Result[Bool, MetaError] {
+        if self.goals.len() == 0 { return Ok(true) }
+        if depth <= 0 { return Err(MetaError.new(MetaFuelExhausted, "tauto depth exhausted")) }
+        discard self.intro_all(ks)
+        if self.assumption(ks).is_ok() || self.contradiction(ks).is_ok()
+            || self.rfl(ks).is_ok() || self.apply_const(ks, "True.intro").is_ok() { return Ok(true) }
+        let d1 = wrapping { depth - 1 }
+        let lctx = self.goal_lctx()?
+        for _, ld in lctx.decls {
+            let w = self.mctx.whnf_meta(ks, ld.ty)
+            let hnd = ks.exprs.node(ks.exprs.app_head(w))
+            if hnd.tag == Const && ks.names.format(NameId.from(hnd.a.as(Int))).match("And" | "Or" | "False" | "Iff") {
+                let snap = self.save()
+                match self.cases(ks, ld.fvar_id) {
+                    Ok(n_br) => if self.tauto_subgoals(ks, n_br, d1) { return Ok(true) } else { self.restore(snap) }
+                    Err(_) => self.restore(snap)
+                }
+            }
+        }
+        let tgt0 = self.goal_target(ks)?
+        let tgt = self.mctx.whnf_meta(ks, tgt0)
+        let tnd = ks.exprs.node(ks.exprs.app_head(tgt))
+        if tnd.tag == Const {
+            let tn = ks.names.format(NameId.from(tnd.a.as(Int)))
+            if tn.match("And" | "Iff") {
+                let snap = self.save()
+                if self.constructor(ks).is_ok() && self.tauto_subgoals(ks, 2, d1) { return Ok(true) }
+                self.restore(snap)
+            } else if tn == "Or" {
+                let sl = self.save()
+                if self.left(ks).is_ok() && self.tauto_rec(ks, d1).is_ok() { return Ok(true) }
+                self.restore(sl)
+                let sr = self.save()
+                if self.right(ks).is_ok() && self.tauto_rec(ks, d1).is_ok() { return Ok(true) }
+                self.restore(sr)
+            }
+        }
+        for _, ld in lctx.decls {
+            let ldw = self.mctx.whnf_meta(ks, ld.ty)
+            if ks.exprs.node(ldw).tag == ForallE {
+                let snap = self.save()
+                let prev_n = self.goals.len()
+                let fve = ks.exprs.mk_fvar(ld.fvar_id)
+                if self.apply(ks, fve).is_ok()
+                    && self.tauto_subgoals(ks, wrapping { self.goals.len() - prev_n + 1 }, d1) {
+                    return Ok(true)
+                }
+                self.restore(snap)
+            }
+        }
+        Err(MetaError.new(MetaTacticFailed, "tauto: could not close goal"))
+    }
+
+    pub pure fn tauto(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.tauto_rec(ks, 12)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn omega_certify(inout self, inout ks KernelState) Result[OmegaDecision, MetaError] {
+        let (_, decl, goal_ty) = self.goal_ctx(ks)?
+        var ext = LiaExtractor.new()
+        for _, ld in decl.lctx.decls { discard ext.assert_prop(self.mctx, ks, ld.ty, false, 0) }
+        if !ext.assert_prop(self.mctx, ks, goal_ty, true, 0) {
+            return Err(MetaError.new(MetaTacticFailed, "omega: unsupported goal"))
+        }
+        match OmegaSolver.new(20000).solve(ext.prob) {
+            OmegaUnsat(cert) => match cert.verify(ext.prob) {
+                Ok(_) => Ok(OmegaDecProved(ext.prob, cert))
+                Err(ce) => Err(MetaError.new(MetaCertFailed, "OmegaCert failed: " ++ ce.format()))
+            }
+            OmegaSat(model) => if OmegaSolver.verify_model(ext.prob, model) {
+                Ok(OmegaDecCounterexample(model))
+            } else {
+                Err(MetaError.new(MetaCertFailed, "OmegaSolver invalid model"))
+            }
+            OmegaUnknown => Err(MetaError.new(MetaFuelExhausted, "omega: budget exhausted"))
+        }
+    }
+
+    pure fn close_certified_bridge(
+        inout self,
+        inout ks KernelState,
+        kind CertKind,
+        ax_name Text,
+        detail Text
+    ) Result[Bool, MetaError] {
+        let (g, _, goal_ty) = self.goal_ctx(ks)?
+        let nm = ks.names.intern_dotted(ax_name)
+        if !ks.env.has_decl(nm) {
+            return Err(MetaError.new(MetaAxiomViolation, ax_name ++ " bridge axiom not declared"))
+        }
+        let ax_c = ks.exprs.mk_const0(nm)
+        let proof = ks.exprs.mk_app(ax_c, goal_ty)
+        discard self.mctx.assign_mvar(ks, g, proof)?
+        self.certs.push(CertifiedObligation { kind, goal_expr = goal_ty, detail })
+        self.replace_head_goal([])
+        Ok(true)
+    }
+
+    pub pure fn omega(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        if self.decide(ks).is_ok() { return Ok(true) }
+        match self.omega_certify(ks)? {
+            OmegaDecProved(_, _) => self.close_certified_bridge(ks, CertOmega, "Taut.CertifiedOmega", "verified OmegaCert")
+            OmegaDecCounterexample(_) => Err(MetaError.new(MetaTacticFailed, "omega: falsifiable (counterexample verified)"))
+        }
+    }
+
+    pub pure fn linarith(inout self, inout ks KernelState) Result[Bool, MetaError] { self.omega(ks) }
+
+    pub pure fn bv_decide_certify(inout self, inout ks KernelState) Result[BvDecision, MetaError] {
+        let (_, decl, goal_ty) = self.goal_ctx(ks)?
+        var ext = BvExtractor.new()
+        for _, ld in decl.lctx.decls { discard ext.assert_bv_prop(self.mctx, ks, ld.ty, false, 0) }
+        if !ext.assert_bv_prop(self.mctx, ks, goal_ty, true, 0) {
+            return Err(MetaError.new(MetaTacticFailed, "bv_decide: unsupported goal"))
+        }
+        match BvSolver.new(30000).solve(ext.query) {
+            BvUnsat(cert) => match cert.verify(ext.query) {
+                Ok(_) => Ok(BvDecProved(ext.query, cert))
+                Err(ce) => Err(MetaError.new(MetaCertFailed, "BvCert failed: " ++ ce.format()))
+            }
+            BvSat(model) => if BvSolver.verify_model(ext.query, model) {
+                Ok(BvDecCounterexample(model))
+            } else {
+                Err(MetaError.new(MetaCertFailed, "BvSolver invalid model"))
+            }
+            BvUnknown => Err(MetaError.new(MetaFuelExhausted, "bv_decide: budget exhausted"))
+        }
+    }
+
+    pub pure fn bv_decide(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        if self.decide(ks).is_ok() { return Ok(true) }
+        match self.bv_decide_certify(ks)? {
+            BvDecProved(_, _) => self.close_certified_bridge(ks, CertBv, "Taut.CertifiedBv", "verified BvCert")
+            BvDecCounterexample(_) => Err(MetaError.new(MetaTacticFailed, "bv_decide: falsifiable (counterexample verified)"))
+        }
+    }
+}
