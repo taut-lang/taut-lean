@@ -1,0 +1,891 @@
+// formal_core/bv_solver.taut
+// Lean-independent, self-certifying Arbitrary-Width `QF_BV` Solver.
+//
+// Two-tier self-certifying architecture:
+//   Tier 1: Fast exact `BigInt` interval + known-bits (`must_one`/`may_one`)
+//           propagation emitting `BvBoundsCert` verified by `BvBoundsCert.verify`.
+//   Tier 2: Exact Tseitin bit-blasting (ripple-carry add/sub/cmp, barrel shifter,
+//           bitwise/extract/concat/zext/sext) to `SatSolver` emitting `LratCert`
+//           verified independently by `LratCert.verify` on deterministically
+//           re-blasted CNF. Every SAT model is checked in exact `BigNat` arithmetic.
+
+import std.ffi
+import std.text
+
+/// Interned bitvector term handle inside `BvQuery`.
+@derive(Eq, Ord, Hash, Display)
+pub type BvTermId = Int where self >= 0
+
+// =========================================================================
+// 1. Bitvector AST, Predicates & OOP Query Builder (`BvQuery`)
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum BvOp {
+    BvVar     = 0
+    BvConst   = 1
+    BvNot     = 2
+    BvNeg     = 3
+    BvAdd     = 4
+    BvSub     = 5
+    BvAnd     = 6
+    BvOr      = 7
+    BvXor     = 8
+    BvShl     = 9
+    BvLshr    = 10
+    BvAshr    = 11
+    BvZext    = 12
+    BvSext    = 13
+    BvExtract = 14
+    BvConcat  = 15
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum BvPredKind {
+    BvPredEq  = 0
+    BvPredNeq = 1
+    BvPredUlt = 2
+    BvPredUle = 3
+    BvPredSlt = 4
+    BvPredSle = 5
+}
+
+pub record BvTerm {
+    pub op      BvOp
+    pub width   Int
+    pub a       BvTermId
+    pub b       BvTermId
+    pub var_id  VarId
+    pub val     BigNat
+    pub param_a Int
+    pub param_b Int
+}
+
+pub record BvAtom {
+    pub kind BvPredKind
+    pub lhs  BvTermId
+    pub rhs  BvTermId
+}
+
+impl BvAtom {
+    pub pure fn new(kind BvPredKind, lhs BvTermId, rhs BvTermId) BvAtom {
+        BvAtom { kind, lhs, rhs }
+    }
+
+    /// Exact logical negation of a bitvector predicate.
+    pub pure fn negate(self) BvAtom {
+        match self.kind {
+            BvPredEq => BvAtom { kind = BvPredNeq, lhs = self.lhs, rhs = self.rhs }
+            BvPredNeq => BvAtom { kind = BvPredEq, lhs = self.lhs, rhs = self.rhs }
+            BvPredUlt => BvAtom { kind = BvPredUle, lhs = self.rhs, rhs = self.lhs }
+            BvPredUle => BvAtom { kind = BvPredUlt, lhs = self.rhs, rhs = self.lhs }
+            BvPredSlt => BvAtom { kind = BvPredSle, lhs = self.rhs, rhs = self.lhs }
+            BvPredSle => BvAtom { kind = BvPredSlt, lhs = self.rhs, rhs = self.lhs }
+        }
+    }
+}
+
+pure fn bv_mask_nat(width Int) BigNat {
+    if width <= 0 { return BigNat.zero() }
+    (BigNat.one().shift_left(BigNat.from_int(width)) ?? BigNat.zero()).pred()
+}
+
+pub record BvQuery {
+    pub num_vars Int
+    pub terms    List[BvTerm]
+    pub atoms    List[BvAtom]
+}
+
+impl BvQuery {
+    pub pure fn new() BvQuery { BvQuery { num_vars = 0, terms = [], atoms = [] } }
+
+    pure fn push_term(inout self, t BvTerm) BvTermId {
+        let id = self.terms.len()
+        self.terms.push(t)
+        BvTermId.from(id)
+    }
+
+    pub pure fn term_width(self, id BvTermId) Int {
+        if id.raw() < self.terms.len() { self.terms[id.raw()].width } else { 0 }
+    }
+
+    pub pure fn mk_var(inout self, width Int) BvTermId
+        requires width >= 1
+    {
+        let vid = self.num_vars
+        self.num_vars = wrapping { self.num_vars + 1 }
+        let v = if vid >= 0 { VarId.from(vid) } else { VarId.from(0) }
+        let z = BvTermId.from(0)
+        self.push_term(BvTerm { op = BvVar, width, a = z, b = z, var_id = v, val = BigNat.zero(), param_a = 0, param_b = 0 })
+    }
+
+    pub pure fn mk_const(inout self, width Int, val BigNat) BvTermId
+        requires width >= 1
+    {
+        let z = BvTermId.from(0)
+        let masked = val.bit_and(bv_mask_nat(width))
+        self.push_term(BvTerm { op = BvConst, width, a = z, b = z, var_id = VarId.from(0), val = masked, param_a = 0, param_b = 0 })
+    }
+
+    pub pure fn mk_const_int(inout self, width Int, val Int) BvTermId
+        requires width >= 1
+    {
+        let n = if val >= 0 {
+            BigNat.from_int(val)
+        } else {
+            let p = BigInt.pow2(width)
+            let bi = p.add(BigInt.from_int(val))
+            if bi.is_neg() { BigNat.zero() } else { bi.abs_nat() }
+        }
+        self.mk_const(width, n)
+    }
+
+    pure fn mk_unary(inout self, op BvOp, a BvTermId, width Int, pa Int, pb Int) BvTermId {
+        self.push_term(BvTerm { op, width, a, b = a, var_id = VarId.from(0), val = BigNat.zero(), param_a = pa, param_b = pb })
+    }
+
+    pure fn mk_bin(inout self, op BvOp, a BvTermId, b BvTermId, width Int) BvTermId {
+        self.push_term(BvTerm { op, width, a, b, var_id = VarId.from(0), val = BigNat.zero(), param_a = 0, param_b = 0 })
+    }
+
+    pub pure fn mk_not(inout self, a BvTermId) BvTermId { self.mk_unary(BvNot, a, self.term_width(a), 0, 0) }
+    pub pure fn mk_neg(inout self, a BvTermId) BvTermId { self.mk_unary(BvNeg, a, self.term_width(a), 0, 0) }
+    pub pure fn mk_add(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvAdd, a, b, self.term_width(a)) }
+    pub pure fn mk_sub(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvSub, a, b, self.term_width(a)) }
+    pub pure fn mk_and(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvAnd, a, b, self.term_width(a)) }
+    pub pure fn mk_or(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvOr, a, b, self.term_width(a)) }
+    pub pure fn mk_xor(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvXor, a, b, self.term_width(a)) }
+    pub pure fn mk_shl(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvShl, a, b, self.term_width(a)) }
+    pub pure fn mk_lshr(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvLshr, a, b, self.term_width(a)) }
+    pub pure fn mk_ashr(inout self, a BvTermId, b BvTermId) BvTermId { self.mk_bin(BvAshr, a, b, self.term_width(a)) }
+
+    pub pure fn mk_zext(inout self, a BvTermId, target_width Int) BvTermId {
+        self.mk_unary(BvZext, a, target_width, target_width, 0)
+    }
+    pub pure fn mk_sext(inout self, a BvTermId, target_width Int) BvTermId {
+        self.mk_unary(BvSext, a, target_width, target_width, 0)
+    }
+    pub pure fn mk_extract(inout self, a BvTermId, hi Int, lo Int) BvTermId {
+        self.mk_unary(BvExtract, a, if hi >= lo { wrapping { hi - lo + 1 } } else { 1 }, lo, hi)
+    }
+    pub pure fn mk_concat(inout self, hi BvTermId, lo BvTermId) BvTermId {
+        self.mk_bin(BvConcat, hi, lo, wrapping { self.term_width(hi) + self.term_width(lo) })
+    }
+
+    pub pure fn assert_atom(inout self, atom BvAtom) { self.atoms.push(atom) }
+    pub pure fn assert_eq(inout self, a BvTermId, b BvTermId) { self.atoms.push(BvAtom.new(BvPredEq, a, b)) }
+    pub pure fn assert_neq(inout self, a BvTermId, b BvTermId) { self.atoms.push(BvAtom.new(BvPredNeq, a, b)) }
+    pub pure fn assert_ult(inout self, a BvTermId, b BvTermId) { self.atoms.push(BvAtom.new(BvPredUlt, a, b)) }
+    pub pure fn assert_ule(inout self, a BvTermId, b BvTermId) { self.atoms.push(BvAtom.new(BvPredUle, a, b)) }
+    pub pure fn assert_slt(inout self, a BvTermId, b BvTermId) { self.atoms.push(BvAtom.new(BvPredSlt, a, b)) }
+    pub pure fn assert_sle(inout self, a BvTermId, b BvTermId) { self.atoms.push(BvAtom.new(BvPredSle, a, b)) }
+
+    /// Deterministically lowers known-bits + unsigned interval constraints of `self`
+    /// into a `proof_cert.BvProblem` (sound for all bitvector assignments).
+    pub pure fn to_bounds_problem(self) BvProblem {
+        var must_one List[BigNat] = []
+        var may_one List[BigNat] = []
+        var vars List[BvVarSpec] = []
+        var cons List[BvConstraint] = []
+        for i, t in self.terms {
+            let m = bv_mask_nat(t.width)
+            var mu = BigNat.zero()
+            var ma = m
+            let ai = t.a.raw()
+            let bi = t.b.raw()
+            match t.op {
+                BvConst => {
+                    mu = t.val.bit_and(m)
+                    ma = mu
+                }
+                BvAnd | BvOr => {
+                    if ai < must_one.len() && bi < must_one.len() {
+                        mu = if t.op == BvAnd { must_one[ai].bit_and(must_one[bi]) } else { must_one[ai].bit_or(must_one[bi]) }
+                        ma = if t.op == BvAnd { may_one[ai].bit_and(may_one[bi]) } else { may_one[ai].bit_or(may_one[bi]) }
+                    }
+                }
+                BvNot => {
+                    if ai < must_one.len() {
+                        mu = m.bit_xor(may_one[ai])
+                        ma = m.bit_xor(must_one[ai])
+                    }
+                }
+                BvXor => {
+                    if ai < must_one.len() && bi < must_one.len() {
+                        let a0 = m.bit_xor(may_one[ai])
+                        let b0 = m.bit_xor(may_one[bi])
+                        mu = must_one[ai].bit_and(b0).bit_or(must_one[bi].bit_and(a0))
+                        ma = m.bit_xor(must_one[ai].bit_and(must_one[bi]).bit_or(a0.bit_and(b0)))
+                    }
+                }
+                BvZext => {
+                    if ai < must_one.len() {
+                        mu = must_one[ai]
+                        ma = may_one[ai]
+                    }
+                }
+                BvExtract => {
+                    if ai < must_one.len() && t.param_a >= 0 {
+                        let sh = BigNat.from_int(t.param_a)
+                        mu = must_one[ai].shift_right(sh).bit_and(m)
+                        ma = may_one[ai].shift_right(sh).bit_and(m)
+                    }
+                }
+                BvConcat => {
+                    if ai < must_one.len() && bi < must_one.len() {
+                        let lw = self.terms[bi].width
+                        if lw >= 0 {
+                            let sh = BigNat.from_int(lw)
+                            mu = (must_one[ai].shift_left(sh) ?? BigNat.zero()).bit_or(must_one[bi])
+                            ma = (may_one[ai].shift_left(sh) ?? BigNat.zero()).bit_or(may_one[bi])
+                        }
+                    }
+                }
+                BvLshr | BvShl => {
+                    if ai < must_one.len() && bi < self.terms.len() && self.terms[bi].op == BvConst {
+                        let sh = self.terms[bi].val
+                        mu = if t.op == BvLshr { must_one[ai].shift_right(sh) } else { (must_one[ai].shift_left(sh) ?? BigNat.zero()).bit_and(m) }
+                        ma = if t.op == BvLshr { may_one[ai].shift_right(sh) } else { (may_one[ai].shift_left(sh) ?? BigNat.zero()).bit_and(m) }
+                    }
+                }
+                BvAdd => {
+                    if ai < i && bi < i && self.terms[ai].width == t.width && self.terms[bi].width == t.width {
+                        cons.push(BvConstraint { kind = BvCAddMod, out = VarId.from(i), a = VarId.from(ai), b = VarId.from(bi), lo = BigInt.zero(), hi = BigInt.zero() })
+                    }
+                }
+                _ => {}
+            }
+            must_one.push(mu)
+            may_one.push(ma)
+            vars.push(BvVarSpec { width = t.width, signed = false, init_lo = BigInt.from_bignat(mu), init_hi = BigInt.from_bignat(ma) })
+        }
+        for _, at in self.atoms {
+            let li = at.lhs.raw()
+            let ri = at.rhs.raw()
+            if li < vars.len() && ri < vars.len() && vars[li].width == vars[ri].width {
+                let vl = VarId.from(li)
+                let vr = VarId.from(ri)
+                match at.kind {
+                    BvPredEq => cons.push(BvConstraint { kind = BvCEq, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    BvPredUle => cons.push(BvConstraint { kind = BvCLe, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    BvPredUlt => cons.push(BvConstraint { kind = BvCLt, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    _ => {}
+                }
+            }
+        }
+        BvProblem { vars, constraints = cons }
+    }
+}
+
+// =========================================================================
+// 2. Tier-1 Exact Interval Propagator -> `BvBoundsCert`
+// =========================================================================
+
+pub enum BvBoundsResult {
+    BvBoundsUnsat(BvBoundsCert)
+    BvBoundsUnknown
+}
+
+pure fn bv_try_step(
+    kind BvStepKind,
+    v VarId,
+    c_idx Int,
+    ref_a Int,
+    ref_b Int,
+    nlo BigInt,
+    nhi BigInt,
+    inout best_lo List[BigInt],
+    inout best_hi List[BigInt],
+    inout best_step List[Int],
+    inout steps List[BvBoundsStep],
+) Bool {
+    let vid = v.raw()
+    if !nlo.gt(best_lo[vid]) && !nhi.lt(best_hi[vid]) && !nlo.gt(nhi) { return false }
+    let sid = steps.len()
+    steps.push(BvBoundsStep { kind, var_id = v, c_idx, ref_a, ref_b })
+    if nlo.gt(nhi) {
+        steps.push(BvBoundsStep { kind = BvStepContradiction, var_id = v, c_idx = -1, ref_a = sid, ref_b = -1 })
+        return true
+    }
+    let ilo = best_lo[vid].max(nlo)
+    let ihi = best_hi[vid].min(nhi)
+    let isid = steps.len()
+    steps.push(BvBoundsStep { kind = BvStepIntersect, var_id = v, c_idx = -1, ref_a = best_step[vid], ref_b = sid })
+    best_lo[vid] = ilo
+    best_hi[vid] = ihi
+    best_step[vid] = isid
+    if ilo.gt(ihi) {
+        steps.push(BvBoundsStep { kind = BvStepContradiction, var_id = v, c_idx = -1, ref_a = isid, ref_b = -1 })
+        return true
+    }
+    false
+}
+
+pure fn bv_solve_bounds_impl(prob BvProblem, max_steps Int) BvBoundsResult {
+    let nvars = prob.vars.len()
+    if nvars == 0 || max_steps <= 0 { return BvBoundsUnknown }
+    var dom_lo List[BigInt] = []
+    var dom_hi List[BigInt] = []
+    var best_lo List[BigInt] = []
+    var best_hi List[BigInt] = []
+    var best_step List[Int] = []
+    var steps List[BvBoundsStep] = []
+    for vi, vs in prob.vars {
+        let (dl, dh) = match bv_domain(vs.width, vs.signed) { Ok(d) => d Err(_) => return BvBoundsUnknown }
+        let lo = dl.max(vs.init_lo)
+        let hi = dh.min(vs.init_hi)
+        let sid = steps.len()
+        let v = VarId.from(vi)
+        steps.push(BvBoundsStep { kind = BvStepInit, var_id = v, c_idx = -1, ref_a = -1, ref_b = -1 })
+        dom_lo.push(dl)
+        dom_hi.push(dh)
+        best_lo.push(lo)
+        best_hi.push(hi)
+        best_step.push(sid)
+        if lo.gt(hi) {
+            steps.push(BvBoundsStep { kind = BvStepContradiction, var_id = v, c_idx = -1, ref_a = sid, ref_b = -1 })
+            return BvBoundsUnsat(BvBoundsCert.new(steps))
+        }
+    }
+    var iter = 0
+    while iter < max_steps {
+        var changed = false
+        for ci, c in prob.constraints {
+            let prev_len = steps.len()
+            let oa = c.out.raw()
+            let va = c.a.raw()
+            let vb = c.b.raw()
+            match c.kind {
+                BvCRange => {
+                    if oa < nvars {
+                        let lo = dom_lo[oa].max(c.lo)
+                        let hi = dom_hi[oa].min(c.hi)
+                        if bv_try_step(BvStepRange, c.out, ci, -1, -1, lo, hi, best_lo, best_hi, best_step, steps) {
+                            return BvBoundsUnsat(BvBoundsCert.new(steps))
+                        }
+                    }
+                }
+                BvCEq => {
+                    if va < nvars && vb < nvars {
+                        let lo_a = dom_lo[va].max(best_lo[vb])
+                        let hi_a = dom_hi[va].min(best_hi[vb])
+                        let rb = best_step[vb]
+                        if bv_try_step(BvStepEqLeft, c.a, ci, rb, -1, lo_a, hi_a, best_lo, best_hi, best_step, steps) {
+                            return BvBoundsUnsat(BvBoundsCert.new(steps))
+                        }
+                        let lo_b = dom_lo[vb].max(best_lo[va])
+                        let hi_b = dom_hi[vb].min(best_hi[va])
+                        let ra = best_step[va]
+                        if bv_try_step(BvStepEqRight, c.b, ci, ra, -1, lo_b, hi_b, best_lo, best_hi, best_step, steps) {
+                            return BvBoundsUnsat(BvBoundsCert.new(steps))
+                        }
+                    }
+                }
+                BvCLe | BvCLt => {
+                    if va < nvars && vb < nvars {
+                        let is_lt = c.kind == BvCLt
+                        let ub = if is_lt { best_hi[vb].sub(BigInt.one()) } else { best_hi[vb] }
+                        let lo_a = best_lo[va]
+                        let hi_a = best_hi[va].min(ub)
+                        let ra = best_step[va]
+                        let rb = best_step[vb]
+                        let sk_u = if is_lt { BvStepLtUpper } else { BvStepLeUpper }
+                        if bv_try_step(sk_u, c.a, ci, ra, rb, lo_a, hi_a, best_lo, best_hi, best_step, steps) {
+                            return BvBoundsUnsat(BvBoundsCert.new(steps))
+                        }
+                        let lb = if is_lt { best_lo[va].add(BigInt.one()) } else { best_lo[va] }
+                        let lo_b = best_lo[vb].max(lb)
+                        let hi_b = best_hi[vb]
+                        let ra2 = best_step[va]
+                        let rb2 = best_step[vb]
+                        let sk_l = if is_lt { BvStepLtLower } else { BvStepLeLower }
+                        if bv_try_step(sk_l, c.b, ci, ra2, rb2, lo_b, hi_b, best_lo, best_hi, best_step, steps) {
+                            return BvBoundsUnsat(BvBoundsCert.new(steps))
+                        }
+                    }
+                }
+                BvCAddExact | BvCSubExact => {
+                    if oa < nvars && va < nvars && vb < nvars {
+                        let is_add = c.kind == BvCAddExact
+                        let lo = dom_lo[oa].max(if is_add { best_lo[va].add(best_lo[vb]) } else { best_lo[va].sub(best_hi[vb]) })
+                        let hi = dom_hi[oa].min(if is_add { best_hi[va].add(best_hi[vb]) } else { best_hi[va].sub(best_lo[vb]) })
+                        let ra = best_step[va]
+                        let rb = best_step[vb]
+                        let sk = if is_add { BvStepAddExact } else { BvStepSubExact }
+                        if bv_try_step(sk, c.out, ci, ra, rb, lo, hi, best_lo, best_hi, best_step, steps) {
+                            return BvBoundsUnsat(BvBoundsCert.new(steps))
+                        }
+                    }
+                }
+                BvCAddMod => {
+                    if oa < nvars && va < nvars && vb < nvars {
+                        let s_lo = best_lo[va].add(best_lo[vb])
+                        let s_hi = best_hi[va].add(best_hi[vb])
+                        let w = prob.vars[oa].width
+                        let mod_nat = if w >= 1 { BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.one() } else { BigNat.one() }
+                        let dl = dom_lo[oa]
+                        let q_lo = s_lo.sub(dl).div_floor_pos(mod_nat)
+                        let q_hi = s_hi.sub(dl).div_floor_pos(mod_nat)
+                        if q_lo.eq(q_hi) {
+                            let shift = q_lo.mul(BigInt.from_bignat(mod_nat))
+                            let lo = s_lo.sub(shift)
+                            let hi = s_hi.sub(shift)
+                            let ra = best_step[va]
+                            let rb = best_step[vb]
+                            if bv_try_step(BvStepAddMod, c.out, ci, ra, rb, lo, hi, best_lo, best_hi, best_step, steps) {
+                                return BvBoundsUnsat(BvBoundsCert.new(steps))
+                            }
+                        }
+                    }
+                }
+            }
+            if steps.len() > prev_len { changed = true }
+        }
+        if !changed { break }
+        iter = wrapping { iter + 1 }
+    }
+    BvBoundsUnknown
+}
+
+// =========================================================================
+// 3. Tier-2 Deterministic Tseitin Bit-Blaster -> `SatSolver` (`LratCert`)
+// =========================================================================
+
+record BitBlaster {
+    next_var Int
+    clauses  List[List[Int]]
+}
+
+impl BitBlaster {
+    pure fn new() BitBlaster {
+        // Variable 1 is reserved for constant TRUE (`1` = true, `-1` = false).
+        BitBlaster { next_var = 2, clauses = [[1]] }
+    }
+
+    pure fn fresh(inout self) Int {
+        let v = self.next_var
+        self.next_var = wrapping { self.next_var + 1 }
+        v
+    }
+
+    pure fn mk_and(inout self, a Int, b Int) Int {
+        if a == -1 || b == -1 { return -1 }
+        if a == 1 { return b }
+        if b == 1 { return a }
+        if a == b { return a }
+        if wrapping { a + b } == 0 { return -1 }
+        let z = self.fresh()
+        self.clauses.push([wrapping { 0 - z }, a])
+        self.clauses.push([wrapping { 0 - z }, b])
+        self.clauses.push([z, wrapping { 0 - a }, wrapping { 0 - b }])
+        z
+    }
+
+    pure fn mk_or(inout self, a Int, b Int) Int {
+        wrapping { 0 - self.mk_and(wrapping { 0 - a }, wrapping { 0 - b }) }
+    }
+
+    pure fn mk_xor(inout self, a Int, b Int) Int {
+        if a == -1 { return b }
+        if b == -1 { return a }
+        if a == 1 { return wrapping { 0 - b } }
+        if b == 1 { return wrapping { 0 - a } }
+        if a == b { return -1 }
+        if wrapping { a + b } == 0 { return 1 }
+        let z = self.fresh()
+        self.clauses.push([wrapping { 0 - z }, a, b])
+        self.clauses.push([wrapping { 0 - z }, wrapping { 0 - a }, wrapping { 0 - b }])
+        self.clauses.push([z, wrapping { 0 - a }, b])
+        self.clauses.push([z, a, wrapping { 0 - b }])
+        z
+    }
+
+    pure fn mk_ite(inout self, c Int, t Int, e Int) Int {
+        if c == 1 { return t }
+        if c == -1 { return e }
+        if t == e { return t }
+        if t == 1 && e == -1 { return c }
+        if t == -1 && e == 1 { return wrapping { 0 - c } }
+        let z = self.fresh()
+        let nc = wrapping { 0 - c }
+        self.clauses.push([nc, wrapping { 0 - t }, z])
+        self.clauses.push([nc, t, wrapping { 0 - z }])
+        self.clauses.push([c, wrapping { 0 - e }, z])
+        self.clauses.push([c, e, wrapping { 0 - z }])
+        z
+    }
+
+    pure fn bits_not(a List[Int]) List[Int] {
+        var out List[Int] = []
+        for _, l in a { out.push(wrapping { 0 - l }) }
+        out
+    }
+
+    pure fn add_bits(inout self, a List[Int], b List[Int], cin Int) (List[Int], Int) {
+        var out List[Int] = []
+        var c = cin
+        for i, ai in a {
+            let bi = if i < b.len() { b[i] } else { -1 }
+            let axb = self.mk_xor(ai, bi)
+            out.push(self.mk_xor(axb, c))
+            let ab = self.mk_and(ai, bi)
+            let ca = self.mk_and(c, axb)
+            c = self.mk_or(ab, ca)
+        }
+        (out, c)
+    }
+
+    pure fn shift_bits(inout self, a List[Int], b List[Int], op BvOp) List[Int] {
+        let w = a.len()
+        if w == 0 { return a }
+        let fill = if op == BvAshr { a[wrapping { w - 1 }] } else { -1 }
+        var cur = a
+        var ovf = -1
+        for k, bk in b {
+            if k >= 30 || (1 << k) >= w {
+                ovf = self.mk_or(ovf, bk)
+            } else {
+                let step = 1 << k
+                var nxt List[Int] = []
+                var i = 0
+                while i < w {
+                    let sh = if op == BvShl {
+                        if i >= step { cur[wrapping { i - step }] } else { -1 }
+                    } else {
+                        let idx = wrapping { i + step }
+                        if idx < w { cur[idx] } else { fill }
+                    }
+                    nxt.push(self.mk_ite(bk, sh, cur[i]))
+                    i = wrapping { i + 1 }
+                }
+                cur = nxt
+            }
+        }
+        if ovf != -1 {
+            var nxt List[Int] = []
+            for _, l in cur { nxt.push(self.mk_ite(ovf, fill, l)) }
+            cur = nxt
+        }
+        cur
+    }
+
+    pure fn ult_lit(inout self, a List[Int], b List[Int]) Int {
+        let (_, cout) = self.add_bits(a, BitBlaster.bits_not(b), 1)
+        wrapping { 0 - cout }
+    }
+
+    pure fn slt_lit(inout self, a List[Int], b List[Int]) Int {
+        let w = a.len()
+        if w == 0 || b.len() != w { return -1 }
+        var fa = a
+        var fb = b
+        let msb = wrapping { w - 1 }
+        fa[msb] = wrapping { 0 - fa[msb] }
+        fb[msb] = wrapping { 0 - fb[msb] }
+        self.ult_lit(fa, fb)
+    }
+}
+
+pure fn bitblast_query(query BvQuery) Option[(CnfFormula, List[List[Int]])] {
+    var bb = BitBlaster.new()
+    var term_bits List[List[Int]] = []
+    var var_bits List[List[Int]] = []
+    var vi = 0
+    while vi < query.num_vars {
+        var_bits.push([])
+        vi = wrapping { vi + 1 }
+    }
+    for _, t in query.terms {
+        if t.width < 1 || t.width > 256 || bb.next_var > 60000 { return None }
+        let ai = t.a.raw()
+        let bi = t.b.raw()
+        var bits List[Int] = []
+        match t.op {
+            BvVar => {
+                var k = 0
+                while k < t.width {
+                    bits.push(bb.fresh())
+                    k = wrapping { k + 1 }
+                }
+                let vid = t.var_id.raw()
+                if vid < var_bits.len() { var_bits[vid] = bits }
+            }
+            BvConst => {
+                var k = 0
+                while k < t.width {
+                    let bset = !t.val.shift_right(BigNat.from_int(k)).bit_and(BigNat.one()).is_zero()
+                    bits.push(if bset { 1 } else { -1 })
+                    k = k + 1
+                }
+            }
+            BvNot => {
+                if ai >= term_bits.len() { return None }
+                bits = BitBlaster.bits_not(term_bits[ai])
+            }
+            BvNeg => {
+                if ai >= term_bits.len() { return None }
+                var zeros List[Int] = []
+                var k = 0
+                while k < t.width {
+                    zeros.push(-1)
+                    k = wrapping { k + 1 }
+                }
+                let (s, _) = bb.add_bits(BitBlaster.bits_not(term_bits[ai]), zeros, 1)
+                bits = s
+            }
+            BvAdd => {
+                if ai >= term_bits.len() || bi >= term_bits.len() { return None }
+                let (s, _) = bb.add_bits(term_bits[ai], term_bits[bi], -1)
+                bits = s
+            }
+            BvSub => {
+                if ai >= term_bits.len() || bi >= term_bits.len() { return None }
+                let (s, _) = bb.add_bits(term_bits[ai], BitBlaster.bits_not(term_bits[bi]), 1)
+                bits = s
+            }
+            BvAnd | BvOr | BvXor => {
+                if ai >= term_bits.len() || bi >= term_bits.len() { return None }
+                let ba = term_bits[ai]
+                let bb_v = term_bits[bi]
+                for k, la in ba {
+                    let lb = if k < bb_v.len() { bb_v[k] } else { -1 }
+                    let g = if t.op == BvAnd { bb.mk_and(la, lb) } else if t.op == BvOr { bb.mk_or(la, lb) } else { bb.mk_xor(la, lb) }
+                    bits.push(g)
+                }
+            }
+            BvShl | BvLshr | BvAshr => {
+                if ai >= term_bits.len() || bi >= term_bits.len() { return None }
+                bits = bb.shift_bits(term_bits[ai], term_bits[bi], t.op)
+            }
+            BvZext | BvSext => {
+                if ai >= term_bits.len() || term_bits[ai].len() == 0 { return None }
+                let ba = term_bits[ai]
+                let pad = if t.op == BvSext { ba[wrapping { ba.len() - 1 }] } else { -1 }
+                for _, l in ba { bits.push(l) }
+                while bits.len() < t.width { bits.push(pad) }
+            }
+            BvExtract => {
+                if ai >= term_bits.len() || t.param_a < 0 || t.param_b < t.param_a || t.param_b >= term_bits[ai].len() {
+                    return None
+                }
+                var k = t.param_a
+                while k <= t.param_b {
+                    bits.push(term_bits[ai][k])
+                    k = wrapping { k + 1 }
+                }
+            }
+            BvConcat => {
+                if ai >= term_bits.len() || bi >= term_bits.len() { return None }
+                for _, l in term_bits[bi] { bits.push(l) }
+                for _, l in term_bits[ai] { bits.push(l) }
+            }
+        }
+        term_bits.push(bits)
+    }
+    for _, at in query.atoms {
+        let li = at.lhs.raw()
+        let ri = at.rhs.raw()
+        if li >= term_bits.len() || ri >= term_bits.len() || term_bits[li].len() != term_bits[ri].len() { return None }
+        let la = term_bits[li]
+        let lb = term_bits[ri]
+        match at.kind {
+            BvPredEq => {
+                for k, a_k in la {
+                    let b_k = lb[k]
+                    if a_k != b_k {
+                        bb.clauses.push([wrapping { 0 - a_k }, b_k])
+                        bb.clauses.push([a_k, wrapping { 0 - b_k }])
+                    }
+                }
+            }
+            BvPredNeq => {
+                var diff List[Int] = []
+                for k, a_k in la { diff.push(bb.mk_xor(a_k, lb[k])) }
+                bb.clauses.push(diff)
+            }
+            BvPredUlt | BvPredUle | BvPredSlt | BvPredSle => {
+                let is_s = at.kind == BvPredSlt || at.kind == BvPredSle
+                let is_le = at.kind == BvPredUle || at.kind == BvPredSle
+                let x = if is_le { lb } else { la }
+                let y = if is_le { la } else { lb }
+                let raw = if is_s { bb.slt_lit(x, y) } else { bb.ult_lit(x, y) }
+                bb.clauses.push([if is_le { wrapping { 0 - raw } } else { raw }])
+            }
+        }
+    }
+    Some((CnfFormula { num_vars = wrapping { bb.next_var - 1 }, clauses = bb.clauses }, var_bits))
+}
+
+// =========================================================================
+// 4. Certificates (`BvCert`), Model Verification & Unified `BvSolver`
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum BvCertKind {
+    BvCertBounds   = 0
+    BvCertBitBlast = 1
+}
+
+pub record BvCert {
+    pub kind   BvCertKind
+    pub bounds BvBoundsCert
+    pub lrat   LratCert
+}
+
+impl BvCert {
+    pub pure fn from_bounds(bounds BvBoundsCert) BvCert {
+        BvCert { kind = BvCertBounds, bounds, lrat = LratCert.new([]) }
+    }
+
+    pub pure fn from_lrat(lrat LratCert) BvCert {
+        BvCert { kind = BvCertBitBlast, bounds = BvBoundsCert.new([]), lrat }
+    }
+
+    /// Independently checks the certificate against `query` by deterministically
+    /// reconstructing the exact bounds problem or bit-blasted CNF (tamper-proof).
+    pub pure fn verify(self, query BvQuery) Result[Bool, CertErr] {
+        match self.kind {
+            BvCertBounds => self.bounds.verify(query.to_bounds_problem())
+            BvCertBitBlast => {
+                match bitblast_query(query) {
+                    Some((cnf, _)) => self.lrat.verify(cnf)
+                    None => Err(CertErr.new(CertBadStep, 0, "cannot bit-blast BvQuery for LRAT verification"))
+                }
+            }
+        }
+    }
+}
+
+pub enum BvResult {
+    BvSat(List[BigNat])
+    BvUnsat(BvCert)
+    BvUnknown
+}
+
+pure fn bv_to_signed(v BigNat, width Int) BigInt {
+    if width < 1 { return BigInt.zero() }
+    let sign_bit = BigNat.one().shift_left(BigNat.from_int(width - 1)) ?? BigNat.zero()
+    let uv = BigInt.from_bignat(v)
+    if v.cmp(sign_bit) >= 0 { uv.sub(BigInt.pow2(width)) } else { uv }
+}
+
+pure fn bv_eval_terms(query BvQuery, model List[BigNat]) Option[List[BigNat]] {
+    if model.len() < query.num_vars { return None }
+    var vals List[BigNat] = []
+    for _, t in query.terms {
+        if t.width < 1 { return None }
+        let m = bv_mask_nat(t.width)
+        let ai = t.a.raw()
+        let bi = t.b.raw()
+        let v = match t.op {
+            BvVar => {
+                let vid = t.var_id.raw()
+                if vid >= model.len() || model[vid].cmp(m) > 0 { return None }
+                model[vid]
+            }
+            BvConst => t.val.bit_and(m)
+            BvNot => m.bit_xor(vals[ai])
+            BvNeg => (BigNat.one().shift_left(BigNat.from_int(t.width)) ?? BigNat.zero()).sub(vals[ai]).bit_and(m)
+            BvAdd => vals[ai].add(vals[bi]).bit_and(m)
+            BvSub => (BigNat.one().shift_left(BigNat.from_int(t.width)) ?? BigNat.zero()).add(vals[ai]).sub(vals[bi]).bit_and(m)
+            BvAnd => vals[ai].bit_and(vals[bi])
+            BvOr => vals[ai].bit_or(vals[bi])
+            BvXor => vals[ai].bit_xor(vals[bi])
+            BvShl => if vals[bi].cmp(BigNat.from_int(t.width)) >= 0 { BigNat.zero() } else { (vals[ai].shift_left(vals[bi]) ?? BigNat.zero()).bit_and(m) }
+            BvLshr => if vals[bi].cmp(BigNat.from_int(t.width)) >= 0 { BigNat.zero() } else { vals[ai].shift_right(vals[bi]) }
+            BvAshr => {
+                let a = vals[ai]
+                let sh = vals[bi]
+                let sign = !a.shift_right(BigNat.from_int(t.width - 1)).is_zero()
+                if sh.cmp(BigNat.from_int(t.width)) >= 0 {
+                    if sign { m } else { BigNat.zero() }
+                } else {
+                    let lo = a.shift_right(sh)
+                    let keep = wrapping { t.width - (sh.to_small_opt() ?? t.width) }
+                    if !sign || sh.is_zero() { lo } else { lo.bit_or(m.bit_xor(bv_mask_nat(keep))) }
+                }
+            }
+            BvZext => vals[ai]
+            BvSext => {
+                let aw = query.terms[ai].width
+                let sign = aw >= 1 && !vals[ai].shift_right(BigNat.from_int(aw - 1)).is_zero()
+                if sign { vals[ai].bit_or(m.bit_xor(bv_mask_nat(aw))) } else { vals[ai] }
+            }
+            BvExtract => {
+                if t.param_a < 0 { return None }
+                vals[ai].shift_right(BigNat.from_int(t.param_a)).bit_and(m)
+            }
+            BvConcat => {
+                let lw = query.terms[bi].width
+                if lw < 0 { return None }
+                (vals[ai].shift_left(BigNat.from_int(lw)) ?? BigNat.zero()).bit_or(vals[bi])
+            }
+        }
+        vals.push(v)
+    }
+    Some(vals)
+}
+
+pub record BvSolver {
+    pub max_steps Int
+}
+
+impl BvSolver {
+    pub pure fn new(max_steps Int) BvSolver { BvSolver { max_steps } }
+
+    /// Direct Tier-1 interval-bounds solver over `proof_cert.BvProblem`.
+    pub pure fn solve_bounds(self, prob BvProblem) BvBoundsResult {
+        bv_solve_bounds_impl(prob, self.max_steps)
+    }
+
+    pub pure fn verify_model(query BvQuery, model List[BigNat]) Bool {
+        let vals = match bv_eval_terms(query, model) { Some(vs) => vs None => return false }
+        for _, at in query.atoms {
+            let li = at.lhs.raw()
+            let ri = at.rhs.raw()
+            if li >= vals.len() || ri >= vals.len() { return false }
+            let w = query.terms[li].width
+            let lv = vals[li]
+            let rv = vals[ri]
+            let ok = match at.kind {
+                BvPredEq => lv.eq(rv)
+                BvPredNeq => !lv.eq(rv)
+                BvPredUlt => lv.cmp(rv) < 0
+                BvPredUle => lv.cmp(rv) <= 0
+                BvPredSlt => bv_to_signed(lv, w).lt(bv_to_signed(rv, w))
+                BvPredSle => bv_to_signed(lv, w).le(bv_to_signed(rv, w))
+            }
+            if !ok { return false }
+        }
+        true
+    }
+
+    pub pure fn solve(self, query BvQuery) BvResult {
+        if self.max_steps <= 0 { return BvUnknown }
+        match bv_solve_bounds_impl(query.to_bounds_problem(), self.max_steps) {
+            BvBoundsUnsat(bcert) => return BvUnsat(BvCert.from_bounds(bcert))
+            BvBoundsUnknown => {}
+        }
+        let (cnf, var_bits) = match bitblast_query(query) { Some(p) => p None => return BvUnknown }
+        match SatSolver.solve(cnf, self.max_steps) {
+            Unsat(lrat) => BvUnsat(BvCert.from_lrat(lrat))
+            Sat(sm) => {
+                var model List[BigNat] = []
+                for _, bits in var_bits {
+                    var v = BigNat.zero()
+                    for k, lit in bits {
+                        let al = if lit > 0 { lit } else { wrapping { 0 - lit } }
+                        let bit_on = al < sm.len() && if lit > 0 { sm[al] } else { !sm[al] }
+                        if bit_on { v = v.bit_or(BigNat.one().shift_left(BigNat.from_int(k)) ?? BigNat.zero()) }
+                    }
+                    model.push(v)
+                }
+                if BvSolver.verify_model(query, model) { BvSat(model) } else { BvUnknown }
+            }
+            Unknown => BvUnknown
+        }
+    }
+}

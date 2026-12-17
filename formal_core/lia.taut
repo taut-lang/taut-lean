@@ -1,0 +1,899 @@
+// formal_core/lia.taut
+// Lean-independent, self-certifying exact `BigInt` Linear Integer Arithmetic
+// (`omega`-grade) solver & fail-closed `OmegaCert` proof certificate checker.
+//
+// Features:
+//   - Exact `BigInt` / `BigRat` arithmetic (zero i64/i128 overflow)
+//   - Provenance-tracking Fourier-Motzkin Elimination emitting `FarkasCert`
+//   - Integer GCD divisibility tightening, Chvatal-Gomory cuts & branch-and-bound
+//   - Divisibility `d | (sum c_i x_i + c)` and Euclidean `q = a / d, r = a % d`
+//   - Independent `OmegaCert.verify` + independent `OmegaSolver.verify_model`
+
+import std.ffi
+import std.text
+
+// =========================================================================
+// 1. Exact Arbitrary-Precision Rational & Linear Term Utilities (Private)
+// =========================================================================
+
+record BigRat {
+    num BigInt
+    den BigNat
+}
+
+impl BigRat {
+    pure fn from_bigint(v BigInt) BigRat {
+        BigRat { num = v, den = BigNat.one() }
+    }
+
+    pure fn reduce(num BigInt, den BigNat) BigRat {
+        if den.is_zero() || num.is_zero() {
+            return BigRat.from_bigint(BigInt.zero())
+        }
+        let g = num.abs_nat().gcd(den)
+        if g.is_one() || g.is_zero() {
+            return BigRat { num, den }
+        }
+        let rn = BigInt.from_signed(num.neg, num.abs_nat().div_val(g))
+        let rd = den.div_val(g)
+        BigRat { num = rn, den = if rd.is_zero() { BigNat.one() } else { rd } }
+    }
+
+    pure fn add(self, other BigRat) BigRat {
+        let n1 = self.num.mul(BigInt.from_bignat(other.den))
+        let n2 = other.num.mul(BigInt.from_bignat(self.den))
+        BigRat.reduce(n1.add(n2), self.den.mul(other.den))
+    }
+
+    pure fn sub(self, other BigRat) BigRat {
+        self.add(BigRat { num = other.num.negate(), den = other.den })
+    }
+
+    pure fn mul_bigint(self, c BigInt) BigRat {
+        BigRat.reduce(self.num.mul(c), self.den)
+    }
+
+    pure fn div_pos_nat(self, d BigNat) BigRat {
+        if d.is_zero() { BigRat.from_bigint(BigInt.zero()) } else { BigRat.reduce(self.num, self.den.mul(d)) }
+    }
+
+    pure fn cmp(self, other BigRat) Int {
+        self.num.mul(BigInt.from_bignat(other.den)).cmp(other.num.mul(BigInt.from_bignat(self.den)))
+    }
+
+    pure fn floor_bigint(self) BigInt { self.num.div_floor_pos(self.den) }
+    pure fn ceil_bigint(self) BigInt { self.num.negate().div_floor_pos(self.den).negate() }
+}
+
+pure fn lia_canon_terms(terms List[LinearTerm]) List[LinearTerm] {
+    var acc List[LinearTerm] = []
+    for _, t in terms {
+        if !t.coeff.is_zero() {
+            var found = false
+            for j, prev in acc {
+                if prev.var_id == t.var_id {
+                    acc[j] = LinearTerm { var_id = prev.var_id, coeff = prev.coeff.add(t.coeff) }
+                    found = true
+                    break
+                }
+            }
+            if !found { acc.push(t) }
+        }
+    }
+    var out List[LinearTerm] = []
+    for _, t in acc {
+        if !t.coeff.is_zero() {
+            out.push(t)
+            var sj = wrapping { out.len() - 1 }
+            while sj > 0 && out[wrapping { sj - 1 }].var_id.raw() > out[sj].var_id.raw() {
+                let tmp = out[sj]
+                out[sj] = out[wrapping { sj - 1 }]
+                out[wrapping { sj - 1 }] = tmp
+                sj = wrapping { sj - 1 }
+            }
+        }
+    }
+    out
+}
+
+pure fn lia_negate_terms(terms List[LinearTerm]) List[LinearTerm] {
+    var out List[LinearTerm] = []
+    for _, t in terms {
+        out.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.negate() })
+    }
+    out
+}
+
+pure fn lia_div_terms_exact(terms List[LinearTerm], d BigNat) Option[List[LinearTerm]] {
+    if d.is_zero() { return None }
+    var out List[LinearTerm] = []
+    for _, t in terms {
+        let (q, r) = t.coeff.abs_nat().div_rem(d)
+        if !r.is_zero() { return None }
+        out.push(LinearTerm { var_id = t.var_id, coeff = BigInt.from_signed(t.coeff.neg, q) })
+    }
+    Some(out)
+}
+
+pure fn lia_terms_gcd(terms List[LinearTerm]) BigNat {
+    var g = BigNat.zero()
+    for _, t in terms {
+        let a = t.coeff.abs_nat()
+        if !a.is_zero() {
+            g = if g.is_zero() { a } else { g.gcd(a) }
+            if g.is_one() { return g }
+        }
+    }
+    g
+}
+
+pure fn lia_same_lhs(a List[LinearTerm], b List[LinearTerm]) Bool {
+    if a.len() != b.len() { return false }
+    for i, at in a {
+        if at.var_id != b[i].var_id || !at.coeff.eq(b[i].coeff) { return false }
+    }
+    true
+}
+
+pure fn lia_eval_terms(terms List[LinearTerm], model List[BigInt]) BigInt {
+    var s = BigInt.zero()
+    for _, t in terms {
+        let vid = t.var_id.raw()
+        if vid < model.len() { s = s.add(t.coeff.mul(model[vid])) }
+    }
+    s
+}
+
+pure fn lia_coeff_of(terms List[LinearTerm], vid Int) BigInt {
+    for _, t in terms {
+        let cur = t.var_id.raw()
+        if cur == vid { return t.coeff }
+        if cur > vid { return BigInt.zero() }
+    }
+    BigInt.zero()
+}
+
+// =========================================================================
+// 2. Problem Definition (`OmegaProblem`) & OOP Builders
+// =========================================================================
+
+pub record LinearDiseq {
+    pub terms List[LinearTerm]
+    pub rhs   BigInt
+}
+
+pub record OmegaProblem {
+    pub num_vars Int
+    pub ineqs    List[LinearIneq]
+    pub diseqs   List[LinearDiseq]
+}
+
+impl OmegaProblem {
+    pub pure fn new() OmegaProblem {
+        OmegaProblem { num_vars = 0, ineqs = [], diseqs = [] }
+    }
+
+    pub pure fn with_vars(num_vars Int) OmegaProblem
+        requires num_vars >= 0
+    {
+        OmegaProblem { num_vars, ineqs = [], diseqs = [] }
+    }
+
+    pub pure fn fresh_var(inout self) VarId {
+        let id = self.num_vars
+        self.num_vars = wrapping { self.num_vars + 1 }
+        if id >= 0 { VarId.from(id) } else { VarId.from(0) }
+    }
+
+    pure fn bump_vars(inout self, terms List[LinearTerm]) {
+        for _, t in terms {
+            let need = wrapping { t.var_id.raw() + 1 }
+            if need > self.num_vars { self.num_vars = need }
+        }
+    }
+
+    pub pure fn add_le(inout self, terms List[LinearTerm], rhs BigInt) {
+        self.bump_vars(terms)
+        self.ineqs.push(LinearIneq { terms = lia_canon_terms(terms), rhs, strict = false })
+    }
+
+    pub pure fn add_lt(inout self, terms List[LinearTerm], rhs BigInt) {
+        self.bump_vars(terms)
+        self.ineqs.push(LinearIneq { terms = lia_canon_terms(terms), rhs, strict = true })
+    }
+
+    pub pure fn add_ge(inout self, terms List[LinearTerm], rhs BigInt) {
+        self.add_le(lia_negate_terms(terms), rhs.negate())
+    }
+
+    pub pure fn add_gt(inout self, terms List[LinearTerm], rhs BigInt) {
+        self.add_lt(lia_negate_terms(terms), rhs.negate())
+    }
+
+    pub pure fn add_eq(inout self, terms List[LinearTerm], rhs BigInt) {
+        self.add_le(terms, rhs)
+        self.add_ge(terms, rhs)
+    }
+
+    pub pure fn add_neq(inout self, terms List[LinearTerm], rhs BigInt) {
+        self.bump_vars(terms)
+        self.diseqs.push(LinearDiseq { terms = lia_canon_terms(terms), rhs })
+    }
+
+    /// Asserts `d | (sum(terms) + offset)` via exact witness `sum(terms) - d * k == -offset`.
+    pub pure fn add_divisible(inout self, d BigInt, terms List[LinearTerm], offset BigInt) VarId {
+        let k = self.fresh_var()
+        var ext = terms
+        if !d.is_zero() { ext.push(LinearTerm { var_id = k, coeff = d.negate() }) }
+        self.add_eq(ext, offset.negate())
+        k
+    }
+
+    /// Encodes exact Euclidean division `q = floor(a / d), r = a mod d` for `d > 0`.
+    pub pure fn add_div_rem(inout self, a_terms List[LinearTerm], d BigInt, q_var VarId, r_var VarId) {
+        if !d.is_pos() {
+            return
+        }
+        var eq_terms = a_terms
+        eq_terms.push(LinearTerm { var_id = q_var, coeff = d.negate() })
+        eq_terms.push(LinearTerm { var_id = r_var, coeff = BigInt.from_int(-1) })
+        self.add_eq(eq_terms, BigInt.zero())
+        let r_term = [LinearTerm { var_id = r_var, coeff = BigInt.one() }]
+        self.add_ge(r_term, BigInt.zero())
+        self.add_le(r_term, d.sub(BigInt.one()))
+    }
+}
+
+// =========================================================================
+// 3. Independent Fail-Closed `OmegaCert` Proof Certificate & Checker
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum OmegaNodeKind {
+    OmegaFarkas     = 0
+    OmegaStrictToLe = 1
+    OmegaCombine    = 2
+    OmegaGcdTighten = 3
+    OmegaCaseSplit  = 4
+    OmegaDiseqSplit = 5
+}
+
+pub record OmegaNode {
+    pub kind        OmegaNodeKind
+    pub weights     List[FarkasWeight]
+    pub src_idx     Int
+    pub divisor     BigNat
+    pub split_terms List[LinearTerm]
+    pub split_k     BigInt
+    pub child_a     Int
+    pub child_b     Int
+}
+
+pure fn mk_omega_node(
+    kind OmegaNodeKind,
+    weights List[FarkasWeight],
+    src_idx Int,
+    divisor BigNat,
+    split_terms List[LinearTerm],
+    split_k BigInt,
+    child_a Int,
+    child_b Int,
+) OmegaNode {
+    OmegaNode { kind, weights, src_idx, divisor, split_terms, split_k, child_a, child_b }
+}
+
+impl OmegaNode {
+    pub pure fn farkas(w List[FarkasWeight]) OmegaNode {
+        mk_omega_node(OmegaFarkas, w, -1, BigNat.zero(), [], BigInt.zero(), -1, -1)
+    }
+    pub pure fn strict_to_le(src Int, child Int) OmegaNode {
+        mk_omega_node(OmegaStrictToLe, [], src, BigNat.zero(), [], BigInt.zero(), child, -1)
+    }
+    pub pure fn combine(w List[FarkasWeight], child Int) OmegaNode {
+        mk_omega_node(OmegaCombine, w, -1, BigNat.zero(), [], BigInt.zero(), child, -1)
+    }
+    pub pure fn gcd_tighten(src Int, d BigNat, child Int) OmegaNode {
+        mk_omega_node(OmegaGcdTighten, [], src, d, [], BigInt.zero(), child, -1)
+    }
+    pub pure fn case_split(st List[LinearTerm], k BigInt, ca Int, cb Int) OmegaNode {
+        mk_omega_node(OmegaCaseSplit, [], -1, BigNat.zero(), st, k, ca, cb)
+    }
+    pub pure fn diseq_split(di Int, ca Int, cb Int) OmegaNode {
+        mk_omega_node(OmegaDiseqSplit, [], di, BigNat.zero(), [], BigInt.zero(), ca, cb)
+    }
+}
+
+pub record OmegaCert {
+    pub nodes List[OmegaNode]
+    pub root  Int
+}
+
+pure fn omega_combine_ineqs(
+    active List[LinearIneq],
+    weights List[FarkasWeight],
+    step_idx Int
+) Result[LinearIneq, CertErr] {
+    if weights.len() == 0 { return Err(CertErr.new(CertEmpty, step_idx, "OmegaCombine has no weights")) }
+    var raw List[LinearTerm] = []
+    var sum_rhs = BigInt.zero()
+    var any_strict = false
+    for _, w in weights {
+        if w.ineq_idx < 0 || w.ineq_idx >= active.len() {
+            return Err(CertErr.new(CertBadIndex, step_idx, "OmegaCombine inequality index out of bounds"))
+        }
+        if w.mult.is_neg() { return Err(CertErr.new(CertNegMultiplier, step_idx, "OmegaCombine negative multiplier")) }
+        if w.mult.is_pos() {
+            let iq = active[w.ineq_idx]
+            if iq.strict { any_strict = true }
+            sum_rhs = sum_rhs.add(w.mult.mul(iq.rhs))
+            for _, t in iq.terms {
+                raw.push(LinearTerm { var_id = t.var_id, coeff = w.mult.mul(t.coeff) })
+            }
+        }
+    }
+    Ok(LinearIneq { terms = lia_canon_terms(raw), rhs = sum_rhs, strict = any_strict })
+}
+
+pure fn omega_verify_branch(
+    prob OmegaProblem,
+    nodes List[OmegaNode],
+    child Int,
+    pushed LinearIneq,
+    inout active List[LinearIneq],
+    inout visited List[UInt8],
+) Result[Bool, CertErr] {
+    active.push(pushed)
+    let res = omega_verify_node(prob, nodes, child, active, visited)
+    discard active.pop()
+    res
+}
+
+pure fn omega_verify_node(
+    prob OmegaProblem,
+    nodes List[OmegaNode],
+    nid Int,
+    inout active List[LinearIneq],
+    inout visited List[UInt8],
+) Result[Bool, CertErr] {
+    if nid < 0 || nid >= nodes.len() {
+        return Err(CertErr.new(CertBadIndex, nid, "OmegaCert node index out of bounds"))
+    }
+    if visited[nid] != 0u8 { return Err(CertErr.new(CertBadStep, nid, "OmegaCert DAG sharing/cycle rejected")) }
+    visited[nid] = 1u8
+    let nd = nodes[nid]
+    match nd.kind {
+        OmegaFarkas => FarkasCert.new(nd.weights).verify(active)
+        OmegaStrictToLe => {
+            if nd.src_idx < 0 || nd.src_idx >= active.len() || nd.child_a < 0 || nd.child_a >= nid {
+                return Err(CertErr.new(CertBadIndex, nid, "OmegaStrictToLe invalid index/child"))
+            }
+            let src = active[nd.src_idx]
+            if !src.strict { return Err(CertErr.new(CertBadStep, nid, "OmegaStrictToLe source is not strict")) }
+            let iq = LinearIneq { terms = src.terms, rhs = src.rhs.sub(BigInt.one()), strict = false }
+            omega_verify_branch(prob, nodes, nd.child_a, iq, active, visited)
+        }
+        OmegaCombine => {
+            if nd.child_a < 0 || nd.child_a >= nid {
+                return Err(CertErr.new(CertBadIndex, nid, "OmegaCombine invalid child"))
+            }
+            let comb = omega_combine_ineqs(active, nd.weights, nid)?
+            omega_verify_branch(prob, nodes, nd.child_a, comb, active, visited)
+        }
+        OmegaGcdTighten => {
+            if nd.src_idx < 0 || nd.src_idx >= active.len() || nd.child_a < 0 || nd.child_a >= nid {
+                return Err(CertErr.new(CertBadIndex, nid, "OmegaGcdTighten invalid index/child"))
+            }
+            let src = active[nd.src_idx]
+            if src.strict || nd.divisor.is_zero() {
+                return Err(CertErr.new(CertBadStep, nid, "OmegaGcdTighten requires non-strict ineq & divisor > 0"))
+            }
+            let dt = match lia_div_terms_exact(lia_canon_terms(src.terms), nd.divisor) {
+                Some(d) => d
+                None => return Err(CertErr.new(CertBadStep, nid, "OmegaGcdTighten divisor does not divide coeff"))
+            }
+            let iq = LinearIneq { terms = dt, rhs = src.rhs.div_floor_pos(nd.divisor), strict = false }
+            omega_verify_branch(prob, nodes, nd.child_a, iq, active, visited)
+        }
+        OmegaCaseSplit => {
+            if nd.child_a < 0 || nd.child_a >= nid || nd.child_b < 0 || nd.child_b >= nid {
+                return Err(CertErr.new(CertBadIndex, nid, "OmegaCaseSplit invalid child"))
+            }
+            let c = lia_canon_terms(nd.split_terms)
+            let lo = LinearIneq { terms = c, rhs = nd.split_k, strict = false }
+            discard omega_verify_branch(prob, nodes, nd.child_a, lo, active, visited)?
+            let hi = LinearIneq { terms = lia_negate_terms(c), rhs = nd.split_k.add(BigInt.one()).negate(), strict = false }
+            omega_verify_branch(prob, nodes, nd.child_b, hi, active, visited)
+        }
+        OmegaDiseqSplit => {
+            if nd.src_idx < 0 || nd.src_idx >= prob.diseqs.len() || nd.child_a < 0 || nd.child_a >= nid
+                || nd.child_b < 0 || nd.child_b >= nid {
+                return Err(CertErr.new(CertBadIndex, nid, "OmegaDiseqSplit invalid index/child"))
+            }
+            let dq = prob.diseqs[nd.src_idx]
+            let c = lia_canon_terms(dq.terms)
+            let lo = LinearIneq { terms = c, rhs = dq.rhs.sub(BigInt.one()), strict = false }
+            discard omega_verify_branch(prob, nodes, nd.child_a, lo, active, visited)?
+            let hi = LinearIneq { terms = lia_negate_terms(c), rhs = dq.rhs.add(BigInt.one()).negate(), strict = false }
+            omega_verify_branch(prob, nodes, nd.child_b, hi, active, visited)
+        }
+    }
+}
+
+impl OmegaCert {
+    pub pure fn new(nodes List[OmegaNode], root Int) OmegaCert { OmegaCert { nodes, root } }
+
+    pub pure fn verify(self, prob OmegaProblem) Result[Bool, CertErr] {
+        let nn = self.nodes.len()
+        if nn == 0 { return Err(CertErr.new(CertEmpty, 0, "OmegaCert has no nodes")) }
+        if self.root < 0 || self.root >= nn { return Err(CertErr.new(CertBadIndex, 0, "OmegaCert root out of bounds")) }
+        var active = prob.ineqs
+        var visited List[UInt8] = []
+        var i = 0
+        while i < nn {
+            visited.push(0u8)
+            i = wrapping { i + 1 }
+        }
+        omega_verify_node(prob, self.nodes, self.root, active, visited)
+    }
+}
+
+// =========================================================================
+// 4. Provenance-Tracking FME & Integer Branch-and-Bound (`OmegaSolver`)
+// =========================================================================
+
+pub enum OmegaResult {
+    OmegaSat(List[BigInt])
+    OmegaUnsat(OmegaCert)
+    OmegaUnknown
+}
+
+record TrackedIneq {
+    terms   List[LinearTerm]
+    rhs     BigInt
+    weights List[FarkasWeight]
+}
+
+record ElimLayer {
+    var_idx Int
+    pos     List[TrackedIneq]
+    neg     List[TrackedIneq]
+}
+
+enum FmeOutcome {
+    FmeFarkas(List[FarkasWeight])
+    FmeGcdCut(List[FarkasWeight], BigNat)
+    FmeIntModel(List[BigInt])
+    FmeFracSplit(Int, BigInt)
+    FmeAbort
+}
+
+enum BranchOutcome {
+    BranchSat(List[BigInt])
+    BranchUnsat(Int)
+    BranchUnknown
+}
+
+pure fn merge_scaled_weights(w1 List[FarkasWeight], m1 BigInt, w2 List[FarkasWeight], m2 BigInt) List[FarkasWeight] {
+    var out List[FarkasWeight] = []
+    var i = 0
+    var j = 0
+    while i < w1.len() || j < w2.len() {
+        let t1 = j >= w2.len() || (i < w1.len() && w1[i].ineq_idx < w2[j].ineq_idx)
+        let t2 = !t1 && (i >= w1.len() || w2[j].ineq_idx < w1[i].ineq_idx)
+        if t1 {
+            let v = w1[i].mult.mul(m1)
+            if v.is_pos() { out.push(FarkasWeight { ineq_idx = w1[i].ineq_idx, mult = v }) }
+            i = wrapping { i + 1 }
+        } else if t2 {
+            let v = w2[j].mult.mul(m2)
+            if v.is_pos() { out.push(FarkasWeight { ineq_idx = w2[j].ineq_idx, mult = v }) }
+            j = wrapping { j + 1 }
+        } else {
+            let v = w1[i].mult.mul(m1).add(w2[j].mult.mul(m2))
+            if v.is_pos() { out.push(FarkasWeight { ineq_idx = w1[i].ineq_idx, mult = v }) }
+            i = wrapping { i + 1 }
+            j = wrapping { j + 1 }
+        }
+    }
+    out
+}
+
+pure fn combine_tracked(p TrackedIneq, n TrackedIneq, elim_v Int) TrackedIneq {
+    let cp = lia_coeff_of(p.terms, elim_v).abs_nat()
+    let cn = lia_coeff_of(n.terms, elim_v).abs_nat()
+    let g = cp.gcd(cn)
+    let mp = BigInt.from_bignat(if g.is_zero() { cn } else { cn.div_val(g) })
+    let mn = BigInt.from_bignat(if g.is_zero() { cp } else { cp.div_val(g) })
+    var raw List[LinearTerm] = []
+    for _, t in p.terms {
+        if t.var_id.raw() != elim_v { raw.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.mul(mp) }) }
+    }
+    for _, t in n.terms {
+        if t.var_id.raw() != elim_v { raw.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.mul(mn) }) }
+    }
+    var terms = lia_canon_terms(raw)
+    var rhs = p.rhs.mul(mp).add(n.rhs.mul(mn))
+    var weights = merge_scaled_weights(p.weights, mp, n.weights, mn)
+    var wg = BigNat.zero()
+    for _, w in weights {
+        wg = if wg.is_zero() { w.mult.abs_nat() } else { wg.gcd(w.mult.abs_nat()) }
+        if wg.is_one() { break }
+    }
+    if !wg.is_zero() && !wg.is_one() {
+        var sw List[FarkasWeight] = []
+        for _, w in weights {
+            sw.push(FarkasWeight { ineq_idx = w.ineq_idx, mult = BigInt.from_bignat(w.mult.abs_nat().div_val(wg)) })
+        }
+        terms = lia_div_terms_exact(terms, wg) ?? terms
+        rhs = BigInt.from_signed(rhs.neg, rhs.abs_nat().div_val(wg))
+        weights = sw
+    }
+    TrackedIneq { terms, rhs, weights }
+}
+
+pure fn dedup_tracked(xs List[TrackedIneq]) List[TrackedIneq] {
+    var out List[TrackedIneq] = []
+    for _, cur in xs {
+        var merged = false
+        for j, ex in out {
+            if lia_same_lhs(ex.terms, cur.terms) {
+                if cur.rhs.lt(ex.rhs) { out[j] = cur }
+                merged = true
+                break
+            }
+        }
+        if !merged { out.push(cur) }
+    }
+    out
+}
+
+pure fn fme_eval_bound(iq TrackedIneq, v Int, vals List[BigRat], is_upper Bool) BigRat {
+    var other_sum = BigRat.from_bigint(BigInt.zero())
+    var cv = BigNat.one()
+    for _, t in iq.terms {
+        if t.var_id.raw() == v {
+            cv = t.coeff.abs_nat()
+        } else {
+            other_sum = other_sum.add(vals[t.var_id.raw()].mul_bigint(t.coeff))
+        }
+    }
+    if is_upper {
+        BigRat.from_bigint(iq.rhs).sub(other_sum).div_pos_nat(cv)
+    } else {
+        other_sum.sub(BigRat.from_bigint(iq.rhs)).div_pos_nat(cv)
+    }
+}
+
+pure fn fme_back_substitute(num_vars Int, layers List[ElimLayer]) FmeOutcome {
+    var vals List[BigRat] = []
+    var i = 0
+    while i < num_vars {
+        vals.push(BigRat.from_bigint(BigInt.zero()))
+        i = wrapping { i + 1 }
+    }
+    var frac_var = -1
+    var frac_floor = BigInt.zero()
+    var li = wrapping { layers.len() - 1 }
+    while li >= 0 {
+        let lay = layers[li]
+        let v = lay.var_idx
+        var has_lo = false
+        var lo = BigRat.from_bigint(BigInt.zero())
+        var has_hi = false
+        var hi = BigRat.from_bigint(BigInt.zero())
+        for _, iq in lay.pos {
+            let ub = fme_eval_bound(iq, v, vals, true)
+            if !has_hi || ub.cmp(hi) < 0 {
+                hi = ub
+                has_hi = true
+            }
+        }
+        for _, iq in lay.neg {
+            let lb = fme_eval_bound(iq, v, vals, false)
+            if !has_lo || lb.cmp(lo) > 0 {
+                lo = lb
+                has_lo = true
+            }
+        }
+        if !has_lo && !has_hi {
+            vals[v] = BigRat.from_bigint(BigInt.zero())
+        } else if has_lo && !has_hi {
+            vals[v] = BigRat.from_bigint(lo.ceil_bigint())
+        } else if !has_lo && has_hi {
+            vals[v] = BigRat.from_bigint(hi.floor_bigint())
+        } else {
+            let lo_i = lo.ceil_bigint()
+            let hi_i = hi.floor_bigint()
+            if lo_i.le(hi_i) {
+                let pick = if lo_i.le(BigInt.zero()) && BigInt.zero().le(hi_i) { BigInt.zero() } else { lo_i }
+                vals[v] = BigRat.from_bigint(pick)
+            } else {
+                vals[v] = lo.add(hi).div_pos_nat(BigNat.from_int(2))
+                if frac_var < 0 {
+                    frac_var = v
+                    frac_floor = hi_i
+                }
+            }
+        }
+        li = wrapping { li - 1 }
+    }
+    if frac_var >= 0 { return FmeFracSplit(frac_var, frac_floor) }
+    var model List[BigInt] = []
+    for _, rv in vals { model.push(rv.floor_bigint()) }
+    FmeIntModel(model)
+}
+
+pure fn fme_solve(num_vars Int, init_sys List[TrackedIneq], allow_gcd_cut Bool, inout fuel Int) FmeOutcome {
+    var cur = dedup_tracked(init_sys)
+    for _, iq in cur {
+        if iq.terms.len() == 0 && iq.rhs.is_neg() { return FmeFarkas(iq.weights) }
+    }
+    var elim_done List[UInt8] = []
+    var i = 0
+    while i < num_vars {
+        elim_done.push(0u8)
+        i = wrapping { i + 1 }
+    }
+    var layers List[ElimLayer] = []
+    var remaining = num_vars
+    while remaining > 0 {
+        if fuel <= 0 { return FmeAbort }
+        fuel = wrapping { fuel - 1 }
+        var best_v = -1
+        var best_cost = 1000000000
+        var v = 0
+        while v < num_vars {
+            if elim_done[v] == 0u8 {
+                var pc = 0
+                var nc = 0
+                var nonunit = false
+                for _, iq in cur {
+                    let c = lia_coeff_of(iq.terms, v)
+                    if !c.is_zero() {
+                        if !c.abs_nat().is_one() { nonunit = true }
+                        if c.is_pos() { pc = wrapping { pc + 1 } } else { nc = wrapping { nc + 1 } }
+                    }
+                }
+                let raw_cost = wrapping { pc * nc }
+                let cost = if raw_cost > 0 && nonunit { wrapping { raw_cost + 10000 } } else { raw_cost }
+                if cost < best_cost {
+                    best_cost = cost
+                    best_v = v
+                }
+            }
+            v = wrapping { v + 1 }
+        }
+        if best_v < 0 { break }
+        elim_done[best_v] = 1u8
+        remaining = wrapping { remaining - 1 }
+        var pos List[TrackedIneq] = []
+        var neg List[TrackedIneq] = []
+        var next_sys List[TrackedIneq] = []
+        for _, iq in cur {
+            let c = lia_coeff_of(iq.terms, best_v)
+            if c.is_pos() { pos.push(iq) } else if c.is_neg() { neg.push(iq) } else if iq.terms.len() > 0 { next_sys.push(iq) }
+        }
+        layers.push(ElimLayer { var_idx = best_v, pos, neg })
+        for _, pq in pos {
+            for _, nq in neg {
+                if fuel <= 0 || next_sys.len() > 512 { return FmeAbort }
+                fuel = wrapping { fuel - 1 }
+                let comb = combine_tracked(pq, nq, best_v)
+                if comb.terms.len() == 0 {
+                    if comb.rhs.is_neg() { return FmeFarkas(comb.weights) }
+                } else {
+                    if allow_gcd_cut {
+                        let g = lia_terms_gcd(comb.terms)
+                        if !g.is_zero() && !g.is_one() && !comb.rhs.abs_nat().mod_val(g).is_zero() {
+                            match lia_div_terms_exact(comb.terms, g) {
+                                Some(dt) => {
+                                    let trhs = comb.rhs.div_floor_pos(g)
+                                    var subsumed = false
+                                    for _, ex in init_sys {
+                                        if lia_same_lhs(ex.terms, dt) && ex.rhs.le(trhs) {
+                                            subsumed = true
+                                            break
+                                        }
+                                    }
+                                    if !subsumed { return FmeGcdCut(comb.weights, g) }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    next_sys.push(comb)
+                }
+            }
+        }
+        cur = dedup_tracked(next_sys)
+    }
+    fme_back_substitute(num_vars, layers)
+}
+
+record OmegaCtx {
+    active     List[LinearIneq]
+    skip_flags List[UInt8]
+    nodes      List[OmegaNode]
+    fuel       Int
+}
+
+pure fn omega_branch_pair(
+    prob OmegaProblem,
+    lo_iq LinearIneq,
+    hi_iq LinearIneq,
+    is_diseq Bool,
+    diseq_idx Int,
+    split_terms List[LinearTerm],
+    split_k BigInt,
+    inout ctx OmegaCtx,
+    depth Int,
+    cuts Int,
+) BranchOutcome {
+    ctx.active.push(lo_iq)
+    ctx.skip_flags.push(0u8)
+    let ra = omega_search(prob, ctx, wrapping { depth + 1 }, cuts)
+    discard ctx.active.pop()
+    discard ctx.skip_flags.pop()
+    match ra {
+        BranchSat(m) => return BranchSat(m)
+        BranchUnknown => return BranchUnknown
+        BranchUnsat(ca) => {
+            ctx.active.push(hi_iq)
+            ctx.skip_flags.push(0u8)
+            let rb = omega_search(prob, ctx, wrapping { depth + 1 }, cuts)
+            discard ctx.active.pop()
+            discard ctx.skip_flags.pop()
+            match rb {
+                BranchSat(m) => BranchSat(m)
+                BranchUnknown => BranchUnknown
+                BranchUnsat(cb) => {
+                    let nid = ctx.nodes.len()
+                    let nd = if is_diseq { OmegaNode.diseq_split(diseq_idx, ca, cb) } else { OmegaNode.case_split(split_terms, split_k, ca, cb) }
+                    ctx.nodes.push(nd)
+                    BranchUnsat(nid)
+                }
+            }
+        }
+    }
+}
+
+pure fn omega_search(prob OmegaProblem, inout ctx OmegaCtx, depth Int, cuts Int) BranchOutcome {
+    if ctx.fuel <= 0 || depth > 28 { return BranchUnknown }
+    for ti, iq in ctx.active {
+        if ctx.skip_flags[ti] == 0u8 && iq.terms.len() > 0 {
+            let g = lia_terms_gcd(iq.terms)
+            if !g.is_zero() && !g.is_one() {
+                match lia_div_terms_exact(iq.terms, g) {
+                    Some(dt) => {
+                        ctx.skip_flags[ti] = 1u8
+                        ctx.active.push(LinearIneq { terms = dt, rhs = iq.rhs.div_floor_pos(g), strict = false })
+                        ctx.skip_flags.push(0u8)
+                        let sub = omega_search(prob, ctx, depth, cuts)
+                        discard ctx.active.pop()
+                        discard ctx.skip_flags.pop()
+                        ctx.skip_flags[ti] = 0u8
+                        return match sub {
+                            BranchUnsat(child) => {
+                                let nid = ctx.nodes.len()
+                                ctx.nodes.push(OmegaNode.gcd_tighten(ti, g, child))
+                                BranchUnsat(nid)
+                            }
+                            other => other
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    var sys List[TrackedIneq] = []
+    for ti, iq in ctx.active {
+        if ctx.skip_flags[ti] == 0u8 {
+            sys.push(TrackedIneq { terms = iq.terms, rhs = iq.rhs, weights = [FarkasWeight { ineq_idx = ti, mult = BigInt.one() }] })
+        }
+    }
+    var f = ctx.fuel
+    let fme_res = fme_solve(prob.num_vars, sys, cuts > 0, f)
+    ctx.fuel = f
+    match fme_res {
+        FmeFarkas(weights) => {
+            let nid = ctx.nodes.len()
+            ctx.nodes.push(OmegaNode.farkas(weights))
+            BranchUnsat(nid)
+        }
+        FmeGcdCut(weights, g) => {
+            let comb = match omega_combine_ineqs(ctx.active, weights, 0) { Ok(c) => c Err(_) => return BranchUnknown }
+            let dt = match lia_div_terms_exact(comb.terms, g) { Some(d) => d None => return BranchUnknown }
+            let comb_idx = ctx.active.len()
+            ctx.active.push(comb)
+            ctx.skip_flags.push(1u8)
+            ctx.active.push(LinearIneq { terms = dt, rhs = comb.rhs.div_floor_pos(g), strict = false })
+            ctx.skip_flags.push(0u8)
+            let sub = omega_search(prob, ctx, wrapping { depth + 1 }, wrapping { cuts - 1 })
+            discard ctx.active.pop()
+            discard ctx.skip_flags.pop()
+            discard ctx.active.pop()
+            discard ctx.skip_flags.pop()
+            match sub {
+                BranchUnsat(child) => {
+                    let g_nid = ctx.nodes.len()
+                    ctx.nodes.push(OmegaNode.gcd_tighten(comb_idx, g, child))
+                    let c_nid = ctx.nodes.len()
+                    ctx.nodes.push(OmegaNode.combine(weights, g_nid))
+                    BranchUnsat(c_nid)
+                }
+                other => other
+            }
+        }
+        FmeIntModel(model) => {
+            for di, dq in prob.diseqs {
+                if lia_eval_terms(dq.terms, model).eq(dq.rhs) {
+                    let c = lia_canon_terms(dq.terms)
+                    let lo = LinearIneq { terms = c, rhs = dq.rhs.sub(BigInt.one()), strict = false }
+                    let hi = LinearIneq { terms = lia_negate_terms(c), rhs = dq.rhs.add(BigInt.one()).negate(), strict = false }
+                    return omega_branch_pair(prob, lo, hi, true, di, c, dq.rhs, ctx, depth, cuts)
+                }
+            }
+            BranchSat(model)
+        }
+        FmeFracSplit(var_idx, k) => {
+            let vid = if var_idx >= 0 { VarId.from(var_idx) } else { VarId.from(0) }
+            let st = [LinearTerm { var_id = vid, coeff = BigInt.one() }]
+            let lo = LinearIneq { terms = st, rhs = k, strict = false }
+            let hi = LinearIneq { terms = lia_negate_terms(st), rhs = k.add(BigInt.one()).negate(), strict = false }
+            omega_branch_pair(prob, lo, hi, false, -1, st, k, ctx, depth, cuts)
+        }
+        FmeAbort => BranchUnknown
+    }
+}
+
+pub record OmegaSolver {
+    pub max_steps Int
+}
+
+impl OmegaSolver {
+    pub pure fn new(max_steps Int) OmegaSolver { OmegaSolver { max_steps } }
+
+    pub pure fn verify_model(prob OmegaProblem, model List[BigInt]) Bool {
+        if model.len() < prob.num_vars { return false }
+        for _, iq in prob.ineqs {
+            let s = lia_eval_terms(iq.terms, model)
+            if iq.strict { if !s.lt(iq.rhs) { return false } } else { if !s.le(iq.rhs) { return false } }
+        }
+        for _, dq in prob.diseqs {
+            if lia_eval_terms(dq.terms, model).eq(dq.rhs) { return false }
+        }
+        true
+    }
+
+    pub pure fn solve(self, prob OmegaProblem) OmegaResult {
+        if self.max_steps <= 0 || prob.num_vars < 0 { return OmegaUnknown }
+        var ctx = OmegaCtx { active = [], skip_flags = [], nodes = [], fuel = self.max_steps }
+        var strict_indices List[Int] = []
+        for i, iq in prob.ineqs {
+            ctx.active.push(LinearIneq { terms = lia_canon_terms(iq.terms), rhs = iq.rhs, strict = iq.strict })
+            if iq.strict { ctx.skip_flags.push(1u8); strict_indices.push(i) } else { ctx.skip_flags.push(0u8) }
+        }
+        for _, si in strict_indices {
+            let orig = ctx.active[si]
+            ctx.active.push(LinearIneq { terms = orig.terms, rhs = orig.rhs.sub(BigInt.one()), strict = false })
+            ctx.skip_flags.push(0u8)
+        }
+        match omega_search(prob, ctx, 0, 12) {
+            BranchSat(model) => if OmegaSolver.verify_model(prob, model) { OmegaSat(model) } else { OmegaUnknown }
+            BranchUnsat(inner_root) => {
+                var cur_root = inner_root
+                var si = wrapping { strict_indices.len() - 1 }
+                while si >= 0 {
+                    let nid = ctx.nodes.len()
+                    ctx.nodes.push(OmegaNode.strict_to_le(strict_indices[si], cur_root))
+                    cur_root = nid
+                    si = wrapping { si - 1 }
+                }
+                OmegaUnsat(OmegaCert.new(ctx.nodes, cur_root))
+            }
+            BranchUnknown => OmegaUnknown
+        }
+    }
+}
