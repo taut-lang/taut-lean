@@ -1,0 +1,381 @@
+name: Rolling Nightly Prebuilt Binaries
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'formal_core/**'
+      - 'lean_kernel/**'
+      - 'lean_meta/**'
+      - 'lean_front/**'
+      - 'cli/**'
+      - 'taut.toml'
+      - '.github/workflows/nightly-bin.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-bin
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  # Stage 1: Fast Linux x86_64 & ARM64 builds published immediately so downstream repos
+  # and `taut` CI never wait on scarce macOS runner queues.
+  build-nightly-fast:
+    name: Build Nightly (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Taut & Kova Toolchain (taut-kit shared action)
+        id: toolchain
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@main
+        with:
+          require-libkova: 'true'
+
+      - name: Restore Taut incremental verification & build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-
+            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-
+
+      - name: Build Kova -O3 binary, smoke-test & package nightly archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          PKG_DIR="taut-lean-nightly-${TARGET}"
+          mkdir -p dist "${PKG_DIR}/bin"
+
+          taut build --backend kova --opt O3 cli/main.taut -o "${PKG_DIR}/bin/taut-lean"
+          chmod +x "${PKG_DIR}/bin/taut-lean"
+          printf '%s\n' "${GITHUB_SHA}" > "${PKG_DIR}/COMMIT_SHA"
+
+          # Smoke-test built binary BEFORE packaging
+          BIN="${PWD}/${PKG_DIR}/bin/taut-lean"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+
+          "$BIN" --help >/dev/null
+
+          # 1. Valid 0-axiom .lean file -> VERIFIED [lean4-native, mode=strict-zero-axiom] + exit 0
+          cat > "${SMOKE_DIR}/ok.lean" <<'EOF'
+          theorem smoke_add : 2 + 2 = 4 := by rfl
+          theorem smoke_imp (P : Prop) (h : P) : P := h
+          EOF
+          OK_OUT=$("$BIN" verify-file --strict "${SMOKE_DIR}/ok.lean")
+          echo "[smoke 1] $OK_OUT"
+          echo "$OK_OUT" | grep -Fq "VERIFIED [lean4-native, mode=strict-zero-axiom]"
+
+          # 2. Sorry rejection in strict mode -> non-zero exit + REJECTED
+          cat > "${SMOKE_DIR}/bad.lean" <<'EOF'
+          theorem bad : False := by sorry
+          EOF
+          if BAD_OUT=$("$BIN" verify-file --strict "${SMOKE_DIR}/bad.lean" 2>&1); then
+            echo "ERROR: sorry theorem was unexpectedly accepted!" >&2
+            echo "$BAD_OUT" >&2
+            exit 1
+          else
+            echo "[smoke 2] rejected as expected: $BAD_OUT"
+            echo "$BAD_OUT" | grep -Fq "REJECTED"
+          fi
+
+          # 3. Persistent NDJSON worker pipe (ping -> verify inline theorem -> shutdown) -> "ok": true + exit 0
+          WORKER_OUT=$(printf '%s\n%s\n%s\n' \
+            '{"id": 0, "cmd": "ping"}' \
+            '{"id": 1, "strict": true, "source": "theorem worker_smoke : 2 + 2 = 4 := by rfl"}' \
+            '{"id": 2, "cmd": "shutdown"}' \
+            | "$BIN" worker)
+          echo "[smoke 3] worker output:"
+          echo "$WORKER_OUT"
+          echo "$WORKER_OUT" | grep -Fq '"pong": true'
+          echo "$WORKER_OUT" | grep -Fq '"id": 1, "ok": true'
+          echo "$WORKER_OUT" | grep -Fq '"shutdown": true'
+
+          tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          tar -tzf "dist/${PKG_DIR}.tar.gz" | grep -Eq "^${PKG_DIR}/bin/taut-lean$"
+          tar -tzf "dist/${PKG_DIR}.tar.gz" | grep -Eq "^${PKG_DIR}/COMMIT_SHA$"
+          ls -lh "dist/${PKG_DIR}.tar.gz"
+
+      - name: Upload nightly archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.target }}
+          path: dist/taut-lean-nightly-${{ matrix.target }}.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-nightly-fast:
+    name: Publish Rolling Nightly (Linux Fast-Path)
+    needs: [build-nightly-fast]
+    if: ${{ always() && !cancelled() && needs.build-nightly-fast.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download fast platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & nightly-manifest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          archives=(taut-lean-nightly-*.tar.gz)
+          test "${#archives[@]}" -gt 0
+          LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          sha = os.environ["GITHUB_SHA"]
+          built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          targets = {}
+          for p in sorted(pathlib.Path(".").glob("taut-lean-nightly-*")):
+              name = p.name
+              if name.endswith(".tar.gz"):
+                  triple = name[len("taut-lean-nightly-"):-len(".tar.gz")]
+              else:
+                  continue
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              targets[triple] = {
+                  "file": name,
+                  "sha256": digest,
+                  "size": p.stat().st_size,
+              }
+          manifest = {
+              "release_tag": "nightly",
+              "sha": sha,
+              "built_at": built_at,
+              "targets": targets,
+          }
+          pathlib.Path("nightly-manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(pathlib.Path("nightly-manifest.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Atomically update rolling nightly prerelease (fast targets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          NOTES="Rolling prebuilt \`taut-lean\` Kova \`-O3\` CLI binaries from \`main\` commit \`${GITHUB_SHA}\`."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="${GITHUB_SHA}" -F force=true >/dev/null 2>&1 || true
+            gh release edit nightly \
+              --target "${GITHUB_SHA}" \
+              --title "taut-lean Nightly (${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --prerelease \
+              --latest=false
+          else
+            gh release create nightly \
+              --target "${GITHUB_SHA}" \
+              --title "taut-lean Nightly (${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --prerelease \
+              --latest=false
+          fi
+          gh release upload nightly dist/taut-lean-nightly-*.tar.gz dist/SHA256SUMS.txt --clobber
+          gh release upload nightly dist/nightly-manifest.json --clobber
+
+  # Stage 2: Scarce macOS ARM64 runner builds in parallel and merges its tarball into the
+  # same rolling nightly manifest as soon as it finishes without delaying Linux targets.
+  build-nightly-macos:
+    name: Build Nightly (aarch64-apple-darwin)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Taut & Kova Toolchain (taut-kit shared action)
+        id: toolchain
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@main
+        with:
+          require-libkova: 'true'
+
+      - name: Restore Taut incremental verification & build cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ hashFiles('taut.toml') }}-
+            taut-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-
+
+      - name: Build Kova -O3 binary, smoke-test & package nightly archive (macOS ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="aarch64-apple-darwin"
+          PKG_DIR="taut-lean-nightly-${TARGET}"
+          mkdir -p dist "${PKG_DIR}/bin"
+
+          taut build --backend kova --opt O3 cli/main.taut -o "${PKG_DIR}/bin/taut-lean"
+          chmod +x "${PKG_DIR}/bin/taut-lean"
+          printf '%s\n' "${GITHUB_SHA}" > "${PKG_DIR}/COMMIT_SHA"
+
+          # Smoke-test built binary BEFORE packaging
+          BIN="${PWD}/${PKG_DIR}/bin/taut-lean"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+
+          "$BIN" --help >/dev/null
+
+          # 1. Valid 0-axiom .lean file -> VERIFIED [lean4-native, mode=strict-zero-axiom] + exit 0
+          cat > "${SMOKE_DIR}/ok.lean" <<'EOF'
+          theorem smoke_add : 2 + 2 = 4 := by rfl
+          theorem smoke_imp (P : Prop) (h : P) : P := h
+          EOF
+          OK_OUT=$("$BIN" verify-file --strict "${SMOKE_DIR}/ok.lean")
+          echo "[smoke 1] $OK_OUT"
+          echo "$OK_OUT" | grep -Fq "VERIFIED [lean4-native, mode=strict-zero-axiom]"
+
+          # 2. Sorry rejection in strict mode -> non-zero exit + REJECTED
+          cat > "${SMOKE_DIR}/bad.lean" <<'EOF'
+          theorem bad : False := by sorry
+          EOF
+          if BAD_OUT=$("$BIN" verify-file --strict "${SMOKE_DIR}/bad.lean" 2>&1); then
+            echo "ERROR: sorry theorem was unexpectedly accepted!" >&2
+            echo "$BAD_OUT" >&2
+            exit 1
+          else
+            echo "[smoke 2] rejected as expected: $BAD_OUT"
+            echo "$BAD_OUT" | grep -Fq "REJECTED"
+          fi
+
+          # 3. Persistent NDJSON worker pipe (ping -> verify inline theorem -> shutdown) -> "ok": true + exit 0
+          WORKER_OUT=$(printf '%s\n%s\n%s\n' \
+            '{"id": 0, "cmd": "ping"}' \
+            '{"id": 1, "strict": true, "source": "theorem worker_smoke : 2 + 2 = 4 := by rfl"}' \
+            '{"id": 2, "cmd": "shutdown"}' \
+            | "$BIN" worker)
+          echo "[smoke 3] worker output:"
+          echo "$WORKER_OUT"
+          echo "$WORKER_OUT" | grep -Fq '"pong": true'
+          echo "$WORKER_OUT" | grep -Fq '"id": 1, "ok": true'
+          echo "$WORKER_OUT" | grep -Fq '"shutdown": true'
+
+          tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          tar -tzf "dist/${PKG_DIR}.tar.gz" | grep -Eq "^${PKG_DIR}/bin/taut-lean$"
+          tar -tzf "dist/${PKG_DIR}.tar.gz" | grep -Eq "^${PKG_DIR}/COMMIT_SHA$"
+          ls -lh "dist/${PKG_DIR}.tar.gz"
+
+      - name: Upload macOS nightly archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-aarch64-apple-darwin
+          path: dist/taut-lean-nightly-aarch64-apple-darwin.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-nightly-macos:
+    name: Publish Rolling Nightly (+ macOS ARM64)
+    needs: [publish-nightly-fast, build-nightly-macos]
+    if: ${{ always() && !cancelled() && needs.build-nightly-macos.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download all platform archives from this run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-*
+          path: dist
+          merge-multiple: true
+
+      - name: Regenerate SHA256SUMS.txt & nightly-manifest.json (all succeeded targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          archives=(taut-lean-nightly-*.tar.gz)
+          test "${#archives[@]}" -gt 0
+          LC_ALL=C sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          sha = os.environ["GITHUB_SHA"]
+          built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          targets = {}
+          for p in sorted(pathlib.Path(".").glob("taut-lean-nightly-*")):
+              name = p.name
+              if name.endswith(".tar.gz"):
+                  triple = name[len("taut-lean-nightly-"):-len(".tar.gz")]
+              else:
+                  continue
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              targets[triple] = {
+                  "file": name,
+                  "sha256": digest,
+                  "size": p.stat().st_size,
+              }
+          manifest = {
+              "release_tag": "nightly",
+              "sha": sha,
+              "built_at": built_at,
+              "targets": targets,
+          }
+          pathlib.Path("nightly-manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          print(pathlib.Path("nightly-manifest.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Atomically update rolling nightly prerelease (with macOS ARM64)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          NOTES="Rolling prebuilt \`taut-lean\` Kova \`-O3\` CLI binaries from \`main\` commit \`${GITHUB_SHA}\`."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="${GITHUB_SHA}" -F force=true >/dev/null 2>&1 || true
+            gh release edit nightly \
+              --target "${GITHUB_SHA}" \
+              --title "taut-lean Nightly (${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --prerelease \
+              --latest=false
+          else
+            gh release create nightly \
+              --target "${GITHUB_SHA}" \
+              --title "taut-lean Nightly (${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --prerelease \
+              --latest=false
+          fi
+          gh release upload nightly dist/taut-lean-nightly-*.tar.gz dist/SHA256SUMS.txt --clobber
+          gh release upload nightly dist/nightly-manifest.json --clobber
