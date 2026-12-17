@@ -1,7 +1,7 @@
 // lean_kernel/expr_ops.taut
-// O(DAG) memoized De Bruijn operations (`instantiate_rev`, `instantiate1`, `abstract_fvars`),
-// universe-parameter substitution (`subst_level_params`), free-variable / constant
-// queries, and pretty-printing on `ExprArena`.
+// O(DAG) memoized De Bruijn operations (`instantiate_rev`, `instantiate_rev_slice`,
+// `instantiate1`, `abstract_fvars`), zero-allocation universe-parameter substitution
+// (`subst_level_params`, `subst_level_params_slice`), and queries on interleaved `ExprArena`.
 
 import std.text
 import taut_lean.formal_core.{
@@ -10,104 +10,302 @@ import taut_lean.formal_core.{
 }
 
 impl ExprArena {
-    pure fn inst_rev_rec(inout self, e ExprId, offset Int, subst List[ExprId]) ExprId {
-        let nd = self.node(e)
-        if nd.lbr.as(Int) <= offset {
+    pure fn memo_clear(inout self) {
+        self.memo_gen = wrapping { self.memo_gen + 1 }
+        self.memo_count = 0
+        if self.memo_gen <= 0 || self.memo_gen >= EXPR_MASK_GEN {
+            let n = self.memo_tbl.len()
+            var i = 1
+            while i < n {
+                self.memo_tbl[i] = 0
+                i = wrapping { i + 2 }
+            }
+            self.memo_gen = 1
+        }
+    }
+
+    pure fn memo_get(self, key Int) Int {
+        let mask = self.memo_mask
+        let g = self.memo_gen
+        var slot = memo_mix64(key) & mask
+        while true {
+            let base = wrapping { slot << 1 }
+            let gv = self.memo_tbl[wrapping { base + 1 }]
+            if ((gv >> 32) & EXPR_MASK_U32) != g {
+                return -1
+            }
+            if self.memo_tbl[base] == key {
+                return gv & EXPR_MASK_U32
+            }
+            slot = wrapping { slot + 1 } & mask
+        }
+        -1
+    }
+
+    pure fn memo_grow(inout self) {
+        let old_cap = self.memo_cap
+        if old_cap >= 262144 {
+            self.memo_clear()
+            return
+        }
+        let new_cap = wrapping { old_cap * 2 }
+        let new_mask = wrapping { new_cap - 1 }
+        let total = wrapping { new_cap << 1 }
+        var nt List[Int] = []
+        var i = 0
+        while i < total {
+            nt.push(0)
+            i = wrapping { i + 1 }
+        }
+        let g = self.memo_gen
+        var j = 0
+        while j < old_cap {
+            let ob = wrapping { j << 1 }
+            let gv = self.memo_tbl[wrapping { ob + 1 }]
+            if ((gv >> 32) & EXPR_MASK_U32) == g {
+                let k = self.memo_tbl[ob]
+                var slot = memo_mix64(k) & new_mask
+                while ((nt[wrapping { (slot << 1) + 1 }] >> 32) & EXPR_MASK_U32) == g {
+                    slot = wrapping { slot + 1 } & new_mask
+                }
+                let nb = wrapping { slot << 1 }
+                nt[nb] = k
+                nt[wrapping { nb + 1 }] = gv
+            }
+            j = wrapping { j + 1 }
+        }
+        self.memo_tbl = nt
+        self.memo_cap = new_cap
+        self.memo_mask = new_mask
+    }
+
+    pure fn memo_set(inout self, key Int, val Int) {
+        if wrapping { self.memo_count * 10 } >= wrapping { self.memo_cap * 6 } {
+            self.memo_grow()
+        }
+        let mask = self.memo_mask
+        let g = self.memo_gen
+        let packed = wrapping { ((g & EXPR_MASK_U32) << 32) | (val & EXPR_MASK_U32) }
+        var slot = memo_mix64(key) & mask
+        while true {
+            let base = wrapping { slot << 1 }
+            let gv = self.memo_tbl[wrapping { base + 1 }]
+            if ((gv >> 32) & EXPR_MASK_U32) != g {
+                self.memo_tbl[base] = key
+                self.memo_tbl[wrapping { base + 1 }] = packed
+                self.memo_count = wrapping { self.memo_count + 1 }
+                return
+            }
+            if self.memo_tbl[base] == key {
+                self.memo_tbl[wrapping { base + 1 }] = packed
+                return
+            }
+            slot = wrapping { slot + 1 } & mask
+        }
+    }
+
+    pure fn inst_slice_rec(
+        inout self,
+        e ExprId,
+        offset Int,
+        subst List[ExprId],
+        s_start Int,
+        s_len Int,
+    ) ExprId {
+        let ei = e.raw()
+        let base = wrapping { ei << 2 }
+        let m = self.nodes_raw[base]
+        if ((m >> 16) & EXPR_MASK_U32) <= offset {
             return e
         }
-        if nd.tag == BVar {
-            let idx = nd.a.as(Int)
-            let n = subst.len()
+        let tag = m & 255
+        if tag == TAG_BVAR {
+            let idx = self.nodes_raw[wrapping { base + 1 }] & EXPR_MASK_U32
             let rel = wrapping { idx - offset }
-            if rel < n {
-                return subst[wrapping { n - 1 - rel }]
+            if rel < s_len {
+                return subst[wrapping { s_start + s_len - 1 - rel }]
             }
-            let shifted = wrapping { idx - n }
+            let shifted = wrapping { idx - s_len }
             return self.mk_bvar(if shifted >= 0 { shifted } else { 0 })
         }
-        let cached = self.memo_pair.get(e.raw(), offset)
+        let mkey = wrapping { (offset << 32) | ei }
+        let cached = self.memo_get(mkey)
         if cached >= 0 {
             return ExprId.from(cached)
         }
-        let res = match nd.tag {
-            App => {
-                let f = ExprId.from(nd.a.as(Int))
-                let a = ExprId.from(nd.b.as(Int))
-                let nf = self.inst_rev_rec(f, offset, subst)
-                let na = self.inst_rev_rec(a, offset, subst)
-                if nf == f && na == a { e } else { self.mk_app(nf, na) }
+        let p = self.nodes_raw[wrapping { base + 1 }]
+        let q = self.nodes_raw[wrapping { base + 2 }]
+        let res = if tag == TAG_APP {
+            let f = ExprId.from(p & EXPR_MASK_U32)
+            let a = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nf = self.inst_slice_rec(f, offset, subst, s_start, s_len)
+            let na = self.inst_slice_rec(a, offset, subst, s_start, s_len)
+            if nf == f && na == a { e } else { self.mk_app(nf, na) }
+        } else if tag == TAG_LAM {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.inst_slice_rec(ty, offset, subst, s_start, s_len)
+            let nbody = self.inst_slice_rec(body, wrapping { offset + 1 }, subst, s_start, s_len)
+            if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
+        } else if tag == TAG_FORALL {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.inst_slice_rec(ty, offset, subst, s_start, s_len)
+            let nbody = self.inst_slice_rec(body, wrapping { offset + 1 }, subst, s_start, s_len)
+            if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
+        } else if tag == TAG_LET {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let val = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let body = ExprId.from(q & EXPR_MASK_U32)
+            let nm = NameId.from((q >> 32) & EXPR_MASK_U32)
+            let nondep = ((m >> 8) & FLAG_NONDEP_I) != 0
+            let nty = self.inst_slice_rec(ty, offset, subst, s_start, s_len)
+            let nval = self.inst_slice_rec(val, offset, subst, s_start, s_len)
+            let nbody = self.inst_slice_rec(body, wrapping { offset + 1 }, subst, s_start, s_len)
+            if nty == ty && nval == val && nbody == body {
+                e
+            } else {
+                self.mk_let(nm, nty, nval, nbody, nondep)
             }
-            Lam => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let body = ExprId.from(nd.b.as(Int))
-                let nm = NameId.from(nd.c.as(Int))
-                let bi = BinderInfo.from_u8((nd.flags >> 3u8) & 3u8)
-                let nty = self.inst_rev_rec(ty, offset, subst)
-                let nbody = self.inst_rev_rec(body, wrapping { offset + 1 }, subst)
-                if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
-            }
-            ForallE => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let body = ExprId.from(nd.b.as(Int))
-                let nm = NameId.from(nd.c.as(Int))
-                let bi = BinderInfo.from_u8((nd.flags >> 3u8) & 3u8)
-                let nty = self.inst_rev_rec(ty, offset, subst)
-                let nbody = self.inst_rev_rec(body, wrapping { offset + 1 }, subst)
-                if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
-            }
-            LetE => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let val = ExprId.from(nd.b.as(Int))
-                let body = ExprId.from(nd.c.as(Int))
-                let nm = NameId.from(nd.d.as(Int))
-                let nondep = (nd.flags & FLAG_NONDEP) != 0u8
-                let nty = self.inst_rev_rec(ty, offset, subst)
-                let nval = self.inst_rev_rec(val, offset, subst)
-                let nbody = self.inst_rev_rec(body, wrapping { offset + 1 }, subst)
-                if nty == ty && nval == val && nbody == body {
-                    e
-                } else {
-                    self.mk_let(nm, nty, nval, nbody, nondep)
-                }
-            }
-            Proj => {
-                let s = ExprId.from(nd.a.as(Int))
-                let tn = NameId.from(nd.b.as(Int))
-                let pidx = nd.c.as(Int)
-                let ns = self.inst_rev_rec(s, offset, subst)
-                if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
-            }
-            _ => e
+        } else if tag == TAG_PROJ {
+            let s = ExprId.from(p & EXPR_MASK_U32)
+            let tn = NameId.from((p >> 32) & EXPR_MASK_U32)
+            let pidx = q & EXPR_MASK_U32
+            let ns = self.inst_slice_rec(s, offset, subst, s_start, s_len)
+            if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
+        } else {
+            e
         }
-        self.memo_pair.set(e.raw(), offset, res.raw())
+        self.memo_set(mkey, res.raw())
         res
+    }
+
+    pure fn inst1_rec(inout self, e ExprId, offset Int, val ExprId) ExprId {
+        let ei = e.raw()
+        let base = wrapping { ei << 2 }
+        let m = self.nodes_raw[base]
+        if ((m >> 16) & EXPR_MASK_U32) <= offset {
+            return e
+        }
+        let tag = m & 255
+        if tag == TAG_BVAR {
+            let idx = self.nodes_raw[wrapping { base + 1 }] & EXPR_MASK_U32
+            if idx == offset {
+                return val
+            }
+            let shifted = wrapping { idx - 1 }
+            return self.mk_bvar(if shifted >= 0 { shifted } else { 0 })
+        }
+        let mkey = wrapping { (offset << 32) | ei }
+        let cached = self.memo_get(mkey)
+        if cached >= 0 {
+            return ExprId.from(cached)
+        }
+        let p = self.nodes_raw[wrapping { base + 1 }]
+        let q = self.nodes_raw[wrapping { base + 2 }]
+        let res = if tag == TAG_APP {
+            let f = ExprId.from(p & EXPR_MASK_U32)
+            let a = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nf = self.inst1_rec(f, offset, val)
+            let na = self.inst1_rec(a, offset, val)
+            if nf == f && na == a { e } else { self.mk_app(nf, na) }
+        } else if tag == TAG_LAM {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.inst1_rec(ty, offset, val)
+            let nbody = self.inst1_rec(body, wrapping { offset + 1 }, val)
+            if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
+        } else if tag == TAG_FORALL {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.inst1_rec(ty, offset, val)
+            let nbody = self.inst1_rec(body, wrapping { offset + 1 }, val)
+            if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
+        } else if tag == TAG_LET {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let lv = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let body = ExprId.from(q & EXPR_MASK_U32)
+            let nm = NameId.from((q >> 32) & EXPR_MASK_U32)
+            let nondep = ((m >> 8) & FLAG_NONDEP_I) != 0
+            let nty = self.inst1_rec(ty, offset, val)
+            let nval = self.inst1_rec(lv, offset, val)
+            let nbody = self.inst1_rec(body, wrapping { offset + 1 }, val)
+            if nty == ty && nval == lv && nbody == body {
+                e
+            } else {
+                self.mk_let(nm, nty, nval, nbody, nondep)
+            }
+        } else if tag == TAG_PROJ {
+            let s = ExprId.from(p & EXPR_MASK_U32)
+            let tn = NameId.from((p >> 32) & EXPR_MASK_U32)
+            let pidx = q & EXPR_MASK_U32
+            let ns = self.inst1_rec(s, offset, val)
+            if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
+        } else {
+            e
+        }
+        self.memo_set(mkey, res.raw())
+        res
+    }
+
+    /// Zero-allocation slice instantiation: substitutes `BVar(0) -> subst[start + count - 1], ..., BVar(count-1) -> subst[start]`.
+    pub pure fn instantiate_rev_slice(
+        inout self,
+        e ExprId,
+        subst List[ExprId],
+        s_start Int,
+        s_len Int,
+    ) ExprId {
+        if s_len <= 0 || !self.has_loose_bvars(e) {
+            return e
+        }
+        self.memo_clear()
+        if s_len == 1 {
+            return self.inst1_rec(e, 0, subst[s_start])
+        }
+        self.inst_slice_rec(e, 0, subst, s_start, s_len)
     }
 
     /// Substitutes `BVar(0) -> subst[n-1], ..., BVar(n-1) -> subst[0]`.
     pub pure fn instantiate_rev(inout self, e ExprId, subst List[ExprId]) ExprId {
-        if subst.len() == 0 || !self.has_loose_bvars(e) {
+        let n = subst.len()
+        if n == 0 || !self.has_loose_bvars(e) {
             return e
         }
-        self.memo_pair.clear()
-        self.inst_rev_rec(e, 0, subst)
+        self.memo_clear()
+        if n == 1 {
+            return self.inst1_rec(e, 0, subst[0])
+        }
+        self.inst_slice_rec(e, 0, subst, 0, n)
     }
 
-    /// Substitutes `BVar(0) -> val`.
+    /// Substitutes `BVar(0) -> val` (zero heap allocation for the substitution list!).
     pub pure fn instantiate1(inout self, e ExprId, val ExprId) ExprId {
         if !self.has_loose_bvars(e) {
             return e
         }
-        self.memo_pair.clear()
-        self.inst_rev_rec(e, 0, [val])
+        self.memo_clear()
+        self.inst1_rec(e, 0, val)
     }
 
     pure fn abstract_rec(inout self, e ExprId, offset Int, fvars List[FVarId]) ExprId {
-        let nd = self.node(e)
-        if (nd.flags & FLAG_HAS_FVAR) == 0u8 {
+        let ei = e.raw()
+        let base = wrapping { ei << 2 }
+        let m = self.nodes_raw[base]
+        if ((m >> 8) & FLAG_HAS_FVAR_I) == 0 {
             return e
         }
-        if nd.tag == FVar {
-            let fv = FVarId.from(nd.a.as(Int))
+        let tag = m & 255
+        if tag == TAG_FVAR {
+            let fv = FVarId.from(self.nodes_raw[wrapping { base + 1 }] & EXPR_MASK_U32)
             let n = fvars.len()
             var i = wrapping { n - 1 }
             while i >= 0 {
@@ -119,61 +317,59 @@ impl ExprArena {
             }
             return e
         }
-        let cached = self.memo_pair.get(e.raw(), offset)
+        let mkey = wrapping { (offset << 32) | ei }
+        let cached = self.memo_get(mkey)
         if cached >= 0 {
             return ExprId.from(cached)
         }
-        let res = match nd.tag {
-            App => {
-                let f = ExprId.from(nd.a.as(Int))
-                let a = ExprId.from(nd.b.as(Int))
-                let nf = self.abstract_rec(f, offset, fvars)
-                let na = self.abstract_rec(a, offset, fvars)
-                if nf == f && na == a { e } else { self.mk_app(nf, na) }
+        let p = self.nodes_raw[wrapping { base + 1 }]
+        let q = self.nodes_raw[wrapping { base + 2 }]
+        let res = if tag == TAG_APP {
+            let f = ExprId.from(p & EXPR_MASK_U32)
+            let a = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nf = self.abstract_rec(f, offset, fvars)
+            let na = self.abstract_rec(a, offset, fvars)
+            if nf == f && na == a { e } else { self.mk_app(nf, na) }
+        } else if tag == TAG_LAM {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.abstract_rec(ty, offset, fvars)
+            let nbody = self.abstract_rec(body, wrapping { offset + 1 }, fvars)
+            if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
+        } else if tag == TAG_FORALL {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.abstract_rec(ty, offset, fvars)
+            let nbody = self.abstract_rec(body, wrapping { offset + 1 }, fvars)
+            if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
+        } else if tag == TAG_LET {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let val = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let body = ExprId.from(q & EXPR_MASK_U32)
+            let nm = NameId.from((q >> 32) & EXPR_MASK_U32)
+            let nondep = ((m >> 8) & FLAG_NONDEP_I) != 0
+            let nty = self.abstract_rec(ty, offset, fvars)
+            let nval = self.abstract_rec(val, offset, fvars)
+            let nbody = self.abstract_rec(body, wrapping { offset + 1 }, fvars)
+            if nty == ty && nval == val && nbody == body {
+                e
+            } else {
+                self.mk_let(nm, nty, nval, nbody, nondep)
             }
-            Lam => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let body = ExprId.from(nd.b.as(Int))
-                let nm = NameId.from(nd.c.as(Int))
-                let bi = BinderInfo.from_u8((nd.flags >> 3u8) & 3u8)
-                let nty = self.abstract_rec(ty, offset, fvars)
-                let nbody = self.abstract_rec(body, wrapping { offset + 1 }, fvars)
-                if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
-            }
-            ForallE => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let body = ExprId.from(nd.b.as(Int))
-                let nm = NameId.from(nd.c.as(Int))
-                let bi = BinderInfo.from_u8((nd.flags >> 3u8) & 3u8)
-                let nty = self.abstract_rec(ty, offset, fvars)
-                let nbody = self.abstract_rec(body, wrapping { offset + 1 }, fvars)
-                if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
-            }
-            LetE => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let val = ExprId.from(nd.b.as(Int))
-                let body = ExprId.from(nd.c.as(Int))
-                let nm = NameId.from(nd.d.as(Int))
-                let nondep = (nd.flags & FLAG_NONDEP) != 0u8
-                let nty = self.abstract_rec(ty, offset, fvars)
-                let nval = self.abstract_rec(val, offset, fvars)
-                let nbody = self.abstract_rec(body, wrapping { offset + 1 }, fvars)
-                if nty == ty && nval == val && nbody == body {
-                    e
-                } else {
-                    self.mk_let(nm, nty, nval, nbody, nondep)
-                }
-            }
-            Proj => {
-                let s = ExprId.from(nd.a.as(Int))
-                let tn = NameId.from(nd.b.as(Int))
-                let pidx = nd.c.as(Int)
-                let ns = self.abstract_rec(s, offset, fvars)
-                if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
-            }
-            _ => e
+        } else if tag == TAG_PROJ {
+            let s = ExprId.from(p & EXPR_MASK_U32)
+            let tn = NameId.from((p >> 32) & EXPR_MASK_U32)
+            let pidx = q & EXPR_MASK_U32
+            let ns = self.abstract_rec(s, offset, fvars)
+            if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
+        } else {
+            e
         }
-        self.memo_pair.set(e.raw(), offset, res.raw())
+        self.memo_set(mkey, res.raw())
         res
     }
 
@@ -182,99 +378,141 @@ impl ExprArena {
         if fvars.len() == 0 || !self.has_fvar(e) {
             return e
         }
-        self.memo_pair.clear()
+        self.memo_clear()
         self.abstract_rec(e, 0, fvars)
     }
 
-    pure fn subst_levels_rec(
+    pure fn subst_levels_slice_rec(
         inout self,
         e ExprId,
         params List[NameId],
-        vals List[LevelId],
+        val_off Int,
+        val_len Int,
         inout levels LevelArena,
     ) ExprId {
-        let nd = self.node(e)
-        if (nd.flags & FLAG_HAS_LPARAM) == 0u8 {
+        let ei = e.raw()
+        let base = wrapping { ei << 2 }
+        let m = self.nodes_raw[base]
+        if ((m >> 8) & FLAG_HAS_LPARAM_I) == 0 {
             return e
         }
-        let cached = self.memo_single.get(e.raw())
+        let cached = self.memo_get(ei)
         if cached >= 0 {
             return ExprId.from(cached)
         }
-        let res = match nd.tag {
-            Sort => {
-                let u = LevelId.from(nd.a.as(Int))
-                let nu = levels.subst(u, params, vals)
-                if nu == u { e } else { self.mk_sort(nu, levels) }
-            }
-            Const => {
-                let nm = NameId.from(nd.a.as(Int))
-                let us = self.const_levels(e)
-                let n = us.len()
-                var changed = false
-                var nus List[LevelId] = []
+        let tag = m & 255
+        let p = self.nodes_raw[wrapping { base + 1 }]
+        let q = self.nodes_raw[wrapping { base + 2 }]
+        let res = if tag == TAG_SORT {
+            let u = LevelId.from(p & EXPR_MASK_U32)
+            let nu = levels.subst_slice(u, params, self.lv_pool, val_off, val_len)
+            if nu == u { e } else { self.mk_sort(nu, levels) }
+        } else if tag == TAG_CONST {
+            let nm = NameId.from(p & EXPR_MASK_U32)
+            let off = (p >> 32) & EXPR_MASK_U32
+            let n = q & EXPR_MASK_U32
+            if n == 1 {
+                let u0 = self.lv_pool[off]
+                let nu0 = levels.subst_slice(u0, params, self.lv_pool, val_off, val_len)
+                if nu0 == u0 { e } else { self.mk_const1(nm, nu0, levels) }
+            } else {
+                var first_diff = -1
+                var first_nu = LevelId.from(0)
                 var i = 0
                 while i < n {
-                    let nu = levels.subst(us[i], params, vals)
-                    if nu != us[i] {
-                        changed = true
+                    let orig = self.lv_pool[wrapping { off + i }]
+                    let nu = levels.subst_slice(orig, params, self.lv_pool, val_off, val_len)
+                    if nu != orig {
+                        first_diff = i
+                        first_nu = nu
+                        break
                     }
-                    nus.push(nu)
                     i = wrapping { i + 1 }
                 }
-                if !changed { e } else { self.mk_const(nm, nus, levels) }
-            }
-            App => {
-                let f = ExprId.from(nd.a.as(Int))
-                let a = ExprId.from(nd.b.as(Int))
-                let nf = self.subst_levels_rec(f, params, vals, levels)
-                let na = self.subst_levels_rec(a, params, vals, levels)
-                if nf == f && na == a { e } else { self.mk_app(nf, na) }
-            }
-            Lam => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let body = ExprId.from(nd.b.as(Int))
-                let nm = NameId.from(nd.c.as(Int))
-                let bi = BinderInfo.from_u8((nd.flags >> 3u8) & 3u8)
-                let nty = self.subst_levels_rec(ty, params, vals, levels)
-                let nbody = self.subst_levels_rec(body, params, vals, levels)
-                if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
-            }
-            ForallE => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let body = ExprId.from(nd.b.as(Int))
-                let nm = NameId.from(nd.c.as(Int))
-                let bi = BinderInfo.from_u8((nd.flags >> 3u8) & 3u8)
-                let nty = self.subst_levels_rec(ty, params, vals, levels)
-                let nbody = self.subst_levels_rec(body, params, vals, levels)
-                if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
-            }
-            LetE => {
-                let ty = ExprId.from(nd.a.as(Int))
-                let val = ExprId.from(nd.b.as(Int))
-                let body = ExprId.from(nd.c.as(Int))
-                let nm = NameId.from(nd.d.as(Int))
-                let nondep = (nd.flags & FLAG_NONDEP) != 0u8
-                let nty = self.subst_levels_rec(ty, params, vals, levels)
-                let nval = self.subst_levels_rec(val, params, vals, levels)
-                let nbody = self.subst_levels_rec(body, params, vals, levels)
-                if nty == ty && nval == val && nbody == body {
+                if first_diff < 0 {
                     e
                 } else {
-                    self.mk_let(nm, nty, nval, nbody, nondep)
+                    var nus List[LevelId] = []
+                    var k = 0
+                    while k < first_diff {
+                        nus.push(self.lv_pool[wrapping { off + k }])
+                        k = wrapping { k + 1 }
+                    }
+                    nus.push(first_nu)
+                    k = wrapping { first_diff + 1 }
+                    while k < n {
+                        let orig = self.lv_pool[wrapping { off + k }]
+                        nus.push(levels.subst_slice(orig, params, self.lv_pool, val_off, val_len))
+                        k = wrapping { k + 1 }
+                    }
+                    self.mk_const(nm, nus, levels)
                 }
             }
-            Proj => {
-                let s = ExprId.from(nd.a.as(Int))
-                let tn = NameId.from(nd.b.as(Int))
-                let pidx = nd.c.as(Int)
-                let ns = self.subst_levels_rec(s, params, vals, levels)
-                if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
+        } else if tag == TAG_APP {
+            let f = ExprId.from(p & EXPR_MASK_U32)
+            let a = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nf = self.subst_levels_slice_rec(f, params, val_off, val_len, levels)
+            let na = self.subst_levels_slice_rec(a, params, val_off, val_len, levels)
+            if nf == f && na == a { e } else { self.mk_app(nf, na) }
+        } else if tag == TAG_LAM {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.subst_levels_slice_rec(ty, params, val_off, val_len, levels)
+            let nbody = self.subst_levels_slice_rec(body, params, val_off, val_len, levels)
+            if nty == ty && nbody == body { e } else { self.mk_lam(nm, nty, nbody, bi) }
+        } else if tag == TAG_FORALL {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = self.subst_levels_slice_rec(ty, params, val_off, val_len, levels)
+            let nbody = self.subst_levels_slice_rec(body, params, val_off, val_len, levels)
+            if nty == ty && nbody == body { e } else { self.mk_forall(nm, nty, nbody, bi) }
+        } else if tag == TAG_LET {
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let val = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let body = ExprId.from(q & EXPR_MASK_U32)
+            let nm = NameId.from((q >> 32) & EXPR_MASK_U32)
+            let nondep = ((m >> 8) & FLAG_NONDEP_I) != 0
+            let nty = self.subst_levels_slice_rec(ty, params, val_off, val_len, levels)
+            let nval = self.subst_levels_slice_rec(val, params, val_off, val_len, levels)
+            let nbody = self.subst_levels_slice_rec(body, params, val_off, val_len, levels)
+            if nty == ty && nval == val && nbody == body {
+                e
+            } else {
+                self.mk_let(nm, nty, nval, nbody, nondep)
             }
-            _ => e
+        } else if tag == TAG_PROJ {
+            let s = ExprId.from(p & EXPR_MASK_U32)
+            let tn = NameId.from((p >> 32) & EXPR_MASK_U32)
+            let pidx = q & EXPR_MASK_U32
+            let ns = self.subst_levels_slice_rec(s, params, val_off, val_len, levels)
+            if ns == s { e } else { self.mk_proj(tn, pidx, ns) }
+        } else {
+            e
         }
-        self.memo_single.set(e.raw(), res.raw())
+        self.memo_set(ei, res.raw())
         res
+    }
+
+    pub pure fn subst_level_params_slice(
+        inout self,
+        e ExprId,
+        params List[NameId],
+        val_off Int,
+        val_len Int,
+        inout levels LevelArena,
+    ) ExprId {
+        if params.len() == 0 || !self.has_lparam(e) {
+            return e
+        }
+        if levels.is_identity_subst_slice(params, self.lv_pool, val_off, val_len) {
+            return e
+        }
+        self.memo_clear()
+        self.subst_levels_slice_rec(e, params, val_off, val_len, levels)
     }
 
     pub pure fn subst_level_params(
@@ -287,48 +525,65 @@ impl ExprArena {
         if params.len() == 0 || !self.has_lparam(e) {
             return e
         }
-        self.memo_single.clear()
-        self.subst_levels_rec(e, params, vals, levels)
+        let saved_lvs = self.num_lvs
+        let n = vals.len()
+        var i = 0
+        while i < n {
+            self.push_lv(vals[i])
+            i = wrapping { i + 1 }
+        }
+        if levels.is_identity_subst_slice(params, self.lv_pool, saved_lvs, n) {
+            self.num_lvs = saved_lvs
+            return e
+        }
+        self.memo_clear()
+        let res = self.subst_levels_slice_rec(e, params, saved_lvs, n, levels)
+        if self.num_lvs == wrapping { saved_lvs + n } {
+            self.num_lvs = saved_lvs
+        }
+        res
     }
 
     pub pure fn mentions_any_const(inout self, e ExprId, targets List[NameId]) Bool {
-        self.memo_single.clear()
+        self.memo_clear()
         self.mentions_rec(e, targets)
     }
 
     pure fn mentions_rec(inout self, e ExprId, targets List[NameId]) Bool {
-        let cached = self.memo_single.get(e.raw())
+        let ei = e.raw()
+        let cached = self.memo_get(ei)
         if cached >= 0 {
             return cached != 0
         }
-        let nd = self.node(e)
-        let found = match nd.tag {
-            Const => {
-                let nm = NameId.from(nd.a.as(Int))
-                var hit = false
-                var i = 0
-                while i < targets.len() {
-                    if targets[i] == nm {
-                        hit = true
-                        break
-                    }
-                    i = wrapping { i + 1 }
+        let base = wrapping { ei << 2 }
+        let tag = self.nodes_raw[base] & 255
+        let p = self.nodes_raw[wrapping { base + 1 }]
+        let found = if tag == TAG_CONST {
+            let nm = NameId.from(p & EXPR_MASK_U32)
+            var hit = false
+            var i = 0
+            while i < targets.len() {
+                if targets[i] == nm {
+                    hit = true
+                    break
                 }
-                hit
+                i = wrapping { i + 1 }
             }
-            App => self.mentions_rec(ExprId.from(nd.a.as(Int)), targets)
-                || self.mentions_rec(ExprId.from(nd.b.as(Int)), targets)
-            Lam => self.mentions_rec(ExprId.from(nd.a.as(Int)), targets)
-                || self.mentions_rec(ExprId.from(nd.b.as(Int)), targets)
-            ForallE => self.mentions_rec(ExprId.from(nd.a.as(Int)), targets)
-                || self.mentions_rec(ExprId.from(nd.b.as(Int)), targets)
-            LetE => self.mentions_rec(ExprId.from(nd.a.as(Int)), targets)
-                || self.mentions_rec(ExprId.from(nd.b.as(Int)), targets)
-                || self.mentions_rec(ExprId.from(nd.c.as(Int)), targets)
-            Proj => self.mentions_rec(ExprId.from(nd.a.as(Int)), targets)
-            _ => false
+            hit
+        } else if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+            self.mentions_rec(ExprId.from(p & EXPR_MASK_U32), targets)
+                || self.mentions_rec(ExprId.from((p >> 32) & EXPR_MASK_U32), targets)
+        } else if tag == TAG_LET {
+            let q = self.nodes_raw[wrapping { base + 2 }]
+            self.mentions_rec(ExprId.from(p & EXPR_MASK_U32), targets)
+                || self.mentions_rec(ExprId.from((p >> 32) & EXPR_MASK_U32), targets)
+                || self.mentions_rec(ExprId.from(q & EXPR_MASK_U32), targets)
+        } else if tag == TAG_PROJ {
+            self.mentions_rec(ExprId.from(p & EXPR_MASK_U32), targets)
+        } else {
+            false
         }
-        self.memo_single.set(e.raw(), if found { 1 } else { 0 })
+        self.memo_set(ei, if found { 1 } else { 0 })
         found
     }
 
@@ -336,47 +591,52 @@ impl ExprArena {
         if !self.has_lparam(e) {
             return true
         }
-        self.memo_single.clear()
+        self.memo_clear()
         self.all_lparams_rec(e, allowed, levels)
     }
 
     pure fn all_lparams_rec(inout self, e ExprId, allowed List[NameId], levels LevelArena) Bool {
-        let nd = self.node(e)
-        if (nd.flags & FLAG_HAS_LPARAM) == 0u8 {
+        let ei = e.raw()
+        let base = wrapping { ei << 2 }
+        let m = self.nodes_raw[base]
+        if ((m >> 8) & FLAG_HAS_LPARAM_I) == 0 {
             return true
         }
-        let cached = self.memo_single.get(e.raw())
+        let cached = self.memo_get(ei)
         if cached >= 0 {
             return cached != 0
         }
-        let ok = match nd.tag {
-            Sort => levels.all_params_defined(LevelId.from(nd.a.as(Int)), allowed)
-            Const => {
-                let us = self.const_levels(e)
-                var all_ok = true
-                var i = 0
-                while i < us.len() {
-                    if !levels.all_params_defined(us[i], allowed) {
-                        all_ok = false
-                        break
-                    }
-                    i = wrapping { i + 1 }
+        let tag = m & 255
+        let p = self.nodes_raw[wrapping { base + 1 }]
+        let ok = if tag == TAG_SORT {
+            levels.all_params_defined(LevelId.from(p & EXPR_MASK_U32), allowed)
+        } else if tag == TAG_CONST {
+            let off = (p >> 32) & EXPR_MASK_U32
+            let n = self.nodes_raw[wrapping { base + 2 }] & EXPR_MASK_U32
+            var all_ok = true
+            var i = 0
+            while i < n {
+                if !levels.all_params_defined(self.lv_pool[wrapping { off + i }], allowed) {
+                    all_ok = false
+                    break
                 }
-                all_ok
+                i = wrapping { i + 1 }
             }
-            App => self.all_lparams_rec(ExprId.from(nd.a.as(Int)), allowed, levels)
-                && self.all_lparams_rec(ExprId.from(nd.b.as(Int)), allowed, levels)
-            Lam => self.all_lparams_rec(ExprId.from(nd.a.as(Int)), allowed, levels)
-                && self.all_lparams_rec(ExprId.from(nd.b.as(Int)), allowed, levels)
-            ForallE => self.all_lparams_rec(ExprId.from(nd.a.as(Int)), allowed, levels)
-                && self.all_lparams_rec(ExprId.from(nd.b.as(Int)), allowed, levels)
-            LetE => self.all_lparams_rec(ExprId.from(nd.a.as(Int)), allowed, levels)
-                && self.all_lparams_rec(ExprId.from(nd.b.as(Int)), allowed, levels)
-                && self.all_lparams_rec(ExprId.from(nd.c.as(Int)), allowed, levels)
-            Proj => self.all_lparams_rec(ExprId.from(nd.a.as(Int)), allowed, levels)
-            _ => true
+            all_ok
+        } else if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+            self.all_lparams_rec(ExprId.from(p & EXPR_MASK_U32), allowed, levels)
+                && self.all_lparams_rec(ExprId.from((p >> 32) & EXPR_MASK_U32), allowed, levels)
+        } else if tag == TAG_LET {
+            let q = self.nodes_raw[wrapping { base + 2 }]
+            self.all_lparams_rec(ExprId.from(p & EXPR_MASK_U32), allowed, levels)
+                && self.all_lparams_rec(ExprId.from((p >> 32) & EXPR_MASK_U32), allowed, levels)
+                && self.all_lparams_rec(ExprId.from(q & EXPR_MASK_U32), allowed, levels)
+        } else if tag == TAG_PROJ {
+            self.all_lparams_rec(ExprId.from(p & EXPR_MASK_U32), allowed, levels)
+        } else {
+            true
         }
-        self.memo_single.set(e.raw(), if ok { 1 } else { 0 })
+        self.memo_set(ei, if ok { 1 } else { 0 })
         ok
     }
 
@@ -384,25 +644,35 @@ impl ExprArena {
         if depth > 4 {
             return "..."
         }
-        let nd = self.node(e)
+        let tag = self.tag_code(e)
         let d1 = wrapping { depth + 1 }
-        match nd.tag {
-            BVar => "#" ++ text.from_int(nd.a.as(Int))
-            FVar => "fv" ++ text.from_int(nd.a.as(Int))
-            Sort => "Sort(" ++ levels.format(LevelId.from(nd.a.as(Int)), names) ++ ")"
-            Const => names.format(NameId.from(nd.a.as(Int)))
-            App => "(" ++ self.format_short(ExprId.from(nd.a.as(Int)), names, levels, d1)
-                ++ " " ++ self.format_short(ExprId.from(nd.b.as(Int)), names, levels, d1) ++ ")"
-            Lam => "(fun " ++ names.format(NameId.from(nd.c.as(Int))) ++ " => "
-                ++ self.format_short(ExprId.from(nd.b.as(Int)), names, levels, d1) ++ ")"
-            ForallE => "(forall " ++ names.format(NameId.from(nd.c.as(Int))) ++ " : "
-                ++ self.format_short(ExprId.from(nd.a.as(Int)), names, levels, d1) ++ ", "
-                ++ self.format_short(ExprId.from(nd.b.as(Int)), names, levels, d1) ++ ")"
-            LetE => "(let " ++ names.format(NameId.from(nd.d.as(Int))) ++ " := ...)"
-            Proj => "(" ++ self.format_short(ExprId.from(nd.a.as(Int)), names, levels, d1)
-                ++ "." ++ text.from_int(nd.c.as(Int)) ++ ")"
-            NatVal => self.nat_val(e).to_decimal()
-            StrVal => "\"" ++ self.str_val(e) ++ "\""
+        if tag == TAG_BVAR {
+            "#" ++ text.from_int(self.field_a(e))
+        } else if tag == TAG_FVAR {
+            "fv" ++ text.from_int(self.field_a(e))
+        } else if tag == TAG_SORT {
+            "Sort(" ++ levels.format(LevelId.from(self.field_a(e)), names) ++ ")"
+        } else if tag == TAG_CONST {
+            names.format(NameId.from(self.field_a(e)))
+        } else if tag == TAG_APP {
+            "(" ++ self.format_short(ExprId.from(self.field_a(e)), names, levels, d1)
+                ++ " " ++ self.format_short(ExprId.from(self.field_b(e)), names, levels, d1) ++ ")"
+        } else if tag == TAG_LAM {
+            "(fun " ++ names.format(NameId.from(self.field_c(e))) ++ " => "
+                ++ self.format_short(ExprId.from(self.field_b(e)), names, levels, d1) ++ ")"
+        } else if tag == TAG_FORALL {
+            "(forall " ++ names.format(NameId.from(self.field_c(e))) ++ " : "
+                ++ self.format_short(ExprId.from(self.field_a(e)), names, levels, d1) ++ ", "
+                ++ self.format_short(ExprId.from(self.field_b(e)), names, levels, d1) ++ ")"
+        } else if tag == TAG_LET {
+            "(let " ++ names.format(NameId.from(self.field_d(e))) ++ " := ...)"
+        } else if tag == TAG_PROJ {
+            "(" ++ self.format_short(ExprId.from(self.field_a(e)), names, levels, d1)
+                ++ "." ++ text.from_int(self.field_c(e)) ++ ")"
+        } else if tag == TAG_NAT_VAL {
+            self.nat_val(e).to_decimal()
+        } else {
+            "\"" ++ self.str_val(e) ++ "\""
         }
     }
 }

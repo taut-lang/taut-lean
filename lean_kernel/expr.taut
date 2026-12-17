@@ -1,12 +1,13 @@
 // lean_kernel/expr.taut
-// Compact 32-byte POD `ExprNode` arena with precomputed `loose_bvar_range`, `has_fvar`,
-// `has_lparam` flags, generation-stamped transient hash-consing, and watermark rollback.
+// Cache-line-interleaved flat `ExprArena` (`nodes_raw` stride 4: [meta, ab, cd, hash] =
+// 32 bytes/node in a single array), packed 1-word transient hash-consing (`(gen << 32) | id`),
+// flat 2-word DAG memoization table (`[key, (gen << 32) | val]`), and O(1) watermark rollback.
 
 import std.ffi
 import std.text
 import taut_lean.formal_core.{
     NameId, LevelId, ExprId, FVarId,
-    BinderInfo, BigNat, LevelArena, IntCache, IntPairCache,
+    BinderInfo, BigNat, LevelArena,
 }
 
 @ffi.repr(UInt8)
@@ -25,28 +26,31 @@ pub enum ExprTag {
     StrVal  = 10
 }
 
-// Flag bits packed in `ExprNode.flags`:
+pub const TAG_BVAR    Int = 0
+pub const TAG_FVAR    Int = 1
+pub const TAG_SORT    Int = 2
+pub const TAG_CONST   Int = 3
+pub const TAG_APP     Int = 4
+pub const TAG_LAM     Int = 5
+pub const TAG_FORALL  Int = 6
+pub const TAG_LET     Int = 7
+pub const TAG_PROJ    Int = 8
+pub const TAG_NAT_VAL Int = 9
+pub const TAG_STR_VAL Int = 10
+
+// Flag bits packed in `meta` bits 8..15:
 //   bit 0 (1): has_fvar
 //   bit 1 (2): has_lparam
 //   bit 2 (4): nondep (LetE only)
 //   bits 3..4: BinderInfo (0..3)
-const FLAG_HAS_FVAR   UInt8 = 1u8
-const FLAG_HAS_LPARAM UInt8 = 2u8
-const FLAG_NONDEP     UInt8 = 4u8
+pub const FLAG_HAS_FVAR_I   Int = 1
+pub const FLAG_HAS_LPARAM_I Int = 2
+pub const FLAG_NONDEP_I     Int = 4
+const FLAG_PROPAGATE_MASK   Int = 3
+const EXPR_MASK_U32         Int = 4294967295
+const EXPR_MASK_GEN         Int = 2147483647
 
-/// Flat 32-byte POD expression node (zero heap/RC fields -> contiguous `TAG_FLAT_POD_LIST`).
-/// Field layout by tag:
-///   BVar:    a = idx
-///   FVar:    a = fvar_id
-///   Sort:    a = level_id
-///   Const:   a = name_id, b = lv_off, c = lv_len
-///   App:     a = fn, b = arg
-///   Lam:     a = ty, b = body, c = binder_name
-///   ForallE: a = ty, b = body, c = binder_name
-///   LetE:    a = ty, b = val, c = body, d = binder_name
-///   Proj:    a = struct_expr, b = type_name, c = field_idx
-///   NatVal:  a = nat_pool_id
-///   StrVal:  a = str_pool_id
+/// Materialized expression node view (allocated only when `ExprArena.node` is called).
 pub record ExprNode {
     pub tag   ExprTag
     pub flags UInt8
@@ -58,25 +62,65 @@ pub record ExprNode {
     pub hash  Int
 }
 
-pure fn hash_expr5(tag UInt8, a Int, b Int, c Int, d Int) Int {
-    let h0 = wrapping { (1469598103934665603 ^ tag.as(Int)) * 1099511628211 }
-    let h1 = wrapping { (h0 ^ a) * 1099511628211 }
-    let h2 = wrapping { (h1 ^ b) * 1099511628211 }
-    let h3 = wrapping { (h2 ^ c) * 1099511628211 }
-    wrapping { (h3 ^ d) * 1099511628211 }
+pure fn expr_tag_from_int(t Int) ExprTag {
+    if t == TAG_BVAR { BVar }
+    else if t == TAG_FVAR { FVar }
+    else if t == TAG_SORT { Sort }
+    else if t == TAG_CONST { Const }
+    else if t == TAG_APP { App }
+    else if t == TAG_LAM { Lam }
+    else if t == TAG_FORALL { ForallE }
+    else if t == TAG_LET { LetE }
+    else if t == TAG_PROJ { Proj }
+    else if t == TAG_NAT_VAL { NatVal }
+    else { StrVal }
 }
 
-pure fn max_u32(x UInt32, y UInt32) UInt32 {
+pure fn hash_expr2(tag Int, a Int) Int {
+    let h0 = wrapping { (1469598103934665603 ^ tag) * 1099511628211 }
+    wrapping { (h0 ^ a) * 1099511628211 }
+}
+
+pure fn hash_expr3(tag Int, a Int, b Int) Int {
+    let h0 = wrapping { (1469598103934665603 ^ tag) * 1099511628211 }
+    let h1 = wrapping { (h0 ^ a) * 1099511628211 }
+    wrapping { (h1 ^ b) * 1099511628211 }
+}
+
+pure fn hash_expr4(tag Int, a Int, b Int, c Int) Int {
+    let h0 = wrapping { (1469598103934665603 ^ tag) * 1099511628211 }
+    let h1 = wrapping { (h0 ^ a) * 1099511628211 }
+    let h2 = wrapping { (h1 ^ b) * 1099511628211 }
+    wrapping { (h2 ^ c) * 1099511628211 }
+}
+
+pure fn memo_mix64(k Int) Int {
+    let a = wrapping { (k ^ (k >> 29)) * (-4658895280553007687) }
+    a ^ (a >> 32)
+}
+
+pure fn pack_meta(tag Int, flags Int, lbr Int) Int {
+    wrapping { (tag & 255) | ((flags & 255) << 8) | ((lbr & EXPR_MASK_U32) << 16) }
+}
+
+pure fn pack_pair(x Int, y Int) Int {
+    wrapping { (x & EXPR_MASK_U32) | ((y & EXPR_MASK_U32) << 32) }
+}
+
+pure fn max_int(x Int, y Int) Int {
     if x >= y { x } else { y }
 }
 
-pure fn dec_u32(x UInt32) UInt32 {
-    if x > 0u32 { x - 1u32 } else { 0u32 }
+pure fn dec_int(x Int) Int {
+    if x > 0 { wrapping { x - 1 } } else { 0 }
 }
 
 pub record ExprArena {
-    pub nodes      List[ExprNode]
+    /// Interleaved 4-word POD nodes: `[id<<2 + 0]=meta, [+1]=ab, [+2]=cd, [+3]=hash`.
+    nodes_raw      List[Int]
+    pub num_nodes  Int
     pub lv_pool    List[LevelId]
+    pub num_lvs    Int
     pub nat_pool   List[BigNat]
     pub str_pool   List[Text]
     pub sealed     Bool
@@ -84,32 +128,44 @@ pub record ExprArena {
     pub base_lvs   Int
     pub base_nats  Int
     pub base_strs  Int
-    hc_slots       List[Int]
-    hc_gens        List[Int]
+    /// Packed 1-word hash-cons table: `((gen & u32) << 32) | (node_id & u32)`.
+    hc_table       List[Int]
     hc_mask        Int
     hc_gen         Int
-    memo_pair      IntPairCache
-    memo_single    IntCache
+    /// Flat 2-word-per-slot DAG memo table: `[slot<<1]=key, [slot<<1 + 1]=(gen<<32)|val`.
+    memo_tbl       List[Int]
+    memo_cap       Int
+    memo_mask      Int
+    memo_gen       Int
+    memo_count     Int
 }
 
 impl ExprArena {
     pub pure fn new() ExprArena {
-        let empty_nodes List[ExprNode] = []
+        let empty_raw List[Int] = []
         let empty_lvs List[LevelId] = []
         let empty_nats List[BigNat] = []
         let empty_strs List[Text] = []
-        let hc_cap = 32768
-        var hc_slots List[Int] = []
-        var hc_gens List[Int] = []
+        let hc_cap = 65536
+        var hc_table List[Int] = []
         var i = 0
         while i < hc_cap {
-            hc_slots.push(-1)
-            hc_gens.push(0)
+            hc_table.push(0)
             i = wrapping { i + 1 }
         }
+        let m_cap = 4096
+        let m_len = wrapping { m_cap << 1 }
+        var memo_tbl List[Int] = []
+        var mi = 0
+        while mi < m_len {
+            memo_tbl.push(0)
+            mi = wrapping { mi + 1 }
+        }
         ExprArena {
-            nodes = empty_nodes,
+            nodes_raw = empty_raw,
+            num_nodes = 0,
             lv_pool = empty_lvs,
+            num_lvs = 0,
             nat_pool = empty_nats,
             str_pool = empty_strs,
             sealed = false,
@@ -117,74 +173,157 @@ impl ExprArena {
             base_lvs = 0,
             base_nats = 0,
             base_strs = 0,
-            hc_slots,
-            hc_gens,
+            hc_table,
             hc_mask = wrapping { hc_cap - 1 },
             hc_gen = 1,
-            memo_pair = IntPairCache.new(1024),
-            memo_single = IntCache.new(1024),
+            memo_tbl,
+            memo_cap = m_cap,
+            memo_mask = wrapping { m_cap - 1 },
+            memo_gen = 1,
+            memo_count = 0,
         }
     }
 
     pub pure fn len(self) Int
         ensures result >= 0
     {
-        self.nodes.len()
+        if self.num_nodes >= 0 { self.num_nodes } else { 0 }
     }
 
-    pub pure fn node(self, id ExprId) ExprNode {
+    // -----------------------------------------------------------------------
+    // Zero-allocation interleaved field accessors (1 cache line per node!)
+    // -----------------------------------------------------------------------
+
+    pub pure fn meta_of(self, id ExprId) Int {
         let i = id.raw()
-        if i >= 0 && i < self.nodes.len() {
-            self.nodes[i]
+        if i >= 0 && i < self.num_nodes {
+            self.nodes_raw[wrapping { i << 2 }]
         } else {
-            ExprNode {
-                tag = Sort,
-                flags = 0u8,
-                lbr = 0u32,
-                a = 0u32,
-                b = 0u32,
-                c = 0u32,
-                d = 0u32,
-                hash = 0,
-            }
+            TAG_SORT
         }
+    }
+
+    pub pure fn ab_of(self, id ExprId) Int {
+        let i = id.raw()
+        if i >= 0 && i < self.num_nodes {
+            self.nodes_raw[wrapping { (i << 2) + 1 }]
+        } else {
+            0
+        }
+    }
+
+    pub pure fn cd_of(self, id ExprId) Int {
+        let i = id.raw()
+        if i >= 0 && i < self.num_nodes {
+            self.nodes_raw[wrapping { (i << 2) + 2 }]
+        } else {
+            0
+        }
+    }
+
+    pub pure fn hash_of(self, id ExprId) Int {
+        let i = id.raw()
+        if i >= 0 && i < self.num_nodes {
+            self.nodes_raw[wrapping { (i << 2) + 3 }]
+        } else {
+            0
+        }
+    }
+
+    pub pure fn tag_code(self, id ExprId) Int {
+        self.meta_of(id) & 255
+    }
+
+    pub pure fn flags_code(self, id ExprId) Int {
+        (self.meta_of(id) >> 8) & 255
     }
 
     pub pure fn lbr(self, id ExprId) Int
         ensures result >= 0
     {
-        let nd = self.node(id)
-        nd.lbr.as(Int)
+        let v = (self.meta_of(id) >> 16) & EXPR_MASK_U32
+        if v >= 0 { v } else { 0 }
+    }
+
+    pub pure fn field_a(self, id ExprId) Int
+        ensures result >= 0
+    {
+        self.ab_of(id) & EXPR_MASK_U32
+    }
+
+    pub pure fn field_b(self, id ExprId) Int
+        ensures result >= 0
+    {
+        (self.ab_of(id) >> 32) & EXPR_MASK_U32
+    }
+
+    pub pure fn field_c(self, id ExprId) Int
+        ensures result >= 0
+    {
+        self.cd_of(id) & EXPR_MASK_U32
+    }
+
+    pub pure fn field_d(self, id ExprId) Int
+        ensures result >= 0
+    {
+        (self.cd_of(id) >> 32) & EXPR_MASK_U32
     }
 
     pub pure fn has_loose_bvars(self, id ExprId) Bool {
-        self.node(id).lbr != 0u32
+        ((self.meta_of(id) >> 16) & EXPR_MASK_U32) != 0
     }
 
     pub pure fn has_fvar(self, id ExprId) Bool {
-        (self.node(id).flags & FLAG_HAS_FVAR) != 0u8
+        ((self.meta_of(id) >> 8) & FLAG_HAS_FVAR_I) != 0
     }
 
     pub pure fn has_lparam(self, id ExprId) Bool {
-        (self.node(id).flags & FLAG_HAS_LPARAM) != 0u8
+        ((self.meta_of(id) >> 8) & FLAG_HAS_LPARAM_I) != 0
     }
 
     pub pure fn binder_info(self, id ExprId) BinderInfo {
-        let bi_bits = (self.node(id).flags >> 3u8) & 3u8
+        let bi_bits = ((self.meta_of(id) >> 11) & 3).wrapping_as(UInt8)
         BinderInfo.from_u8(bi_bits)
     }
 
     pub pure fn is_nondep(self, id ExprId) Bool {
-        (self.node(id).flags & FLAG_NONDEP) != 0u8
+        ((self.meta_of(id) >> 8) & FLAG_NONDEP_I) != 0
+    }
+
+    pub pure fn node(self, id ExprId) ExprNode {
+        let m = self.meta_of(id)
+        let p = self.ab_of(id)
+        let q = self.cd_of(id)
+        ExprNode {
+            tag = expr_tag_from_int(m & 255),
+            flags = ((m >> 8) & 255).wrapping_as(UInt8),
+            lbr = ((m >> 16) & EXPR_MASK_U32).wrapping_as(UInt32),
+            a = (p & EXPR_MASK_U32).wrapping_as(UInt32),
+            b = ((p >> 32) & EXPR_MASK_U32).wrapping_as(UInt32),
+            c = (q & EXPR_MASK_U32).wrapping_as(UInt32),
+            d = ((q >> 32) & EXPR_MASK_U32).wrapping_as(UInt32),
+            hash = self.hash_of(id),
+        }
+    }
+
+    pub pure fn const_lv_off(self, id ExprId) Int
+        ensures result >= 0
+    {
+        self.field_b(id)
+    }
+
+    pub pure fn const_lv_len(self, id ExprId) Int
+        ensures result >= 0
+    {
+        self.field_c(id)
     }
 
     pub pure fn const_levels(self, id ExprId) List[LevelId] {
-        let nd = self.node(id)
-        let off = nd.b.as(Int)
-        let n = nd.c.as(Int)
+        let off = self.field_b(id)
+        let n = self.field_c(id)
         var out List[LevelId] = []
         var i = 0
-        while i < n && wrapping { off + i } < self.lv_pool.len() {
+        while i < n && wrapping { off + i } < self.num_lvs {
             out.push(self.lv_pool[wrapping { off + i }])
             i = wrapping { i + 1 }
         }
@@ -192,7 +331,7 @@ impl ExprArena {
     }
 
     pub pure fn nat_val(self, id ExprId) BigNat {
-        let idx = self.node(id).a.as(Int)
+        let idx = self.field_a(id)
         if idx >= 0 && idx < self.nat_pool.len() {
             self.nat_pool[idx]
         } else {
@@ -201,7 +340,7 @@ impl ExprArena {
     }
 
     pub pure fn str_val(self, id ExprId) Text {
-        let idx = self.node(id).a.as(Int)
+        let idx = self.field_a(id)
         if idx >= 0 && idx < self.str_pool.len() {
             self.str_pool[idx]
         } else {
@@ -209,26 +348,24 @@ impl ExprArena {
         }
     }
 
-    /// Marks the end of persistent exported expressions; subsequent nodes can be rolled back.
+    // -----------------------------------------------------------------------
+    // O(1) Watermark Sealing & Rollback
+    // -----------------------------------------------------------------------
+
     pub pure fn seal_base(inout self) {
         self.sealed = true
-        self.base_nodes = self.nodes.len()
-        self.base_lvs = self.lv_pool.len()
+        self.base_nodes = self.num_nodes
+        self.base_lvs = self.num_lvs
         self.base_nats = self.nat_pool.len()
         self.base_strs = self.str_pool.len()
     }
 
-    /// Rolls back transient expressions allocated during the last declaration check.
     pub pure fn rollback_to_base(inout self) {
         if !self.sealed {
             return
         }
-        while self.nodes.len() > self.base_nodes {
-            discard self.nodes.pop()
-        }
-        while self.lv_pool.len() > self.base_lvs {
-            discard self.lv_pool.pop()
-        }
+        self.num_nodes = self.base_nodes
+        self.num_lvs = self.base_lvs
         while self.nat_pool.len() > self.base_nats {
             discard self.nat_pool.pop()
         }
@@ -236,84 +373,169 @@ impl ExprArena {
             discard self.str_pool.pop()
         }
         self.hc_gen = wrapping { self.hc_gen + 1 }
-        if self.hc_gen <= 0 {
-            let n = self.hc_gens.len()
+        if self.hc_gen <= 0 || self.hc_gen >= EXPR_MASK_GEN {
+            let n = self.hc_table.len()
             var i = 0
             while i < n {
-                self.hc_gens[i] = 0
+                self.hc_table[i] = 0
                 i = wrapping { i + 1 }
             }
             self.hc_gen = 1
         }
     }
 
-    pure fn alloc_pod(
-        inout self,
-        tag ExprTag,
-        flags UInt8,
-        lbr UInt32,
-        a UInt32,
-        b UInt32,
-        c UInt32,
-        d UInt32,
-        h Int,
-    ) ExprId {
+    pure fn push_node(inout self, m Int, p Int, q Int, h Int) Int
+        ensures result >= 0
+    {
+        let id = if self.num_nodes >= 0 { self.num_nodes } else { 0 }
+        let base = wrapping { id << 2 }
+        if wrapping { base + 3 } < self.nodes_raw.len() {
+            self.nodes_raw[base] = m
+            self.nodes_raw[wrapping { base + 1 }] = p
+            self.nodes_raw[wrapping { base + 2 }] = q
+            self.nodes_raw[wrapping { base + 3 }] = h
+        } else {
+            self.nodes_raw.push(m)
+            self.nodes_raw.push(p)
+            self.nodes_raw.push(q)
+            self.nodes_raw.push(h)
+        }
+        self.num_nodes = wrapping { id + 1 }
+        id
+    }
+
+    pure fn push_lv(inout self, u LevelId) {
+        let idx = self.num_lvs
+        if idx < self.lv_pool.len() {
+            self.lv_pool[idx] = u
+        } else {
+            self.lv_pool.push(u)
+        }
+        self.num_lvs = wrapping { idx + 1 }
+    }
+
+    pure fn alloc_packed(inout self, m Int, p Int, q Int, h Int) ExprId {
         if self.sealed {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let base_slot = h & mask
-            var probe = 0
-            while probe < 4 {
-                let slot = wrapping { base_slot + probe } & mask
-                if self.hc_gens[slot] != gen {
-                    let id = self.nodes.len()
-                    self.nodes.push(ExprNode { tag, flags, lbr, a, b, c, d, hash = h })
-                    self.hc_slots[slot] = id
-                    self.hc_gens[slot] = gen
-                    return ExprId.from(id)
-                }
-                let cand = self.hc_slots[slot]
-                if cand >= 0 && cand < self.nodes.len() {
-                    let nd = self.nodes[cand]
-                    if nd.hash == h && nd.tag == tag && nd.flags == flags
-                        && nd.a == a && nd.b == b && nd.c == c && nd.d == d
-                    {
-                        return ExprId.from(cand)
-                    }
-                }
-                probe = wrapping { probe + 1 }
+            let s0 = h & mask
+            let cur_n = self.num_nodes
+            let e0 = self.hc_table[s0]
+            if ((e0 >> 32) & EXPR_MASK_U32) != gen {
+                let id = self.push_node(m, p, q, h)
+                self.hc_table[s0] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+                return ExprId.from(id)
             }
-            let id = self.nodes.len()
-            self.nodes.push(ExprNode { tag, flags, lbr, a, b, c, d, hash = h })
-            self.hc_slots[base_slot] = id
-            self.hc_gens[base_slot] = gen
+            let c0 = e0 & EXPR_MASK_U32
+            if c0 < cur_n {
+                let cb = wrapping { c0 << 2 }
+                if self.nodes_raw[wrapping { cb + 3 }] == h
+                    && self.nodes_raw[cb] == m
+                    && self.nodes_raw[wrapping { cb + 1 }] == p
+                    && self.nodes_raw[wrapping { cb + 2 }] == q
+                {
+                    return ExprId.from(c0)
+                }
+            }
+            let s1 = wrapping { s0 + 1 } & mask
+            let e1 = self.hc_table[s1]
+            if ((e1 >> 32) & EXPR_MASK_U32) != gen {
+                let id = self.push_node(m, p, q, h)
+                self.hc_table[s1] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+                return ExprId.from(id)
+            }
+            let c1 = e1 & EXPR_MASK_U32
+            if c1 < cur_n {
+                let cb = wrapping { c1 << 2 }
+                if self.nodes_raw[wrapping { cb + 3 }] == h
+                    && self.nodes_raw[cb] == m
+                    && self.nodes_raw[wrapping { cb + 1 }] == p
+                    && self.nodes_raw[wrapping { cb + 2 }] == q
+                {
+                    return ExprId.from(c1)
+                }
+            }
+            let id = self.push_node(m, p, q, h)
+            self.hc_table[s0] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
             return ExprId.from(id)
         }
-        let id = self.nodes.len()
-        self.nodes.push(ExprNode { tag, flags, lbr, a, b, c, d, hash = h })
-        ExprId.from(id)
+        ExprId.from(self.push_node(m, p, q, h))
     }
+
+    // -----------------------------------------------------------------------
+    // Constructors (zero heap allocations per node!)
+    // -----------------------------------------------------------------------
 
     pub pure fn mk_bvar(inout self, idx Int) ExprId
         requires idx >= 0
     {
-        let a = idx.wrapping_as(UInt32)
-        let lbr = wrapping { idx + 1 }.wrapping_as(UInt32)
-        let h = hash_expr5(0u8, idx, 0, 0, 0)
-        self.alloc_pod(BVar, 0u8, lbr, a, 0u32, 0u32, 0u32, h)
+        let m = pack_meta(TAG_BVAR, 0, wrapping { idx + 1 })
+        let p = pack_pair(idx, 0)
+        self.alloc_packed(m, p, 0, hash_expr2(TAG_BVAR, idx))
     }
 
     pub pure fn mk_fvar(inout self, fv FVarId) ExprId {
-        let a = fv.raw().wrapping_as(UInt32)
-        let h = hash_expr5(1u8, fv.raw(), 0, 0, 0)
-        self.alloc_pod(FVar, FLAG_HAS_FVAR, 0u32, a, 0u32, 0u32, 0u32, h)
+        let f = fv.raw()
+        let m = pack_meta(TAG_FVAR, FLAG_HAS_FVAR_I, 0)
+        self.alloc_packed(m, pack_pair(f, 0), 0, hash_expr2(TAG_FVAR, f))
     }
 
     pub pure fn mk_sort(inout self, lvl LevelId, levels LevelArena) ExprId {
-        let fl = if levels.has_param(lvl) { FLAG_HAS_LPARAM } else { 0u8 }
-        let a = lvl.raw().wrapping_as(UInt32)
-        let h = hash_expr5(2u8, lvl.raw(), 0, 0, 0)
-        self.alloc_pod(Sort, fl, 0u32, a, 0u32, 0u32, 0u32, h)
+        let fl = if levels.has_param(lvl) { FLAG_HAS_LPARAM_I } else { 0 }
+        let u = lvl.raw()
+        let m = pack_meta(TAG_SORT, fl, 0)
+        self.alloc_packed(m, pack_pair(u, 0), 0, hash_expr2(TAG_SORT, u))
+    }
+
+    pub pure fn mk_const0(inout self, nm NameId) ExprId {
+        let nr = nm.raw()
+        let m = pack_meta(TAG_CONST, 0, 0)
+        self.alloc_packed(m, pack_pair(nr, 0), 0, hash_expr2(TAG_CONST, nr))
+    }
+
+    pub pure fn mk_const1(inout self, nm NameId, u0 LevelId, levels LevelArena) ExprId {
+        let nr = nm.raw()
+        let fl = if levels.has_param(u0) { FLAG_HAS_LPARAM_I } else { 0 }
+        let m = pack_meta(TAG_CONST, fl, 0)
+        let h = hash_expr4(TAG_CONST, nr, 1, u0.raw())
+        if self.sealed {
+            let mask = self.hc_mask
+            let gen = self.hc_gen
+            let base_slot = h & mask
+            let cur_n = self.num_nodes
+            var probe = 0
+            while probe < 2 {
+                let slot = wrapping { base_slot + probe } & mask
+                let entry = self.hc_table[slot]
+                if ((entry >> 32) & EXPR_MASK_U32) != gen {
+                    break
+                }
+                let cand = entry & EXPR_MASK_U32
+                if cand < cur_n {
+                    let cb = wrapping { cand << 2 }
+                    if self.nodes_raw[wrapping { cb + 3 }] == h
+                        && (self.nodes_raw[cb] & 255) == TAG_CONST
+                        && (self.nodes_raw[wrapping { cb + 1 }] & EXPR_MASK_U32) == nr
+                        && (self.nodes_raw[wrapping { cb + 2 }] & EXPR_MASK_U32) == 1
+                    {
+                        let off0 = (self.nodes_raw[wrapping { cb + 1 }] >> 32) & EXPR_MASK_U32
+                        if self.lv_pool[off0] == u0 {
+                            return ExprId.from(cand)
+                        }
+                    }
+                }
+                probe = wrapping { probe + 1 }
+            }
+            let off = self.num_lvs
+            self.push_lv(u0)
+            let id = self.push_node(m, pack_pair(nr, off), pack_pair(1, 0), h)
+            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            return ExprId.from(id)
+        }
+        let off = self.num_lvs
+        self.push_lv(u0)
+        ExprId.from(self.push_node(m, pack_pair(nr, off), pack_pair(1, 0), h))
     }
 
     pub pure fn mk_const(inout self, nm NameId, us List[LevelId], levels LevelArena) ExprId {
@@ -321,34 +543,43 @@ impl ExprArena {
         if n == 0 {
             return self.mk_const0(nm)
         }
-        var fl = 0u8
-        var h = hash_expr5(3u8, nm.raw(), n, 0, 0)
+        if n == 1 {
+            return self.mk_const1(nm, us[0], levels)
+        }
+        let nr = nm.raw()
+        var fl = 0
+        var h = hash_expr3(TAG_CONST, nr, n)
         var i = 0
         while i < n {
             let u = us[i]
             if levels.has_param(u) {
-                fl = FLAG_HAS_LPARAM
+                fl = FLAG_HAS_LPARAM_I
             }
             h = wrapping { (h ^ u.raw()) * 1099511628211 }
             i = wrapping { i + 1 }
         }
+        let m = pack_meta(TAG_CONST, fl, 0)
         if self.sealed {
             let mask = self.hc_mask
             let gen = self.hc_gen
             let base_slot = h & mask
-            let nm32 = nm.raw().wrapping_as(UInt32)
-            let n32 = n.wrapping_as(UInt32)
+            let cur_n = self.num_nodes
             var probe = 0
-            while probe < 4 {
+            while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
-                if self.hc_gens[slot] != gen {
+                let entry = self.hc_table[slot]
+                if ((entry >> 32) & EXPR_MASK_U32) != gen {
                     break
                 }
-                let cand = self.hc_slots[slot]
-                if cand >= 0 && cand < self.nodes.len() {
-                    let nd = self.nodes[cand]
-                    if nd.hash == h && nd.tag == Const && nd.a == nm32 && nd.c == n32 {
-                        let off0 = nd.b.as(Int)
+                let cand = entry & EXPR_MASK_U32
+                if cand < cur_n {
+                    let cb = wrapping { cand << 2 }
+                    if self.nodes_raw[wrapping { cb + 3 }] == h
+                        && (self.nodes_raw[cb] & 255) == TAG_CONST
+                        && (self.nodes_raw[wrapping { cb + 1 }] & EXPR_MASK_U32) == nr
+                        && (self.nodes_raw[wrapping { cb + 2 }] & EXPR_MASK_U32) == n
+                    {
+                        let off0 = (self.nodes_raw[wrapping { cb + 1 }] >> 32) & EXPR_MASK_U32
                         var eq = true
                         var k = 0
                         while k < n {
@@ -365,60 +596,37 @@ impl ExprArena {
                 }
                 probe = wrapping { probe + 1 }
             }
-            let off = self.lv_pool.len()
+            let off = self.num_lvs
             i = 0
             while i < n {
-                self.lv_pool.push(us[i])
+                self.push_lv(us[i])
                 i = wrapping { i + 1 }
             }
-            let id = self.nodes.len()
-            self.nodes.push(ExprNode {
-                    tag = Const,
-                    flags = fl,
-                    lbr = 0u32,
-                    a = nm32,
-                    b = off.wrapping_as(UInt32),
-                    c = n32,
-                    d = 0u32,
-                    hash = h,
-            })
-            let slot = wrapping { base_slot + (if probe < 4 { probe } else { 0 }) } & mask
-            self.hc_slots[slot] = id
-            self.hc_gens[slot] = gen
+            let id = self.push_node(m, pack_pair(nr, off), pack_pair(n, 0), h)
+            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
             return ExprId.from(id)
         }
-        let off = self.lv_pool.len()
+        let off = self.num_lvs
         i = 0
         while i < n {
-            self.lv_pool.push(us[i])
+            self.push_lv(us[i])
             i = wrapping { i + 1 }
         }
-        let id = self.nodes.len()
-        self.nodes.push(ExprNode {
-                tag = Const,
-                flags = fl,
-                lbr = 0u32,
-                a = nm.raw().wrapping_as(UInt32),
-                b = off.wrapping_as(UInt32),
-                c = n.wrapping_as(UInt32),
-                d = 0u32,
-                hash = h,
-        })
-        ExprId.from(id)
-    }
-
-    pub pure fn mk_const0(inout self, nm NameId) ExprId {
-        let h = hash_expr5(3u8, nm.raw(), 0, 0, 0)
-        self.alloc_pod(Const, 0u8, 0u32, nm.raw().wrapping_as(UInt32), 0u32, 0u32, 0u32, h)
+        ExprId.from(self.push_node(m, pack_pair(nr, off), pack_pair(n, 0), h))
     }
 
     pub pure fn mk_app(inout self, func ExprId, arg ExprId) ExprId {
-        let nf = self.node(func)
-        let na = self.node(arg)
-        let fl = (nf.flags | na.flags) & (FLAG_HAS_FVAR | FLAG_HAS_LPARAM)
-        let lbr = max_u32(nf.lbr, na.lbr)
-        let h = hash_expr5(4u8, nf.hash, na.hash, 0, 0)
-        self.alloc_pod(App, fl, lbr, func.raw().wrapping_as(UInt32), arg.raw().wrapping_as(UInt32), 0u32, 0u32, h)
+        let fi = func.raw()
+        let ai = arg.raw()
+        let fb = wrapping { fi << 2 }
+        let ab = wrapping { ai << 2 }
+        let mf = self.nodes_raw[fb]
+        let ma = self.nodes_raw[ab]
+        let fl = ((mf | ma) >> 8) & FLAG_PROPAGATE_MASK
+        let lbr = max_int((mf >> 16) & EXPR_MASK_U32, (ma >> 16) & EXPR_MASK_U32)
+        let h = hash_expr3(TAG_APP, self.nodes_raw[wrapping { fb + 3 }], self.nodes_raw[wrapping { ab + 3 }])
+        self.alloc_packed(pack_meta(TAG_APP, fl, lbr), pack_pair(fi, ai), 0, h)
     }
 
     pub pure fn mk_apps(inout self, func ExprId, args List[ExprId]) ExprId {
@@ -433,96 +641,91 @@ impl ExprArena {
     }
 
     pub pure fn mk_lam(inout self, name NameId, ty ExprId, body ExprId, bi BinderInfo) ExprId {
-        let nt = self.node(ty)
-        let nb = self.node(body)
-        let fl = ((nt.flags | nb.flags) & (FLAG_HAS_FVAR | FLAG_HAS_LPARAM)) | (bi.to_u8() << 3u8)
-        let lbr = max_u32(nt.lbr, dec_u32(nb.lbr))
-        // Alpha-invariant hash: ignore binder name & binderInfo so alpha-eq terms share hashes!
-        let h = hash_expr5(5u8, nt.hash, nb.hash, 0, 0)
-        self.alloc_pod(
-            Lam,
-            fl,
-            lbr,
-            ty.raw().wrapping_as(UInt32),
-            body.raw().wrapping_as(UInt32),
-            name.raw().wrapping_as(UInt32),
-            0u32,
-            h
-        )
+        let ti = ty.raw()
+        let bi_id = body.raw()
+        let tb = wrapping { ti << 2 }
+        let bb = wrapping { bi_id << 2 }
+        let mt = self.nodes_raw[tb]
+        let mb = self.nodes_raw[bb]
+        let fl = (((mt | mb) >> 8) & FLAG_PROPAGATE_MASK) | (bi.to_u8().as(Int) << 3)
+        let lbr = max_int((mt >> 16) & EXPR_MASK_U32, dec_int((mb >> 16) & EXPR_MASK_U32))
+        let h = hash_expr3(TAG_LAM, self.nodes_raw[wrapping { tb + 3 }], self.nodes_raw[wrapping { bb + 3 }])
+        self.alloc_packed(pack_meta(TAG_LAM, fl, lbr), pack_pair(ti, bi_id), pack_pair(name.raw(), 0), h)
     }
 
     pub pure fn mk_forall(inout self, name NameId, ty ExprId, body ExprId, bi BinderInfo) ExprId {
-        let nt = self.node(ty)
-        let nb = self.node(body)
-        let fl = ((nt.flags | nb.flags) & (FLAG_HAS_FVAR | FLAG_HAS_LPARAM)) | (bi.to_u8() << 3u8)
-        let lbr = max_u32(nt.lbr, dec_u32(nb.lbr))
-        let h = hash_expr5(6u8, nt.hash, nb.hash, 0, 0)
-        self.alloc_pod(
-            ForallE,
-            fl,
-            lbr,
-            ty.raw().wrapping_as(UInt32),
-            body.raw().wrapping_as(UInt32),
-            name.raw().wrapping_as(UInt32),
-            0u32,
-            h
-        )
+        let ti = ty.raw()
+        let bi_id = body.raw()
+        let tb = wrapping { ti << 2 }
+        let bb = wrapping { bi_id << 2 }
+        let mt = self.nodes_raw[tb]
+        let mb = self.nodes_raw[bb]
+        let fl = (((mt | mb) >> 8) & FLAG_PROPAGATE_MASK) | (bi.to_u8().as(Int) << 3)
+        let lbr = max_int((mt >> 16) & EXPR_MASK_U32, dec_int((mb >> 16) & EXPR_MASK_U32))
+        let h = hash_expr3(TAG_FORALL, self.nodes_raw[wrapping { tb + 3 }], self.nodes_raw[wrapping { bb + 3 }])
+        self.alloc_packed(pack_meta(TAG_FORALL, fl, lbr), pack_pair(ti, bi_id), pack_pair(name.raw(), 0), h)
     }
 
     pub pure fn mk_let(inout self, name NameId, ty ExprId, val ExprId, body ExprId, nondep Bool) ExprId {
-        let nt = self.node(ty)
-        let nv = self.node(val)
-        let nb = self.node(body)
-        let base_fl = (nt.flags | nv.flags | nb.flags) & (FLAG_HAS_FVAR | FLAG_HAS_LPARAM)
-        let fl = if nondep { base_fl | FLAG_NONDEP } else { base_fl }
-        let lbr = max_u32(max_u32(nt.lbr, nv.lbr), dec_u32(nb.lbr))
-        let h = hash_expr5(7u8, nt.hash, nv.hash, nb.hash, 0)
-        self.alloc_pod(
-            LetE,
-            fl,
-            lbr,
-            ty.raw().wrapping_as(UInt32),
-            val.raw().wrapping_as(UInt32),
-            body.raw().wrapping_as(UInt32),
-            name.raw().wrapping_as(UInt32),
-            h,
+        let ti = ty.raw()
+        let vi = val.raw()
+        let bi_id = body.raw()
+        let tb = wrapping { ti << 2 }
+        let vb = wrapping { vi << 2 }
+        let bb = wrapping { bi_id << 2 }
+        let mt = self.nodes_raw[tb]
+        let mv = self.nodes_raw[vb]
+        let mb = self.nodes_raw[bb]
+        let base_fl = ((mt | mv | mb) >> 8) & FLAG_PROPAGATE_MASK
+        let fl = if nondep { base_fl | FLAG_NONDEP_I } else { base_fl }
+        let lbr = max_int(
+            max_int((mt >> 16) & EXPR_MASK_U32, (mv >> 16) & EXPR_MASK_U32),
+            dec_int((mb >> 16) & EXPR_MASK_U32),
         )
+        let h = hash_expr4(
+            TAG_LET,
+            self.nodes_raw[wrapping { tb + 3 }],
+            self.nodes_raw[wrapping { vb + 3 }],
+            self.nodes_raw[wrapping { bb + 3 }],
+        )
+        self.alloc_packed(pack_meta(TAG_LET, fl, lbr), pack_pair(ti, vi), pack_pair(bi_id, name.raw()), h)
     }
 
     pub pure fn mk_proj(inout self, type_name NameId, idx Int, struct_expr ExprId) ExprId
         requires idx >= 0
     {
-        let ns = self.node(struct_expr)
-        let fl = ns.flags & (FLAG_HAS_FVAR | FLAG_HAS_LPARAM)
-        let h = hash_expr5(8u8, ns.hash, type_name.raw(), idx, 0)
-        self.alloc_pod(
-            Proj,
-            fl,
-            ns.lbr,
-            struct_expr.raw().wrapping_as(UInt32),
-            type_name.raw().wrapping_as(UInt32),
-            idx.wrapping_as(UInt32),
-            0u32,
-            h,
-        )
+        let si = struct_expr.raw()
+        let sb = wrapping { si << 2 }
+        let ms = self.nodes_raw[sb]
+        let fl = (ms >> 8) & FLAG_PROPAGATE_MASK
+        let lbr = (ms >> 16) & EXPR_MASK_U32
+        let tn = type_name.raw()
+        let h = hash_expr4(TAG_PROJ, self.nodes_raw[wrapping { sb + 3 }], tn, idx)
+        self.alloc_packed(pack_meta(TAG_PROJ, fl, lbr), pack_pair(si, tn), pack_pair(idx, 0), h)
     }
 
     pub pure fn mk_nat_val(inout self, v BigNat) ExprId {
-        let h = hash_expr5(9u8, v.hash_val(), 0, 0, 0)
+        let h = hash_expr2(TAG_NAT_VAL, v.hash_val())
+        let m = pack_meta(TAG_NAT_VAL, 0, 0)
         if self.sealed {
             let mask = self.hc_mask
             let gen = self.hc_gen
             let base_slot = h & mask
+            let cur_n = self.num_nodes
             var probe = 0
-            while probe < 4 {
+            while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
-                if self.hc_gens[slot] != gen {
+                let entry = self.hc_table[slot]
+                if ((entry >> 32) & EXPR_MASK_U32) != gen {
                     break
                 }
-                let cand = self.hc_slots[slot]
-                if cand >= 0 && cand < self.nodes.len() {
-                    let nd = self.nodes[cand]
-                    if nd.hash == h && nd.tag == NatVal && self.nat_pool[nd.a.as(Int)].eq(v) {
+                let cand = entry & EXPR_MASK_U32
+                if cand < cur_n {
+                    let cb = wrapping { cand << 2 }
+                    if self.nodes_raw[wrapping { cb + 3 }] == h
+                        && (self.nodes_raw[cb] & 255) == TAG_NAT_VAL
+                        && self.nat_pool[self.nodes_raw[wrapping { cb + 1 }] & EXPR_MASK_U32].eq(v)
+                    {
                         return ExprId.from(cand)
                     }
                 }
@@ -530,36 +733,14 @@ impl ExprArena {
             }
             let pid = self.nat_pool.len()
             self.nat_pool.push(v)
-            let id = self.nodes.len()
-            self.nodes.push(ExprNode {
-                    tag = NatVal,
-                    flags = 0u8,
-                    lbr = 0u32,
-                    a = pid.wrapping_as(UInt32),
-                    b = 0u32,
-                    c = 0u32,
-                    d = 0u32,
-                    hash = h,
-            })
-            let slot = wrapping { base_slot + (if probe < 4 { probe } else { 0 }) } & mask
-            self.hc_slots[slot] = id
-            self.hc_gens[slot] = gen
+            let id = self.push_node(m, pack_pair(pid, 0), 0, h)
+            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
             return ExprId.from(id)
         }
         let pid = self.nat_pool.len()
         self.nat_pool.push(v)
-        let id = self.nodes.len()
-        self.nodes.push(ExprNode {
-                tag = NatVal,
-                flags = 0u8,
-                lbr = 0u32,
-                a = pid.wrapping_as(UInt32),
-                b = 0u32,
-                c = 0u32,
-                d = 0u32,
-                hash = h,
-        })
-        ExprId.from(id)
+        ExprId.from(self.push_node(m, pack_pair(pid, 0), 0, h))
     }
 
     pub pure fn mk_str_val(inout self, s Text) ExprId {
@@ -569,21 +750,27 @@ impl ExprArena {
             sh = wrapping { (sh ^ s.byte_at(si)) * 1099511628211 }
             si = wrapping { si + 1 }
         }
-        let h = hash_expr5(10u8, sh, s.len(), 0, 0)
+        let h = hash_expr3(TAG_STR_VAL, sh, s.len())
+        let m = pack_meta(TAG_STR_VAL, 0, 0)
         if self.sealed {
             let mask = self.hc_mask
             let gen = self.hc_gen
             let base_slot = h & mask
+            let cur_n = self.num_nodes
             var probe = 0
-            while probe < 4 {
+            while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
-                if self.hc_gens[slot] != gen {
+                let entry = self.hc_table[slot]
+                if ((entry >> 32) & EXPR_MASK_U32) != gen {
                     break
                 }
-                let cand = self.hc_slots[slot]
-                if cand >= 0 && cand < self.nodes.len() {
-                    let nd = self.nodes[cand]
-                    if nd.hash == h && nd.tag == StrVal && self.str_pool[nd.a.as(Int)] == s {
+                let cand = entry & EXPR_MASK_U32
+                if cand < cur_n {
+                    let cb = wrapping { cand << 2 }
+                    if self.nodes_raw[wrapping { cb + 3 }] == h
+                        && (self.nodes_raw[cb] & 255) == TAG_STR_VAL
+                        && self.str_pool[self.nodes_raw[wrapping { cb + 1 }] & EXPR_MASK_U32] == s
+                    {
                         return ExprId.from(cand)
                     }
                 }
@@ -591,67 +778,77 @@ impl ExprArena {
             }
             let pid = self.str_pool.len()
             self.str_pool.push(s)
-            let id = self.nodes.len()
-            self.nodes.push(ExprNode {
-                    tag = StrVal,
-                    flags = 0u8,
-                    lbr = 0u32,
-                    a = pid.wrapping_as(UInt32),
-                    b = 0u32,
-                    c = 0u32,
-                    d = 0u32,
-                    hash = h,
-            })
-            let slot = wrapping { base_slot + (if probe < 4 { probe } else { 0 }) } & mask
-            self.hc_slots[slot] = id
-            self.hc_gens[slot] = gen
+            let id = self.push_node(m, pack_pair(pid, 0), 0, h)
+            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
             return ExprId.from(id)
         }
         let pid = self.str_pool.len()
         self.str_pool.push(s)
-        let id = self.nodes.len()
-        self.nodes.push(ExprNode {
-                tag = StrVal,
-                flags = 0u8,
-                lbr = 0u32,
-                a = pid.wrapping_as(UInt32),
-                b = 0u32,
-                c = 0u32,
-                d = 0u32,
-                hash = h,
-        })
-        ExprId.from(id)
+        ExprId.from(self.push_node(m, pack_pair(pid, 0), 0, h))
     }
 
-    /// Unwinds `(((head arg0) arg1) ... arg_{n-1})` into `(head, [arg0, ..., arg_{n-1}])`.
-    pub pure fn unwind_app(self, e ExprId) (ExprId, List[ExprId]) {
-        var cur = e
-        var rev List[ExprId] = []
-        while self.node(cur).tag == App {
-            let nd = self.node(cur)
-            rev.push(ExprId.from(nd.b.as(Int)))
-            cur = ExprId.from(nd.a.as(Int))
-        }
-        let n = rev.len()
-        if n <= 1 {
-            return (cur, rev)
-        }
+    /// Unwinds `(((head arg0) arg1) ... arg_{n-1})` into `[arg0, ..., arg_{n-1}]`
+    /// using single-allocation in-place reversal (zero tuple wrapper!).
+    pub pure fn unwind_app_args(self, e ExprId) List[ExprId] {
+        var cur = e.raw()
         var args List[ExprId] = []
-        var i = wrapping { n - 1 }
-        while i >= 0 {
-            args.push(rev[i])
-            i = wrapping { i - 1 }
+        let n_nodes = self.num_nodes
+        while cur >= 0 && cur < n_nodes {
+            let b = wrapping { cur << 2 }
+            if (self.nodes_raw[b] & 255) != TAG_APP {
+                break
+            }
+            let p = self.nodes_raw[wrapping { b + 1 }]
+            args.push(ExprId.from((p >> 32) & EXPR_MASK_U32))
+            cur = p & EXPR_MASK_U32
         }
-        (cur, args)
+        let n = args.len()
+        if n > 1 {
+            var lo = 0
+            var hi = wrapping { n - 1 }
+            while lo < hi {
+                let tmp = args[lo]
+                args[lo] = args[hi]
+                args[hi] = tmp
+                lo = wrapping { lo + 1 }
+                hi = wrapping { hi - 1 }
+            }
+        }
+        args
     }
 
-    /// Returns the head of an application spine without allocating an args list.
+    pub pure fn unwind_app(self, e ExprId) (ExprId, List[ExprId]) {
+        let head = self.app_head(e)
+        (head, self.unwind_app_args(e))
+    }
+
     pub pure fn app_head(self, e ExprId) ExprId {
-        var cur = e
-        while self.node(cur).tag == App {
-            let nd = self.node(cur)
-            cur = ExprId.from(nd.a.as(Int))
+        var cur = e.raw()
+        let n_nodes = self.num_nodes
+        while cur >= 0 && cur < n_nodes {
+            let b = wrapping { cur << 2 }
+            if (self.nodes_raw[b] & 255) != TAG_APP {
+                break
+            }
+            cur = self.nodes_raw[wrapping { b + 1 }] & EXPR_MASK_U32
         }
-        cur
+        ExprId.from(if cur >= 0 { cur } else { 0 })
+    }
+
+    pub pure fn app_head_and_arity_packed(self, e ExprId) Int {
+        var cur = e.raw()
+        var arity = 0
+        let n_nodes = self.num_nodes
+        while cur >= 0 && cur < n_nodes {
+            let b = wrapping { cur << 2 }
+            if (self.nodes_raw[b] & 255) != TAG_APP {
+                break
+            }
+            cur = self.nodes_raw[wrapping { b + 1 }] & EXPR_MASK_U32
+            arity = wrapping { arity + 1 }
+        }
+        let h = if cur >= 0 { cur } else { 0 }
+        wrapping { ((arity & EXPR_MASK_U32) << 32) | (h & EXPR_MASK_U32) }
     }
 }
