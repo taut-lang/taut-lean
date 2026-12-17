@@ -7,6 +7,40 @@ import taut_lean.formal_core.{NameId, LevelId, ExprId, FVarId, BinderInfo, IntCa
 import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl, KernelState}
 import taut_lean.lean_meta.{LMVarId, MetaLocalCtx, MetavarContext, InstanceSynth}
 
+pure fn is_auto_implicit_name(s Text) Bool {
+    let n = s.len()
+    if n == 0 || s.match("_" | "Type" | "Prop" | "Sort") { return false }
+    let b0 = s.byte_at(0)
+    // Reject any dotted/qualified identifier
+    var i = 0
+    while i < n {
+        if s.byte_at(i) == 46 { return false }
+        i = wrapping { i + 1 }
+    }
+    // Single ASCII letter + optional digits/primes (e.g. `K`, `V`, `T`, `E`, `a`, `a1`, `K'`)
+    if (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) {
+        var j = 1
+        while j < n {
+            let b = s.byte_at(j)
+            if !((b >= 48 && b <= 57) || b == 39) { return false }
+            j = wrapping { j + 1 }
+        }
+        return true
+    }
+    // Single Unicode letter (e.g. Greek `α`, `β`, `γ`) + optional digits/primes
+    if b0 >= 128 {
+        let sz = if (b0 & 224) == 192 { 2 } else if (b0 & 240) == 224 { 3 } else { 4 }
+        var j = sz
+        while j < n {
+            let b = s.byte_at(j)
+            if !((b >= 48 && b <= 57) || b == 39) { return false }
+            j = wrapping { j + 1 }
+        }
+        return true
+    }
+    false
+}
+
 impl Elaborator {
     // =========================================================================
     // 2. Declaration Elaboration (`elab_decl`, `elab_file`, `verify_source`)
@@ -69,24 +103,66 @@ impl Elaborator {
     }
 
     pure fn derive_inhabited_for(inout self, full_name Text, ctor_name NameId, num_params Int, num_fields Int) {
-        if num_params != 0 { return }
         let ind_nm = self.ks.names.intern_dotted(full_name)
-        let ind_c = self.ks.exprs.mk_const0(ind_nm)
         let c_decl = self.ks.env.get_decl(self.ks.env.lookup_idx(ctor_name))
+        var ind_app = self.ks.exprs.mk_const0(ind_nm)
         var cur_e = self.ks.exprs.mk_const0(ctor_name)
         var cur_ty = c_decl.ty
+        var wrap_fvs List[FVarId] = []
+        var wrap_nms List[NameId] = []
+        var wrap_tys List[ExprId] = []
+        var wrap_bis List[BinderInfo] = []
+        var lctx = MetaLocalCtx.new()
+        let inh_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Inhabited"))
+        var pi = 0
+        while pi < num_params {
+            let fnd = self.ks.exprs.node(cur_ty)
+            if fnd.tag != ForallE { return }
+            let dom = ExprId.from(fnd.a.as(Int))
+            let pnm = self.ks.names.intern_dotted("_p" ++ text.from_int(pi))
+            let pfv = self.ks.lctx.push_decl(dom)
+            let pfve = self.ks.exprs.mk_fvar(pfv)
+            wrap_fvs.push(pfv); wrap_nms.push(pnm); wrap_tys.push(dom); wrap_bis.push(Implicit)
+            lctx.push_decl(pfv, pnm, dom, Implicit)
+            ind_app = self.ks.exprs.mk_app(ind_app, pfve)
+            cur_e = self.ks.exprs.mk_app(cur_e, pfve)
+            cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), pfve)
+            // Offer local `[Inhabited _pi]` for Type-sorted parameters (kept only if needed!)
+            let dnd = self.ks.exprs.node(dom)
+            if dnd.tag == Sort && LevelId.from(dnd.a.as(Int)) == self.ks.levels.mk_nat(1) {
+                let it = self.ks.exprs.mk_app(inh_c, pfve)
+                let inm = self.ks.names.intern_dotted("_inst_p" ++ text.from_int(pi))
+                let ifv = self.ks.lctx.push_decl(it)
+                lctx.push_decl(ifv, inm, it, InstImplicit)
+            }
+            pi = wrapping { pi + 1 }
+        }
         var fi = 0
         while fi < num_fields {
             let fnd = self.ks.exprs.node(cur_ty)
             if fnd.tag != ForallE { return }
             let dom = ExprId.from(fnd.a.as(Int))
-            let inh_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Inhabited"))
             let goal = self.ks.exprs.mk_app(inh_c, dom)
             var mctx = MetavarContext.new()
             var synth = InstanceSynth.default()
-            let inst_e = match synth.synth(self.tc_env, mctx, self.ks, MetaLocalCtx.new(), goal) {
+            let inst_e = match synth.synth(self.tc_env, mctx, self.ks, lctx, goal) {
                 Ok(ie) => ie
                 Err(_) => return
+            }
+            // If `inst_e` used one of the provisional local `[Inhabited _pi]` FVars, add it as a binder!
+            let ind_inst = self.ks.exprs.node(inst_e)
+            if ind_inst.tag == FVar {
+                let ifv = FVarId.from(ind_inst.a.as(Int))
+                var already = false
+                for _, wf in wrap_fvs { if wf == ifv { already = true; break } }
+                if !already {
+                    match lctx.find_by_fvar(ifv) {
+                        Some(ld) => {
+                            wrap_fvs.push(ifv); wrap_nms.push(ld.user_name); wrap_tys.push(ld.ty); wrap_bis.push(InstImplicit)
+                        }
+                        None => {}
+                    }
+                }
             }
             let def_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Inhabited.default"))
             let val = self.ks.exprs.mk_apps(def_c, [dom, inst_e])
@@ -94,10 +170,11 @@ impl Elaborator {
             cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), val)
             fi = wrapping { fi + 1 }
         }
-        let inh_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Inhabited"))
         let inh_mk = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Inhabited.mk"))
-        let ty = self.ks.exprs.mk_app(inh_c, ind_c)
-        let val = self.ks.exprs.mk_apps(inh_mk, [ind_c, cur_e])
+        let ty0 = self.ks.exprs.mk_app(inh_c, ind_app)
+        let val0 = self.ks.exprs.mk_apps(inh_mk, [ind_app, cur_e])
+        let ty = IndBuilder.wrap_forall(self.ks, wrap_fvs, wrap_nms, wrap_tys, wrap_bis, ty0)
+        let val = IndBuilder.wrap_lam(self.ks, wrap_fvs, wrap_nms, wrap_tys, wrap_bis, val0)
         let iname = "instInhabited_" ++ full_name
         if IndBuilder.register_def(self.ks, iname, [], ty, val, HintRegular, 2).is_ok() {
             discard self.tc_env.add_instance_dotted(self.ks, iname, 100)
@@ -331,6 +408,27 @@ impl Elaborator {
                 }
             }
         }
+        // Lean 4 `autoImplicit`: auto-bind unbound single-letter / Greek type vars in signature!
+        var sig_bound List[Text] = []
+        for _, lv in self.local_vars { sig_bound.push(lv.name) }
+        var auto_cands List[Text] = []
+        for _, dbid in dn.binders {
+            let dbn = arena.binder(dbid)
+            if dbn.has_ty {
+                arena.collect_free_idents(dbn.ty, sig_bound, auto_cands, 0)
+            }
+            for _, dnm in dbn.names { sig_bound.push(dnm) }
+        }
+        if dn.has_ty {
+            arena.collect_free_idents(dn.ty, sig_bound, auto_cands, 0)
+        }
+        let type0_sort = self.ks.exprs.mk_sort(self.ks.levels.mk_nat(1), self.ks.levels)
+        for _, cand in auto_cands {
+            if is_auto_implicit_name(cand) && self.resolve_const_name(cand).is_none() {
+                let fv = self.push_local(cand, type0_sort)
+                fvs.push(fv); nms.push(self.ks.names.intern_dotted(cand)); tys.push(type0_sort); bis.push(Implicit)
+            }
+        }
         let (bfvs, bnms, btys, bbis) = self.elab_binders_push(arena, dn.binders)?
         for i, fv in bfvs {
             fvs.push(fv); nms.push(bnms[i]); tys.push(btys[i]); bis.push(bbis[i])
@@ -432,12 +530,30 @@ impl Elaborator {
                 }
             }
             if !did_rec {
-                let (ve, vty) = self.elab_term(arena, dn.val, exp_ret)?
-                body_e = ve; body_ty = vty
+                match self.elab_term(arena, dn.val, exp_ret) {
+                    Ok((ve, vty)) => {
+                        body_e = ve
+                        body_ty = vty
+                    }
+                    Err(fe) => {
+                        let ln = if fe.line > 0 { fe.line } else { dn.line }
+                        let cl = if fe.line > 0 { fe.col } else { dn.col }
+                        return Err(FrontError.new(fe.kind, full_name ++ ": " ++ fe.detail, ln, cl))
+                    }
+                }
             }
         }
-        let full_ty0 = IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, match exp_ret { Some(t) => t None => body_ty })
-        let full_val0 = IndBuilder.wrap_lam(self.ks, fvs, nms, tys, bis, body_e)
+        discard self.solve_pending_insts()?
+        let ret_ty_raw = match exp_ret { Some(t) => t None => body_ty }
+        var ret_ty_inst = self.mctx.instantiate_mvars(self.ks, ret_ty_raw)
+        if is_inst {
+            ret_ty_inst = self.unfold_abbrevs(ret_ty_inst, 0)
+        }
+        let body_e_inst = self.mctx.instantiate_mvars(self.ks, body_e)
+        var tys_inst List[ExprId] = []
+        for _, t_i in tys { tys_inst.push(self.mctx.instantiate_mvars(self.ks, t_i)) }
+        let full_ty0 = IndBuilder.wrap_forall(self.ks, fvs, nms, tys_inst, bis, ret_ty_inst)
+        let full_val0 = IndBuilder.wrap_lam(self.ks, fvs, nms, tys_inst, bis, body_e_inst)
         let final_ty = self.finalize_decl_expr(full_ty0, dn.line, dn.col)?
         let final_val = self.finalize_decl_expr(full_val0, dn.line, dn.col)?
 
@@ -653,10 +769,16 @@ impl Elaborator {
         })
     }
 
+    /// Verifies a `.lean` source string using an already-initialized `Elaborator` snapshot
+    /// (used by both `verify_source` and the warm sub-2ms `WorkerState` daemon).
+    pub pure fn verify_source_in_place(inout self, src Text) Result[FrontReport, FrontError] {
+        let (arena, decls) = Parser.parse_source(src)?
+        self.elab_file(arena, decls)
+    }
+
     /// End-to-end native Lean 4.x verification (zero external `lean` binary!).
     pub pure fn verify_source(src Text, opts FrontOptions) Result[FrontReport, FrontError] {
-        let (arena, decls) = Parser.parse_source(src)?
         var elab = Elaborator.new(opts)?
-        elab.elab_file(arena, decls)
+        elab.verify_source_in_place(src)
     }
 }

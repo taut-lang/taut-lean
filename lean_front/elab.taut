@@ -10,7 +10,7 @@ import std.text
 import taut_lean.formal_core.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl, KernelState, AxiomAuditReport}
 import taut_lean.lean_meta.{
-    MVarId, MetaLocalCtx, MetavarContext, Unifier, TypeclassEnv, InstanceSynth,
+    MVarId, MetaLocalCtx, MetavarContext, Unifier, TypeclassEnv, InstanceSynth, DiscrTree,
 }
 
 // =========================================================================
@@ -389,6 +389,111 @@ impl Elaborator {
         Ok((c, ty))
     }
 
+    /// Recursively unfolds `HintAbbrev` definitions (e.g. `Bytes -> List UInt8`,
+    /// `TautGhostMap K V -> K -> V`) inside type expressions so `DiscrTree` matches
+    /// through transparent type abbreviations, while preserving registered class heads
+    /// such as `DecidableEq`.
+    pub pure fn unfold_abbrevs(inout self, e0 ExprId, depth Int) ExprId {
+        if depth > 32 { return e0 }
+        let e = self.mctx.instantiate_mvars(self.ks, e0)
+        let d1 = wrapping { depth + 1 }
+        let (hd, args) = self.ks.exprs.unwind_app(e)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            if !self.tc_env.is_class(nm) {
+                let didx = self.ks.env.lookup_idx(nm)
+                if didx >= 0 {
+                    let decl = self.ks.env.get_decl(didx)
+                    if decl.kind == DeclDef && decl.hint_kind == HintAbbrev {
+                        match self.ks.unfold_definition_step(e) {
+                            Some(u) => {
+                                let w = self.mctx.whnf_meta_core(self.ks, u, 0)
+                                return self.unfold_abbrevs(w, d1)
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            if args.len() == 0 { return e }
+            var changed = false
+            var nargs List[ExprId] = []
+            for _, a in args {
+                let na = self.unfold_abbrevs(a, d1)
+                if na != a { changed = true }
+                nargs.push(na)
+            }
+            return if changed { self.ks.exprs.mk_apps(hd, nargs) } else { e }
+        }
+        let nd = self.ks.exprs.node(e)
+        match nd.tag {
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                let nf = self.unfold_abbrevs(f, d1)
+                let na = self.unfold_abbrevs(a, d1)
+                if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
+            }
+            ForallE => {
+                let dom = ExprId.from(nd.a.as(Int))
+                let body = ExprId.from(nd.b.as(Int))
+                let ndom = self.unfold_abbrevs(dom, d1)
+                let nbody = self.unfold_abbrevs(body, d1)
+                if ndom == dom && nbody == body {
+                    e
+                } else {
+                    self.ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), ndom, nbody, self.ks.exprs.binder_info(e))
+                }
+            }
+            _ => e
+        }
+    }
+
+    pure fn has_unassigned_mvar(self, e ExprId, depth Int) Bool {
+        if depth > 48 { return false }
+        let nd = self.ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FVar => match self.mctx.expr_to_mvar(self.ks, e) {
+                Some(mid) => !self.mctx.is_mvar_assigned(mid)
+                None => false
+            }
+            App | Lam | ForallE =>
+            self.has_unassigned_mvar(ExprId.from(nd.a.as(Int)), d1)
+                || self.has_unassigned_mvar(ExprId.from(nd.b.as(Int)), d1)
+            LetE =>
+            self.has_unassigned_mvar(ExprId.from(nd.a.as(Int)), d1)
+                || self.has_unassigned_mvar(ExprId.from(nd.b.as(Int)), d1)
+                || self.has_unassigned_mvar(ExprId.from(nd.c.as(Int)), d1)
+            Proj => self.has_unassigned_mvar(ExprId.from(nd.a.as(Int)), d1)
+            _ => false
+        }
+    }
+
+    pure fn inst_goal_inputs_ready(inout self, goal_ty ExprId) Bool {
+        let (hd, args) = self.ks.exprs.unwind_app(goal_ty)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag != Const { return false }
+        let cnm = NameId.from(hnd.a.as(Int))
+        let out_ps = self.tc_env.out_params_of(cnm)
+        var any_missing = false
+        for i, arg in args {
+            var is_out = false
+            for _, op in out_ps { if op == i { is_out = true; break } }
+            if !is_out && self.has_unassigned_mvar(arg, 0) {
+                any_missing = true
+                break
+            }
+        }
+        if !any_missing { return true }
+        if args.len() >= 2 && !self.has_unassigned_mvar(args[0], 0) {
+            let keys = DiscrTree.encode_expr(self.mctx, self.ks, goal_ty, out_ps)
+            return self.tc_env.tree.match_keys(keys).len() == 1
+        }
+        false
+    }
+
     pub pure fn solve_pending_insts(inout self) Result[Bool, FrontError] {
         var remaining List[PendingInst] = []
         for _, pi in self.pending_insts {
@@ -397,7 +502,12 @@ impl Elaborator {
                 Some(md) => md
                 None => continue
             }
-            let goal_ty = self.mctx.instantiate_mvars(self.ks, d.ty)
+            let goal_ty0 = self.mctx.instantiate_mvars(self.ks, d.ty)
+            let goal_ty = self.unfold_abbrevs(goal_ty0, 0)
+            if !self.inst_goal_inputs_ready(goal_ty) {
+                remaining.push(pi)
+                continue
+            }
             var synth = InstanceSynth.default()
             match synth.synth(self.tc_env, self.mctx, self.ks, pi.lctx, goal_ty) {
                 Ok(inst_e) => {
