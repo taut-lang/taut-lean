@@ -1,0 +1,587 @@
+// lean_meta/synth_inst.taut
+// Lean 4 Discrimination Tree (`DiscrTree`) & Tabled Typeclass Instance Synthesis
+// (`TypeclassEnv`, `InstanceSynth`) with out-parameter masking, local instance
+// priority, cycle detection, and fuel-bounded fail-closed backtracking.
+
+import std.ffi
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    BinderInfo,
+}
+import taut_lean.lean_kernel.{ExprTag, KernelState}
+
+// =========================================================================
+// 1. Discrimination Tree Keys & Flat-Arena `DiscrTree`
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum DiscrKeyTag {
+    KeyConst  = 0
+    KeyFVar   = 1
+    KeyNatLit = 2
+    KeyStrLit = 3
+    KeyArrow  = 4
+    KeyOther  = 5
+    KeyStar   = 6
+}
+
+pub record DiscrKey {
+    pub tag   DiscrKeyTag
+    pub data  Int
+    pub arity Int
+}
+
+impl DiscrKey {
+    pub pure fn star() DiscrKey { DiscrKey { tag = KeyStar, data = 0, arity = 0 } }
+    pub pure fn other() DiscrKey { DiscrKey { tag = KeyOther, data = 0, arity = 0 } }
+    pub pure fn arrow() DiscrKey { DiscrKey { tag = KeyArrow, data = 0, arity = 2 } }
+
+    pub pure fn eq(self, o DiscrKey) Bool {
+        self.tag == o.tag && self.data == o.data && self.arity == o.arity
+    }
+}
+
+pub record DiscrEdge {
+    pub key   DiscrKey
+    pub child Int
+}
+
+pub record DiscrNode {
+    pub edges  List[DiscrEdge]
+    pub values List[Int]
+}
+
+pub record DiscrTree {
+    pub nodes List[DiscrNode]
+}
+
+pure fn int_list_contains(xs List[Int], v Int) Bool {
+    for _, x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+pure fn hash_str_simple(s Text) Int {
+    var h = 1469598103934665603
+    var i = 0
+    while i < s.len() {
+        h = wrapping { (h ^ s.byte_at(i).as(Int)) * 1099511628211 }
+        i = wrapping { i + 1 }
+    }
+    h
+}
+
+impl MetavarContext {
+    pure fn encode_discr_rec(
+        self,
+        inout ks KernelState,
+        e0 ExprId,
+        mask_args List[Int],
+        depth Int,
+        inout out List[DiscrKey],
+    ) {
+        if depth <= 0 {
+            out.push(DiscrKey.star())
+            return
+        }
+        let e = self.instantiate_mvars(ks, e0)
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth - 1 }
+        match nd.tag {
+            BVar => out.push(DiscrKey.star())
+            FVar => if MetavarContext.is_any_mvar_fvar(ks, e) {
+                out.push(DiscrKey.star())
+            } else {
+                out.push(DiscrKey { tag = KeyFVar, data = nd.a.as(Int), arity = 0 })
+            }
+            Const => out.push(DiscrKey { tag = KeyConst, data = nd.a.as(Int), arity = 0 })
+            NatVal => out.push(DiscrKey { tag = KeyNatLit, data = ks.exprs.nat_val(e).hash_val(), arity = 0 })
+            StrVal => out.push(DiscrKey { tag = KeyStrLit, data = hash_str_simple(ks.exprs.str_val(e)), arity = 0 })
+            ForallE => {
+                let dom = ExprId.from(nd.a.as(Int))
+                let body = ExprId.from(nd.b.as(Int))
+                if !ks.exprs.has_loose_bvars(body) {
+                    out.push(DiscrKey.arrow())
+                    self.encode_discr_rec(ks, dom, [], d1, out)
+                    self.encode_discr_rec(ks, body, [], d1, out)
+                } else {
+                    out.push(DiscrKey.other())
+                }
+            }
+            App => {
+                let (head, args) = ks.exprs.unwind_app(e)
+                let hnd = ks.exprs.node(head)
+                if hnd.tag == Const {
+                    out.push(DiscrKey { tag = KeyConst, data = hnd.a.as(Int), arity = args.len() })
+                    for i, arg in args {
+                        if int_list_contains(mask_args, i) {
+                            out.push(DiscrKey.star())
+                        } else {
+                            self.encode_discr_rec(ks, arg, [], d1, out)
+                        }
+                    }
+                } else if hnd.tag == FVar && !MetavarContext.is_any_mvar_fvar(ks, head) {
+                    out.push(DiscrKey { tag = KeyFVar, data = hnd.a.as(Int), arity = args.len() })
+                    for _, arg in args {
+                        self.encode_discr_rec(ks, arg, [], d1, out)
+                    }
+                } else {
+                    out.push(DiscrKey.star())
+                }
+            }
+            _ => out.push(DiscrKey.other())
+        }
+    }
+}
+
+pure fn skip_query_subtree(query List[DiscrKey], pos0 Int) Int {
+    if pos0 >= query.len() { return query.len() }
+    var pos = pos0
+    var needed = 1
+    while needed > 0 && pos < query.len() {
+        let k = query[pos]
+        needed = wrapping { needed + k.arity - 1 }
+        pos = wrapping { pos + 1 }
+    }
+    pos
+}
+
+impl DiscrTree {
+    pub pure fn new() DiscrTree {
+        DiscrTree { nodes = [DiscrNode { edges = [], values = [] }] }
+    }
+
+    pub pure fn encode_expr(
+        mctx MetavarContext,
+        inout ks KernelState,
+        e ExprId,
+        out_param_mask List[Int],
+    ) List[DiscrKey] {
+        var out List[DiscrKey] = []
+        mctx.encode_discr_rec(ks, e, out_param_mask, 16, out)
+        out
+    }
+
+    pub pure fn insert(inout self, keys List[DiscrKey], val Int) {
+        var cur = 0
+        for _, k in keys {
+            var next_node = -1
+            for _, edge in self.nodes[cur].edges {
+                if edge.key.eq(k) {
+                    next_node = edge.child
+                    break
+                }
+            }
+            if next_node < 0 {
+                next_node = self.nodes.len()
+                self.nodes.push(DiscrNode { edges = [], values = [] })
+                self.nodes[cur].edges.push(DiscrEdge { key = k, child = next_node })
+            }
+            cur = next_node
+        }
+        if !int_list_contains(self.nodes[cur].values, val) {
+            self.nodes[cur].values.push(val)
+        }
+    }
+
+    pure fn match_skip_trie(
+        self,
+        node_idx Int,
+        skip_needed Int,
+        query List[DiscrKey],
+        next_pos Int,
+        inout out List[Int],
+        depth Int,
+    ) {
+        if depth > 64 || node_idx < 0 || node_idx >= self.nodes.len() { return }
+        if skip_needed == 0 {
+            self.match_rec(node_idx, query, next_pos, out, wrapping { depth + 1 })
+            return
+        }
+        for _, edge in self.nodes[node_idx].edges {
+            let rem = wrapping { skip_needed + edge.key.arity - 1 }
+            self.match_skip_trie(edge.child, rem, query, next_pos, out, wrapping { depth + 1 })
+        }
+    }
+
+    pure fn match_rec(self, node_idx Int, query List[DiscrKey], pos Int, inout out List[Int], depth Int) {
+        if depth > 64 || node_idx < 0 || node_idx >= self.nodes.len() { return }
+        let nd = self.nodes[node_idx]
+        if pos >= query.len() {
+            for _, v in nd.values {
+                if !int_list_contains(out, v) { out.push(v) }
+            }
+            return
+        }
+        let qk = query[pos]
+        let d1 = wrapping { depth + 1 }
+        if qk.tag == KeyStar {
+            self.match_skip_trie(node_idx, 1, query, wrapping { pos + 1 }, out, d1)
+            return
+        }
+        for _, edge in nd.edges {
+            if edge.key.tag == KeyStar {
+                let after = skip_query_subtree(query, pos)
+                self.match_rec(edge.child, query, after, out, d1)
+            } else if edge.key.eq(qk) {
+                self.match_rec(edge.child, query, wrapping { pos + 1 }, out, d1)
+            }
+        }
+    }
+
+    pub pure fn match_keys(self, query List[DiscrKey]) List[Int] {
+        var out List[Int] = []
+        self.match_rec(0, query, 0, out, 0)
+        out
+    }
+}
+
+// =========================================================================
+// 2. Typeclass Registry (`TypeclassEnv`) with Out-Param Metadata
+// =========================================================================
+
+pub record ClassInfo {
+    pub class_name NameId
+    pub out_params List[Int]
+}
+
+pub record InstanceEntry {
+    pub name         NameId
+    pub priority     Int
+    pub class_name   NameId
+    pub ty           ExprId
+    pub level_params List[NameId]
+}
+
+pub record TypeclassEnv {
+    pub classes   List[ClassInfo]
+    pub instances List[InstanceEntry]
+    pub tree      DiscrTree
+}
+
+impl TypeclassEnv {
+    pub pure fn new() TypeclassEnv {
+        TypeclassEnv { classes = [], instances = [], tree = DiscrTree.new() }
+    }
+
+    pub pure fn register_class(inout self, class_name NameId, out_params List[Int]) {
+        for i, ci in self.classes {
+            if ci.class_name == class_name {
+                self.classes[i] = ClassInfo { class_name, out_params }
+                return
+            }
+        }
+        self.classes.push(ClassInfo { class_name, out_params })
+    }
+
+    pub pure fn register_class_dotted(inout self, inout ks KernelState, name_str Text, out_params List[Int]) {
+        let nm = ks.names.intern_dotted(name_str)
+        self.register_class(nm, out_params)
+    }
+
+    pub pure fn is_class(self, class_name NameId) Bool {
+        for _, ci in self.classes {
+            if ci.class_name == class_name { return true }
+        }
+        false
+    }
+
+    pub pure fn out_params_of(self, class_name NameId) List[Int] {
+        for _, ci in self.classes {
+            if ci.class_name == class_name { return ci.out_params }
+        }
+        []
+    }
+
+    /// Registers a declared constant in `ks.env` as a typeclass instance in `DiscrTree`.
+    pub pure fn add_instance(inout self, inout ks KernelState, inst_name NameId, priority Int) Result[Int, MetaError] {
+        let didx = ks.env.lookup_idx(inst_name)
+        if didx < 0 {
+            return Err(MetaError.new(MetaSynthFailed, "unknown instance constant: " ++ ks.names.format(inst_name)))
+        }
+        let decl = ks.env.get_decl(didx)
+        // Peel leading `ForallE` binders into fresh MVars so non-dependent arrows encode as `KeyArrow`!
+        var tmp_mctx = MetavarContext.new()
+        let empty_lctx = MetaLocalCtx.new()
+        var target = decl.ty
+        var guard = 0
+        while ks.exprs.node(target).tag == ForallE && guard < 128 {
+            let nd = ks.exprs.node(target)
+            let dom = ExprId.from(nd.a.as(Int))
+            let bnm = NameId.from(nd.c.as(Int))
+            let (_, ae) = tmp_mctx.mk_mvar(ks, bnm, empty_lctx, dom)
+            target = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), ae)
+            guard = wrapping { guard + 1 }
+        }
+        let head = ks.exprs.app_head(target)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag != Const {
+            return Err(MetaError.new(MetaSynthFailed, "instance target head is not a class constant"))
+        }
+        let class_name = NameId.from(hnd.a.as(Int))
+        let out_mask = self.out_params_of(class_name)
+        let keys = DiscrTree.encode_expr(tmp_mctx, ks, target, out_mask)
+        let id = self.instances.len()
+        self.instances.push(InstanceEntry {
+                name = inst_name,
+                priority,
+                class_name,
+                ty = decl.ty,
+                level_params = decl.level_params,
+        })
+        self.tree.insert(keys, id)
+        Ok(id)
+    }
+
+    pub pure fn add_instance_dotted(
+        inout self,
+        inout ks KernelState,
+        name_str Text,
+        priority Int,
+    ) Result[Int, MetaError] {
+        let nm = ks.names.intern_dotted(name_str)
+        self.add_instance(ks, nm, priority)
+    }
+}
+
+// =========================================================================
+// 3. Tabled Depth-Bounded Typeclass Synthesis (`InstanceSynth`)
+// =========================================================================
+
+pub record SynthTableEntry {
+    pub goal   ExprId
+    pub solved Bool
+    pub term   ExprId
+}
+
+pub record InstanceSynth {
+    pub max_depth Int
+    pub max_steps Int
+    pub steps     Int
+    active_goals  List[ExprId]
+    table         List[SynthTableEntry]
+}
+
+pure fn sort_inst_ids_by_priority(instances List[InstanceEntry], ids List[Int]) List[Int] {
+    var out = ids
+    let n = out.len()
+    var i = 1
+    while i < n {
+        let key = out[i]
+        let kp = instances[key].priority
+        var j = wrapping { i - 1 }
+        while j >= 0 && instances[out[j]].priority < kp {
+            out[wrapping { j + 1 }] = out[j]
+            j = wrapping { j - 1 }
+        }
+        out[wrapping { j + 1 }] = key
+        i = wrapping { i + 1 }
+    }
+    out
+}
+
+impl InstanceSynth {
+    pub pure fn new(max_depth Int, max_steps Int) InstanceSynth {
+        InstanceSynth { max_depth, max_steps, steps = 0, active_goals = [], table = [] }
+    }
+
+    pub pure fn default() InstanceSynth {
+        InstanceSynth.new(32, 512)
+    }
+
+    pure fn goal_is_on_stack(self, mctx MetavarContext, inout ks KernelState, goal ExprId) Bool {
+        let (_, g_un) = mctx.instantiate_mvars_checked(ks, goal)
+        for _, prev in self.active_goals {
+            if prev == goal { return true }
+            if !g_un {
+                let (_, p_un) = mctx.instantiate_mvars_checked(ks, prev)
+                if !p_un {
+                    match ks.is_def_eq(prev, goal) {
+                        Ok(eq) => if eq { return true }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pure fn try_candidate(
+        inout self,
+        tc_env TypeclassEnv,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        lctx MetaLocalCtx,
+        head_expr ExprId,
+        cand_ty0 ExprId,
+        goal ExprId,
+        depth Int,
+    ) Result[Option[ExprId], MetaError] {
+        let snap = mctx.save()
+        var cur_ty = cand_ty0
+        var arg_mvars List[MVarId] = []
+        var arg_exprs List[ExprId] = []
+        var arg_is_inst List[UInt8] = []
+        var guard = 0
+        while guard < 64 {
+            cur_ty = mctx.whnf_meta_core(ks, cur_ty, 0)
+            let nd = ks.exprs.node(cur_ty)
+            if nd.tag != ForallE { break }
+            let dom = ExprId.from(nd.a.as(Int))
+            let body = ExprId.from(nd.b.as(Int))
+            let bnm = NameId.from(nd.c.as(Int))
+            let bi = ks.exprs.binder_info(cur_ty)
+            let (am, ae) = mctx.mk_mvar(ks, bnm, lctx, dom)
+            arg_mvars.push(am)
+            arg_exprs.push(ae)
+            let dom_hnd = ks.exprs.node(ks.exprs.app_head(dom))
+            let is_cls_dom = bi == InstImplicit
+                || (dom_hnd.tag == Const && tc_env.is_class(NameId.from(dom_hnd.a.as(Int))))
+            arg_is_inst.push(if is_cls_dom { 1u8 } else { 0u8 })
+            cur_ty = ks.exprs.instantiate1(body, ae)
+            guard = wrapping { guard + 1 }
+        }
+        var u = Unifier.default()
+        let unified = match u.is_def_eq_meta(mctx, ks, cur_ty, goal) {
+            Ok(b) => b
+            Err(_) => false
+        }
+        if !unified {
+            mctx.restore(snap)
+            return Ok(None)
+        }
+        // Recursively synthesize every unassigned `InstImplicit` subgoal!
+        for i, am in arg_mvars {
+            if arg_is_inst[i] != 0u8 && !mctx.is_mvar_assigned(am) {
+                let sub_ty0 = match mctx.get_decl(am) {
+                    Some(d) => d.ty
+                    None => {
+                        mctx.restore(snap)
+                        return Ok(None)
+                    }
+                }
+                let sub_ty = mctx.instantiate_mvars(ks, sub_ty0)
+                match self.synth_rec(tc_env, mctx, ks, lctx, sub_ty, wrapping { depth + 1 }) {
+                    Ok(sub_term) => match mctx.assign_mvar(ks, am, sub_term) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            mctx.restore(snap)
+                            return Ok(None)
+                        }
+                    }
+                    Err(_) => {
+                        mctx.restore(snap)
+                        return Ok(None)
+                    }
+                }
+            }
+        }
+        // Fail closed on this candidate if any argument metavariable remains unassigned.
+        for _, am in arg_mvars {
+            if !mctx.is_mvar_assigned(am) {
+                mctx.restore(snap)
+                return Ok(None)
+            }
+        }
+        let raw_term = ks.exprs.mk_apps(head_expr, arg_exprs)
+        let inst_term = mctx.instantiate_mvars(ks, raw_term)
+        Ok(Some(inst_term))
+    }
+
+    pure fn synth_rec(
+        inout self,
+        tc_env TypeclassEnv,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        lctx MetaLocalCtx,
+        target_ty ExprId,
+        depth Int,
+    ) Result[ExprId, MetaError] {
+        if depth > self.max_depth || self.steps >= self.max_steps {
+            return Err(MetaError.new(MetaSynthFailed, "typeclass synthesis depth/fuel limit exceeded"))
+        }
+        self.steps = wrapping { self.steps + 1 }
+        let target_inst = mctx.instantiate_mvars(ks, target_ty)
+        let goal = mctx.whnf_meta_core(ks, target_inst, 0)
+        if self.goal_is_on_stack(mctx, ks, goal) {
+            return Err(MetaError.new(MetaSynthFailed, "typeclass synthesis cycle detected"))
+        }
+        let (_, has_un) = mctx.instantiate_mvars_checked(ks, goal)
+        if !has_un {
+            for _, entry in self.table {
+                if entry.goal == goal {
+                    return if entry.solved {
+                        Ok(entry.term)
+                    } else {
+                        Err(MetaError.new(MetaSynthFailed, "cached typeclass synthesis failure"))
+                    }
+                }
+            }
+        }
+        self.active_goals.push(goal)
+
+        // 1. Try local hypotheses (newest first — local instances override global ones).
+        var li = wrapping { lctx.decls.len() - 1 }
+        while li >= 0 {
+            let ld = lctx.decls[li]
+            let fve = ks.exprs.mk_fvar(ld.fvar_id)
+            match self.try_candidate(tc_env, mctx, ks, lctx, fve, ld.ty, goal, depth)? {
+                Some(term) => {
+                    discard self.active_goals.pop()
+                    if !has_un { self.table.push(SynthTableEntry { goal, solved = true, term }) }
+                    return Ok(term)
+                }
+                None => {}
+            }
+            li = wrapping { li - 1 }
+        }
+
+        // 2. Query `DiscrTree` with class out-parameters masked to `KeyStar`.
+        let head = ks.exprs.app_head(goal)
+        let hnd = ks.exprs.node(head)
+        let out_mask = if hnd.tag == Const { tc_env.out_params_of(NameId.from(hnd.a.as(Int))) } else { [] }
+        let qkeys = DiscrTree.encode_expr(mctx, ks, goal, out_mask)
+        let raw_cands = tc_env.tree.match_keys(qkeys)
+        let cands = sort_inst_ids_by_priority(tc_env.instances, raw_cands)
+
+        for _, cid in cands {
+            let entry = tc_env.instances[cid]
+            let snap = mctx.save()
+            match mctx.mk_const_fresh_levels(ks, entry.name) {
+                Ok((inst_c, us)) => {
+                    let cand_ty = ks.exprs.subst_level_params(entry.ty, entry.level_params, us, ks.levels)
+                    match self.try_candidate(tc_env, mctx, ks, lctx, inst_c, cand_ty, goal, depth)? {
+                        Some(term) => {
+                            discard self.active_goals.pop()
+                            if !has_un { self.table.push(SynthTableEntry { goal, solved = true, term }) }
+                            return Ok(term)
+                        }
+                        None => mctx.restore(snap)
+                    }
+                }
+                Err(_) => mctx.restore(snap)
+            }
+        }
+
+        discard self.active_goals.pop()
+        if !has_un {
+            self.table.push(SynthTableEntry { goal, solved = false, term = ExprId.from(0) })
+        }
+        Err(MetaError.new(MetaSynthFailed, "failed to synthesize instance for " ++ ks.exprs.format_short(goal, ks.names, ks.levels, 0)))
+    }
+
+    /// Synthesizes a typeclass instance term for `target_ty` in `lctx` (backtracking & tabled).
+    pub pure fn synth(
+        inout self,
+        tc_env TypeclassEnv,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        lctx MetaLocalCtx,
+        target_ty ExprId,
+    ) Result[ExprId, MetaError] {
+        self.synth_rec(tc_env, mctx, ks, lctx, target_ty, 0)
+    }
+}

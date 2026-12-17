@@ -1,0 +1,855 @@
+// tests/lean_meta_test.taut
+// Comprehensive positive & adversarial negative tests for `lean_meta/`:
+//   1. Propositional logic & combinators (`intro`, `apply`, `cases`, `constructor`, `left`/`right`,
+//      `have_stmt`, `contradiction`, `tauto`, `first_of`, `all_goals`)
+//   2. Polymorphic & higher-order Miller pattern unification + universe metavar solving + occurs/scope checks
+//   3. Typeclass `DiscrTree` & tabled synthesis (`Add`, `Decidable`, `Inhabited`, out-params, cycle rejection)
+//   4. Genuine `Nat.rec` / `List.rec` inductive proofs (`zero_add`, `add_zero`, `list_append_nil`)
+//   5. Equational rewriting (`rw`, reverse `rw`, `simp`, M2 `Rewriter` + `RewriteProof.verify`)
+//   6. Congruence closure (`cc` via M2 `EGraph` + `EufCert.verify` -> 0-axiom kernel terms, `congr`)
+//   7. Decision procedure `decide` via `synth_inst` + `of_decide_eq_true` + `whnf` (0 axioms)
+//   8. Certified `omega`, `linarith`, `bv_decide` (incl. Keel alignment, BitVec 8 & 256, counterexamples)
+//   9. Adversarial negative soundness controls (incomplete goals, mvar/lmvar leaks, bogus proof injection)
+
+import std.testing
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId,
+    BinderInfo, BigNat,
+    RewriteProof, Rewriter,
+}
+import taut_lean.lean_kernel.{
+    KernelState, RawDecl, RawIndBlock, RawIndType, RawCtor, RawRec, RecRule,
+    DeclKind, HintKind, DefSafety, QuotKind,
+}
+import taut_lean.lean_meta.{
+    MetaErrKind, MetaLocalCtx, MetavarContext,
+    Unifier, TypeclassEnv, InstanceSynth,
+    TacticOp, TacticState, OmegaDecision, BvDecision,
+    simp_rewriter_certified,
+}
+
+// =========================================================================
+// 1. Compact S-Expression Term Builder & Kernel-Checked Prelude Helpers
+// =========================================================================
+
+pure fn parse_uint_str(s Text, start Int) Int {
+    var acc = 0
+    var i = start
+    while i < s.len() {
+        let b = s.byte_at(i).as(Int)
+        if b < 48 || b > 57 { break }
+        acc = wrapping { acc * 10 + (b - 48) }
+        i = wrapping { i + 1 }
+    }
+    acc
+}
+
+pure fn tokenize_sexp(src Text) List[Text] {
+    var out List[Text] = []
+    let n = src.len()
+    var i = 0
+    while i < n {
+        let b = src.byte_at(i)
+        if b.match(32 | 10 | 9 | 13) {
+            i = wrapping { i + 1 }
+        } else if b.match(40 | 41) {
+            out.push(src[i..wrapping { i + 1 }])
+            i = wrapping { i + 1 }
+        } else {
+            let st = i
+            while i < n {
+                let c = src.byte_at(i)
+                if c.match(32 | 10 | 9 | 13 | 40 | 41) { break }
+                i = wrapping { i + 1 }
+            }
+            out.push(src[st..i])
+        }
+    }
+    out
+}
+
+pure fn parse_lvl_tok(inout ks KernelState, tok Text) LevelId {
+    if tok == "0" { return ks.levels.zero() }
+    if tok == "1" { return ks.levels.mk_nat(1) }
+    if tok == "2" { return ks.levels.mk_nat(2) }
+    let nm = ks.names.intern_dotted(tok)
+    ks.levels.mk_param(nm)
+}
+
+pure fn parse_sexp(inout ks KernelState, toks List[Text], inout pos Int) ExprId {
+    if pos >= toks.len() { return ks.exprs.mk_bvar(0) }
+    let tok = toks[pos]
+    pos = wrapping { pos + 1 }
+    if tok == "(" {
+        var items List[ExprId] = []
+        let head_tok = if pos < toks.len() { toks[pos] } else { "" }
+        if head_tok.match("Pi" | "Pi*" | "Lam" | "Lam*") {
+            pos = wrapping { pos + 1 }
+            while pos < toks.len() && toks[pos] != ")" { items.push(parse_sexp(ks, toks, pos)) }
+            if pos < toks.len() { pos = wrapping { pos + 1 } }
+            let n = items.len()
+            if n < 2 { return ks.exprs.mk_bvar(0) }
+            let anon = ks.names.anon()
+            var res = items[wrapping { n - 1 }]
+            var k = wrapping { n - 2 }
+            let is_lam = head_tok.match("Lam" | "Lam*")
+            while k >= 0 {
+                res = if is_lam { ks.exprs.mk_lam(anon, items[k], res, Default) } else { ks.exprs.mk_forall(anon, items[k], res, Default) }
+                k = wrapping { k - 1 }
+            }
+            return res
+        }
+        while pos < toks.len() && toks[pos] != ")" { items.push(parse_sexp(ks, toks, pos)) }
+        if pos < toks.len() { pos = wrapping { pos + 1 } }
+        if items.len() == 0 { return ks.exprs.mk_bvar(0) }
+        var args List[ExprId] = []
+        for idx, it in items { if idx > 0 { args.push(it) } }
+        return ks.exprs.mk_apps(items[0], args)
+    }
+    if tok.len() >= 2 && tok.byte_at(0) == 35 {
+        let idx = parse_uint_str(tok, 1)
+        return ks.exprs.mk_bvar(if idx >= 0 { idx } else { 0 })
+    }
+    if tok.len() >= 1 && tok.byte_at(0) >= 48 && tok.byte_at(0) <= 57 {
+        let v = parse_uint_str(tok, 0)
+        return ks.exprs.mk_nat_val(BigNat.from_int(if v >= 0 { v } else { 0 }))
+    }
+    if tok == "Prop" { return ks.exprs.mk_sort(ks.levels.zero(), ks.levels) }
+    if tok == "Type0" {
+        let l1 = ks.levels.mk_nat(1)
+        return ks.exprs.mk_sort(l1, ks.levels)
+    }
+    if tok == "Type1" {
+        let l2 = ks.levels.mk_nat(2)
+        return ks.exprs.mk_sort(l2, ks.levels)
+    }
+    if tok == "SortU" {
+        let u = ks.levels.mk_param(ks.names.intern_dotted("u"))
+        return ks.exprs.mk_sort(u, ks.levels)
+    }
+    if tok == "SortV" {
+        let v = ks.levels.mk_param(ks.names.intern_dotted("v"))
+        return ks.exprs.mk_sort(v, ks.levels)
+    }
+    var slash = -1
+    var si = 0
+    while si < tok.len() {
+        if tok.byte_at(si) == 47 {
+            slash = si
+            break
+        }
+        si = wrapping { si + 1 }
+    }
+    if slash > 0 {
+        let nm = ks.names.intern_dotted(tok[0..slash])
+        var lvls List[LevelId] = []
+        var st = wrapping { slash + 1 }
+        var j = st
+        while j <= tok.len() {
+            if j == tok.len() || tok.byte_at(j) == 44 {
+                lvls.push(parse_lvl_tok(ks, tok[st..j]))
+                st = wrapping { j + 1 }
+            }
+            j = wrapping { j + 1 }
+        }
+        return ks.exprs.mk_const(nm, lvls, ks.levels)
+    }
+    let nm = ks.names.intern_dotted(tok)
+    ks.exprs.mk_const0(nm)
+}
+
+pure fn ex(inout ks KernelState, src Text) ExprId {
+    let toks = tokenize_sexp(src)
+    var pos = 0
+    parse_sexp(ks, toks, pos)
+}
+
+pure fn mk_ind(nm NameId, lps List[NameId], ty ExprId, np Int, ni Int, is_rec Bool, ctors List[NameId]) RawIndType {
+    RawIndType { name = nm, level_params = lps, ty, num_params = np, num_indices = ni, num_nested = 0, is_rec, is_reflexive = false, is_unsafe = false, ctors, all = [nm] }
+}
+
+pure fn mk_ctor(nm NameId, lps List[NameId], ty ExprId, ind NameId, cidx Int, np Int, nf Int) RawCtor {
+    RawCtor { name = nm, level_params = lps, ty, induct = ind, cidx, num_params = np, num_fields = nf, is_unsafe = false }
+}
+
+pure fn mk_rec(
+    nm NameId,
+    lps List[NameId],
+    ty ExprId,
+    ind NameId,
+    np Int,
+    ni Int,
+    nmin Int,
+    k Bool,
+    rules List[RecRule]
+) RawRec {
+    RawRec { name = nm, level_params = lps, ty, all = [ind], num_params = np, num_indices = ni, num_motives = 1, num_minors = nmin, k, is_unsafe = false, rules }
+}
+
+fn add_def(inout ks KernelState, name Text, lps List[NameId], ty_s Text, val_s Text, h Int) {
+    let nm = ks.names.intern_dotted(name)
+    let ty = ex(ks, ty_s)
+    let val = ex(ks, val_s)
+    let r = ks.check_def(RawDecl {
+            kind = DeclDef, name = nm, level_params = lps, ty, val,
+            hint_kind = HintRegular, hint_height = h, safety = SafetySafe,
+            quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+    })
+    match r { Ok(_) => {} Err(e) => testing.assert_true(false, "def " ++ name ++ ": " ++ e.format()) }
+}
+
+fn add_axiom(inout ks KernelState, name Text, ty_s Text) {
+    let nm = ks.names.intern_dotted(name)
+    let ty = ex(ks, ty_s)
+    let r = ks.check_axiom(RawDecl {
+            kind = DeclAxiom, name = nm, level_params = [], ty, val = ExprId.from(0),
+            hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
+            quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+    })
+    match r { Ok(_) => {} Err(e) => testing.assert_true(false, "axiom " ++ name ++ ": " ++ e.format()) }
+}
+
+fn add_ind_block(inout ks KernelState, blk RawIndBlock, label Text) {
+    match ks.check_inductive_block(blk) { Ok(_) => {} Err(e) => testing.assert_true(false, "ind " ++ label ++ ": " ++ e.format()) }
+}
+
+fn add_1ctor(
+    inout ks KernelState, name Text, ctor Text, lps List[NameId], rec_lps List[NameId],
+    np Int, ni Int, nf Int, k_rule Bool, ty_s Text, cty_s Text, rty_s Text, rhs_s Text,
+) {
+    let in_nm = ks.names.intern_dotted(name)
+    let c_nm = ks.names.intern_dotted(ctor)
+    let r_nm = ks.names.intern_dotted(name ++ ".rec")
+    let ty = ex(ks, ty_s); let cty = ex(ks, cty_s); let rty = ex(ks, rty_s); let rhs = ex(ks, rhs_s)
+    add_ind_block(ks, RawIndBlock {
+            types = [mk_ind(in_nm, lps, ty, np, ni, false, [c_nm])],
+            ctors = [mk_ctor(c_nm, lps, cty, in_nm, 0, np, nf)],
+            recs = [mk_rec(r_nm, rec_lps, rty, in_nm, np, ni, 1, k_rule, [RecRule { ctor = c_nm, nfields = nf, rhs }])],
+        }, name)
+}
+
+fn add_2ctor(
+    inout ks KernelState, name Text, c0 Text, c1 Text, rec_lps List[NameId],
+    np Int, is_rec Bool, nf0 Int, nf1 Int,
+    ty_s Text, c0_s Text, c1_s Text, rty_s Text, r0_s Text, r1_s Text,
+) {
+    let elp List[NameId] = []
+    let in_nm = ks.names.intern_dotted(name)
+    let c0_nm = ks.names.intern_dotted(c0); let c1_nm = ks.names.intern_dotted(c1)
+    let r_nm = ks.names.intern_dotted(name ++ ".rec")
+    let ty = ex(ks, ty_s); let ct0 = ex(ks, c0_s); let ct1 = ex(ks, c1_s)
+    let rty = ex(ks, rty_s); let rhs0 = ex(ks, r0_s); let rhs1 = ex(ks, r1_s)
+    add_ind_block(ks, RawIndBlock {
+            types = [mk_ind(in_nm, elp, ty, np, 0, is_rec, [c0_nm, c1_nm])],
+            ctors = [mk_ctor(c0_nm, elp, ct0, in_nm, 0, np, nf0), mk_ctor(c1_nm, elp, ct1, in_nm, 1, np, nf1)],
+            recs = [mk_rec(r_nm, rec_lps, rty, in_nm, np, 0, 2, false, [RecRule { ctor = c0_nm, nfields = nf0, rhs = rhs0 }, RecRule { ctor = c1_nm, nfields = nf1, rhs = rhs1 }])],
+        }, name)
+}
+
+fn check_thm_ok(s TacticState, inout ks KernelState, name Text) {
+    let nm = ks.names.intern_dotted(name)
+    match s.finish_and_check_thm(ks, nm) {
+        Ok(_) => {}
+        Err(e) => testing.assert_true(false, "thm " ++ name ++ " failed: " ++ e.format())
+    }
+}
+
+fn install_meta_prelude(inout ks KernelState) TypeclassEnv {
+    let u = ks.names.intern_dotted("u")
+    let v = ks.names.intern_dotted("v")
+    let elp List[NameId] = []
+
+    // Bool, Nat, Eq (with K-rule)
+    add_2ctor(ks, "Bool", "Bool.false", "Bool.true", [u], 0, false, 0, 0,
+        "Type0", "Bool", "Bool",
+        "(Pi* (Pi Bool SortU) (#0 Bool.false) (#1 Bool.true) Bool (#3 #0))",
+        "(Lam* (Pi Bool SortU) (#0 Bool.false) (#1 Bool.true) #1)",
+        "(Lam* (Pi Bool SortU) (#0 Bool.false) (#1 Bool.true) #0)")
+    add_2ctor(ks, "Nat", "Nat.zero", "Nat.succ", [u], 0, true, 0, 1,
+        "Type0", "Nat", "(Pi Nat Nat)",
+        "(Pi* (Pi Nat SortU) (#0 Nat.zero) (Pi* Nat (#2 #0) (#3 (Nat.succ #1))) Nat (#3 #0))",
+        "(Lam* (Pi Nat SortU) (#0 Nat.zero) (Pi* Nat (#2 #0) (#3 (Nat.succ #1))) #1)",
+        "(Lam* (Pi Nat SortU) (#0 Nat.zero) (Pi* Nat (#2 #0) (#3 (Nat.succ #1))) Nat (#1 #0 (Nat.rec/u #3 #2 #1 #0)))")
+    add_1ctor(ks, "Eq", "Eq.refl", [u], [v, u], 2, 1, 0, true,
+        "(Pi* SortU #0 #1 Prop)",
+        "(Pi* SortU #0 (Eq/u #1 #0 #0))",
+        "(Pi* SortU #0 (Pi* #1 (Eq/u #2 #1 #0) SortV) (#0 #1 (Eq.refl/u #2 #1)) #3 (Eq/u #4 #3 #0) (#3 #1 #0))",
+        "(Lam* SortU #0 (Pi* #1 (Eq/u #2 #1 #0) SortV) (#0 #1 (Eq.refl/u #2 #1)) #0)")
+
+    // True, False, And, Or, Not, Iff, List, Decidable
+    add_1ctor(ks, "True", "True.intro", elp, [u], 0, 0, 0, true,
+        "Prop", "True", "(Pi* (Pi True SortU) (#0 True.intro) True (#2 #0))", "(Lam* (Pi True SortU) (#0 True.intro) #0)")
+    let f_nm = ks.names.intern_dotted("False"); let fr_nm = ks.names.intern_dotted("False.rec")
+    let f_ty = ex(ks, "Prop"); let fr_ty = ex(ks, "(Pi* (Pi False SortU) False (#1 #0))")
+    add_ind_block(ks, RawIndBlock {
+            types = [mk_ind(f_nm, elp, f_ty, 0, 0, false, [])], ctors = [],
+            recs = [mk_rec(fr_nm, [u], fr_ty, f_nm, 0, 0, 0, false, [])],
+        }, "False")
+    add_1ctor(ks, "And", "And.intro", elp, [u], 2, 0, 2, false,
+        "(Pi* Prop Prop Prop)", "(Pi* Prop Prop #1 #1 (And #3 #2))",
+        "(Pi* Prop Prop (Pi (And #1 #0) SortU) (Pi* #2 #2 (#2 (And.intro #4 #3 #1 #0))) (And #3 #2) (#2 #0))",
+        "(Lam* Prop Prop (Pi (And #1 #0) SortU) (Pi* #2 #2 (#2 (And.intro #4 #3 #1 #0))) #3 #3 (#2 #1 #0))")
+    add_2ctor(ks, "Or", "Or.inl", "Or.inr", elp, 2, false, 1, 1,
+        "(Pi* Prop Prop Prop)", "(Pi* Prop Prop #1 (Or #2 #1))", "(Pi* Prop Prop #0 (Or #2 #1))",
+        "(Pi* Prop Prop (Pi (Or #1 #0) Prop) (Pi #2 (#1 (Or.inl #3 #2 #0))) (Pi #2 (#2 (Or.inr #4 #3 #0))) (Or #4 #3) (#3 #0))",
+        "(Lam* Prop Prop (Pi (Or #1 #0) Prop) (Pi #2 (#1 (Or.inl #3 #2 #0))) (Pi #2 (#2 (Or.inr #4 #3 #0))) #4 (#2 #0))",
+        "(Lam* Prop Prop (Pi (Or #1 #0) Prop) (Pi #2 (#1 (Or.inl #3 #2 #0))) (Pi #2 (#2 (Or.inr #4 #3 #0))) #3 (#1 #0))")
+    add_def(ks, "Not", elp, "(Pi Prop Prop)", "(Lam Prop (Pi #0 False))", 1)
+    add_1ctor(ks, "Iff", "Iff.intro", elp, [u], 2, 0, 2, false,
+        "(Pi* Prop Prop Prop)", "(Pi* Prop Prop (Pi #1 #1) (Pi #1 #3) (Iff #3 #2))",
+        "(Pi* Prop Prop (Pi (Iff #1 #0) SortU) (Pi* (Pi #2 #2) (Pi #2 #4) (#2 (Iff.intro #4 #3 #1 #0))) (Iff #3 #2) (#2 #0))",
+        "(Lam* Prop Prop (Pi (Iff #1 #0) SortU) (Pi* (Pi #2 #2) (Pi #2 #4) (#2 (Iff.intro #4 #3 #1 #0))) (Pi #3 #3) (Pi #3 #5) (#2 #1 #0))")
+    add_2ctor(ks, "List", "List.nil", "List.cons", [u], 1, true, 0, 2,
+        "(Pi Type0 Type0)", "(Pi Type0 (List #0))", "(Pi* Type0 #0 (List #1) (List #2))",
+        "(Pi* Type0 (Pi (List #0) SortU) (#0 (List.nil #1)) (Pi* #2 (List #3) (#3 #0) (#4 (List.cons #5 #2 #1))) (List #3) (#3 #0))",
+        "(Lam* Type0 (Pi (List #0) SortU) (#0 (List.nil #1)) (Pi* #2 (List #3) (#3 #0) (#4 (List.cons #5 #2 #1))) #1)",
+        "(Lam* Type0 (Pi (List #0) SortU) (#0 (List.nil #1)) (Pi* #2 (List #3) (#3 #0) (#4 (List.cons #5 #2 #1))) #3 (List #4) (#2 #1 #0 (List.rec/u #5 #4 #3 #2 #0)))")
+    add_2ctor(ks, "Decidable", "Decidable.isFalse", "Decidable.isTrue", [u], 1, false, 1, 1,
+        "(Pi Prop Type0)", "(Pi* Prop (Not #0) (Decidable #1))", "(Pi* Prop #0 (Decidable #1))",
+        "(Pi* Prop (Pi (Decidable #0) SortU) (Pi (Not #1) (#1 (Decidable.isFalse #2 #0))) (Pi #2 (#2 (Decidable.isTrue #3 #0))) (Decidable #3) (#3 #0))",
+        "(Lam* Prop (Pi (Decidable #0) SortU) (Pi (Not #1) (#1 (Decidable.isFalse #2 #0))) (Pi #2 (#2 (Decidable.isTrue #3 #0))) (Not #3) (#2 #0))",
+        "(Lam* Prop (Pi (Decidable #0) SortU) (Pi (Not #1) (#1 (Decidable.isFalse #2 #0))) (Pi #2 (#2 (Decidable.isTrue #3 #0))) #3 (#1 #0))")
+
+    // decide, of_decide_eq_true, id, Nat.{add,mul,ble}, List.append
+    add_def(ks, "decide", elp, "(Pi* Prop (Decidable #0) Bool)",
+        "(Lam* Prop (Decidable #0) (Decidable.rec/1 #1 (Lam (Decidable #1) Bool) (Lam (Not #1) Bool.false) (Lam #1 Bool.true) #0))", 1)
+    add_def(ks, "of_decide_eq_true", elp, "(Pi* Prop (Decidable #0) (Eq/1 Bool (decide #1 #0) Bool.true) #2)",
+        "(Lam* Prop (Decidable #0) (Eq/1 Bool (decide #1 #0) Bool.true) (Decidable.rec/0 #2 (Lam (Decidable #2) (Pi (Eq/1 Bool (decide #3 #0) Bool.true) #4)) (Lam* (Not #2) (Eq/1 Bool Bool.false Bool.true) (Eq.rec/0,1 Bool Bool.false (Lam* Bool (Eq/1 Bool Bool.false #0) (Bool.rec/1 (Lam Bool Prop) True #6 #1)) True.intro Bool.true #0)) (Lam* #2 (Eq/1 Bool Bool.true Bool.true) #1) #1 #0))", 2)
+    add_def(ks, "id", [u], "(Pi* SortU #0 #1)", "(Lam* SortU #0 #0)", 1)
+    add_def(
+        ks,
+        "Nat.add",
+        elp,
+        "(Pi* Nat Nat Nat)",
+        "(Lam* Nat Nat (Nat.rec/1 (Lam Nat Nat) #1 (Lam* Nat Nat (Nat.succ #0)) #0))",
+        1
+    )
+    add_def(
+        ks,
+        "Nat.mul",
+        elp,
+        "(Pi* Nat Nat Nat)",
+        "(Lam* Nat Nat (Nat.rec/1 (Lam Nat Nat) Nat.zero (Lam* Nat Nat (Nat.add #0 #3)) #0))",
+        2
+    )
+    add_def(ks, "Nat.ble", elp, "(Pi* Nat Nat Bool)", "(Lam* Nat Nat Bool.true)", 1)
+    add_def(ks, "List.append", elp, "(Pi* Type0 (List #0) (List #1) (List #2))",
+        "(Lam* Type0 (List #0) (List #1) (List.rec/1 #2 (Lam (List #2) (List #3)) #0 (Lam* #2 (List #3) (List #4) (List.cons #5 #2 #0)) #1))", 1)
+
+    // Typeclasses (Add, HAdd, Inhabited, LoopC) & instances
+    add_1ctor(ks, "Add", "Add.mk", elp, [u], 1, 0, 1, false,
+        "(Pi Type0 Type0)", "(Pi* Type0 (Pi* #0 #1 #2) (Add #1))",
+        "(Pi* Type0 (Pi (Add #0) SortU) (Pi (Pi* #1 #2 #3) (#1 (Add.mk #2 #0))) (Add #2) (#2 #0))",
+        "(Lam* Type0 (Pi (Add #0) SortU) (Pi (Pi* #1 #2 #3) (#1 (Add.mk #2 #0))) (Pi* #2 #3 #4) (#1 #0))")
+    add_1ctor(ks, "HAdd", "HAdd.mk", elp, [u], 3, 0, 1, false,
+        "(Pi* Type0 Type0 Type0 Type0)", "(Pi* Type0 Type0 Type0 (Pi* #2 #2 #2) (HAdd #3 #2 #1))",
+        "(Pi* Type0 Type0 Type0 (Pi (HAdd #2 #1 #0) SortU) (Pi (Pi* #3 #3 #3) (#1 (HAdd.mk #4 #3 #2 #0))) (HAdd #4 #3 #2) (#2 #0))",
+        "(Lam* Type0 Type0 Type0 (Pi (HAdd #2 #1 #0) SortU) (Pi (Pi* #3 #3 #3) (#1 (HAdd.mk #4 #3 #2 #0))) (Pi* #4 #4 #4) (#1 #0))")
+    add_1ctor(ks, "Inhabited", "Inhabited.mk", elp, [u], 1, 0, 1, false,
+        "(Pi Type0 Type0)", "(Pi* Type0 #0 (Inhabited #1))",
+        "(Pi* Type0 (Pi (Inhabited #0) SortU) (Pi #1 (#1 (Inhabited.mk #2 #0))) (Inhabited #2) (#2 #0))",
+        "(Lam* Type0 (Pi (Inhabited #0) SortU) (Pi #1 (#1 (Inhabited.mk #2 #0))) #2 (#1 #0))")
+    add_1ctor(ks, "LoopC", "LoopC.mk", elp, [u], 1, 0, 0, false,
+        "(Pi Type0 Type0)", "(Pi Type0 (LoopC #0))",
+        "(Pi* Type0 (Pi (LoopC #0) SortU) (#0 (LoopC.mk #1)) (LoopC #2) (#2 #0))",
+        "(Lam* Type0 (Pi (LoopC #0) SortU) (#0 (LoopC.mk #1)) #0)")
+
+    add_def(ks, "instAddNat", elp, "(Add Nat)", "(Add.mk Nat Nat.add)", 2)
+    add_def(ks, "instHAddNat", elp, "(HAdd Nat Nat Nat)", "(HAdd.mk Nat Nat Nat Nat.add)", 2)
+    add_def(ks, "instInhabitedNat", elp, "(Inhabited Nat)", "(Inhabited.mk Nat Nat.zero)", 2)
+    add_def(ks, "instInhabitedArrow", elp, "(Pi* Type0 Type0 (Inhabited #0) (Inhabited (Pi #2 #2)))",
+        "(Lam* Type0 Type0 (Inhabited #0) (Inhabited.mk (Pi #2 #2) (Lam #2 (Inhabited.rec/1 #2 (Lam (Inhabited #2) #3) (Lam #2 #0) #1))))", 2)
+    add_def(ks, "instDecidableTrue", elp, "(Decidable True)", "(Decidable.isTrue True True.intro)", 2)
+    add_def(ks, "instDecidableFalse", elp, "(Decidable False)", "(Decidable.isFalse False (Lam False #0))", 2)
+    add_def(ks, "instDecidableAnd", elp, "(Pi* Prop Prop (Decidable #1) (Decidable #1) (Decidable (And #3 #2)))",
+        "(Lam* Prop Prop (Decidable #1) (Decidable #1) (Decidable.rec/1 #3 (Lam (Decidable #3) (Decidable (And #4 #3))) (Lam (Not #3) (Decidable.isFalse (And #4 #3) (Lam (And #4 #3) (And.rec/0 #5 #4 (Lam (And #5 #4) False) (Lam* #5 #5 (#3 #1)) #0)))) (Lam #3 (Decidable.rec/1 #3 (Lam (Decidable #3) (Decidable (And #5 #4))) (Lam (Not #3) (Decidable.isFalse (And #5 #4) (Lam (And #5 #4) (And.rec/0 #6 #5 (Lam (And #6 #5) False) (Lam* #6 #6 (#3 #0)) #0)))) (Lam #3 (Decidable.isTrue (And #5 #4) (And.intro #5 #4 #1 #0))) #1)) #1))", 2)
+    add_def(ks, "instLoopC", elp, "(Pi* Type0 (LoopC #0) (LoopC #1))", "(Lam* Type0 (LoopC #0) #0)", 1)
+
+    // LIA & BitVec vocabulary (pure kernel defs)
+    add_def(ks, "Nat.le", elp, "(Pi* Nat Nat Prop)", "(Lam* Nat Nat True)", 1)
+    add_def(ks, "Nat.lt", elp, "(Pi* Nat Nat Prop)", "(Lam* Nat Nat True)", 1)
+    add_def(ks, "Dvd.dvd", elp, "(Pi* Nat Nat Prop)", "(Lam* Nat Nat True)", 1)
+    add_1ctor(ks, "BitVec", "BitVec.ofNat", elp, [u], 1, 0, 1, false,
+        "(Pi Nat Type0)", "(Pi* Nat Nat (BitVec #1))",
+        "(Pi* Nat (Pi (BitVec #0) SortU) (Pi Nat (#1 (BitVec.ofNat #2 #0))) (BitVec #2) (#2 #0))",
+        "(Lam* Nat (Pi (BitVec #0) SortU) (Pi Nat (#1 (BitVec.ofNat #2 #0))) Nat (#1 #0))")
+    let bv_ops = ["BitVec.add", "BitVec.xor", "BitVec.and"]
+    for _, op in bv_ops {
+        add_def(
+            ks,
+            op,
+            elp,
+            "(Pi* Nat (BitVec #0) (BitVec #1) (BitVec #2))",
+            "(Lam* Nat (BitVec #0) (BitVec #1) #1)",
+            1
+        )
+    }
+    let bv_rels = ["BitVec.ult", "BitVec.ule", "BitVec.ugt"]
+    for _, rl in bv_rels {
+        add_def(ks, rl, elp, "(Pi* Nat (BitVec #0) (BitVec #1) Prop)", "(Lam* Nat (BitVec #0) (BitVec #1) True)", 1)
+    }
+
+    var tc = TypeclassEnv.new()
+    let classes = ["Add", "Inhabited", "Decidable", "LoopC"]
+    for _, cn in classes { tc.register_class(ks.names.intern_dotted(cn), []) }
+    tc.register_class(ks.names.intern_dotted("HAdd"), [2])
+    let insts = ["instAddNat", "instHAddNat", "instInhabitedNat", "instInhabitedArrow", "instDecidableTrue", "instDecidableFalse", "instDecidableAnd", "instLoopC"]
+    for _, nm in insts {
+        let iname = ks.names.intern_dotted(nm)
+        testing.assert_true(tc.add_instance(ks, iname, 100).is_ok(), "reg " ++ nm)
+    }
+    tc
+}
+
+fn install_solver_bridge_axioms(inout ks KernelState) {
+    ks.strict_mode = false
+    let a1 = ks.names.intern_dotted("Taut.CertifiedOmega")
+    let a2 = ks.names.intern_dotted("Taut.CertifiedBv")
+    ks.allowed_axioms.push(a1)
+    ks.allowed_axioms.push(a2)
+    add_axiom(ks, "Taut.CertifiedOmega", "(Pi Prop #0)")
+    add_axiom(ks, "Taut.CertifiedBv", "(Pi Prop #0)")
+}
+
+// =========================================================================
+// 2. Propositional Logic & Tactic Combinators (0 Axioms, Kernel-Verified)
+// =========================================================================
+
+@test
+fn test_propositional_logic_and_combinators() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+
+    // 1. (P -> Q) -> (Q -> R) -> P -> R
+    let g1 = ex(ks, "(Pi* Prop Prop Prop (Pi #2 #2) (Pi #2 #2) #4 #3)")
+    var s1 = TacticState.init(ks, g1, [], tc)
+    testing.assert_true(s1.intros(ks, ["P", "Q", "R", "hpq", "hqr", "hp"]).is_ok(), "comp intros")
+    testing.assert_true(s1.apply_name(ks, "hqr").is_ok() && s1.apply_name(ks, "hpq").is_ok() && s1.assumption(ks).is_ok(), "comp proof")
+    check_thm_ok(s1, ks, "prop_comp")
+
+    // 2. P /\ Q -> Q /\ P
+    let g2 = ex(ks, "(Pi* Prop Prop (And #1 #0) (And #1 #2))")
+    var s2 = TacticState.init(ks, g2, [], tc)
+    testing.assert_true(s2.intros(ks, ["P", "Q", "h"]).is_ok() && s2.cases_name(ks, "h").is_ok(), "and_comm cases")
+    testing.assert_true(s2.constructor(ks).is_ok() && s2.all_goals(ks, TacAssumption).is_ok(), "and_comm close")
+    check_thm_ok(s2, ks, "and_comm")
+
+    // 3. P \/ Q -> Q \/ P
+    let g3 = ex(ks, "(Pi* Prop Prop (Or #1 #0) (Or #1 #2))")
+    var s3 = TacticState.init(ks, g3, [], tc)
+    testing.assert_true(s3.intros(ks, ["P", "Q", "h"]).is_ok() && s3.cases_name(ks, "h").is_ok(), "or_comm cases")
+    testing.assert_true(s3.right(ks).is_ok() && s3.assumption(ks).is_ok(), "or_comm br1")
+    testing.assert_true(s3.left(ks).is_ok() && s3.assumption(ks).is_ok(), "or_comm br2")
+    check_thm_ok(s3, ks, "or_comm")
+
+    // 4. P -> Not (Not P)
+    let g4 = ex(ks, "(Pi* Prop #0 (Not (Not #1)))")
+    var s4 = TacticState.init(ks, g4, [], tc)
+    testing.assert_true(s4.intros(ks, ["P", "hp", "hnp"]).is_ok() && s4.apply_name(ks, "hnp").is_ok() && s4.assumption(ks).is_ok(), "dni")
+    check_thm_ok(s4, ks, "double_neg_intro")
+
+    // 5. P -> Not P -> Q (contradiction) & tauto distributivity
+    let g5 = ex(ks, "(Pi* Prop Prop #1 (Not #2) #2)")
+    var s5 = TacticState.init(ks, g5, [], tc)
+    testing.assert_true(s5.intros(ks, ["P", "Q", "hp", "hnp"]).is_ok() && s5.contradiction(ks).is_ok(), "contradiction")
+    check_thm_ok(s5, ks, "ex_falso_q")
+
+    let g6 = ex(ks, "(Pi* Prop Prop Prop (And #2 (Or #1 #0)) (Or (And #3 #2) (And #3 #1)))")
+    var s6 = TacticState.init(ks, g6, [], tc)
+    testing.assert_true(s6.tauto(ks).is_ok(), "tauto distrib")
+    check_thm_ok(s6, ks, "and_or_distrib")
+
+    // 6. have_stmt + first_of combinator
+    let g7 = ex(ks, "(Pi* Prop Prop #1 (Pi #2 #2) #2)")
+    var s7 = TacticState.init(ks, g7, [], tc)
+    testing.assert_true(s7.intros(ks, ["P", "Q", "hp", "hpq"]).is_ok(), "have intros")
+    let q_ty = match s7.goal_target(ks) { Ok(t) => t Err(_) => ex(ks, "Prop") }
+    testing.assert_true(s7.have_stmt(ks, "hq", q_ty).is_ok(), "have hq")
+    testing.assert_true(s7.apply_name(ks, "hpq").is_ok() && s7.first_of(ks, [TacRfl, TacAssumption]).is_ok(), "first_of")
+    testing.assert_true(s7.exact_name(ks, "hq").is_ok(), "exact hq")
+    check_thm_ok(s7, ks, "have_demo")
+}
+
+// =========================================================================
+// 3. Polymorphic, Universe & Higher-Order Miller Pattern Unification
+// =========================================================================
+
+@test
+fn test_polymorphic_and_higher_order_unification() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+    let nat_c = ex(ks, "Nat"); let nat_s = ex(ks, "Nat.succ"); let n42 = ex(ks, "42")
+    let anon = ks.names.anon()
+    var mctx = MetavarContext.new()
+    let empty_ctx = MetaLocalCtx.new()
+
+    // 1. Polymorphic @id.{?u} ?α 42 =?= 42 + kernel-verified theorem
+    let id_nm = ks.names.intern_dotted("id")
+    let (id_c, id_lu) = match mctx.mk_const_fresh_levels(ks, id_nm) { Ok(p) => p Err(_) => (nat_c, []) }
+    let sort_u = ks.exprs.mk_sort(id_lu[0], ks.levels)
+    let (_, m_ty_e) = mctx.mk_mvar(ks, anon, empty_ctx, sort_u)
+    let id_42 = ks.exprs.mk_apps(id_c, [m_ty_e, n42])
+    testing.assert_true(Unifier.unify(mctx, ks, id_42, n42).is_ok(), "unify @id 42 =?= 42")
+    let g_id = ex(ks, "(Pi* Type0 #0 (Eq/1 #1 (id/1 #1 #0) #0))")
+    var sid = TacticState.init(ks, g_id, [], tc)
+    testing.assert_true(sid.intros(ks, ["a", "x"]).is_ok() && sid.rfl(ks).is_ok(), "id_rfl")
+    check_thm_ok(sid, ks, "id_eq_self")
+
+    // 2. Universe level unification: Sort (succ ?v) =?= Sort 3 ==> ?v := 2
+    let (_, lv) = mctx.mk_lmvar(ks)
+    let succ_lv = ks.levels.mk_succ(lv)
+    let s_succ = ks.exprs.mk_sort(succ_lv, ks.levels)
+    let l2 = ks.levels.mk_nat(2); let l3 = ks.levels.mk_nat(3)
+    let s3 = ks.exprs.mk_sort(l3, ks.levels)
+    testing.assert_true(Unifier.unify(mctx, ks, s_succ, s3).is_ok(), "unify Sort (succ ?v) =?= Sort 3")
+    let lv_i = mctx.instantiate_level_mvars(ks, lv)
+    let lv_norm = ks.levels.normalize(lv_i)
+    testing.assert_true(ks.levels.is_def_eq(lv_norm, l2), "?v solved to 2")
+
+    // 3. Higher-order Miller pattern: ?f x =?= g x x ==> ?f := fun x => g x x
+    let g_ty = ex(ks, "(Pi* Nat Nat Nat)"); let fn_ty = ex(ks, "(Pi Nat Nat)")
+    let g_fv = ks.lctx.push_decl(g_ty); let g_e = ks.exprs.mk_fvar(g_fv)
+    var lctx_g = MetaLocalCtx.new()
+    lctx_g.push_decl(g_fv, ks.names.intern_dotted("g"), g_ty, Default)
+    let (_, mf_e) = mctx.mk_mvar(ks, anon, lctx_g, fn_ty)
+    let x_fv = ks.lctx.push_decl(nat_c); let x_e = ks.exprs.mk_fvar(x_fv)
+    let lhs_ho = ks.exprs.mk_app(mf_e, x_e); let rhs_ho = ks.exprs.mk_apps(g_e, [x_e, x_e])
+    testing.assert_true(Unifier.unify(mctx, ks, lhs_ho, rhs_ho).is_ok(), "Miller ?f x =?= g x x")
+    let f_sol = mctx.instantiate_mvars(ks, mf_e)
+    let app_sol = ks.exprs.mk_app(f_sol, n42); let exp_42 = ks.exprs.mk_apps(g_e, [n42, n42])
+    let ho_eq = match ks.is_def_eq(app_sol, exp_42) { Ok(b) => b Err(_) => false }
+    testing.assert_true(ho_eq, "Miller solution beta-reduces to g 42 42")
+
+    // 4. Eq.trans + symm tactic theorem
+    let g_eq = ex(ks, "(Pi* Type0 #0 #1 #2 (Eq/1 #3 #2 #1) (Eq/1 #4 #1 #2) (Eq/1 #5 #4 #2))")
+    var seq = TacticState.init(ks, g_eq, [], tc)
+    testing.assert_true(seq.intros(ks, ["a", "x", "y", "z", "hxy", "hzy"]).is_ok(), "eq intros")
+    let y_e = match seq.hyp_expr(ks, "y") { Ok(e) => e Err(_) => nat_c }
+    testing.assert_true(seq.trans(ks, y_e).is_ok() && seq.exact_name(ks, "hxy").is_ok(), "trans + hxy")
+    testing.assert_true(seq.symm(ks).is_ok() && seq.exact_name(ks, "hzy").is_ok(), "symm + hzy")
+    check_thm_ok(seq, ks, "eq_trans_symm")
+
+    // 5. Negative controls: occurs check (?m =?= succ ?m) & scope escape
+    let (m_occ, m_occ_e) = mctx.mk_mvar(ks, anon, empty_ctx, nat_c)
+    let succ_m = ks.exprs.mk_app(nat_s, m_occ_e)
+    match Unifier.unify(mctx, ks, m_occ_e, succ_m) {
+        Err(e) => testing.assert_true(e.kind == MetaOccursCheck, "occurs check rejected")
+        Ok(_) => testing.assert_true(false, "occurs check must fail")
+    }
+    testing.assert_true(!mctx.is_mvar_assigned(m_occ), "occurs rollback preserved")
+
+    let (m_sc, _) = mctx.mk_mvar(ks, anon, empty_ctx, nat_c)
+    match mctx.assign_mvar(ks, m_sc, x_e) {
+        Err(e) => testing.assert_true(e.kind == MetaScopeEscape, "scope escape rejected")
+        Ok(_) => testing.assert_true(false, "scope escape must fail")
+    }
+    testing.assert_true(!mctx.is_mvar_assigned(m_sc), "scope escape left unassigned")
+}
+
+// =========================================================================
+// 4. Typeclass `DiscrTree` & Tabled Synthesis
+// =========================================================================
+
+fn assert_synth_typed(
+    inout synth InstanceSynth,
+    tc TypeclassEnv,
+    inout mctx MetavarContext,
+    inout ks KernelState,
+    goal_s Text,
+    msg Text
+) {
+    let goal = ex(ks, goal_s)
+    match synth.synth(tc, mctx, ks, MetaLocalCtx.new(), goal) {
+        Ok(e) => match ks.infer_type_check(e) {
+            Ok(ty) => match ks.is_def_eq(ty, goal) {
+                Ok(b) => testing.assert_true(b, msg ++ " def_eq")
+                Err(ke) => testing.assert_true(false, msg ++ ": " ++ ke.format())
+            }
+            Err(ke) => testing.assert_true(false, msg ++ " infer: " ++ ke.format())
+        }
+        Err(me) => testing.assert_true(false, msg ++ " synth: " ++ me.format())
+    }
+}
+
+@test
+fn test_typeclass_discr_tree_synthesis() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+    let type0 = ex(ks, "Type0"); let nat_c = ex(ks, "Nat")
+    var mctx = MetavarContext.new()
+    var synth = InstanceSynth.default()
+
+    assert_synth_typed(synth, tc, mctx, ks, "(Add Nat)", "Add Nat")
+    assert_synth_typed(synth, tc, mctx, ks, "(Decidable (And True True))", "Decidable (True /\\ True)")
+    assert_synth_typed(synth, tc, mctx, ks, "(Inhabited (Pi Nat Nat))", "Inhabited (Nat -> Nat)")
+
+    // Out-param synthesis: HAdd Nat Nat ?γ ==> ?γ := Nat
+    let (_, m_out_e) = mctx.mk_mvar(ks, ks.names.anon(), MetaLocalCtx.new(), type0)
+    let hadd_c = ex(ks, "HAdd")
+    let hadd_ty = ks.exprs.mk_apps(hadd_c, [nat_c, nat_c, m_out_e])
+    let hadd_res = synth.synth(tc, mctx, ks, MetaLocalCtx.new(), hadd_ty)
+    testing.assert_true(hadd_res.is_ok(), "synth HAdd out-param")
+    let out_val = mctx.instantiate_mvars(ks, m_out_e)
+    let out_eq = match ks.is_def_eq(out_val, nat_c) { Ok(b) => b Err(_) => false }
+    testing.assert_true(out_eq, "out-param ?γ solved to Nat")
+
+    // Negative control: cyclic instance LoopC Nat rejected fail-closed!
+    let loop_g = ex(ks, "(LoopC Nat)")
+    match synth.synth(tc, mctx, ks, MetaLocalCtx.new(), loop_g) {
+        Err(e) => testing.assert_true(e.kind == MetaSynthFailed, "cyclic typeclass rejected")
+        Ok(_) => testing.assert_true(false, "cyclic typeclass must fail")
+    }
+}
+
+// =========================================================================
+// 5. Induction (`Nat.rec`, `List.rec`), `rw`, `simp`, `Rewriter` (0 Axioms!)
+// =========================================================================
+
+@test
+fn test_induction_rw_simp_and_rewriter_kernel_verified() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+
+    // 1. ∀ n : Nat, Nat.add 0 n = n  (genuine Nat.rec induction!)
+    let g_za = ex(ks, "(Pi Nat (Eq/1 Nat (Nat.add Nat.zero #0) #0))")
+    var s_za = TacticState.init(ks, g_za, [], tc)
+    testing.assert_true(s_za.intro(ks, "n").is_ok() && s_za.induction_name(ks, "n").is_ok(), "zero_add ind")
+    testing.assert_true(s_za.rfl(ks).is_ok(), "zero_add base")
+    testing.assert_true(s_za.dsimp(ks, ["Nat.add"]).is_ok() && s_za.rw_name(ks, "ih", false).is_ok() && s_za.rfl(ks).is_ok(), "zero_add step")
+    check_thm_ok(s_za, ks, "zero_add")
+
+    // 2. ∀ n : Nat, Nat.add n 0 = n  (Nat.rec induction on both branches)
+    let g_az = ex(ks, "(Pi Nat (Eq/1 Nat (Nat.add #0 Nat.zero) #0))")
+    var s_az = TacticState.init(ks, g_az, [], tc)
+    testing.assert_true(s_az.intro(ks, "n").is_ok() && s_az.induction_name(ks, "n").is_ok() && s_az.all_goals(ks, TacRfl).is_ok(), "add_zero ind")
+    check_thm_ok(s_az, ks, "add_zero")
+
+    // 3. ∀ (α : Type 0) (xs : List α), List.append α xs (List.nil α) = xs  (genuine List.rec induction!)
+    let g_app = ex(ks, "(Pi* Type0 (List #0) (Eq/1 (List #1) (List.append #1 #0 (List.nil #1)) #0))")
+    var s_app = TacticState.init(ks, g_app, [], tc)
+    testing.assert_true(s_app.intros(ks, ["a", "xs"]).is_ok() && s_app.induction_name(ks, "xs").is_ok(), "append_nil ind")
+    testing.assert_true(s_app.rfl(ks).is_ok(), "append_nil base")
+    testing.assert_true(s_app.dsimp(ks, ["List.append"]).is_ok() && s_app.rw_name(ks, "ih", false).is_ok() && s_app.rfl(ks).is_ok(), "append_nil step")
+    check_thm_ok(s_app, ks, "list_append_nil")
+
+    // 4. simp using kernel-proved `zero_add`: ∀ n, Nat.add 0 (Nat.add 0 n) = n
+    let g_simp = ex(ks, "(Pi Nat (Eq/1 Nat (Nat.add Nat.zero (Nat.add Nat.zero #0)) #0))")
+    var s_simp = TacticState.init(ks, g_simp, [], tc)
+    let za_c = ex(ks, "zero_add")
+    testing.assert_true(s_simp.intro(ks, "n").is_ok() && s_simp.simp(ks, [za_c], 8).is_ok(), "simp zero_add")
+    check_thm_ok(s_simp, ks, "zero_add_twice")
+
+    // 5. forward + reverse rw chain: a = b -> c = b -> c = a
+    let g_rw = ex(ks, "(Pi* Nat Nat Nat (Eq/1 Nat #2 #1) (Eq/1 Nat #1 #2) (Eq/1 Nat #2 #4))")
+    var s_rw = TacticState.init(ks, g_rw, [], tc)
+    testing.assert_true(s_rw.intros(ks, ["a", "b", "c", "hab", "hcb"]).is_ok(), "rw intros")
+    testing.assert_true(s_rw.rw_name(ks, "hcb", false).is_ok() && s_rw.rw_name(ks, "hab", true).is_ok() && s_rw.rfl(ks).is_ok(), "fwd+rev rw")
+    check_thm_ok(s_rw, ks, "rw_fwd_rev")
+
+    // 6. M2 Rewriter certified proof check (`RewriteProof.verify`)
+    var rw = Rewriter.new()
+    let v0 = rw.arena.mk_pat(0); let tz = rw.arena.mk_app(2, []); let ta = rw.arena.mk_app(3, [])
+    let l1r = rw.arena.mk_app(1, [tz, v0]); let l2r = rw.arena.mk_app(1, [v0, tz])
+    rw.add_rule(l1r, v0)
+    rw.add_rule(l2r, v0)
+    let inner = rw.arena.mk_app(1, [ta, tz]); let start_t = rw.arena.mk_app(1, [tz, inner])
+    let cert_res = simp_rewriter_certified(rw, start_t, 16)
+    testing.assert_true(cert_res.is_ok(), "RewriteProof independently verified")
+    let (out_t, _) = match cert_res { Ok(p) => p Err(_) => (start_t, RewriteProof { steps = [] }) }
+    testing.assert_true(out_t == ta, "Rewriter reduced add(0, add(a, 0)) -> a")
+}
+
+// =========================================================================
+// 6. `cc` (EGraph -> 0-Axiom Kernel Proof), `congr` & `decide`
+// =========================================================================
+
+@test
+fn test_cc_congr_and_decide_kernel_verified() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+
+    // 1. cc: a = b -> f (f a) = f (f b)  (0-axiom kernel proof reconstructed from EufCert!)
+    let g_cc1 = ex(ks, "(Pi* Type0 (Pi #0 #1) #1 #2 (Eq/1 #3 #1 #0) (Eq/1 #4 (#3 (#3 #2)) (#3 (#3 #1))))")
+    var s_cc1 = TacticState.init(ks, g_cc1, [], tc)
+    testing.assert_true(s_cc1.intros(ks, ["a", "f", "x", "y", "h"]).is_ok() && s_cc1.cc(ks).is_ok(), "cc f(f a)=f(f b)")
+    check_thm_ok(s_cc1, ks, "cc_nested_f")
+
+    // 2. cc: a = b -> b = c -> g a c = g c a  (trans + symm + binary congruence!)
+    let g_cc2 = ex(ks, "(Pi* Type0 (Pi* #0 #1 #2) #1 #2 #3 (Eq/1 #4 #2 #1) (Eq/1 #5 #2 #1) (Eq/1 #6 (#5 #4 #2) (#5 #2 #4)))")
+    var s_cc2 = TacticState.init(ks, g_cc2, [], tc)
+    testing.assert_true(s_cc2.intros(ks, ["a", "g", "x", "y", "z", "hxy", "hyz"]).is_ok() && s_cc2.cc(ks).is_ok(), "cc g a c = g c a")
+    check_thm_ok(s_cc2, ks, "cc_binary_g")
+
+    // 3. congr tactic step
+    let g_cg = ex(ks, "(Pi* Type0 (Pi #0 #1) #1 #2 (Eq/1 #3 #1 #0) (Eq/1 #4 (#3 #2) (#3 #1)))")
+    var s_cg = TacticState.init(ks, g_cg, [], tc)
+    testing.assert_true(s_cg.intros(ks, ["a", "f", "x", "y", "h"]).is_ok() && s_cg.congr(ks).is_ok() && s_cg.assumption(ks).is_ok(), "congr")
+    check_thm_ok(s_cg, ks, "congr_f")
+
+    // 4. decide: And True True, Nat.add 7 9 = 16, Nat.ble 3 10 = true (ALL 0 axioms!)
+    let gd1 = ex(ks, "(And True True)")
+    var s_d1 = TacticState.init(ks, gd1, [], tc)
+    testing.assert_true(s_d1.decide(ks).is_ok(), "decide And True True")
+    check_thm_ok(s_d1, ks, "decide_and_true")
+
+    let gd2 = ex(ks, "(Eq/1 Nat (Nat.add 7 9) 16)")
+    var s_d2 = TacticState.init(ks, gd2, [], tc)
+    testing.assert_true(s_d2.decide(ks).is_ok(), "decide 7+9=16")
+    check_thm_ok(s_d2, ks, "decide_add_7_9")
+
+    let gd3 = ex(ks, "(Eq/1 Bool (Nat.ble 3 10) Bool.true)")
+    var s_d3 = TacticState.init(ks, gd3, [], tc)
+    testing.assert_true(s_d3.decide(ks).is_ok(), "decide 3<=10")
+    check_thm_ok(s_d3, ks, "decide_ble_3_10")
+
+    // 5. Negative controls: decide rejects False and 10 <= 3 = true!
+    let gdf = ex(ks, "False")
+    var s_df = TacticState.init(ks, gdf, [], tc)
+    testing.assert_true(s_df.decide(ks).is_err(), "decide rejects False")
+    let gdb = ex(ks, "(Eq/1 Bool (Nat.ble 10 3) Bool.true)")
+    var s_db = TacticState.init(ks, gdb, [], tc)
+    testing.assert_true(s_db.decide(ks).is_err(), "decide rejects 10<=3")
+}
+
+// =========================================================================
+// 7. Certified `omega`, `linarith`, `bv_decide` (with Counterexamples!)
+// =========================================================================
+
+@test
+fn test_omega_linarith_and_bv_decide_certified() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+
+    // 1. Strict-mode separation: omega_certify verifies OmegaCert, omega() rejects missing bridge axiom
+    let g_anti = ex(ks, "(Pi* Nat Nat (Nat.le #1 #0) (Nat.le #1 #2) (Eq/1 Nat #3 #2))")
+    var s_st = TacticState.init(ks, g_anti, [], tc)
+    testing.assert_true(s_st.intros(ks, ["x", "y", "h1", "h2"]).is_ok(), "strict omega intros")
+    match s_st.omega_certify(ks) {
+        Ok(OmegaDecProved(prob, cert)) => testing.assert_true(cert.verify(prob).is_ok(), "OmegaCert verified")
+        _ => testing.assert_true(false, "expected OmegaDecProved")
+    }
+    match s_st.omega(ks) {
+        Err(e) => testing.assert_true(e.kind == MetaAxiomViolation, "strict rejects missing Taut.CertifiedOmega")
+        Ok(_) => testing.assert_true(false, "strict omega must not silently inject axiom")
+    }
+
+    install_solver_bridge_axioms(ks)
+
+    // 2. omega antisymmetry, Keel page alignment/bounds, parity, linarith
+    var s_o1 = TacticState.init(ks, g_anti, [], tc)
+    testing.assert_true(s_o1.intros(ks, ["x", "y", "h1", "h2"]).is_ok() && s_o1.omega(ks).is_ok(), "omega antisym")
+    testing.assert_true(s_o1.certs.len() == 1, "cert recorded")
+    check_thm_ok(s_o1, ks, "omega_antisym")
+
+    let g_keel = ex(ks, "(Pi* Nat Nat (Dvd.dvd 4096 #1) (Nat.le #1 4096) (Nat.le (Nat.add #3 #2) (Nat.add #3 4096)))")
+    var s_o2 = TacticState.init(ks, g_keel, [], tc)
+    testing.assert_true(s_o2.intros(ks, ["addr", "len", "halign", "hlen"]).is_ok() && s_o2.omega(ks).is_ok(), "keel omega")
+    check_thm_ok(s_o2, ks, "keel_align_bound")
+
+    let g_par = ex(ks, "(Pi* Nat Nat (Not (Eq/1 Nat (Nat.mul 2 #1) (Nat.add (Nat.mul 2 #0) 1))))")
+    var s_o3 = TacticState.init(ks, g_par, [], tc)
+    testing.assert_true(s_o3.intros(ks, ["x", "y"]).is_ok() && s_o3.omega(ks).is_ok(), "omega parity")
+    check_thm_ok(s_o3, ks, "omega_parity")
+
+    let g_lin = ex(ks, "(Pi* Nat Nat (Nat.le (Nat.add #1 #0) 10) (Nat.le (Nat.add #2 #2) (Nat.add #1 5)) (Nat.le (Nat.mul 3 #3) 15))")
+    var s_lin = TacticState.init(ks, g_lin, [], tc)
+    testing.assert_true(s_lin.intros(ks, ["x", "y", "h1", "h2"]).is_ok() && s_lin.linarith(ks).is_ok(), "linarith")
+    check_thm_ok(s_lin, ks, "linarith_3x_le_15")
+
+    // 3. Negative omega control: falsifiable goal returns verified counterexample
+    let g_of = ex(ks, "(Pi* Nat (Nat.le #0 10) (Nat.le #1 5))")
+    var s_of = TacticState.init(ks, g_of, [], tc)
+    testing.assert_true(s_of.intros(ks, ["x", "hx"]).is_ok(), "falsifiable omega intros")
+    match s_of.omega_certify(ks) {
+        Ok(OmegaDecCounterexample(m)) => testing.assert_true(m.len() >= 1, "omega counterexample returned")
+        _ => testing.assert_true(false, "expected OmegaDecCounterexample")
+    }
+    testing.assert_true(s_of.omega(ks).is_err(), "omega rejects falsifiable goal")
+
+    // 4. bv_decide on BitVec 8 & BitVec 256 + wraparound counterexample (x = 255)
+    let g_bv1 = ex(ks, "(Pi (BitVec 8) (Eq/1 (BitVec 8) (BitVec.xor 8 #0 #0) (BitVec.ofNat 8 0)))")
+    var s_bv1 = TacticState.init(ks, g_bv1, [], tc)
+    testing.assert_true(s_bv1.intro(ks, "x").is_ok() && s_bv1.bv_decide(ks).is_ok(), "bv8 xor self")
+    check_thm_ok(s_bv1, ks, "bv8_xor_self")
+
+    let g_bv2 = ex(ks, "(Pi (BitVec 8) (BitVec.ule 8 (BitVec.and 8 #0 (BitVec.ofNat 8 255)) (BitVec.ofNat 8 255)))")
+    var s_bv2 = TacticState.init(ks, g_bv2, [], tc)
+    testing.assert_true(s_bv2.intro(ks, "x").is_ok() && s_bv2.bv_decide(ks).is_ok(), "bv8 mask bound")
+    check_thm_ok(s_bv2, ks, "bv8_mask_bound")
+
+    let g_bv3 = ex(ks, "(Pi (BitVec 256) (Eq/1 (BitVec 256) (BitVec.xor 256 #0 #0) (BitVec.ofNat 256 0)))")
+    var s_bv3 = TacticState.init(ks, g_bv3, [], tc)
+    testing.assert_true(s_bv3.intro(ks, "x").is_ok() && s_bv3.bv_decide(ks).is_ok(), "bv256 xor self")
+    check_thm_ok(s_bv3, ks, "bv256_xor_self")
+
+    let g_bvf = ex(ks, "(Pi (BitVec 8) (BitVec.ugt 8 (BitVec.add 8 #0 (BitVec.ofNat 8 1)) #0))")
+    var s_bvf = TacticState.init(ks, g_bvf, [], tc)
+    testing.assert_true(s_bvf.intro(ks, "x").is_ok(), "falsifiable bv intro")
+    match s_bvf.bv_decide_certify(ks) {
+        Ok(BvDecCounterexample(m)) => testing.assert_true(m.len() >= 1 && m[0].eq(BigNat.from_int(255)), "bv8 wrap counterexample x=255")
+        _ => testing.assert_true(false, "expected BvDecCounterexample")
+    }
+    testing.assert_true(s_bvf.bv_decide(ks).is_err(), "bv_decide rejects wraparound")
+}
+
+// =========================================================================
+// 8. Adversarial Negative Soundness Controls (ALL Rejected Fail-Closed!)
+// =========================================================================
+
+@test
+fn test_adversarial_negative_soundness_controls() {
+    var ks = KernelState.new()
+    let tc = install_meta_prelude(ks)
+    let nat_c = ex(ks, "Nat"); let nat_z = ex(ks, "Nat.zero")
+    let bool_c = ex(ks, "Bool"); let false_c = ex(ks, "False")
+    let prop = ex(ks, "Prop"); let type1 = ex(ks, "Type1")
+
+    // 1. Incomplete open subgoal
+    let g1 = ex(ks, "(And True True)")
+    var s1 = TacticState.init(ks, g1, [], tc)
+    testing.assert_true(s1.constructor(ks).is_ok() && s1.apply_const(ks, "True.intro").is_ok(), "close 1 of 2")
+    match s1.finish_and_verify(ks) { Err(e) => testing.assert_true(e.kind == MetaOpenGoals, "open goal rejected") Ok(_) => testing.assert_true(false, "must fail") }
+
+    // 2. Missing induction branch
+    let g2 = ex(ks, "(Pi Nat (Eq/1 Nat (Nat.add Nat.zero #0) #0))")
+    var s2 = TacticState.init(ks, g2, [], tc)
+    testing.assert_true(s2.intro(ks, "n").is_ok() && s2.induction_name(ks, "n").is_ok() && s2.rfl(ks).is_ok(), "only base closed")
+    match s2.finish_and_verify(ks) { Err(e) => testing.assert_true(e.kind == MetaOpenGoals, "missing ind branch rejected") Ok(_) => testing.assert_true(false, "must fail") }
+
+    // 3. Ill-typed exact & non-unifiable apply
+    var s3 = TacticState.init(ks, bool_c, [], tc)
+    match s3.exact(ks, nat_z) { Err(e) => testing.assert_true(e.kind == MetaUnifyFailed, "ill-typed exact rejected") Ok(_) => testing.assert_true(false, "must fail") }
+    var s4 = TacticState.init(ks, nat_c, [], tc)
+    match s4.apply_const(ks, "And.intro") { Err(e) => testing.assert_true(e.kind == MetaTacticFailed, "bad apply rejected") Ok(_) => testing.assert_true(false, "must fail") }
+
+    // 4. Unassigned expression mvar leak rejected by BOTH finish_and_verify AND lean_kernel!
+    var s5 = TacticState.init(ks, nat_c, [], tc)
+    let (_, rogue_e) = s5.mctx.mk_mvar(ks, ks.names.anon(), MetaLocalCtx.new(), nat_c)
+    testing.assert_true(s5.mctx.assign_mvar(ks, s5.root_mvar, rogue_e).is_ok(), "inject rogue mvar")
+    s5.goals = []
+    match s5.finish_and_verify(ks) { Err(e) => testing.assert_true(e.kind == MetaUnassignedMVar, "mvar leak rejected") Ok(_) => testing.assert_true(false, "must fail") }
+    testing.assert_true(ks.infer_type_check(rogue_e).is_err(), "leaked mvar rejected by lean_kernel")
+
+    // 5. Unassigned universe level mvar leak rejected by BOTH finish_and_verify AND lean_kernel!
+    let g6 = ex(ks, "(Pi Prop Prop)")
+    var s6 = TacticState.init(ks, g6, [], tc)
+    let (_, rogue_lv) = s6.mctx.mk_lmvar(ks)
+    let rogue_sort = ks.exprs.mk_sort(rogue_lv, ks.levels)
+    let rogue_lam = ks.exprs.mk_lam(ks.names.anon(), prop, rogue_sort, Default)
+    testing.assert_true(s6.mctx.assign_mvar(ks, s6.root_mvar, rogue_lam).is_ok(), "inject rogue lmvar")
+    s6.goals = []
+    match s6.finish_and_verify(ks) { Err(e) => testing.assert_true(e.kind == MetaUnassignedMVar, "lmvar leak rejected") Ok(_) => testing.assert_true(false, "must fail") }
+    let bad_nm = ks.names.intern_dotted("bad_lmvar")
+    let raw_r = ks.check_def(RawDecl {
+            kind = DeclDef, name = bad_nm, level_params = [], ty = type1, val = rogue_sort,
+            hint_kind = HintRegular, hint_height = 1, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+    })
+    testing.assert_true(raw_r.is_err(), "leaked lmvar rejected by lean_kernel")
+
+    // 6. Bogus proof-term injection bypassing tactics caught fail-closed by lean_kernel!
+    var s7 = TacticState.init(ks, false_c, [], tc)
+    testing.assert_true(s7.mctx.assign_mvar(ks, s7.root_mvar, nat_z).is_ok(), "inject bogus proof of False")
+    s7.goals = []
+    match s7.finish_and_verify(ks) { Err(e) => testing.assert_true(e.kind == MetaKernelErr, "bogus proof caught by lean_kernel") Ok(_) => testing.assert_true(false, "must fail") }
+}

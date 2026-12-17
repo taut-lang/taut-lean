@@ -1,0 +1,894 @@
+// lean_meta/tactic.taut
+// Core LCF Proof-Producing Tactic Engine (`TacticState`, `TacticSnapshot`, `TacticOp`):
+//   - Every tactic builds a genuine `lean_kernel` `ExprId` proof term (0 trust!).
+//   - `finish_and_verify` / `finish_and_check_thm` fail closed on open goals,
+//     unassigned mvars/lmvars, kernel type mismatch, or unpermitted axioms.
+//   - Tactics: `intro`/`intros`/`intro_all`, `exact`, `assumption`, `apply`, `refine`,
+//     `rfl`, `symm`, `trans`, `calc_step`, `rw`, `have_stmt`, `let_stmt`, `constructor`,
+//     `split_goal`, `left`, `right`, `cases`, `induction`, `exfalso`, `contradiction`,
+//     `change`, `revert`, plus backtracking combinators (`seq`, `first_of`, `repeat_op`, `all_goals`).
+
+import std.text
+import taut_lean.formal_core.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl, KernelState}
+
+pub record TacticSnapshot {
+    pub mctx_snap MetaSnapshot
+    pub goals     List[MVarId]
+    pub certs_len Int
+}
+
+pub enum TacticOp {
+    TacIntro(Text)
+    TacIntroAll
+    TacAssumption
+    TacRfl
+    TacSymm
+    TacConstructor
+    TacLeft
+    TacRight
+    TacExfalso
+    TacContradiction
+    TacApplyConst(Text)
+    TacApplyHyp(Text)
+    TacExactHyp(Text)
+    TacRwHyp(Text, Bool)
+    TacCasesHyp(Text)
+    TacInductionHyp(Text)
+}
+
+pub record TacticState {
+    pub mctx         MetavarContext
+    pub root_mvar    MVarId
+    pub goal_type    ExprId
+    pub level_params List[NameId]
+    pub goals        List[MVarId]
+    pub tc_env       TypeclassEnv
+    pub certs        List[CertifiedObligation]
+}
+
+// =========================================================================
+// 2. `TacticState` Core & Fail-Closed Kernel Verification
+// =========================================================================
+
+impl TacticState {
+    pub pure fn init(
+        inout ks KernelState,
+        goal_type ExprId,
+        level_params List[NameId],
+        tc_env TypeclassEnv
+    ) TacticState {
+        var mctx = MetavarContext.new()
+        let anon = ks.names.anon()
+        let (root_mvar, _) = mctx.mk_mvar(ks, anon, MetaLocalCtx.new(), goal_type)
+        TacticState { mctx, root_mvar, goal_type, level_params, goals = [root_mvar], tc_env, certs = [] }
+    }
+
+    pub pure fn init_simple(inout ks KernelState, goal_type ExprId) TacticState {
+        TacticState.init(ks, goal_type, [], TypeclassEnv.new())
+    }
+    pub pure fn save(self) TacticSnapshot {
+        TacticSnapshot { mctx_snap = self.mctx.save(), goals = self.goals, certs_len = self.certs.len() }
+    }
+    pub pure fn is_solved(self) Bool { self.goals.len() == 0 }
+    pub pure fn num_goals(self) Int ensures result >= 0 { self.goals.len() }
+
+    pub pure fn restore(inout self, snap TacticSnapshot) {
+        self.mctx.restore(snap.mctx_snap)
+        self.goals = snap.goals
+        while self.certs.len() > snap.certs_len { discard self.certs.pop() }
+    }
+
+    pure fn rollback_res[T](inout self, snap TacticSnapshot, res Result[T, MetaError]) Result[T, MetaError] {
+        if res.is_err() { self.restore(snap) }
+        res
+    }
+
+    pub pure fn current_goal(self) Result[MVarId, MetaError] {
+        if self.goals.len() == 0 { return Err(MetaError.new(MetaTacticFailed, "no open goals")) }
+        Ok(self.goals[0])
+    }
+
+    pub pure fn goal_decl(self) Result[MetavarDecl, MetaError] {
+        let g = self.current_goal()?
+        match self.mctx.get_decl(g) { Some(d) => Ok(d) None => Err(MetaError.new(MetaUnassignedMVar, "missing goal decl")) }
+    }
+
+    pure fn goal_ctx(self, inout ks KernelState) Result[(MVarId, MetavarDecl, ExprId), MetaError] {
+        let g = self.current_goal()?
+        let d = self.goal_decl()?
+        Ok((g, d, self.mctx.instantiate_mvars(ks, d.ty)))
+    }
+
+    pure fn goal_eq(self, inout ks KernelState) Result[(MVarId, MetavarDecl, LevelId, ExprId, ExprId, ExprId), MetaError] {
+        let (g, d, gty) = self.goal_ctx(ks)?
+        match self.mctx.extract_eq(ks, gty) {
+            Some((u, alpha, lhs, rhs)) => Ok((g, d, u, alpha, lhs, rhs))
+            None => Err(MetaError.new(MetaTacticFailed, "goal is not an Eq"))
+        }
+    }
+
+    pub pure fn goal_target(self, inout ks KernelState) Result[ExprId, MetaError] {
+        let (_, _, t) = self.goal_ctx(ks)?
+        Ok(t)
+    }
+    pub pure fn goal_lctx(self) Result[MetaLocalCtx, MetaError] { Ok(self.goal_decl()?.lctx) }
+
+    pub pure fn hyp_fvar(self, inout ks KernelState, name_str Text) Result[FVarId, MetaError] {
+        let lctx = self.goal_lctx()?
+        let nm = ks.names.intern_dotted(name_str)
+        match lctx.find_by_name(nm) { Some(d) => Ok(d.fvar_id) None => Err(MetaError.new(MetaTacticFailed, "unknown hyp: " ++ name_str)) }
+    }
+
+    pub pure fn hyp_expr(self, inout ks KernelState, name_str Text) Result[ExprId, MetaError] {
+        let fv = self.hyp_fvar(ks, name_str)?
+        Ok(ks.exprs.mk_fvar(fv))
+    }
+
+    pub pure fn replace_head_goal(inout self, new_goals List[MVarId]) {
+        var next = new_goals
+        var i = 1
+        while i < self.goals.len() {
+            next.push(self.goals[i])
+            i = wrapping { i + 1 }
+        }
+        self.goals = next
+    }
+
+    pure fn mk_delayed_goal(
+        inout self, inout ks KernelState, outer MetaLocalCtx, inner MetaLocalCtx, fvs List[FVarId], sub_ty ExprId,
+    ) Result[(MVarId, ExprId), MetaError] {
+        let anon = ks.names.anon()
+        let (g1, _) = self.mctx.mk_mvar(ks, anon, inner, sub_ty)
+        let (dm, de) = self.mctx.mk_mvar(ks, anon, outer, sub_ty)
+        discard self.mctx.assign_delayed(dm, fvs, g1)?
+        Ok((g1, de))
+    }
+
+    pub pure fn extract_proof(self, inout ks KernelState) Result[ExprId, MetaError] {
+        if self.goals.len() > 0 {
+            return Err(MetaError.new(MetaOpenGoals, "unsolved goals: " ++ text.from_int(self.goals.len())))
+        }
+        let root_e = MetavarContext.mk_mvar_expr(ks, self.root_mvar)
+        let (proof, has_un) = self.mctx.instantiate_mvars_checked(ks, root_e)
+        if has_un { return Err(MetaError.new(MetaUnassignedMVar, "proof contains unassigned metavariables")) }
+        if ks.exprs.has_loose_bvars(proof) || ks.exprs.has_fvar(proof) {
+            return Err(MetaError.new(MetaUnassignedMVar, "extracted proof has open BVar/FVar"))
+        }
+        Ok(proof)
+    }
+
+    /// Fail-closed LCF check: runs `lean_kernel.infer_type_check` & `is_def_eq`, and audits axioms.
+    pub pure fn finish_and_verify(self, inout ks KernelState) Result[ExprId, MetaError] {
+        let proof = self.extract_proof(ks)?
+        ks.infer_cache.clear()
+        ks.check_cache.clear()
+        ks.whnf_cache.clear()
+        ks.whnf_core_cache.clear()
+        ks.def_eq_cache.clear()
+        ks.rec_depth = 0
+        ks.active_lparams = self.level_params
+        let inferred = match ks.infer_type_check(proof) { Ok(t) => t Err(ke) => return Err(MetaError.from_kernel(ke)) }
+        let eq = match ks.is_def_eq(inferred, self.goal_type) { Ok(b) => b Err(ke) => return Err(MetaError.from_kernel(ke)) }
+        if !eq { return Err(MetaError.new(MetaKernelErr, "kernel proof type mismatch against goal type")) }
+        discard check_proof_axioms(ks, proof)?
+        Ok(proof)
+    }
+
+    /// Extracts proof, registers theorem via `lean_kernel.check_thm`, and audits transitive axioms.
+    pub pure fn finish_and_check_thm(self, inout ks KernelState, thm_name NameId) Result[ExprId, MetaError] {
+        let proof = self.extract_proof(ks)?
+        let raw = RawDecl {
+            kind = DeclThm, name = thm_name, level_params = self.level_params,
+            ty = self.goal_type, val = proof, hint_kind = HintOpaque, hint_height = 0,
+            safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }
+        match ks.check_thm(raw) { Ok(_) => {} Err(ke) => return Err(MetaError.from_kernel(ke)) }
+        let rname = ks.names.format(thm_name)
+        match ks.audit_axioms([rname]) { Ok(_) => Ok(proof) Err(ke) => Err(MetaError.from_kernel(ke)) }
+    }
+
+    // =========================================================================
+    // 3. Core LCF Proof-Producing Tactics
+    // =========================================================================
+
+    pub pure fn intro(inout self, inout ks KernelState, name_str Text) Result[FVarId, MetaError] {
+        let (g, decl, target0) = self.goal_ctx(ks)?
+        let target = if ks.exprs.node(target0).tag.match(ForallE | LetE) { target0 } else { self.mctx.whnf_meta(ks, target0) }
+        let nd = ks.exprs.node(target)
+        if !nd.tag.match(ForallE | LetE) {
+            return Err(MetaError.new(MetaTacticFailed, "intro: goal is not forall/let"))
+        }
+        let is_let = nd.tag == LetE
+        let dom = ExprId.from(nd.a.as(Int))
+        let val = ExprId.from(nd.b.as(Int))
+        let body = if is_let { ExprId.from(nd.c.as(Int)) } else { ExprId.from(nd.b.as(Int)) }
+        let unm = if name_str.len() > 0 { ks.names.intern_dotted(name_str) } else { NameId.from(if is_let { nd.d } else { nd.c }.as(Int)) }
+        let bi = ks.exprs.binder_info(target)
+        let fv = if is_let { ks.lctx.push_let(dom, val) } else { ks.lctx.push_decl(dom) }
+        let fve = ks.exprs.mk_fvar(fv)
+        var lctx1 = decl.lctx
+        if is_let { lctx1.push_let(fv, unm, dom, val) } else { lctx1.push_decl(fv, unm, dom, bi) }
+        let sub_ty = ks.exprs.instantiate1(body, fve)
+        let (g1, de) = self.mk_delayed_goal(ks, decl.lctx, lctx1, [fv], sub_ty)?
+        let wrap = if is_let { ks.exprs.mk_let(unm, dom, val, de, ks.exprs.is_nondep(target)) } else { ks.exprs.mk_lam(unm, dom, de, bi) }
+        discard self.mctx.assign_mvar(ks, g, wrap)?
+        self.replace_head_goal([g1])
+        Ok(fv)
+    }
+
+    pub pure fn intros(inout self, inout ks KernelState, names List[Text]) Result[List[FVarId], MetaError] {
+        var fvs List[FVarId] = []
+        for _, nm in names { fvs.push(self.intro(ks, nm)?) }
+        Ok(fvs)
+    }
+
+    pub pure fn intro_all(inout self, inout ks KernelState) Result[List[FVarId], MetaError] {
+        var fvs List[FVarId] = []
+        var i = 0
+        while i < 64 {
+            let tgt = self.goal_target(ks)?
+            if !ks.exprs.node(tgt).tag.match(ForallE | LetE) { break }
+            fvs.push(self.intro(ks, "_h" ++ text.from_int(i))?)
+            i = wrapping { i + 1 }
+        }
+        Ok(fvs)
+    }
+
+    pure fn exact_or_refine(inout self, inout ks KernelState, term ExprId, allow_sub Bool) Result[Bool, MetaError] {
+        let (g, _, goal_ty) = self.goal_ctx(ks)?
+        let term_ty = self.mctx.infer_type_meta(ks, term)?
+        discard Unifier.unify(self.mctx, ks, term_ty, goal_ty)?
+        let inst_t = self.mctx.instantiate_mvars(ks, term)
+        discard self.mctx.assign_mvar(ks, g, inst_t)?
+        self.replace_head_goal(if allow_sub { self.mctx.collect_unassigned_mvars(ks, inst_t) } else { [] })
+        Ok(true)
+    }
+
+    pub pure fn exact(inout self, inout ks KernelState, term ExprId) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.exact_or_refine(ks, term, false)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn refine(inout self, inout ks KernelState, term ExprId) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.exact_or_refine(ks, term, true)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn exact_name(inout self, inout ks KernelState, name_str Text) Result[Bool, MetaError] {
+        let e = self.hyp_expr(ks, name_str)?
+        self.exact(ks, e)
+    }
+
+    pub pure fn assumption(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let lctx = self.goal_lctx()?
+        var i = wrapping { lctx.decls.len() - 1 }
+        while i >= 0 {
+            let fve = ks.exprs.mk_fvar(lctx.decls[i].fvar_id)
+            if self.exact(ks, fve).is_ok() { return Ok(true) }
+            i = wrapping { i - 1 }
+        }
+        Err(MetaError.new(MetaTacticFailed, "assumption: no matching hypothesis"))
+    }
+
+    pure fn apply_inner(inout self, inout ks KernelState, term ExprId) Result[Bool, MetaError] {
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        var cur_ty = self.mctx.infer_type_meta(ks, term)?
+        var arg_mvars List[MVarId] = []
+        var arg_exprs List[ExprId] = []
+        var arg_bis List[BinderInfo] = []
+        var matched = false
+        var step = 0
+        while step < 64 {
+            let try_snap = self.mctx.save()
+            var u = Unifier.default()
+            if match u.is_def_eq_meta(self.mctx, ks, cur_ty, goal_ty) { Ok(b) => b Err(_) => false } {
+                matched = true
+                break
+            }
+            self.mctx.restore(try_snap)
+            let wty = self.mctx.whnf_meta(ks, cur_ty)
+            let nd = ks.exprs.node(wty)
+            if nd.tag != ForallE { break }
+            let (am, ae) = self.mctx.mk_mvar(ks, NameId.from(nd.c.as(Int)), decl.lctx, ExprId.from(nd.a.as(Int)))
+            arg_mvars.push(am)
+            arg_exprs.push(ae)
+            arg_bis.push(ks.exprs.binder_info(wty))
+            cur_ty = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), ae)
+            step = wrapping { step + 1 }
+        }
+        if !matched { return Err(MetaError.new(MetaTacticFailed, "apply: conclusion does not unify")) }
+        for i, am in arg_mvars {
+            if arg_bis[i] == InstImplicit && !self.mctx.is_mvar_assigned(am) {
+                match self.mctx.get_decl(am) {
+                    Some(ad) => {
+                        var synth = InstanceSynth.default()
+                        let aty = self.mctx.instantiate_mvars(ks, ad.ty)
+                        match synth.synth(self.tc_env, self.mctx, ks, decl.lctx, aty) {
+                            Ok(inst_e) => { discard self.mctx.assign_mvar(ks, am, inst_e) }
+                            Err(_) => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        let applied = ks.exprs.mk_apps(term, arg_exprs)
+        discard self.mctx.assign_mvar(ks, g, applied)?
+        var new_goals List[MVarId] = []
+        for _, am in arg_mvars { if !self.mctx.is_mvar_assigned(am) { new_goals.push(am) } }
+        self.replace_head_goal(new_goals)
+        Ok(true)
+    }
+
+    pub pure fn apply(inout self, inout ks KernelState, term ExprId) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.apply_inner(ks, term)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn apply_const(inout self, inout ks KernelState, const_name Text) Result[Bool, MetaError] {
+        let snap = self.save()
+        let nm = ks.names.intern_dotted(const_name)
+        let res = match self.mctx.mk_const_fresh_levels(ks, nm) { Ok((c, _)) => self.apply_inner(ks, c) Err(e) => Err(e) }
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn apply_name(inout self, inout ks KernelState, hyp_name Text) Result[Bool, MetaError] {
+        let e = self.hyp_expr(ks, hyp_name)?
+        self.apply(ks, e)
+    }
+
+    pure fn rfl_inner(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (g, _, u, alpha, lhs, rhs) = self.goal_eq(ks)?
+        discard Unifier.unify(self.mctx, ks, lhs, rhs)?
+        let u_i = self.mctx.instantiate_level_mvars(ks, u)
+        let alpha_i = self.mctx.instantiate_mvars(ks, alpha)
+        let lhs_i = self.mctx.instantiate_mvars(ks, lhs)
+        let refl_e = meta_mk_eq_refl(ks, u_i, alpha_i, lhs_i)
+        discard self.mctx.assign_mvar(ks, g, refl_e)?
+        self.replace_head_goal([])
+        Ok(true)
+    }
+
+    pub pure fn rfl(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.rfl_inner(ks)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn symm(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (g, decl, u, alpha, lhs, rhs) = self.goal_eq(ks)?
+        let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+        let rev_ty = ks.exprs.mk_apps(eq_c, [alpha, rhs, lhs])
+        let (g1, g1_e) = self.mctx.mk_mvar(ks, ks.names.anon(), decl.lctx, rev_ty)
+        let proof = meta_mk_eq_symm(ks, u, alpha, rhs, lhs, g1_e)
+        discard self.mctx.assign_mvar(ks, g, proof)?
+        self.replace_head_goal([g1])
+        Ok(true)
+    }
+
+    pub pure fn trans(inout self, inout ks KernelState, mid ExprId) Result[Bool, MetaError] {
+        let (g, decl, u, alpha, lhs, rhs) = self.goal_eq(ks)?
+        let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+        let ty1 = ks.exprs.mk_apps(eq_c, [alpha, lhs, mid])
+        let ty2 = ks.exprs.mk_apps(eq_c, [alpha, mid, rhs])
+        let (g1, g1_e) = self.mctx.mk_mvar(ks, ks.names.anon(), decl.lctx, ty1)
+        let (g2, g2_e) = self.mctx.mk_mvar(ks, ks.names.anon(), decl.lctx, ty2)
+        let proof = meta_mk_eq_trans(ks, u, alpha, lhs, mid, rhs, g1_e, g2_e)
+        discard self.mctx.assign_mvar(ks, g, proof)?
+        self.replace_head_goal([g1, g2])
+        Ok(true)
+    }
+
+    pub pure fn calc_step(inout self, inout ks KernelState, mid ExprId) Result[Bool, MetaError] { self.trans(ks, mid) }
+
+    pure fn rw_inner(inout self, inout ks KernelState, eq_proof ExprId, reverse Bool) Result[Bool, MetaError] {
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        var cur_ty = self.mctx.infer_type_meta(ks, eq_proof)?
+        var arg_mvars List[MVarId] = []
+        var arg_exprs List[ExprId] = []
+        var guard = 0
+        while guard < 64 {
+            let w = self.mctx.whnf_meta_core(ks, cur_ty, 0)
+            let nd = ks.exprs.node(w)
+            if nd.tag != ForallE { break }
+            let (am, ae) = self.mctx.mk_mvar(ks, NameId.from(nd.c.as(Int)), decl.lctx, ExprId.from(nd.a.as(Int)))
+            arg_mvars.push(am)
+            arg_exprs.push(ae)
+            cur_ty = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), ae)
+            guard = wrapping { guard + 1 }
+        }
+        let (u, alpha, pat_lhs, pat_rhs) = match self.mctx.extract_eq(ks, cur_ty) {
+            Some(q) => q
+            None => return Err(MetaError.new(MetaTacticFailed, "rw: lemma is not an Eq"))
+        }
+        let from_pat = if reverse { pat_rhs } else { pat_lhs }
+        let to_pat = if reverse { pat_lhs } else { pat_rhs }
+        let hit = match self.mctx.find_matching_subterm(ks, goal_ty, from_pat, 0) {
+            Some(h) => h
+            None => return Err(MetaError.new(MetaTacticFailed, "rw: pattern not found in goal"))
+        }
+        let u_i = self.mctx.instantiate_level_mvars(ks, u)
+        let alpha_i = self.mctx.instantiate_mvars(ks, alpha)
+        let from_e = self.mctx.instantiate_mvars(ks, from_pat)
+        let to_e = self.mctx.instantiate_mvars(ks, to_pat)
+        let raw_eq = ks.exprs.mk_apps(eq_proof, arg_exprs)
+        let eq_app = self.mctx.instantiate_mvars(ks, raw_eq)
+        let z_fv = ks.lctx.push_decl(alpha_i)
+        let z_e = ks.exprs.mk_fvar(z_fv)
+        var repl_cnt = 0
+        let goal_with_z = replace_expr_id(ks, goal_ty, hit, z_e, repl_cnt, 0)
+        if repl_cnt == 0 { return Err(MetaError.new(MetaTacticFailed, "rw: failed to abstract subterm")) }
+        let abs_z = ks.exprs.abstract_fvars(goal_with_z, [z_fv])
+        let new_goal_ty = ks.exprs.instantiate1(abs_z, to_e)
+        let goal_v = match self.mctx.ensure_sort_meta(ks, goal_ty) {
+            Ok(lv) => self.mctx.instantiate_level_mvars(ks, lv)
+            Err(_) => ks.levels.zero()
+        }
+        let (g1, g1_e) = self.mctx.mk_mvar(ks, ks.names.anon(), decl.lctx, new_goal_ty)
+        let eq_dir = if reverse { eq_app } else { meta_mk_eq_symm(ks, u_i, alpha_i, from_e, to_e, eq_app) }
+        let proof = meta_mk_eq_rec_app(ks, u_i, goal_v, alpha_i, to_e, z_fv, goal_with_z, g1_e, from_e, eq_dir)
+        discard self.mctx.assign_mvar(ks, g, proof)?
+        var next_goals List[MVarId] = [g1]
+        for _, am in arg_mvars { if !self.mctx.is_mvar_assigned(am) { next_goals.push(am) } }
+        self.replace_head_goal(next_goals)
+        Ok(true)
+    }
+
+    pub pure fn rw(inout self, inout ks KernelState, eq_proof ExprId, reverse Bool) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.rw_inner(ks, eq_proof, reverse)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn rw_name(inout self, inout ks KernelState, hyp_name Text, reverse Bool) Result[Bool, MetaError] {
+        let e = self.hyp_expr(ks, hyp_name)?
+        self.rw(ks, e, reverse)
+    }
+
+    pub pure fn rw_const(inout self, inout ks KernelState, const_name Text, reverse Bool) Result[Bool, MetaError] {
+        let snap = self.save()
+        let nm = ks.names.intern_dotted(const_name)
+        let res = match self.mctx.mk_const_fresh_levels(ks, nm) { Ok((c, _)) => self.rw_inner(ks, c, reverse) Err(e) => Err(e) }
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn have_stmt(inout self, inout ks KernelState, name_str Text, ty ExprId) Result[FVarId, MetaError] {
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        let nm = ks.names.intern_dotted(name_str)
+        let (gh, gh_e) = self.mctx.mk_mvar(ks, nm, decl.lctx, ty)
+        let fv = ks.lctx.push_decl(ty)
+        var lctx1 = decl.lctx
+        lctx1.push_decl(fv, nm, ty, Default)
+        let (gb, de) = self.mk_delayed_goal(ks, decl.lctx, lctx1, [fv], goal_ty)?
+        let lam = ks.exprs.mk_lam(nm, ty, de, Default)
+        let app = ks.exprs.mk_app(lam, gh_e)
+        discard self.mctx.assign_mvar(ks, g, app)?
+        self.replace_head_goal([gh, gb])
+        Ok(fv)
+    }
+
+    pub pure fn let_stmt(
+        inout self,
+        inout ks KernelState,
+        name_str Text,
+        ty ExprId,
+        val ExprId
+    ) Result[FVarId, MetaError] {
+        let snap = self.save()
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        let val_ty = self.mctx.infer_type_meta(ks, val)?
+        if Unifier.unify(self.mctx, ks, val_ty, ty).is_err() {
+            self.restore(snap)
+            return Err(MetaError.new(MetaUnifyFailed, "let: value type mismatch"))
+        }
+        let nm = ks.names.intern_dotted(name_str)
+        let fv = ks.lctx.push_let(ty, val)
+        var lctx1 = decl.lctx
+        lctx1.push_let(fv, nm, ty, val)
+        let (gb, de) = self.mk_delayed_goal(ks, decl.lctx, lctx1, [fv], goal_ty)?
+        let le = ks.exprs.mk_let(nm, ty, val, de, false)
+        discard self.mctx.assign_mvar(ks, g, le)?
+        self.replace_head_goal([gb])
+        Ok(fv)
+    }
+
+    pure fn goal_ind_ctors(self, inout ks KernelState) Result[List[NameId], MetaError] {
+        let (_, _, goal_ty) = self.goal_ctx(ks)?
+        let w = self.mctx.whnf_meta(ks, goal_ty)
+        let hnd = ks.exprs.node(ks.exprs.app_head(w))
+        if hnd.tag != Const { return Err(MetaError.new(MetaTacticFailed, "goal head is not an inductive")) }
+        let didx = ks.env.lookup_idx(NameId.from(hnd.a.as(Int)))
+        if didx < 0 || ks.env.get_decl(didx).kind != DeclInd {
+            return Err(MetaError.new(MetaTacticFailed, "not an inductive"))
+        }
+        Ok(ks.env.ind_infos[ks.env.get_decl(didx).aux_idx].ctors)
+    }
+
+    pub pure fn constructor(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let ctors = self.goal_ind_ctors(ks)?
+        for _, cnm in ctors { if self.apply_const(ks, ks.names.format(cnm)).is_ok() { return Ok(true) } }
+        Err(MetaError.new(MetaTacticFailed, "constructor: no constructor unified"))
+    }
+
+    pub pure fn split_goal(inout self, inout ks KernelState) Result[Bool, MetaError] { self.constructor(ks) }
+
+    pub pure fn left(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let ctors = self.goal_ind_ctors(ks)?
+        if ctors.len() < 1 { return Err(MetaError.new(MetaTacticFailed, "left: no constructors")) }
+        self.apply_const(ks, ks.names.format(ctors[0]))
+    }
+
+    pub pure fn right(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let ctors = self.goal_ind_ctors(ks)?
+        if ctors.len() < 2 { return Err(MetaError.new(MetaTacticFailed, "right: < 2 constructors")) }
+        self.apply_const(ks, ks.names.format(ctors[1]))
+    }
+
+    pub pure fn exfalso(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        let false_nm = ks.names.intern_dotted("False")
+        let rec_nm = ks.names.intern_dotted("False.rec")
+        if !ks.env.has_decl(false_nm) || !ks.env.has_decl(rec_nm) {
+            return Err(MetaError.new(MetaTacticFailed, "False.rec missing"))
+        }
+        let goal_u = self.mctx.ensure_sort_meta(ks, goal_ty)?
+        let false_c = ks.exprs.mk_const0(false_nm)
+        let rec_c = ks.exprs.mk_const(rec_nm, [goal_u], ks.levels)
+        let motive = ks.exprs.mk_lam(ks.names.anon(), false_c, goal_ty, Default)
+        let (g1, g1_e) = self.mctx.mk_mvar(ks, ks.names.anon(), decl.lctx, false_c)
+        let proof = ks.exprs.mk_apps(rec_c, [motive, g1_e])
+        discard self.mctx.assign_mvar(ks, g, proof)?
+        self.replace_head_goal([g1])
+        Ok(true)
+    }
+
+    pub pure fn contradiction(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let lctx = self.goal_lctx()?
+        let false_nm = ks.names.intern_dotted("False")
+        for _, d in lctx.decls {
+            let wd = self.mctx.whnf_meta(ks, d.ty)
+            let wnd = ks.exprs.node(wd)
+            if wnd.tag == Const && NameId.from(wnd.a.as(Int)) == false_nm {
+                discard self.exfalso(ks)?
+                let fve = ks.exprs.mk_fvar(d.fvar_id)
+                return self.exact(ks, fve)
+            }
+        }
+        for _, d2 in lctx.decls {
+            let w2 = self.mctx.whnf_meta(ks, d2.ty)
+            let w2n = ks.exprs.node(w2)
+            if w2n.tag != ForallE { continue }
+            let cod = ExprId.from(w2n.b.as(Int))
+            let cnd = ks.exprs.node(cod)
+            if ks.exprs.has_loose_bvars(cod) || cnd.tag != Const || NameId.from(cnd.a.as(Int)) != false_nm { continue }
+            let dom = ExprId.from(w2n.a.as(Int))
+            for _, d1 in lctx.decls {
+                let snap = self.save()
+                var u = Unifier.default()
+                if match u.is_def_eq_meta(self.mctx, ks, d1.ty, dom) { Ok(b) => b Err(_) => false } {
+                    let f2 = ks.exprs.mk_fvar(d2.fvar_id)
+                    let f1 = ks.exprs.mk_fvar(d1.fvar_id)
+                    let app = ks.exprs.mk_app(f2, f1)
+                    if self.exfalso(ks).is_ok() && self.exact(ks, app).is_ok() { return Ok(true) }
+                }
+                self.restore(snap)
+            }
+        }
+        Err(MetaError.new(MetaTacticFailed, "contradiction: no contradictory hypotheses"))
+    }
+
+    pub pure fn change(inout self, inout ks KernelState, new_ty ExprId) Result[Bool, MetaError] {
+        let snap = self.save()
+        let (g, decl, old_ty) = self.goal_ctx(ks)?
+        if Unifier.unify(self.mctx, ks, old_ty, new_ty).is_err() {
+            self.restore(snap)
+            return Err(MetaError.new(MetaUnifyFailed, "change: target not def-eq"))
+        }
+        let (g1, g1_e) = self.mctx.mk_mvar(ks, decl.user_name, decl.lctx, new_ty)
+        discard self.mctx.assign_mvar(ks, g, g1_e)?
+        self.replace_head_goal([g1])
+        Ok(true)
+    }
+
+    pub pure fn revert(inout self, inout ks KernelState, fv FVarId) Result[Bool, MetaError] {
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        let ld = match decl.lctx.find_by_fvar(fv) { Some(d) => d None => return Err(MetaError.new(MetaTacticFailed, "revert: missing fvar")) }
+        let lctx1 = decl.lctx.remove_fvar(fv)
+        for _, o in lctx1.decls {
+            if expr_mentions_fvar(ks, o.ty, fv) { return Err(MetaError.new(MetaTacticFailed, "revert: dependent hyp")) }
+        }
+        let abs_b = ks.exprs.abstract_fvars(goal_ty, [fv])
+        let new_ty = ks.exprs.mk_forall(ld.user_name, ld.ty, abs_b, ld.bi)
+        let (g1, g1_e) = self.mctx.mk_mvar(ks, decl.user_name, lctx1, new_ty)
+        let fve = ks.exprs.mk_fvar(fv)
+        let app = ks.exprs.mk_app(g1_e, fve)
+        discard self.mctx.assign_mvar(ks, g, app)?
+        self.replace_head_goal([g1])
+        Ok(true)
+    }
+
+    pure fn unpack_minor(
+        inout self, inout ks KernelState, base_lctx MetaLocalCtx, m_id MVarId, minor_ty ExprId, c_nf Int, is_ind Bool,
+    ) Result[MVarId, MetaError] {
+        let anon = ks.names.anon()
+        var b_lctx = base_lctx
+        var b_fvs List[FVarId] = []
+        var b_doms List[ExprId] = []
+        var b_nms List[NameId] = []
+        var b_bis List[BinderInfo] = []
+        var b_cur = minor_ty
+        var bi_idx = 0
+        while ks.exprs.node(b_cur).tag == ForallE && bi_idx < 64 {
+            let fnd = ks.exprs.node(b_cur)
+            let dom = self.mctx.whnf_meta_core(ks, ExprId.from(fnd.a.as(Int)), 0)
+            let bbi = ks.exprs.binder_info(b_cur)
+            let raw_nm = NameId.from(fnd.c.as(Int))
+            let unm = if bi_idx >= c_nf {
+                let ih_n = wrapping { bi_idx - c_nf }
+                let pfx = if is_ind { "ih" } else { "_ih" }
+                ks.names.intern_dotted(if ih_n == 0 { pfx } else { pfx ++ "_" ++ text.from_int(ih_n) })
+            } else if raw_nm == anon { ks.names.intern_dotted("a_" ++ text.from_int(bi_idx)) } else { raw_nm }
+            let fv = ks.lctx.push_decl(dom)
+            let fve = ks.exprs.mk_fvar(fv)
+            b_lctx.push_decl(fv, unm, dom, bbi)
+            b_fvs.push(fv)
+            b_doms.push(dom)
+            b_nms.push(unm)
+            b_bis.push(bbi)
+            b_cur = ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+            bi_idx = wrapping { bi_idx + 1 }
+        }
+        let b_target = self.mctx.whnf_meta_core(ks, b_cur, 0)
+        if b_fvs.len() == 0 {
+            let (bg_id, bg_e) = self.mctx.mk_mvar(ks, anon, b_lctx, b_target)
+            discard self.mctx.assign_mvar(ks, m_id, bg_e)?
+            return Ok(bg_id)
+        }
+        let (bg_id, de) = self.mk_delayed_goal(ks, base_lctx, b_lctx, b_fvs, b_target)?
+        var lam = de
+        var k = wrapping { b_fvs.len() - 1 }
+        while k >= 0 {
+            var pref List[FVarId] = []
+            for pk, pfv in b_fvs { if pk < k { pref.push(pfv) } }
+            let dom_k = if pref.len() > 0 { ks.exprs.abstract_fvars(b_doms[k], pref) } else { b_doms[k] }
+            lam = ks.exprs.mk_lam(b_nms[k], dom_k, lam, b_bis[k])
+            k = wrapping { k - 1 }
+        }
+        discard self.mctx.assign_mvar(ks, m_id, lam)?
+        Ok(bg_id)
+    }
+
+    pure fn peel_pi_apply(self, inout ks KernelState, rty0 ExprId, arg ExprId) Result[ExprId, MetaError] {
+        let rty = self.mctx.whnf_meta_core(ks, rty0, 0)
+        let rnd = ks.exprs.node(rty)
+        if rnd.tag != ForallE { return Err(MetaError.new(MetaTacticFailed, "malformed recursor type")) }
+        Ok(ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), arg))
+    }
+
+    pure fn elim_ind_inner(inout self, inout ks KernelState, hyp_fv FVarId, is_ind Bool) Result[Int, MetaError] {
+        var reverted List[Text] = []
+        let init_lctx = self.goal_lctx()?
+        var ri = wrapping { init_lctx.decls.len() - 1 }
+        while ri >= 0 {
+            let cand = init_lctx.decls[ri]
+            if cand.fvar_id != hyp_fv && expr_mentions_fvar(ks, cand.ty, hyp_fv) {
+                reverted.push(ks.names.format(cand.user_name))
+                discard self.revert(ks, cand.fvar_id)?
+            }
+            ri = wrapping { ri - 1 }
+        }
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        let hdecl = match decl.lctx.find_by_fvar(hyp_fv) { Some(d) => d None => return Err(MetaError.new(MetaTacticFailed, "missing hyp")) }
+        let hty = self.mctx.whnf_meta(ks, hdecl.ty)
+        let (ind_h, ind_args) = ks.exprs.unwind_app(hty)
+        let ih_nd = ks.exprs.node(ind_h)
+        if ih_nd.tag != Const { return Err(MetaError.new(MetaTacticFailed, "type is not inductive")) }
+        let ind_nm = NameId.from(ih_nd.a.as(Int))
+        let ididx = ks.env.lookup_idx(ind_nm)
+        if ididx < 0 || ks.env.get_decl(ididx).kind != DeclInd {
+            return Err(MetaError.new(MetaTacticFailed, "unknown inductive"))
+        }
+        let idecl = ks.env.get_decl(ididx)
+        let iinfo = ks.env.ind_infos[idecl.aux_idx]
+        if iinfo.all.len() != 1
+            || ind_args.len() != wrapping { iinfo.num_params + iinfo.num_indices } { return Err(MetaError.new(MetaTacticFailed, "unsupported inductive")) }
+        let rec_nm = ks.names.intern_dotted(ks.names.format(ind_nm) ++ ".rec")
+        let rdidx = ks.env.lookup_idx(rec_nm)
+        if rdidx < 0 || ks.env.get_decl(rdidx).kind != DeclRec {
+            return Err(MetaError.new(MetaTacticFailed, "missing recursor"))
+        }
+        let rdecl = ks.env.get_decl(rdidx)
+        let rinfo = ks.env.rec_infos[rdecl.aux_idx]
+        let ind_us = ks.exprs.const_levels(ind_h)
+        let goal_u_raw = self.mctx.ensure_sort_meta(ks, goal_ty)?
+        let goal_u0 = self.mctx.instantiate_level_mvars(ks, goal_u_raw)
+        var rec_lvls List[LevelId] = []
+        if rdecl.level_params.len() == wrapping { idecl.level_params.len() + 1 } {
+            rec_lvls.push(goal_u0)
+            for _, u in ind_us { rec_lvls.push(u) }
+        } else if rdecl.level_params.len() == idecl.level_params.len() {
+            let norm_u = ks.levels.normalize(goal_u0)
+            if !ks.levels.is_zero(norm_u) { return Err(MetaError.new(MetaTacticFailed, "Prop cannot large-elim")) }
+            rec_lvls = ind_us
+        } else { return Err(MetaError.new(MetaTacticFailed, "recursor level mismatch")) }
+        var params List[ExprId] = []
+        var indices List[ExprId] = []
+        var m_fvs List[FVarId] = []
+        var m_tys List[ExprId] = []
+        var m_nms List[NameId] = []
+        for idx, arg in ind_args {
+            if idx < iinfo.num_params {
+                params.push(arg)
+            } else {
+                indices.push(arg)
+                let iand = ks.exprs.node(arg)
+                if iand.tag != FVar || iand.a.as(Int) >= MVAR_FVAR_BASE {
+                    return Err(MetaError.new(MetaTacticFailed, "index must be FVar"))
+                }
+                let ifv = FVarId.from(iand.a.as(Int))
+                let id_d = match decl.lctx.find_by_fvar(ifv) { Some(d) => d None => return Err(MetaError.new(MetaTacticFailed, "missing index")) }
+                m_fvs.push(ifv); m_tys.push(id_d.ty); m_nms.push(id_d.user_name)
+            }
+        }
+        m_fvs.push(hyp_fv); m_tys.push(hty); m_nms.push(hdecl.user_name)
+        var motive = goal_ty
+        var mk = wrapping { m_fvs.len() - 1 }
+        while mk >= 0 {
+            let abs = ks.exprs.abstract_fvars(motive, [m_fvs[mk]])
+            motive = ks.exprs.mk_lam(m_nms[mk], m_tys[mk], abs, Default)
+            mk = wrapping { mk - 1 }
+        }
+        var rty = ks.exprs.subst_level_params(rdecl.ty, rdecl.level_params, rec_lvls, ks.levels)
+        for _, p in params { rty = self.peel_pi_apply(ks, rty, p)? }
+        rty = self.peel_pi_apply(ks, rty, motive)?
+        var base_lctx = decl.lctx
+        for _, mfv in m_fvs { base_lctx = base_lctx.remove_fvar(mfv) }
+        var minor_exprs List[ExprId] = []
+        var subgoals List[MVarId] = []
+        var mi = 0
+        while mi < rinfo.num_minors {
+            rty = self.mctx.whnf_meta_core(ks, rty, 0)
+            let rnd = ks.exprs.node(rty)
+            if rnd.tag != ForallE { return Err(MetaError.new(MetaTacticFailed, "malformed minor")) }
+            let minor_ty = ExprId.from(rnd.a.as(Int))
+            let (m_id, m_e) = self.mctx.mk_mvar(ks, ks.names.anon(), base_lctx, minor_ty)
+            minor_exprs.push(m_e)
+            rty = ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), m_e)
+            let c_nf = if mi < rinfo.rules.len() { rinfo.rules[mi].nfields } else { 0 }
+            subgoals.push(self.unpack_minor(ks, base_lctx, m_id, minor_ty, c_nf, is_ind)?)
+            mi = wrapping { mi + 1 }
+        }
+        var rec_args = params
+        rec_args.push(motive)
+        for _, me in minor_exprs { rec_args.push(me) }
+        for _, ie in indices { rec_args.push(ie) }
+        rec_args.push(ks.exprs.mk_fvar(hyp_fv))
+        let rec_c = ks.exprs.mk_const(rec_nm, rec_lvls, ks.levels)
+        let rec_app = ks.exprs.mk_apps(rec_c, rec_args)
+        discard self.mctx.assign_mvar(ks, g, rec_app)?
+        self.replace_head_goal(subgoals)
+        let n_br = subgoals.len()
+        if reverted.len() > 0 && n_br > 0 {
+            var br = 0
+            while br < n_br {
+                var rj = wrapping { reverted.len() - 1 }
+                while rj >= 0 {
+                    discard self.intro(ks, reverted[rj])
+                    rj = wrapping { rj - 1 }
+                }
+                if n_br > 1 {
+                    var rot List[MVarId] = []
+                    for gi, gg in self.goals { if gi > 0 && gi < n_br { rot.push(gg) } }
+                    rot.push(self.goals[0])
+                    for gi, gg in self.goals { if gi >= n_br { rot.push(gg) } }
+                    self.goals = rot
+                }
+                br = wrapping { br + 1 }
+            }
+        }
+        Ok(n_br)
+    }
+
+    pure fn elim_ind(inout self, inout ks KernelState, hyp_fv FVarId, is_ind Bool) Result[Int, MetaError] {
+        let snap = self.save()
+        let res = self.elim_ind_inner(ks, hyp_fv, is_ind)
+        self.rollback_res(snap, res)
+    }
+
+    pub pure fn cases(inout self, inout ks KernelState, hyp_fv FVarId) Result[Int, MetaError] {
+        self.elim_ind(ks, hyp_fv, false)
+    }
+    pub pure fn cases_name(inout self, inout ks KernelState, name_str Text) Result[Int, MetaError] {
+        let fv = self.hyp_fvar(ks, name_str)?
+        self.elim_ind(ks, fv, false)
+    }
+    pub pure fn induction(inout self, inout ks KernelState, hyp_fv FVarId) Result[Int, MetaError] {
+        self.elim_ind(ks, hyp_fv, true)
+    }
+    pub pure fn induction_name(inout self, inout ks KernelState, name_str Text) Result[Int, MetaError] {
+        let fv = self.hyp_fvar(ks, name_str)?
+        self.elim_ind(ks, fv, true)
+    }
+
+    // =========================================================================
+    // 4. Backtracking Combinators (`run_op`, `seq`, `first_of`, `repeat_op`, `all_goals`)
+    // =========================================================================
+
+    pub pure fn run_op(inout self, inout ks KernelState, op TacticOp) Result[Bool, MetaError] {
+        match op {
+            TacIntro(nm) => {
+                discard self.intro(ks, nm)?
+                Ok(true)
+            }
+            TacIntroAll => {
+                discard self.intro_all(ks)?
+                Ok(true)
+            }
+            TacAssumption => self.assumption(ks)
+            TacRfl => self.rfl(ks)
+            TacSymm => self.symm(ks)
+            TacConstructor => self.constructor(ks)
+            TacLeft => self.left(ks)
+            TacRight => self.right(ks)
+            TacExfalso => self.exfalso(ks)
+            TacContradiction => self.contradiction(ks)
+            TacApplyConst(c) => self.apply_const(ks, c)
+            TacApplyHyp(h) => self.apply_name(ks, h)
+            TacExactHyp(h) => self.exact_name(ks, h)
+            TacRwHyp(h, rev) => self.rw_name(ks, h, rev)
+            TacCasesHyp(h) => {
+                discard self.cases_name(ks, h)?
+                Ok(true)
+            }
+            TacInductionHyp(h) => {
+                discard self.induction_name(ks, h)?
+                Ok(true)
+            }
+        }
+    }
+    pub pure fn seq(inout self, inout ks KernelState, ops List[TacticOp]) Result[Bool, MetaError] {
+        let snap = self.save()
+        for _, op in ops { match self.run_op(ks, op) { Ok(_) => {} Err(e) => { self.restore(snap); return Err(e) } } }
+        Ok(true)
+    }
+    pub pure fn first_of(inout self, inout ks KernelState, ops List[TacticOp]) Result[Bool, MetaError] {
+        for _, op in ops {
+            let snap = self.save()
+            if self.run_op(ks, op).is_ok() { return Ok(true) }
+            self.restore(snap)
+        }
+        Err(MetaError.new(MetaTacticFailed, "first_of: all candidates failed"))
+    }
+    pub pure fn try_op(inout self, inout ks KernelState, op TacticOp) Bool {
+        let snap = self.save()
+        if self.run_op(ks, op).is_ok() { return true }
+        self.restore(snap)
+        false
+    }
+    pub pure fn repeat_op(inout self, inout ks KernelState, op TacticOp, max_iters Int) Int {
+        var count = 0
+        while count < max_iters && self.goals.len() > 0 && self.try_op(ks, op) { count = wrapping { count + 1 } }
+        count
+    }
+    pub pure fn all_goals(inout self, inout ks KernelState, op TacticOp) Result[Bool, MetaError] {
+        let snap = self.save()
+        let orig = self.goals
+        var next List[MVarId] = []
+        for _, g in orig {
+            self.goals = [g]
+            match self.run_op(ks, op) {
+                Ok(_) => { for _, ng in self.goals { next.push(ng) } }
+                Err(e) => {
+                    self.restore(snap)
+                    return Err(e)
+                }
+            }
+        }
+        self.goals = next
+        Ok(true)
+    }
+}
