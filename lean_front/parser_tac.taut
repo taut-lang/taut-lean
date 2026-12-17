@@ -1,0 +1,531 @@
+// lean_front/parser_tac.taut
+// Lean 4.x Indentation-Sensitive Tactic Script Parser (`by` blocks, `;`, `<;>`,
+// `·` bullet focus, `first | ...`, `repeat`/`repeat'`, `try`, `all_goals`, `cases`,
+// `induction`, `rcases`, `rw`, `dsimp`, `simp`, `calc`, etc.) and Top-Level Command
+// Parser (`namespace`/`end`, `section`, `open`, `export`, `variable`, `universe`,
+// `axiom`, `def`/`abbrev`/`theorem`/`opaque`, `inductive`/`structure`/`class`/`instance`,
+// `set_option`, `#check`, `#print axioms`).
+
+import std.text
+import taut_lean.formal_core.{BinderInfo}
+
+impl Parser {
+    // =========================================================================
+    // 1. Indentation-Sensitive Tactic Script Parser
+    // =========================================================================
+
+    pub pure fn parse_tactic_block(inout self, stop_col Int) Result[TacId, FrontError] {
+        let first_t = self.cur()
+        if self.at_eof() || is_command_start_tok(first_t.kind) {
+            return Err(self.err_here("expected tactic after `by`"))
+        }
+        if stop_col > 0 && self.is_new_line() && first_t.col <= stop_col {
+            return Err(self.err_here("expected indented tactic in block"))
+        }
+        let block_col = first_t.col
+        let saved_min = self.min_col
+        self.min_col = block_col
+        var items List[TacId] = []
+        while !self.at_eof() {
+            let t = self.cur()
+            if t.kind.match(TokRParen | TokRBracket | TokRBrace | TokRAngle | TokPipe | TokComma) {
+                break
+            }
+            if is_command_start_tok(t.kind) {
+                break
+            }
+            if items.len() > 0 && self.is_new_line() && t.col < block_col {
+                break
+            }
+            if items.len() > 0 && self.is_new_line() && stop_col > 0 && t.col <= stop_col {
+                break
+            }
+            let step = self.parse_tactic_seq_all(block_col)?
+            items.push(step)
+            if self.eat(TokSemi) {
+                continue
+            }
+            if !self.is_new_line() {
+                break
+            }
+        }
+        self.min_col = saved_min
+        if items.len() == 0 {
+            return Err(self.err_here("empty tactic block"))
+        }
+        if items.len() == 1 {
+            return Ok(items[0])
+        }
+        var nd = AstArena.mk_tac_base(TcSeq, first_t.line, first_t.col)
+        nd.sub_tacs = items
+        Ok(self.arena.add_tac(nd))
+    }
+
+    pure fn parse_tactic_seq_all(inout self, block_col Int) Result[TacId, FrontError] {
+        var lhs = self.parse_tactic_atom(block_col)?
+        while self.cur().kind == TokSeqAll {
+            let t = self.bump()
+            let rhs = self.parse_tactic_atom(block_col)?
+            var nd = AstArena.mk_tac_base(TcSeqAll, t.line, t.col)
+            nd.sub_tacs = [lhs, rhs]
+            lhs = self.arena.add_tac(nd)
+        }
+        Ok(lhs)
+    }
+
+    pure fn parse_rw_rules(inout self) Result[List[RwRule], FrontError] {
+        var rules List[RwRule] = []
+        if !self.eat(TokLBracket) {
+            return Ok(rules)
+        }
+        let saved = self.min_col
+        self.min_col = 0
+        while !self.at_eof() && self.cur().kind != TokRBracket {
+            let rev = self.eat(TokLeftArrow)
+            let tm = self.parse_term(0)?
+            rules.push(RwRule { reverse = rev, term = tm })
+            discard self.eat(TokComma)
+        }
+        discard self.expect(TokRBracket, "`]` closing rewrite list")?
+        self.min_col = saved
+        Ok(rules)
+    }
+
+    pure fn parse_optional_at(inout self) Text {
+        if self.cur().kind != KwAt {
+            return ""
+        }
+        discard self.bump()
+        if self.eat(TokStar) {
+            return "*"
+        }
+        let tb = text.TextBuilder.new()
+        var first = true
+        while !self.at_eof() && self.cur().kind.match(TokIdent | TokTurnstile) {
+            if self.is_new_line() { break }
+            let t = self.bump()
+            if !first { tb.push(" ") }
+            tb.push(t.text)
+            first = false
+        }
+        tb.finish()
+    }
+
+    pure fn parse_case_alts(inout self, base_col Int) Result[List[TacCaseAlt], FrontError] {
+        var alts List[TacCaseAlt] = []
+        if !self.eat(KwWith) {
+            return Ok(alts)
+        }
+        while self.cur().kind == TokPipe {
+            let pt = self.bump()
+            let ctor_nm = if self.cur().kind.match(TokIdent | TokUnderscore) {
+                self.parse_dotted_name()?
+            } else {
+                "_"
+            }
+            var binders List[Text] = []
+            while !self.at_eof() && self.cur().kind != TokFatArrow {
+                if self.cur().kind.match(TokIdent | TokUnderscore) {
+                    binders.push(self.bump().text)
+                } else {
+                    break
+                }
+            }
+            discard self.expect(TokFatArrow, "`=>` in tactic case arm")?
+            let body = self.parse_tactic_block(pt.col)?
+            alts.push(TacCaseAlt { ctor_name = ctor_nm, binders, body })
+            if self.is_new_line() && self.cur().col < base_col {
+                break
+            }
+        }
+        Ok(alts)
+    }
+
+    pure fn parse_rcases_names(inout self, inout out List[Text]) Result[Bool, FrontError] {
+        if self.eat(TokLParen) {
+            discard self.parse_rcases_names(out)?
+            while self.eat(TokPipe) {
+                discard self.parse_rcases_names(out)?
+            }
+            discard self.expect(TokRParen, "`)` in rcases pattern")?
+            return Ok(true)
+        }
+        if self.eat(TokLAngle) {
+            while !self.at_eof() && self.cur().kind != TokRAngle {
+                discard self.parse_rcases_names(out)?
+                discard self.eat(TokComma)
+            }
+            discard self.expect(TokRAngle, "`⟩` in rcases pattern")?
+            return Ok(true)
+        }
+        if self.cur().kind.match(TokIdent | TokUnderscore) {
+            out.push(self.bump().text)
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    pure fn parse_tactic_atom(inout self, block_col Int) Result[TacId, FrontError] {
+        let t = self.cur()
+        // Focus bullet `·`
+        if t.kind == TokBullet {
+            discard self.bump()
+            let inner = self.parse_tactic_block(t.col)?
+            var nd = AstArena.mk_tac_base(TcFocus, t.line, t.col)
+            nd.sub_tacs = [inner]
+            return Ok(self.arena.add_tac(nd))
+        }
+        // Parenthesized tactic group `(t1; t2)`
+        if t.kind == TokLParen {
+            discard self.bump()
+            let saved_min = self.min_col
+            self.min_col = 0
+            var seq List[TacId] = []
+            while !self.at_eof() && self.cur().kind != TokRParen {
+                seq.push(self.parse_tactic_seq_all(0)?)
+                if !self.eat(TokSemi) && !self.is_new_line() { break }
+            }
+            discard self.expect(TokRParen, "`)` closing tactic group")?
+            self.min_col = saved_min
+            if seq.len() == 1 {
+                return Ok(seq[0])
+            }
+            var nd = AstArena.mk_tac_base(TcSeq, t.line, t.col)
+            nd.sub_tacs = seq
+            return Ok(self.arena.add_tac(nd))
+        }
+        if t.kind == KwSorry {
+            discard self.bump()
+            return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSorry, t.line, t.col)))
+        }
+        if t.kind == KwHave {
+            discard self.bump()
+            var nm = "this"
+            if self.cur().kind.match(TokIdent | TokUnderscore) && self.peek_at(1).kind.match(TokColon | TokColonEq) {
+                nm = self.bump().text
+            }
+            var has_ty = false
+            var ty = TermId.from(0)
+            if self.eat(TokColon) {
+                has_ty = true
+                ty = self.parse_term(0)?
+            }
+            var has_val = false
+            var val = TermId.from(0)
+            if self.eat(TokColonEq) {
+                has_val = true
+                val = self.parse_term(0)?
+            }
+            var nd = AstArena.mk_tac_base(TcHave, t.line, t.col)
+            nd.name = nm
+            nd.flag = has_ty
+            nd.flag2 = has_val
+            nd.term = ty
+            nd.term2 = val
+            return Ok(self.arena.add_tac(nd))
+        }
+        if t.kind == KwLet {
+            discard self.bump()
+            let nm = if self.cur().kind.match(TokIdent | TokUnderscore) { self.bump().text } else { "_" }
+            var has_ty = false
+            var ty = TermId.from(0)
+            if self.eat(TokColon) {
+                has_ty = true
+                ty = self.parse_term(0)?
+            }
+            discard self.expect(TokColonEq, "`:=` in `let` tactic")?
+            let val = self.parse_term(0)?
+            var nd = AstArena.mk_tac_base(TcLet, t.line, t.col)
+            nd.name = nm
+            nd.flag = has_ty
+            nd.term = ty
+            nd.term2 = val
+            return Ok(self.arena.add_tac(nd))
+        }
+        if t.kind == KwCalc {
+            discard self.bump()
+            let lhs_col = self.cur().col
+            let lhs0 = self.parse_term(51)?
+            var steps List[CalcStep] = []
+            while !self.at_eof() {
+                if steps.len() > 0 {
+                    if self.cur().kind == TokUnderscore {
+                        discard self.bump()
+                    } else {
+                        break
+                    }
+                }
+                let op_opt = binop_of_tok(self.cur().kind)
+                let op = match op_opt {
+                    Some((o, _, _)) => o
+                    None => break
+                }
+                discard self.bump()
+                let rhs = self.parse_term(51)?
+                discard self.expect(TokColonEq, "`:=` in `calc` step")?
+                let saved_min = self.min_col
+                self.min_col = lhs_col
+                let proof = self.parse_term(0)?
+                self.min_col = saved_min
+                steps.push(CalcStep { op, rhs, proof })
+            }
+            var nd = AstArena.mk_tac_base(TcCalc, t.line, t.col)
+            nd.term = lhs0
+            nd.calc_steps = steps
+            return Ok(self.arena.add_tac(nd))
+        }
+        if t.kind != TokIdent {
+            return Err(self.err_here("expected tactic name"))
+        }
+        let kw = self.bump().text
+        match kw {
+            "intro" | "intros" => {
+                var nms List[Text] = []
+                while !self.at_eof() && !self.is_new_line() {
+                    if self.eat(TokLAngle) {
+                        var sub List[Text] = []
+                        while !self.at_eof() && self.cur().kind != TokRAngle {
+                            if self.cur().kind.match(TokIdent | TokUnderscore) {
+                                sub.push(self.bump().text)
+                            }
+                            discard self.eat(TokComma)
+                        }
+                        discard self.expect(TokRAngle, "`⟩` in intro")?
+                        let tb = text.TextBuilder.new()
+                        tb.push("⟨")
+                        for i, sn in sub {
+                            if i > 0 { tb.push(",") }
+                            tb.push(sn)
+                        }
+                        tb.push("⟩")
+                        nms.push(tb.finish())
+                    } else if self.cur().kind.match(TokIdent | TokUnderscore) {
+                        nms.push(self.bump().text)
+                    } else {
+                        break
+                    }
+                }
+                var nd = AstArena.mk_tac_base(TcIntro, t.line, t.col)
+                nd.names = nms
+                nd.flag = kw == "intros"
+                Ok(self.arena.add_tac(nd))
+            }
+            "exact" => {
+                let tm = self.parse_term(0)?
+                var nd = AstArena.mk_tac_base(TcExact, t.line, t.col)
+                nd.term = tm
+                Ok(self.arena.add_tac(nd))
+            }
+            "refine" => {
+                let tm = self.parse_term(0)?
+                var nd = AstArena.mk_tac_base(TcRefine, t.line, t.col)
+                nd.term = tm
+                Ok(self.arena.add_tac(nd))
+            }
+            "apply" => {
+                let tm = self.parse_term(0)?
+                var nd = AstArena.mk_tac_base(TcApply, t.line, t.col)
+                nd.term = tm
+                Ok(self.arena.add_tac(nd))
+            }
+            "assumption" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcAssumption, t.line, t.col)))
+            "rfl" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcRfl, t.line, t.col)))
+            "trivial" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcTrivial, t.line, t.col)))
+            "symm" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSymm, t.line, t.col)))
+            "trans" => {
+                let tm = self.parse_term(0)?
+                var nd = AstArena.mk_tac_base(TcTrans, t.line, t.col)
+                nd.term = tm
+                Ok(self.arena.add_tac(nd))
+            }
+            "rw" | "rewrite" => {
+                let rules = self.parse_rw_rules()?
+                let at_tgt = self.parse_optional_at()
+                var nd = AstArena.mk_tac_base(TcRw, t.line, t.col)
+                nd.rw_rules = rules
+                nd.at_target = at_tgt
+                Ok(self.arena.add_tac(nd))
+            }
+            "dsimp" => {
+                var is_only = false
+                if self.cur().kind == TokIdent && self.cur().text == "only" {
+                    is_only = true
+                    discard self.bump()
+                }
+                let rules = self.parse_rw_rules()?
+                let at_tgt = self.parse_optional_at()
+                var nd = AstArena.mk_tac_base(TcDsimp, t.line, t.col)
+                nd.flag = is_only
+                nd.rw_rules = rules
+                nd.at_target = at_tgt
+                Ok(self.arena.add_tac(nd))
+            }
+            "simp" | "simp_all" => {
+                var is_only = false
+                if self.cur().kind == TokIdent && self.cur().text == "only" {
+                    is_only = true
+                    discard self.bump()
+                }
+                let rules = self.parse_rw_rules()?
+                let at_tgt = self.parse_optional_at()
+                var nd = AstArena.mk_tac_base(TcSimp, t.line, t.col)
+                nd.flag = is_only
+                nd.flag2 = kw == "simp_all"
+                nd.rw_rules = rules
+                nd.at_target = at_tgt
+                Ok(self.arena.add_tac(nd))
+            }
+            "unfold" => {
+                var nms List[Text] = []
+                while !self.at_eof() && !self.is_new_line() && self.cur().kind == TokIdent {
+                    nms.push(self.parse_dotted_name()?)
+                }
+                let at_tgt = self.parse_optional_at()
+                var nd = AstArena.mk_tac_base(TcUnfold, t.line, t.col)
+                nd.names = nms
+                nd.at_target = at_tgt
+                Ok(self.arena.add_tac(nd))
+            }
+            "constructor" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcConstructor, t.line, t.col)))
+            "left" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcLeft, t.line, t.col)))
+            "right" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcRight, t.line, t.col)))
+            "split" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSplit, t.line, t.col)))
+            "by_cases" => {
+                var hnm = "h"
+                if self.cur().kind == TokIdent && self.peek_at(1).kind == TokColon {
+                    hnm = self.bump().text
+                    discard self.bump()
+                }
+                let cond = self.parse_term(0)?
+                var nd = AstArena.mk_tac_base(TcByCases, t.line, t.col)
+                nd.name = hnm
+                nd.term = cond
+                Ok(self.arena.add_tac(nd))
+            }
+            "cases" => {
+                var hnm = ""
+                if self.cur().kind == TokIdent && self.peek_at(1).kind == TokColon {
+                    hnm = self.bump().text
+                    discard self.bump()
+                }
+                let tgt = self.parse_term(0)?
+                let alts = self.parse_case_alts(t.col)?
+                var nd = AstArena.mk_tac_base(TcCases, t.line, t.col)
+                nd.name = hnm
+                nd.term = tgt
+                nd.case_alts = alts
+                Ok(self.arena.add_tac(nd))
+            }
+            "rcases" => {
+                let tgt = self.parse_term(0)?
+                var nms List[Text] = []
+                if self.eat(KwWith) {
+                    discard self.parse_rcases_names(nms)?
+                }
+                var nd = AstArena.mk_tac_base(TcRcases, t.line, t.col)
+                nd.term = tgt
+                nd.names = nms
+                Ok(self.arena.add_tac(nd))
+            }
+            "subst" => {
+                let nm = if self.cur().kind == TokIdent { self.bump().text } else { "" }
+                var nd = AstArena.mk_tac_base(TcSubst, t.line, t.col)
+                nd.name = nm
+                Ok(self.arena.add_tac(nd))
+            }
+            "induction" => {
+                let tgt = self.parse_term(0)?
+                let alts = self.parse_case_alts(t.col)?
+                var nd = AstArena.mk_tac_base(TcInduction, t.line, t.col)
+                nd.term = tgt
+                nd.case_alts = alts
+                Ok(self.arena.add_tac(nd))
+            }
+            "exfalso" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcExfalso, t.line, t.col)))
+            "contradiction" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcContradiction, t.line, t.col)))
+            "change" => {
+                let tm = self.parse_term(0)?
+                var nd = AstArena.mk_tac_base(TcChange, t.line, t.col)
+                nd.term = tm
+                Ok(self.arena.add_tac(nd))
+            }
+            "revert" => {
+                var nms List[Text] = []
+                while !self.at_eof() && !self.is_new_line() && self.cur().kind == TokIdent {
+                    nms.push(self.bump().text)
+                }
+                var nd = AstArena.mk_tac_base(TcRevert, t.line, t.col)
+                nd.names = nms
+                Ok(self.arena.add_tac(nd))
+            }
+            "decide" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcDecide, t.line, t.col)))
+            "congr" => {
+                // Optional depth arg `congr 1`
+                if !self.is_new_line() && self.cur().kind == TokNatLit {
+                    discard self.bump()
+                }
+                Ok(self.arena.add_tac(AstArena.mk_tac_base(TcCongr, t.line, t.col)))
+            }
+            "cc" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcCc, t.line, t.col)))
+            "tauto" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcTauto, t.line, t.col)))
+            "omega" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcOmega, t.line, t.col)))
+            "linarith" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcLinarith, t.line, t.col)))
+            "bv_decide" => Ok(self.arena.add_tac(AstArena.mk_tac_base(TcBvDecide, t.line, t.col)))
+            "rename_i" => {
+                var nms List[Text] = []
+                while !self.at_eof() && !self.is_new_line() && self.cur().kind.match(TokIdent | TokUnderscore) {
+                    nms.push(self.bump().text)
+                }
+                var nd = AstArena.mk_tac_base(TcRenameI, t.line, t.col)
+                nd.names = nms
+                Ok(self.arena.add_tac(nd))
+            }
+            "next" => {
+                var nms List[Text] = []
+                while !self.at_eof() && self.cur().kind != TokFatArrow {
+                    if self.cur().kind.match(TokIdent | TokUnderscore) { nms.push(self.bump().text) } else { break }
+                }
+                discard self.expect(TokFatArrow, "`=>` after `next`")?
+                let body = self.parse_tactic_block(t.col)?
+                var nd = AstArena.mk_tac_base(TcNext, t.line, t.col)
+                nd.names = nms
+                nd.sub_tacs = [body]
+                Ok(self.arena.add_tac(nd))
+            }
+            "first" => {
+                var alts List[TacId] = []
+                while self.cur().kind == TokPipe {
+                    let pt = self.bump()
+                    alts.push(self.parse_tactic_block(pt.col)?)
+                }
+                if alts.len() == 0 {
+                    return Err(self.err_here("expected `| <tactic>` after `first`"))
+                }
+                var nd = AstArena.mk_tac_base(TcFirst, t.line, t.col)
+                nd.sub_tacs = alts
+                Ok(self.arena.add_tac(nd))
+            }
+            "repeat" | "repeat'" => {
+                let inner = self.parse_tactic_atom(block_col)?
+                var nd = AstArena.mk_tac_base(TcRepeat, t.line, t.col)
+                nd.flag = kw == "repeat'"
+                nd.sub_tacs = [inner]
+                Ok(self.arena.add_tac(nd))
+            }
+            "try" => {
+                let inner = self.parse_tactic_atom(block_col)?
+                var nd = AstArena.mk_tac_base(TcTry, t.line, t.col)
+                nd.sub_tacs = [inner]
+                Ok(self.arena.add_tac(nd))
+            }
+            "all_goals" => {
+                let inner = self.parse_tactic_atom(block_col)?
+                var nd = AstArena.mk_tac_base(TcAllGoals, t.line, t.col)
+                nd.sub_tacs = [inner]
+                Ok(self.arena.add_tac(nd))
+            }
+            _ => Err(FrontError.new(FrontParseError, "unknown tactic `" ++ kw ++ "`", t.line, t.col))
+        }
+    }
+
+}

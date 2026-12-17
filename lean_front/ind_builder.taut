@@ -1,0 +1,435 @@
+// lean_front/ind_builder.taut
+// Canonical Lean 4.36.0 Inductive & Recursor Builder (`IndBuilder`) + compact
+// kernel-checked declaration helpers shared by `prelude.taut` and `elab_decl.taut`.
+// Every built inductive, constructor, and recursor is verified by `lean_kernel`.
+
+import std.text
+import taut_lean.formal_core.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{
+    KernelState, RawDecl, RawIndBlock, RawIndType, RawCtor, RawRec, RecRule,
+    DeclKind, HintKind, DefSafety, QuotKind,
+}
+
+pub record ParamSpec {
+    pub name NameId
+    pub ty   ExprId
+    pub fv   FVarId
+    pub bi   BinderInfo
+}
+
+pub record FieldSpec {
+    pub name    NameId
+    pub ty      ExprId
+    pub fv      FVarId
+    pub bi      BinderInfo
+    pub is_prop Bool
+    pub is_rec  Bool
+    pub rec_idx List[ExprId]
+}
+
+pub record CtorSpec {
+    pub name    NameId
+    pub fields  List[FieldSpec]
+    pub ret_idx List[ExprId]
+}
+
+pub record IndSpec {
+    pub name         NameId
+    pub level_params List[NameId]
+    pub params       List[ParamSpec]
+    pub indices      List[ParamSpec]
+    pub res_level    LevelId
+    pub ctors        List[CtorSpec]
+}
+
+pub record IndBuilder {
+    pub dummy Int
+}
+
+pure fn name_in_lps(lps List[NameId], target NameId) Bool {
+    for _, nm in lps {
+        if nm == target { return true }
+    }
+    false
+}
+
+impl IndBuilder {
+    pub pure fn wrap_forall(
+        inout ks KernelState,
+        fvs List[FVarId],
+        nms List[NameId],
+        tys List[ExprId],
+        bis List[BinderInfo],
+        body0 ExprId,
+    ) ExprId {
+        var res = body0
+        var i = wrapping { fvs.len() - 1 }
+        while i >= 0 {
+            let abs = ks.exprs.abstract_fvars(res, [fvs[i]])
+            res = ks.exprs.mk_forall(nms[i], tys[i], abs, bis[i])
+            i = wrapping { i - 1 }
+        }
+        res
+    }
+
+    pub pure fn wrap_lam(
+        inout ks KernelState,
+        fvs List[FVarId],
+        nms List[NameId],
+        tys List[ExprId],
+        bis List[BinderInfo],
+        body0 ExprId,
+    ) ExprId {
+        var res = body0
+        var i = wrapping { fvs.len() - 1 }
+        while i >= 0 {
+            let abs = ks.exprs.abstract_fvars(res, [fvs[i]])
+            res = ks.exprs.mk_lam(nms[i], tys[i], abs, bis[i])
+            i = wrapping { i - 1 }
+        }
+        res
+    }
+
+    pub pure fn fresh_elim_param(inout ks KernelState, lps List[NameId]) NameId {
+        let cands = ["u_elim", "u", "v", "w", "u1", "u2"]
+        for _, c in cands {
+            let nm = ks.names.intern_dotted(c)
+            if !name_in_lps(lps, nm) {
+                return nm
+            }
+        }
+        ks.names.intern_dotted("u_motive_" ++ text.from_int(lps.len()))
+    }
+
+    /// Synthesizes canonical `RawIndBlock` (type, constructors, recursor & rules)
+    /// and verifies it fail-closed through `ks.check_inductive_block`.
+    pub pure fn register_inductive(inout ks KernelState, spec IndSpec) Result[Bool, FrontError] {
+        let anon = ks.names.anon()
+        let ind_lvls = ks.make_param_levels(spec.level_params)
+        let ind_c = ks.exprs.mk_const(spec.name, ind_lvls, ks.levels)
+
+        var param_fvs List[FVarId] = []
+        var param_fves List[ExprId] = []
+        var param_nms List[NameId] = []
+        var param_tys List[ExprId] = []
+        var param_bis List[BinderInfo] = []
+        var ctor_param_bis List[BinderInfo] = []
+        for _, p in spec.params {
+            param_fvs.push(p.fv)
+            param_fves.push(ks.exprs.mk_fvar(p.fv))
+            param_nms.push(p.name)
+            param_tys.push(p.ty)
+            param_bis.push(p.bi)
+            ctor_param_bis.push(Implicit)
+        }
+
+        var idx_fvs List[FVarId] = []
+        var idx_fves List[ExprId] = []
+        var idx_nms List[NameId] = []
+        var idx_tys List[ExprId] = []
+        var idx_bis List[BinderInfo] = []
+        for _, ix in spec.indices {
+            idx_fvs.push(ix.fv)
+            idx_fves.push(ks.exprs.mk_fvar(ix.fv))
+            idx_nms.push(ix.name)
+            idx_tys.push(ix.ty)
+            idx_bis.push(ix.bi)
+        }
+
+        var hdr_fvs = param_fvs
+        var hdr_nms = param_nms
+        var hdr_tys = param_tys
+        var hdr_bis = param_bis
+        for i, fv in idx_fvs {
+            hdr_fvs.push(fv)
+            hdr_nms.push(idx_nms[i])
+            hdr_tys.push(idx_tys[i])
+            hdr_bis.push(idx_bis[i])
+        }
+        let res_sort = ks.exprs.mk_sort(spec.res_level, ks.levels)
+        let ind_ty = IndBuilder.wrap_forall(ks, hdr_fvs, hdr_nms, hdr_tys, hdr_bis, res_sort)
+
+        // Compute `any_rec`, `is_prop`, `can_elim_to_type`, `k_allowed` matching `lean_kernel/inductive.taut`.
+        let res_norm = ks.levels.normalize(spec.res_level)
+        let is_prop = ks.levels.is_zero(res_norm)
+        var any_rec = false
+        var ctor_names List[NameId] = []
+        for _, c in spec.ctors {
+            ctor_names.push(c.name)
+            for _, f in c.fields {
+                if f.is_rec { any_rec = true }
+            }
+        }
+        var can_elim = !is_prop
+        var k_allowed = false
+        if is_prop {
+            if spec.ctors.len() == 0 {
+                can_elim = true
+            } else if spec.ctors.len() == 1 {
+                let c0 = spec.ctors[0]
+                if c0.fields.len() == 0 { k_allowed = true }
+                var all_ok = true
+                for _, fld in c0.fields {
+                    if !fld.is_prop {
+                        var in_ret = false
+                        for _, ri in c0.ret_idx {
+                            let nd = ks.exprs.node(ri)
+                            if nd.tag == FVar && FVarId.from(nd.a.as(Int)) == fld.fv {
+                                in_ret = true
+                                break
+                            }
+                        }
+                        if !in_ret {
+                            all_ok = false
+                            break
+                        }
+                    }
+                }
+                can_elim = all_ok
+            }
+        }
+
+        var rec_lps List[NameId] = []
+        var elim_u = LevelId.from(0)
+        if can_elim {
+            let ep = IndBuilder.fresh_elim_param(ks, spec.level_params)
+            rec_lps.push(ep)
+            for _, lp in spec.level_params { rec_lps.push(lp) }
+            elim_u = ks.levels.mk_param(ep)
+        } else {
+            rec_lps = spec.level_params
+            elim_u = LevelId.from(0)
+        }
+        let rec_lvls = ks.make_param_levels(rec_lps)
+        let rec_name = ks.names.mk_str(spec.name, "rec")
+        let rec_c = ks.exprs.mk_const(rec_name, rec_lvls, ks.levels)
+
+        // Build constructors
+        var raw_ctors List[RawCtor] = []
+        for cidx, c in spec.ctors {
+            var c_fvs = param_fvs
+            var c_nms = param_nms
+            var c_tys = param_tys
+            var c_bis = ctor_param_bis
+            for _, fld in c.fields {
+                c_fvs.push(fld.fv)
+                c_nms.push(fld.name)
+                c_tys.push(fld.ty)
+                c_bis.push(fld.bi)
+            }
+            var ret = ks.exprs.mk_apps(ind_c, param_fves)
+            ret = ks.exprs.mk_apps(ret, c.ret_idx)
+            let cty = IndBuilder.wrap_forall(ks, c_fvs, c_nms, c_tys, c_bis, ret)
+            raw_ctors.push(RawCtor {
+                    name = c.name,
+                    level_params = spec.level_params,
+                    ty = cty,
+                    induct = spec.name,
+                    cidx,
+                    num_params = spec.params.len(),
+                    num_fields = c.fields.len(),
+                    is_unsafe = false,
+            })
+        }
+
+        // Build motive & minors for canonical recursor
+        let elim_sort = ks.exprs.mk_sort(elim_u, ks.levels)
+        var ind_applied = ks.exprs.mk_apps(ind_c, param_fves)
+        ind_applied = ks.exprs.mk_apps(ind_applied, idx_fves)
+        let m_major_fv = ks.lctx.push_decl(ind_applied)
+        var m_fvs = idx_fvs
+        var m_nms = idx_nms
+        var m_tys = idx_tys
+        var m_bis = idx_bis
+        m_fvs.push(m_major_fv)
+        m_nms.push(anon)
+        m_tys.push(ind_applied)
+        m_bis.push(Default)
+        let motive_ty = IndBuilder.wrap_forall(ks, m_fvs, m_nms, m_tys, m_bis, elim_sort)
+        let motive_fv = ks.lctx.push_decl(motive_ty)
+        let motive_fve = ks.exprs.mk_fvar(motive_fv)
+
+        var minor_fvs List[FVarId] = []
+        var minor_fves List[ExprId] = []
+        var minor_nms List[NameId] = []
+        var minor_tys List[ExprId] = []
+        var minor_bis List[BinderInfo] = []
+        for _, c in spec.ctors {
+            var all_fvs List[FVarId] = []
+            var all_nms List[NameId] = []
+            var all_tys List[ExprId] = []
+            var all_bis List[BinderInfo] = []
+            var fld_fves List[ExprId] = []
+            for _, fld in c.fields {
+                let fe = ks.exprs.mk_fvar(fld.fv)
+                all_fvs.push(fld.fv)
+                all_nms.push(fld.name)
+                all_tys.push(fld.ty)
+                all_bis.push(fld.bi)
+                fld_fves.push(fe)
+            }
+            for fi, fld in c.fields {
+                if fld.is_rec {
+                    var ih_ty = ks.exprs.mk_apps(motive_fve, fld.rec_idx)
+                    ih_ty = ks.exprs.mk_app(ih_ty, fld_fves[fi])
+                    let ih_fv = ks.lctx.push_decl(ih_ty)
+                    all_fvs.push(ih_fv)
+                    all_nms.push(anon)
+                    all_tys.push(ih_ty)
+                    all_bis.push(Default)
+                }
+            }
+            let ctor_c = ks.exprs.mk_const(c.name, ind_lvls, ks.levels)
+            var ctor_app = ks.exprs.mk_apps(ctor_c, param_fves)
+            ctor_app = ks.exprs.mk_apps(ctor_app, fld_fves)
+            var target = ks.exprs.mk_apps(motive_fve, c.ret_idx)
+            target = ks.exprs.mk_app(target, ctor_app)
+            let min_ty = IndBuilder.wrap_forall(ks, all_fvs, all_nms, all_tys, all_bis, target)
+            let min_fv = ks.lctx.push_decl(min_ty)
+            minor_fvs.push(min_fv)
+            minor_fves.push(ks.exprs.mk_fvar(min_fv))
+            minor_nms.push(anon)
+            minor_tys.push(min_ty)
+            minor_bis.push(Default)
+        }
+
+        let maj_fv = ks.lctx.push_decl(ind_applied)
+        let maj_fve = ks.exprs.mk_fvar(maj_fv)
+        var rec_res = ks.exprs.mk_apps(motive_fve, idx_fves)
+        rec_res = ks.exprs.mk_app(rec_res, maj_fve)
+
+        var r_fvs = param_fvs
+        var r_nms = param_nms
+        var r_tys = param_tys
+        var r_bis = param_bis
+        r_fvs.push(motive_fv); r_nms.push(anon); r_tys.push(motive_ty); r_bis.push(Default)
+        for i, fv in minor_fvs {
+            r_fvs.push(fv); r_nms.push(minor_nms[i]); r_tys.push(minor_tys[i]); r_bis.push(minor_bis[i])
+        }
+        for i, fv in idx_fvs {
+            r_fvs.push(fv); r_nms.push(idx_nms[i]); r_tys.push(idx_tys[i]); r_bis.push(idx_bis[i])
+        }
+        r_fvs.push(maj_fv); r_nms.push(anon); r_tys.push(ind_applied); r_bis.push(Default)
+        let rec_ty = IndBuilder.wrap_forall(ks, r_fvs, r_nms, r_tys, r_bis, rec_res)
+
+        // Build reduction rules
+        var rules List[RecRule] = []
+        for ci, c in spec.ctors {
+            var rhs_body = minor_fves[ci]
+            var fld_fves List[ExprId] = []
+            for _, fld in c.fields {
+                let fe = ks.exprs.mk_fvar(fld.fv)
+                fld_fves.push(fe)
+                rhs_body = ks.exprs.mk_app(rhs_body, fe)
+            }
+            for fi, fld in c.fields {
+                if fld.is_rec {
+                    var call = ks.exprs.mk_apps(rec_c, param_fves)
+                    call = ks.exprs.mk_app(call, motive_fve)
+                    call = ks.exprs.mk_apps(call, minor_fves)
+                    call = ks.exprs.mk_apps(call, fld.rec_idx)
+                    call = ks.exprs.mk_app(call, fld_fves[fi])
+                    rhs_body = ks.exprs.mk_app(rhs_body, call)
+                }
+            }
+            var lam_fvs = param_fvs
+            var lam_nms = param_nms
+            var lam_tys = param_tys
+            var lam_bis = param_bis
+            lam_fvs.push(motive_fv); lam_nms.push(anon); lam_tys.push(motive_ty); lam_bis.push(Default)
+            for i, fv in minor_fvs {
+                lam_fvs.push(fv); lam_nms.push(minor_nms[i]); lam_tys.push(minor_tys[i]); lam_bis.push(minor_bis[i])
+            }
+            for _, fld in c.fields {
+                lam_fvs.push(fld.fv); lam_nms.push(fld.name); lam_tys.push(fld.ty); lam_bis.push(fld.bi)
+            }
+            let rhs = IndBuilder.wrap_lam(ks, lam_fvs, lam_nms, lam_tys, lam_bis, rhs_body)
+            rules.push(RecRule { ctor = c.name, nfields = c.fields.len(), rhs })
+        }
+
+        let raw_ind = RawIndType {
+            name = spec.name,
+            level_params = spec.level_params,
+            ty = ind_ty,
+            num_params = spec.params.len(),
+            num_indices = spec.indices.len(),
+            num_nested = 0,
+            is_rec = any_rec,
+            is_reflexive = false,
+            is_unsafe = false,
+            ctors = ctor_names,
+            all = [spec.name],
+        }
+        let raw_rec = RawRec {
+            name = rec_name,
+            level_params = rec_lps,
+            ty = rec_ty,
+            all = [spec.name],
+            num_params = spec.params.len(),
+            num_indices = spec.indices.len(),
+            num_motives = 1,
+            num_minors = spec.ctors.len(),
+            k = k_allowed,
+            is_unsafe = false,
+            rules,
+        }
+        match ks.check_inductive_block(RawIndBlock { types = [raw_ind], ctors = raw_ctors, recs = [raw_rec] }) {
+            Ok(_) => Ok(true)
+            Err(ke) => Err(FrontError.from_kernel(ke))
+        }
+    }
+
+    pub pure fn register_def(
+        inout ks KernelState,
+        name Text,
+        lps List[NameId],
+        ty ExprId,
+        val ExprId,
+        hint HintKind,
+        height Int,
+    ) Result[Bool, FrontError] {
+        let nm = ks.names.intern_dotted(name)
+        match ks.check_def(RawDecl {
+                kind = DeclDef,
+                name = nm,
+                level_params = lps,
+                ty,
+                val,
+                hint_kind = hint,
+                hint_height = height,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = false,
+                ind_idx = -1,
+        }) {
+            Ok(_) => Ok(true)
+            Err(ke) => Err(FrontError.from_kernel(ke))
+        }
+    }
+
+    pub pure fn register_thm(
+        inout ks KernelState,
+        name Text,
+        lps List[NameId],
+        ty ExprId,
+        val ExprId,
+    ) Result[Bool, FrontError] {
+        let nm = ks.names.intern_dotted(name)
+        match ks.check_thm(RawDecl {
+                kind = DeclThm,
+                name = nm,
+                level_params = lps,
+                ty,
+                val,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = false,
+                ind_idx = -1,
+        }) {
+            Ok(_) => Ok(true)
+            Err(ke) => Err(FrontError.from_kernel(ke))
+        }
+    }
+}

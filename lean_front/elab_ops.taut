@@ -1,0 +1,658 @@
+// lean_front/elab_ops.taut
+// Lean 4.x Identifier, Projection, Application, Operator & Binder Elaboration.
+
+import std.text
+import taut_lean.formal_core.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag}
+import taut_lean.lean_meta.{InstanceSynth}
+
+impl Elaborator {
+    pure fn elab_ident(
+        inout self,
+        name Text,
+        explicit_lvls List[Text],
+        explicit_at Bool,
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        // 1. Local variable
+        match self.find_local(name) {
+            Some(lv) => {
+                let fve = self.ks.exprs.mk_fvar(lv.fv)
+                let (e1, t1) = if explicit_at {
+                    (fve, lv.ty)
+                } else {
+                    let lctx = self.build_lctx_named()
+                    self.insert_implicits(fve, lv.ty, lctx)
+                }
+                return self.coerce_to_expected(e1, t1, expected, line, col)
+            }
+            None => {}
+        }
+        // 2. Self-inductive placeholder during `inductive` ctor elaboration
+        if self.has_self_ind && (name == self.self_ind_short || name == self.ks.names.format(self.self_ind_name)) {
+            let c = self.ks.exprs.mk_const(self.self_ind_name, self.self_ind_lvls, self.ks.levels)
+            return self.coerce_to_expected(c, self.self_ind_ty, expected, line, col)
+        }
+        // 3. Global constant
+        match self.resolve_const_name(name) {
+            Some(nm) => {
+                let (c, ty) = self.mk_const_with_levels(nm, explicit_lvls)?
+                let (e1, t1) = if explicit_at {
+                    (c, ty)
+                } else {
+                    let lctx = self.build_lctx_named()
+                    self.insert_implicits(c, ty, lctx)
+                }
+                self.coerce_to_expected(e1, t1, expected, line, col)
+            }
+            None => Err(FrontError.new(FrontUnknownIdent, "unknown identifier `" ++ name ++ "`", line, col))
+        }
+    }
+
+    pure fn elab_dot_ident(
+        inout self,
+        field Text,
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        match expected {
+            Some(exp0) => {
+                let ew = self.mctx.whnf_meta(self.ks, exp0)
+                let (eh, _) = self.ks.exprs.unwind_app(ew)
+                let ehnd = self.ks.exprs.node(eh)
+                if ehnd.tag == Const {
+                    let tnm = self.ks.names.format(NameId.from(ehnd.a.as(Int)))
+                    return self.elab_ident(tnm ++ "." ++ field, [], false, expected, line, col)
+                }
+                Err(FrontError.new(FrontElabError, "cannot resolve `." ++ field ++ "` without inductive expected type", line, col))
+            }
+            None => Err(FrontError.new(FrontElabError, "cannot resolve `." ++ field ++ "` without expected type", line, col))
+        }
+    }
+
+    pure fn elab_proj(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        // First check if the entire dotted path is a constant (e.g. `Nat.add`, `SuspendEffect.Plain`, `Eq.refl`)
+        if !nd.flag {
+            match self.try_flatten_dotted(arena, tid) {
+                Some((full, lvls)) => match self.resolve_const_name(full) {
+                    Some(nm) => {
+                        let (c, ty) = self.mk_const_with_levels(nm, lvls)?
+                        let lctx = self.build_lctx_named()
+                        let (e1, t1) = self.insert_implicits(c, ty, lctx)
+                        return self.coerce_to_expected(e1, t1, expected, nd.line, nd.col)
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        // Otherwise elaborate base expression and project field / dot-method
+        let (base_e, base_ty0) = self.elab_term(arena, nd.a, None)?
+        let base_ty = self.mctx.whnf_meta(self.ks, base_ty0)
+        let (bh, _) = self.ks.exprs.unwind_app(base_ty)
+        let bnd = self.ks.exprs.node(bh)
+        if bnd.tag != Const {
+            return Err(FrontError.new(FrontElabError, "projection `" ++ nd.text_val ++ "` on non-inductive receiver", nd.line, nd.col))
+        }
+        let tnm = NameId.from(bnd.a.as(Int))
+        let tstr = self.ks.names.format(tnm)
+        if nd.flag {
+            let pidx = if nd.int_val >= 1 { nd.int_val - 1 } else { 0 }
+            let pe = self.ks.exprs.mk_proj(tnm, pidx, base_e)
+            let pty = self.infer_type(pe)?
+            return self.coerce_to_expected(pe, pty, expected, nd.line, nd.col)
+        }
+        // Check registered struct field map first
+        match self.prelude.find_struct(tnm) {
+            Some(smap) => {
+                for fi, fname in smap.fields {
+                    if fname == nd.text_val {
+                        let pe = self.ks.exprs.mk_proj(tnm, fi, base_e)
+                        let pty = self.infer_type(pe)?
+                        return self.coerce_to_expected(pe, pty, expected, nd.line, nd.col)
+                    }
+                }
+            }
+            None => {}
+        }
+        // Generalized Lean 4 dot-notation: `<TypeHead>.<field> base_e`
+        let method_nm = self.ks.names.intern_dotted(tstr ++ "." ++ nd.text_val)
+        if self.ks.env.has_decl(method_nm) {
+            let (mc, mty0) = self.mk_const_with_levels(method_nm, nd.level_names)?
+            let lctx = self.build_lctx_named()
+            let (mc1, mty1) = self.insert_implicits(mc, mty0, lctx)
+            let mw = self.mctx.whnf_meta(self.ks, mty1)
+            let mnd = self.ks.exprs.node(mw)
+            if mnd.tag == ForallE {
+                let dom = ExprId.from(mnd.a.as(Int))
+                let body = ExprId.from(mnd.b.as(Int))
+                discard self.unify_types(base_ty, dom, nd.line, nd.col)?
+                let app_e = self.ks.exprs.mk_app(mc1, base_e)
+                let res_ty = self.ks.exprs.instantiate1(body, base_e)
+                let (e2, t2) = self.insert_implicits(app_e, res_ty, lctx)
+                return self.coerce_to_expected(e2, t2, expected, nd.line, nd.col)
+            }
+        }
+        Err(FrontError.new(FrontUnknownIdent, "unknown field/method `" ++ nd.text_val ++ "` on `" ++ tstr ++ "`", nd.line, nd.col))
+    }
+
+    pure fn elab_app_chain(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        // Unwind left-nested `TmApp` chain `(head, [a0, a1, ...])`
+        var rev_args List[TermId] = []
+        var cur = tid
+        while arena.term(cur).kind == TmApp {
+            let cnd = arena.term(cur)
+            rev_args.push(cnd.b)
+            cur = cnd.a
+        }
+        var args List[TermId] = []
+        var k = wrapping { rev_args.len() - 1 }
+        while k >= 0 {
+            args.push(rev_args[k])
+            k = wrapping { k - 1 }
+        }
+        let hnd = arena.term(cur)
+        // Special-case `outParam T` -> `T`
+        if hnd.kind == TmIdent && hnd.text_val == "outParam" && args.len() == 1 {
+            return self.elab_term(arena, args[0], expected)
+        }
+        // Check structural recursion call `fn_name rec_arg rest_args...`!
+        if hnd.kind == TmIdent && args.len() >= 1 && self.rec_rules.len() > 0 {
+            let a0_nd = arena.term(args[0])
+            if a0_nd.kind == TmIdent {
+                match self.find_local(a0_nd.text_val) {
+                    Some(lv) => {
+                        for _, rr in self.rec_rules {
+                            if rr.fn_name == hnd.text_val && rr.scrut_fv == lv.fv {
+                                var cur_e = rr.ih_expr
+                                var cur_ty = self.infer_type(cur_e)?
+                                var ai = 1
+                                while ai < args.len() {
+                                    let lctx = self.build_lctx_named()
+                                    let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
+                                    cur_e = ce
+                                    cur_ty = self.mctx.whnf_meta(self.ks, ct)
+                                    let fnd = self.ks.exprs.node(cur_ty)
+                                    if fnd.tag != ForallE {
+                                        return Err(FrontError.new(FrontTypeMismatch, "too many arguments in recursive call", hnd.line, hnd.col))
+                                    }
+                                    let dom = ExprId.from(fnd.a.as(Int))
+                                    let body = ExprId.from(fnd.b.as(Int))
+                                    let (ae, _) = self.elab_term(arena, args[ai], Some(dom))?
+                                    cur_e = self.ks.exprs.mk_app(cur_e, ae)
+                                    cur_ty = self.ks.exprs.instantiate1(body, ae)
+                                    ai = wrapping { ai + 1 }
+                                }
+                                return self.coerce_to_expected(cur_e, cur_ty, expected, hnd.line, hnd.col)
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        let is_explicit = hnd.kind == TmExplicit
+        let (mut_e, mut_ty) = self.elab_term(arena, cur, None)?
+        var cur_e = mut_e
+        var cur_ty = mut_ty
+        for _, arg_tid in args {
+            if !is_explicit {
+                let lctx = self.build_lctx_named()
+                let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
+                cur_e = ce
+                cur_ty = ct
+            }
+            cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+            let fnd = self.ks.exprs.node(cur_ty)
+            if fnd.tag != ForallE {
+                let and = arena.term(arg_tid)
+                return Err(FrontError.new(FrontTypeMismatch, "cannot apply argument to non-function", and.line, and.col))
+            }
+            let dom = ExprId.from(fnd.a.as(Int))
+            let body = ExprId.from(fnd.b.as(Int))
+            let (ae, _) = self.elab_term(arena, arg_tid, Some(dom))?
+            cur_e = self.ks.exprs.mk_app(cur_e, ae)
+            cur_ty = self.ks.exprs.instantiate1(body, ae)
+        }
+        if !is_explicit {
+            let lctx = self.build_lctx_named()
+            let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
+            cur_e = ce
+            cur_ty = ct
+        }
+        let res = self.coerce_to_expected(cur_e, cur_ty, expected, hnd.line, hnd.col)?
+        discard self.solve_pending_insts()?
+        Ok(res)
+    }
+
+    pure fn head_const_name(inout self, ty ExprId) Text {
+        let w = self.mctx.whnf_meta(self.ks, ty)
+        let (h, _) = self.ks.exprs.unwind_app(w)
+        let nd = self.ks.exprs.node(h)
+        if nd.tag == Const { self.ks.names.format(NameId.from(nd.a.as(Int))) } else { "" }
+    }
+
+    pure fn elab_binop(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        let prop = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+        // Propositional connectives
+        if nd.bin_op.match(OpAnd | OpOr | OpIff) {
+            let (le, _) = self.elab_term(arena, nd.a, Some(prop))?
+            let (re, _) = self.elab_term(arena, nd.b, Some(prop))?
+            let cnm = match nd.bin_op { OpAnd => "And" OpOr => "Or" _ => "Iff" }
+            let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cnm))
+            let app = self.ks.exprs.mk_apps(c, [le, re])
+            return self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+        }
+        // Boolean short-circuit ops
+        if nd.bin_op.match(OpBAnd | OpBOr) {
+            let (le, _) = self.elab_term(arena, nd.a, Some(bool_c))?
+            let (re, _) = self.elab_term(arena, nd.b, Some(bool_c))?
+            let cnm = if nd.bin_op == OpBAnd { "Bool.and" } else { "Bool.or" }
+            let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cnm))
+            let app = self.ks.exprs.mk_apps(c, [le, re])
+            return self.coerce_to_expected(app, bool_c, expected, nd.line, nd.col)
+        }
+        // Product type `A × B`
+        if nd.bin_op == OpProd {
+            let (le, _) = self.elab_term(arena, nd.a, None)?
+            let (re, _) = self.elab_term(arena, nd.b, None)?
+            let lu0 = self.ensure_sort_u(le)?
+            let lv0 = self.ensure_sort_u(re)?
+            let (bu, ku) = self.ks.levels.peel_succ(lu0)
+            let (bv, kv) = self.ks.levels.peel_succ(lv0)
+            let u = if ku > 0 { self.ks.levels.add_offset(bu, wrapping { ku - 1 }) } else { self.ks.levels.zero() }
+            let v = if kv > 0 { self.ks.levels.add_offset(bv, wrapping { kv - 1 }) } else { self.ks.levels.zero() }
+            let pc = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Prod"), [u, v], self.ks.levels)
+            let res = self.ks.exprs.mk_apps(pc, [le, re])
+            let mx0 = self.ks.levels.mk_max(u, v)
+            let mx = self.ks.levels.mk_succ(mx0)
+            let sty = self.ks.exprs.mk_sort(mx, self.ks.levels)
+            return self.coerce_to_expected(res, sty, expected, nd.line, nd.col)
+        }
+        // List cons `a :: xs`
+        if nd.bin_op == OpCons {
+            let (he, hty) = self.elab_term(arena, nd.a, None)?
+            let hu = self.ensure_sort_u(hty)?
+            let (bu, ku) = self.ks.levels.peel_succ(hu)
+            let u = if ku > 0 { self.ks.levels.add_offset(bu, wrapping { ku - 1 }) } else { self.ks.levels.zero() }
+            let lc = self.ks.exprs.mk_const(self.ks.wk.list_ty, [u], self.ks.levels)
+            let lty = self.ks.exprs.mk_app(lc, hty)
+            let (te, _) = self.elab_term(arena, nd.b, Some(lty))?
+            let cc = self.ks.exprs.mk_const(self.ks.wk.list_cons, [u], self.ks.levels)
+            let app = self.ks.exprs.mk_apps(cc, [hty, he, te])
+            return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
+        }
+        // List append `xs ++ ys`
+        if nd.bin_op == OpAppend {
+            let (le, lty) = self.elab_term(arena, nd.a, expected)?
+            let (re, _) = self.elab_term(arena, nd.b, Some(lty))?
+            let lw = self.mctx.whnf_meta(self.ks, lty)
+            let (lh, largs) = self.ks.exprs.unwind_app(lw)
+            let lnd = self.ks.exprs.node(lh)
+            if lnd.tag == Const && NameId.from(lnd.a.as(Int)) == self.ks.wk.list_ty && largs.len() == 1 {
+                let us = self.ks.exprs.const_levels(lh)
+                let u = if us.len() > 0 { us[0] } else { self.ks.levels.zero() }
+                let ac = self.ks.exprs.mk_const(self.ks.names.intern_dotted("List.append"), [u], self.ks.levels)
+                let app = self.ks.exprs.mk_apps(ac, [largs[0], le, re])
+                return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
+            }
+            return Err(FrontError.new(FrontTypeMismatch, "`++` requires List operands", nd.line, nd.col))
+        }
+        // Equality, Inequality, Order, Arithmetic, Bitwise: elaborate operands with smart Nat->Int literal matching!
+        let lhs_is_lit = arena.term(nd.a).kind == TmNatLit
+        let rhs_is_lit = arena.term(nd.b).kind == TmNatLit
+        let is_cmp = nd.bin_op.match(OpEq | OpNe | OpBeq | OpBne | OpLt | OpLe | OpGt | OpGe | OpDvd)
+        let op_exp = if is_cmp { None } else { expected }
+        var le = ExprId.from(0)
+        var lty = ExprId.from(0)
+        var re = ExprId.from(0)
+        if lhs_is_lit && !rhs_is_lit && op_exp.is_none() {
+            let (r1, rt1) = self.elab_term(arena, nd.b, None)?
+            let (l1, lt1) = self.elab_term(arena, nd.a, Some(rt1))?
+            le = l1; lty = lt1; re = r1
+        } else {
+            let (l1, lt1) = self.elab_term(arena, nd.a, op_exp)?
+            let r_exp = if nd.bin_op.match(OpShl | OpShr) { None } else { Some(lt1) }
+            let (r1, _) = self.elab_term(arena, nd.b, r_exp)?
+            le = l1; lty = lt1; re = r1
+        }
+        let tname = self.head_const_name(lty)
+        if nd.bin_op.match(OpEq | OpNe) {
+            let u = self.ensure_sort_u(lty)?
+            let cnm = if nd.bin_op == OpEq { self.ks.wk.eq_ty } else { self.ks.names.intern_dotted("Ne") }
+            let c = self.ks.exprs.mk_const(cnm, [u], self.ks.levels)
+            let app = self.ks.exprs.mk_apps(c, [lty, le, re])
+            return self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+        }
+        if nd.bin_op.match(OpBeq | OpBne) {
+            let op_nm = if tname == "Nat" { "Nat.beq" } else if tname == "Int" { "Int.beq" } else { "Bool.beq" }
+            let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(op_nm))
+            var res = self.ks.exprs.mk_apps(c, [le, re])
+            if nd.bin_op == OpBne {
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Bool.not"))
+                res = self.ks.exprs.mk_app(nc, res)
+            }
+            return self.coerce_to_expected(res, bool_c, expected, nd.line, nd.col)
+        }
+        if nd.bin_op.match(OpLt | OpLe | OpGt | OpGe) {
+            let swap = nd.bin_op.match(OpGt | OpGe)
+            let is_lt = nd.bin_op.match(OpLt | OpGt)
+            let a_arg = if swap { re } else { le }
+            let b_arg = if swap { le } else { re }
+            if tname == "Nat" {
+                let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(if is_lt { "Nat.lt" } else { "Nat.le" }))
+                let app = self.ks.exprs.mk_apps(c, [a_arg, b_arg])
+                return self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+            }
+            if tname == "Int" {
+                let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(if is_lt { "Int.lt" } else { "Int.le" }))
+                let app = self.ks.exprs.mk_apps(c, [a_arg, b_arg])
+                return self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+            }
+            if tname == "BitVec" {
+                let lw = self.mctx.whnf_meta(self.ks, lty)
+                let (_, bargs) = self.ks.exprs.unwind_app(lw)
+                if bargs.len() == 1 {
+                    let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(if is_lt { "BitVec.ult" } else { "BitVec.ule" }))
+                    let app = self.ks.exprs.mk_apps(c, [bargs[0], a_arg, b_arg])
+                    return self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+                }
+            }
+            return self.elab_tc_binop(
+                if is_lt { "LT" } else { "LE" },
+                if is_lt { "lt" } else { "le" },
+                lty,
+                a_arg,
+                b_arg,
+                prop,
+                expected,
+                nd.line,
+                nd.col
+            )
+        }
+        if tname == "Nat" {
+            let nm = match nd.bin_op {
+                OpAdd => "Nat.add" OpSub => "Nat.sub" OpMul => "Nat.mul"
+                OpDiv => "Nat.div" OpMod => "Nat.mod" OpPow => "Nat.pow"
+                OpBitAnd => "Nat.land" OpBitOr => "Nat.lor" OpBitXor => "Nat.xor"
+                OpShl => "Nat.shl" OpShr => "Nat.shr"
+                _ => ""
+            }
+            if nm.len() > 0 {
+                let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(nm))
+                let app = self.ks.exprs.mk_apps(c, [le, re])
+                return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
+            }
+        }
+        if tname == "Int" {
+            let nm = match nd.bin_op {
+                OpAdd => "Int.add" OpSub => "Int.sub" OpMul => "Int.mul"
+                OpDiv => "Int.div" OpMod => "Int.mod"
+                _ => ""
+            }
+            if nm.len() > 0 {
+                let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(nm))
+                let app = self.ks.exprs.mk_apps(c, [le, re])
+                return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
+            }
+        }
+        if tname == "BitVec" {
+            let lw = self.mctx.whnf_meta(self.ks, lty)
+            let (_, bargs) = self.ks.exprs.unwind_app(lw)
+            if bargs.len() == 1 {
+                let nm = match nd.bin_op {
+                    OpAdd => "BitVec.add" OpSub => "BitVec.sub" OpMul => "BitVec.mul"
+                    OpBitAnd => "BitVec.and" OpBitOr => "BitVec.or" OpBitXor => "BitVec.xor"
+                    OpShl => "BitVec.shiftLeft" OpShr => "BitVec.ushiftRight"
+                    _ => ""
+                }
+                if nm.len() > 0 {
+                    let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(nm))
+                    let app = self.ks.exprs.mk_apps(c, [bargs[0], le, re])
+                    return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
+                }
+            }
+        }
+        // Polymorphic / user typeclass operator dispatch (`Add.add`, `Sub.sub`, `Mul.mul`, ...)
+        let (cls, meth) = match nd.bin_op {
+            OpAdd => ("Add", "add")
+            OpSub => ("Sub", "sub")
+            OpMul => ("Mul", "mul")
+            OpDiv => ("Div", "div")
+            OpMod => ("Mod", "mod")
+            OpDvd => ("Dvd", "dvd")
+            _ => ("", "")
+        }
+        if cls.len() > 0 {
+            let ret_ty = if nd.bin_op == OpDvd { prop } else { lty }
+            return self.elab_tc_binop(cls, meth, lty, le, re, ret_ty, expected, nd.line, nd.col)
+        }
+        Err(FrontError.new(FrontElabError, "unsupported binary operator on type `" ++ tname ++ "`", nd.line, nd.col))
+    }
+
+    pure fn elab_tc_binop(
+        inout self,
+        cls Text,
+        meth Text,
+        ty ExprId,
+        a ExprId,
+        b ExprId,
+        ret_ty ExprId,
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        let lctx = self.build_lctx_named()
+        let cls_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cls))
+        let goal = self.ks.exprs.mk_app(cls_c, ty)
+        var synth = InstanceSynth.default()
+        let inst = match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+            Ok(ie) => ie
+            Err(me) => return Err(FrontError.new(FrontElabError, "failed to synthesize `" ++ cls ++ "`: " ++ me.format(), line, col))
+        }
+        let mc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cls ++ "." ++ meth))
+        let app = self.ks.exprs.mk_apps(mc, [ty, inst, a, b])
+        self.coerce_to_expected(app, ret_ty, expected, line, col)
+    }
+
+    pure fn elab_unop(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        let prop = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+        match nd.un_op {
+            UnNot => {
+                let (ae, _) = self.elab_term(arena, nd.a, Some(prop))?
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
+                let app = self.ks.exprs.mk_app(nc, ae)
+                self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+            }
+            UnBNot => {
+                let (ae, _) = self.elab_term(arena, nd.a, Some(bool_c))?
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Bool.not"))
+                let app = self.ks.exprs.mk_app(nc, ae)
+                self.coerce_to_expected(app, bool_c, expected, nd.line, nd.col)
+            }
+            UnNeg => {
+                let int_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int"))
+                let exp_arg = match expected { Some(e) => Some(e) None => Some(int_c) }
+                let (ae, aty) = self.elab_term(arena, nd.a, exp_arg)?
+                let tn = self.head_const_name(aty)
+                if tn == "BitVec" {
+                    let lw = self.mctx.whnf_meta(self.ks, aty)
+                    let (_, bargs) = self.ks.exprs.unwind_app(lw)
+                    if bargs.len() == 1 {
+                        let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.neg"))
+                        let app = self.ks.exprs.mk_apps(c, [bargs[0], ae])
+                        return self.coerce_to_expected(app, aty, expected, nd.line, nd.col)
+                    }
+                }
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.neg"))
+                let app = self.ks.exprs.mk_app(nc, ae)
+                self.coerce_to_expected(app, int_c, expected, nd.line, nd.col)
+            }
+            UnBitNot => {
+                let (ae, aty) = self.elab_term(arena, nd.a, expected)?
+                let lw = self.mctx.whnf_meta(self.ks, aty)
+                let (_, bargs) = self.ks.exprs.unwind_app(lw)
+                if bargs.len() == 1 {
+                    let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.not"))
+                    let app = self.ks.exprs.mk_apps(c, [bargs[0], ae])
+                    return self.coerce_to_expected(app, aty, expected, nd.line, nd.col)
+                }
+                Err(FrontError.new(FrontElabError, "`~~~` requires BitVec operand", nd.line, nd.col))
+            }
+        }
+    }
+
+    pure fn elab_arrow(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        let (a_e, _) = self.elab_term(arena, nd.a, None)?
+        let (b_e, _) = self.elab_term(arena, nd.b, None)?
+        let u1 = self.ensure_sort_u(a_e)?
+        let u2 = self.ensure_sort_u(b_e)?
+        let im = self.ks.levels.mk_imax(u1, u2)
+        let arr = self.ks.exprs.mk_forall(self.ks.names.anon(), a_e, b_e, Default)
+        let sty = self.ks.exprs.mk_sort(im, self.ks.levels)
+        self.coerce_to_expected(arr, sty, expected, nd.line, nd.col)
+    }
+
+    pure fn elab_forall(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        let saved_len = self.local_vars.len()
+        var fvs List[FVarId] = []
+        var nms List[NameId] = []
+        var tys List[ExprId] = []
+        var bis List[BinderInfo] = []
+        for _, bid in nd.binders {
+            let bn = arena.binder(bid)
+            let bty = if bn.has_ty {
+                let (te, _) = self.elab_term(arena, bn.ty, None)?
+                te
+            } else {
+                let lctx = self.build_lctx_named()
+                let (_, u) = self.mctx.mk_lmvar(self.ks)
+                let su = self.ks.exprs.mk_sort(u, self.ks.levels)
+                let (_, me) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, su)
+                me
+            }
+            for _, vnm in bn.names {
+                let fv = self.push_local(vnm, bty)
+                fvs.push(fv)
+                nms.push(self.ks.names.intern_dotted(vnm))
+                tys.push(bty)
+                bis.push(bn.bi)
+            }
+        }
+        let (body, _) = self.elab_term(arena, nd.a, None)?
+        let res = IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, body)
+        self.pop_locals(saved_len)
+        let rty = self.infer_type(res)?
+        self.coerce_to_expected(res, rty, expected, nd.line, nd.col)
+    }
+
+    pure fn elab_lam(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        let saved_len = self.local_vars.len()
+        var cur_exp = expected
+        var fvs List[FVarId] = []
+        var nms List[NameId] = []
+        var tys List[ExprId] = []
+        var bis List[BinderInfo] = []
+        for _, bid in nd.binders {
+            let bn = arena.binder(bid)
+            var explicit_ty Option[ExprId] = None
+            if bn.has_ty {
+                let (te, _) = self.elab_term(arena, bn.ty, None)?
+                explicit_ty = Some(te)
+            }
+            for _, vnm in bn.names {
+                var dom = ExprId.from(0)
+                var next_exp Option[ExprId] = None
+                match cur_exp {
+                    Some(e0) => {
+                        let ew = self.mctx.whnf_meta(self.ks, e0)
+                        let end_nd = self.ks.exprs.node(ew)
+                        if end_nd.tag == ForallE {
+                            let edom = ExprId.from(end_nd.a.as(Int))
+                            let ebody = ExprId.from(end_nd.b.as(Int))
+                            dom = match explicit_ty {
+                                Some(et) => {
+                                    discard self.unify_types(et, edom, bn.line, bn.col)?
+                                    et
+                                }
+                                None => edom
+                            }
+                            let fv = self.push_local(vnm, dom)
+                            let fve = self.ks.exprs.mk_fvar(fv)
+                            fvs.push(fv); nms.push(self.ks.names.intern_dotted(vnm)); tys.push(dom); bis.push(bn.bi)
+                            next_exp = Some(self.ks.exprs.instantiate1(ebody, fve))
+                            cur_exp = next_exp
+                            continue
+                        }
+                    }
+                    None => {}
+                }
+                dom = match explicit_ty {
+                    Some(et) => et
+                    None => {
+                        let lctx = self.build_lctx_named()
+                        let (_, u) = self.mctx.mk_lmvar(self.ks)
+                        let su = self.ks.exprs.mk_sort(u, self.ks.levels)
+                        let (_, me) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, su)
+                        me
+                    }
+                }
+                let fv = self.push_local(vnm, dom)
+                fvs.push(fv); nms.push(self.ks.names.intern_dotted(vnm)); tys.push(dom); bis.push(bn.bi)
+                cur_exp = None
+            }
+        }
+        let (body, body_ty) = self.elab_term(arena, nd.a, cur_exp)?
+        let lam = IndBuilder.wrap_lam(self.ks, fvs, nms, tys, bis, body)
+        let lam_ty = IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, body_ty)
+        self.pop_locals(saved_len)
+        self.coerce_to_expected(lam, lam_ty, expected, nd.line, nd.col)
+    }
+
+}

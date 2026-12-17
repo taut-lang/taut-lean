@@ -1,0 +1,443 @@
+// lean_front/tactic_eval.taut
+// Lean 4.x Surface Tactic Script Evaluator driving `lean_meta/{tactic,tactic_auto}`
+// and `formal_core.OmegaSolver`:
+//   - Core LCF tactics: `intro`/`intros`/`intro ⟨a,b⟩`, `exact`, `refine`, `assumption`,
+//     `apply`, `rfl`, `trivial`, `symm`, `trans`, `rw`, `dsimp`, `simp`, `unfold`,
+//     `have`, `let`, `constructor`, `left`, `right`, `split` (0-axiom `Decidable.rec`!),
+//     `by_cases`, `cases`, `rcases`, `subst`, `induction`, `exfalso`, `contradiction`,
+//     `change`, `revert`, `rename_i`, `next`, `calc`.
+//   - Automated tactics: `decide`, `congr`, `cc`, `tauto`, `omega` (incl. `let`/`And`/`Or`
+//     & Euclidean `%`/`/` constant-modulus cert checking), `linarith`, `bv_decide`.
+//   - Combinators: `;`, `<;>`, `·` focus, `first | ...`, `repeat`/`repeat'`, `try`, `all_goals`.
+//   - Fail-closed rejection of `sorry` and falsifiable goals.
+
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId, VarId, BinderInfo, BigInt,
+    LinearTerm, OmegaProblem, OmegaResult, OmegaSolver,
+}
+import taut_lean.lean_kernel.{
+    ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl, KernelState,
+}
+import taut_lean.lean_meta.{
+    MVarId, MetaErrKind, MetaError, MetaLocalCtx, MetavarContext,
+    Unifier, InstanceSynth, TacticState, CertKind, CertifiedObligation,
+    OmegaDecision, BvDecision, replace_expr_id,
+}
+
+// =========================================================================
+// 1. Extended Euclidean Div/Mod LIA Extractor (for `x % k`, `x / k` with k > 0)
+// =========================================================================
+
+pure fn front_expr_eq(ks KernelState, a ExprId, b ExprId, depth Int) Bool {
+    if a == b { return true }
+    if depth > 64 { return false }
+    let na = ks.exprs.node(a)
+    let nb = ks.exprs.node(b)
+    if na.tag != nb.tag || na.hash != nb.hash { return false }
+    let d1 = wrapping { depth + 1 }
+    match na.tag {
+        BVar | FVar | Sort => na.a == nb.a
+        Const => {
+            if na.a != nb.a { return false }
+            let la = ks.exprs.const_levels(a)
+            let lb = ks.exprs.const_levels(b)
+            if la.len() != lb.len() { return false }
+            for i, u in la {
+                if u != lb[i] { return false }
+            }
+            true
+        }
+        NatVal => ks.exprs.nat_val(a).eq(ks.exprs.nat_val(b))
+        StrVal => ks.exprs.str_val(a) == ks.exprs.str_val(b)
+        App | Lam | ForallE => {
+            front_expr_eq(ks, ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
+                && front_expr_eq(ks, ExprId.from(na.b.as(Int)), ExprId.from(nb.b.as(Int)), d1)
+        }
+        LetE => {
+            front_expr_eq(ks, ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
+                && front_expr_eq(ks, ExprId.from(na.b.as(Int)), ExprId.from(nb.b.as(Int)), d1)
+                && front_expr_eq(ks, ExprId.from(na.c.as(Int)), ExprId.from(nb.c.as(Int)), d1)
+        }
+        Proj => na.b == nb.b && na.c == nb.c
+            && front_expr_eq(ks, ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
+    }
+}
+
+pure fn replace_expr_struct(
+    inout ks KernelState,
+    e ExprId,
+    target ExprId,
+    repl ExprId,
+    inout count Int,
+    depth Int,
+) ExprId {
+    if depth > 128 { return e }
+    if front_expr_eq(ks, e, target, 0) {
+        count = wrapping { count + 1 }
+        return repl
+    }
+    let nd = ks.exprs.node(e)
+    let d1 = wrapping { depth + 1 }
+    match nd.tag {
+        App => {
+            let f = ExprId.from(nd.a.as(Int))
+            let a = ExprId.from(nd.b.as(Int))
+            let nf = replace_expr_struct(ks, f, target, repl, count, d1)
+            let na = replace_expr_struct(ks, a, target, repl, count, d1)
+            if nf == f && na == a { e } else { ks.exprs.mk_app(nf, na) }
+        }
+        Lam | ForallE => {
+            let ty = ExprId.from(nd.a.as(Int))
+            let body = ExprId.from(nd.b.as(Int))
+            let nty = replace_expr_struct(ks, ty, target, repl, count, d1)
+            let nbody = replace_expr_struct(ks, body, target, repl, count, d1)
+            if nty == ty && nbody == body { e } else if nd.tag == Lam {
+                ks.exprs.mk_lam(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(e))
+            } else {
+                ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(e))
+            }
+        }
+        LetE => {
+            let ty = ExprId.from(nd.a.as(Int))
+            let val = ExprId.from(nd.b.as(Int))
+            let body = ExprId.from(nd.c.as(Int))
+            let nty = replace_expr_struct(ks, ty, target, repl, count, d1)
+            let nval = replace_expr_struct(ks, val, target, repl, count, d1)
+            let nbody = replace_expr_struct(ks, body, target, repl, count, d1)
+            if nty == ty && nval == val && nbody == body { e } else {
+                ks.exprs.mk_let(NameId.from(nd.d.as(Int)), nty, nval, nbody, ks.exprs.is_nondep(e))
+            }
+        }
+        Proj => {
+            let s = ExprId.from(nd.a.as(Int))
+            let ns = replace_expr_struct(ks, s, target, repl, count, d1)
+            if ns == s { e } else { ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ns) }
+        }
+        _ => e
+    }
+}
+
+record DivModLin {
+    terms List[LinearTerm]
+    cval  BigInt
+}
+
+impl DivModLin {
+    pure fn const_bi(v BigInt) DivModLin { DivModLin { terms = [], cval = v } }
+    pure fn single_var(v VarId) DivModLin {
+        DivModLin { terms = [LinearTerm { var_id = v, coeff = BigInt.one() }], cval = BigInt.zero() }
+    }
+    pure fn add(self, o DivModLin) DivModLin {
+        var ts = self.terms
+        for _, t in o.terms { ts.push(t) }
+        DivModLin { terms = ts, cval = self.cval.add(o.cval) }
+    }
+    pure fn scale(self, k BigInt) DivModLin {
+        var ts List[LinearTerm] = []
+        for _, t in self.terms { ts.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.mul(k) }) }
+        DivModLin { terms = ts, cval = self.cval.mul(k) }
+    }
+    pure fn sub(self, o DivModLin) DivModLin { self.add(o.scale(BigInt.from_int(-1))) }
+}
+
+record DivModPair {
+    dividend ExprId
+    divisor  Int
+    q_var    VarId
+    r_var    VarId
+}
+
+record ExtLiaExtractor {
+    prob      OmegaProblem
+    var_exprs List[ExprId]
+    var_ids   List[VarId]
+    divmods   List[DivModPair]
+    has_dm    Bool
+}
+
+impl ExtLiaExtractor {
+    pure fn new() ExtLiaExtractor {
+        ExtLiaExtractor { prob = OmegaProblem.new(), var_exprs = [], var_ids = [], divmods = [], has_dm = false }
+    }
+
+    pure fn intern_var(inout self, mctx MetavarContext, inout ks KernelState, e ExprId) VarId {
+        for i, ex in self.var_exprs {
+            if front_expr_eq(ks, ex, e, 0) { return self.var_ids[i] }
+        }
+        let v = self.prob.fresh_var()
+        self.var_exprs.push(e)
+        self.var_ids.push(v)
+        match mctx.infer_type_meta(ks, e) {
+            Ok(ty) => {
+                let w = mctx.whnf_meta(ks, ty)
+                let nd = ks.exprs.node(w)
+                if nd.tag == Const && NameId.from(nd.a.as(Int)) == ks.wk.nat {
+                    self.prob.add_ge([LinearTerm { var_id = v, coeff = BigInt.one() }], BigInt.zero())
+                }
+            }
+            Err(_) => {}
+        }
+        v
+    }
+
+    pure fn intern_divmod(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        dividend_e ExprId,
+        k Int,
+        depth Int,
+    ) (VarId, VarId) {
+        for _, dm in self.divmods {
+            if dm.divisor == k && front_expr_eq(ks, dm.dividend, dividend_e, 0) {
+                return (dm.q_var, dm.r_var)
+            }
+        }
+        self.has_dm = true
+        let q = self.prob.fresh_var()
+        let r = self.prob.fresh_var()
+        self.divmods.push(DivModPair { dividend = dividend_e, divisor = k, q_var = q, r_var = r })
+        // Euclidean axiom: dividend = k * q + r  /\  0 <= r  /\  r <= k - 1
+        let ld = self.extract_lin(mctx, ks, dividend_e, wrapping { depth + 1 })
+        var eq_terms = ld.terms
+        eq_terms.push(LinearTerm { var_id = q, coeff = BigInt.from_int(wrapping { 0 - k }) })
+        eq_terms.push(LinearTerm { var_id = r, coeff = BigInt.from_int(-1) })
+        self.prob.add_eq(eq_terms, ld.cval.negate())
+        self.prob.add_ge([LinearTerm { var_id = r, coeff = BigInt.one() }], BigInt.zero())
+        self.prob.add_le([LinearTerm { var_id = r, coeff = BigInt.one() }], BigInt.from_int(wrapping { k - 1 }))
+        (q, r)
+    }
+
+    pure fn extract_lin(inout self, mctx MetavarContext, inout ks KernelState, e0 ExprId, depth Int) DivModLin {
+        let e = mctx.instantiate_mvars(ks, e0)
+        if depth > 48 { return DivModLin.single_var(self.intern_var(mctx, ks, e)) }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        if nd.tag == NatVal { return DivModLin.const_bi(BigInt.from_bignat(ks.exprs.nat_val(e))) }
+        if nd.tag == Const && NameId.from(nd.a.as(Int)) == ks.wk.nat_zero { return DivModLin.const_bi(BigInt.zero()) }
+        let (head, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            let ns = ks.names.format(nm)
+            if nm == ks.wk.nat_succ && args.len() == 1 {
+                return self.extract_lin(mctx, ks, args[0], d1).add(DivModLin.const_bi(BigInt.one()))
+            }
+            if ns == "Int.ofNat" && args.len() == 1 { return self.extract_lin(mctx, ks, args[0], d1) }
+            if ns == "Int.negSucc" && args.len() == 1 {
+                return self.extract_lin(
+                    mctx,
+                    ks,
+                    args[0],
+                    d1
+                ).add(DivModLin.const_bi(BigInt.one())).scale(BigInt.from_int(-1))
+            }
+            if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+                return self.extract_lin(mctx, ks, args[wrapping { args.len() - 1 }], d1).scale(BigInt.from_int(-1))
+            }
+            let n = args.len()
+            if n >= 2 {
+                let a = args[wrapping { n - 2 }]
+                let b = args[wrapping { n - 1 }]
+                if nm == ks.wk.nat_add || ns.match("Int.add" | "HAdd.hAdd" | "Add.add") {
+                    return self.extract_lin(mctx, ks, a, d1).add(self.extract_lin(mctx, ks, b, d1))
+                }
+                if nm == ks.wk.nat_sub || ns.match("Int.sub" | "HSub.hSub" | "Sub.sub") {
+                    return self.extract_lin(mctx, ks, a, d1).sub(self.extract_lin(mctx, ks, b, d1))
+                }
+                if nm == ks.wk.nat_mul || ns.match("Int.mul" | "HMul.hMul" | "Mul.mul") {
+                    let la = self.extract_lin(mctx, ks, a, d1)
+                    let lb = self.extract_lin(mctx, ks, b, d1)
+                    if la.terms.len() == 0 { return lb.scale(la.cval) }
+                    if lb.terms.len() == 0 { return la.scale(lb.cval) }
+                }
+                if ns.match("Int.mod" | "Int.emod" | "Nat.mod" | "HMod.hMod" | "Int.div" | "Int.ediv" | "Nat.div" |
+                    "HDiv.hDiv") {
+                    let lb = self.extract_lin(mctx, ks, b, d1)
+                    if lb.terms.len() == 0 && !lb.cval.neg {
+                        match lb.cval.mag.to_small_opt() {
+                            Some(k) => if k > 0 && k <= 1048576 {
+                                let (qv, rv) = self.intern_divmod(mctx, ks, a, k, d1)
+                                let is_mod = ns.match("Int.mod" | "Int.emod" | "Nat.mod" | "HMod.hMod")
+                                return DivModLin.single_var(if is_mod { rv } else { qv })
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        DivModLin.single_var(self.intern_var(mctx, ks, e))
+    }
+
+    pure fn assert_prop(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        prop0 ExprId,
+        negated Bool,
+        depth Int
+    ) Bool {
+        if depth > 24 { return false }
+        let p_inst = mctx.instantiate_mvars(ks, prop0)
+        let prop = mctx.whnf_meta_core(ks, p_inst, 0)
+        let (head, args) = ks.exprs.unwind_app(prop)
+        let hnd = ks.exprs.node(head)
+        if hnd.tag != Const { return false }
+        let nm = NameId.from(hnd.a.as(Int))
+        let ns = ks.names.format(nm)
+        let d1 = wrapping { depth + 1 }
+        if ns == "Not" && args.len() == 1 { return self.assert_prop(mctx, ks, args[0], !negated, d1) }
+        if ns == "False" {
+            if !negated { self.prob.add_le([], BigInt.from_int(-1)) }
+            return true
+        }
+        if args.len() == 2 && ((ns == "And" && !negated) || (ns == "Or" && negated)) {
+            let a = self.assert_prop(mctx, ks, args[0], negated, d1)
+            let b = self.assert_prop(mctx, ks, args[1], negated, d1)
+            return a || b
+        }
+        if nm == ks.wk.eq_ty && args.len() == 3 {
+            let ty_w = mctx.whnf_meta(ks, args[0])
+            let ty_nd = ks.exprs.node(ty_w)
+            if ty_nd.tag != Const { return false }
+            let tn = NameId.from(ty_nd.a.as(Int))
+            if tn != ks.wk.nat && ks.names.format(tn) != "Int" { return false }
+            let diff = self.extract_lin(mctx, ks, args[1], 0).sub(self.extract_lin(mctx, ks, args[2], 0))
+            if negated { self.prob.add_neq(diff.terms, diff.cval.negate()) } else { self.prob.add_eq(diff.terms, diff.cval.negate()) }
+            return true
+        }
+        let n = args.len()
+        if n >= 2 && ns.match("Nat.le" | "Int.le" | "LE.le" | "Nat.lt" | "Int.lt" | "LT.lt" | "GE.ge" | "GT.gt") {
+            let is_ge = ns.match("GE.ge" | "GT.gt")
+            let is_strict = ns.match("Nat.lt" | "Int.lt" | "LT.lt" | "GT.gt")
+            let la = self.extract_lin(mctx, ks, args[wrapping { n - 2 }], 0)
+            let lb = self.extract_lin(mctx, ks, args[wrapping { n - 1 }], 0)
+            let d = if is_ge { lb.sub(la) } else { la.sub(lb) }
+            let c = d.cval.negate()
+            if negated {
+                if is_strict { self.prob.add_ge(d.terms, c) } else { self.prob.add_gt(d.terms, c) }
+            } else {
+                if is_strict { self.prob.add_lt(d.terms, c) } else { self.prob.add_le(d.terms, c) }
+            }
+            return true
+        }
+        false
+    }
+}
+
+// =========================================================================
+// 2. Expression Reduction & `ite` Finder Helpers for Tactics
+// =========================================================================
+
+pure fn zeta_unfold_rec(
+    mctx MetavarContext,
+    inout ks KernelState,
+    e0 ExprId,
+    unfold List[NameId],
+    depth Int,
+) ExprId {
+    if depth > 64 { return e0 }
+    let cur = mctx.whnf_meta_core(ks, e0, 0)
+    let (h0, args0) = ks.exprs.unwind_app(cur)
+    let hnd = ks.exprs.node(h0)
+    let d1 = wrapping { depth + 1 }
+    if hnd.tag == Const {
+        let nm = NameId.from(hnd.a.as(Int))
+        var should_unfold = false
+        for _, un in unfold {
+            if un == nm {
+                should_unfold = true
+                break
+            }
+        }
+        if should_unfold {
+            match ks.unfold_definition_step(cur) {
+                Some(u) => return zeta_unfold_rec(mctx, ks, u, unfold, d1)
+                None => {}
+            }
+        }
+    }
+    let nd = ks.exprs.node(cur)
+    match nd.tag {
+        LetE => {
+            let val = zeta_unfold_rec(mctx, ks, ExprId.from(nd.b.as(Int)), unfold, d1)
+            let inst = ks.exprs.instantiate1(ExprId.from(nd.c.as(Int)), val)
+            zeta_unfold_rec(mctx, ks, inst, unfold, d1)
+        }
+        App => {
+            let f = ExprId.from(nd.a.as(Int))
+            let a = ExprId.from(nd.b.as(Int))
+            let nf = zeta_unfold_rec(mctx, ks, f, unfold, d1)
+            let na = zeta_unfold_rec(mctx, ks, a, unfold, d1)
+            if nf == f && na == a {
+                cur
+            } else {
+                let r = ks.exprs.mk_app(nf, na)
+                let rw = mctx.whnf_meta_core(ks, r, 0)
+                // Also reduce iota on inductive recursors when major became a constructor!
+                let (rh, _) = ks.exprs.unwind_app(rw)
+                let rhnd = ks.exprs.node(rh)
+                if rhnd.tag == Const {
+                    let rd = ks.env.lookup_idx(NameId.from(rhnd.a.as(Int)))
+                    if rd >= 0 && ks.env.get_decl(rd).kind == DeclRec {
+                        match ks.whnf_core(rw) {
+                            Ok(red) => if red != rw { return zeta_unfold_rec(mctx, ks, red, unfold, d1) }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                rw
+            }
+        }
+        Lam | ForallE => {
+            let ty = ExprId.from(nd.a.as(Int))
+            let body = ExprId.from(nd.b.as(Int))
+            let nty = zeta_unfold_rec(mctx, ks, ty, unfold, d1)
+            let nbody = zeta_unfold_rec(mctx, ks, body, unfold, d1)
+            if nty == ty && nbody == body {
+                cur
+            } else if nd.tag == Lam {
+                ks.exprs.mk_lam(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(cur))
+            } else {
+                ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(cur))
+            }
+        }
+        Proj => {
+            let s = ExprId.from(nd.a.as(Int))
+            let ns = zeta_unfold_rec(mctx, ks, s, unfold, d1)
+            if ns == s {
+                cur
+            } else {
+                let r = ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ns)
+                match ks.whnf_core(r) { Ok(w) => w Err(_) => r }
+            }
+        }
+        _ => cur
+    }
+}
+
+pure fn find_ite_subterm(ks KernelState, e ExprId, depth Int) Option[(ExprId, Bool, LevelId, List[ExprId])] {
+    if depth > 64 || ks.exprs.has_loose_bvars(e) { return None }
+    let (h, args) = ks.exprs.unwind_app(e)
+    let hnd = ks.exprs.node(h)
+    if hnd.tag == Const && args.len() == 5 {
+        let ns = ks.names.format(NameId.from(hnd.a.as(Int)))
+        if ns.match("ite" | "dite") {
+            let us = ks.exprs.const_levels(h)
+            if us.len() == 1 {
+                return Some((e, ns == "dite", us[0], args))
+            }
+        }
+    }
+    let nd = ks.exprs.node(e)
+    let d1 = wrapping { depth + 1 }
+    if nd.tag == App {
+        match find_ite_subterm(ks, ExprId.from(nd.a.as(Int)), d1) {
+            Some(r) => return Some(r)
+            None => return find_ite_subterm(ks, ExprId.from(nd.b.as(Int)), d1)
+        }
+    }
+    None
+}
