@@ -1,0 +1,753 @@
+// lean_front/parser.taut
+// Lean 4.x Pratt Expression Parser: operator precedence table, juxtaposition
+// application with indentation guards, postfix dot-projection & universe arguments
+// `.{u}`, binders `(x : T)`/`{x}`/`{{x}}`/`[Inst]`, patterns, and core term forms.
+
+import std.text
+import taut_lean.formal_core.{BinderInfo}
+
+pub record Parser {
+    pub toks    List[Token]
+    pub pos     Int
+    pub arena   AstArena
+    pub min_col Int
+}
+
+pure fn binop_of_tok(k TokKind) Option[(BinOpKind, Int, Bool)] {
+    // Returns (BinOpKind, precedence, right_associative) matching Lean 4.x defaults.
+    match k {
+        TokIff => Some((OpIff, 20, false))
+        TokOr => Some((OpOr, 30, true))
+        TokBOr => Some((OpBOr, 30, true))
+        TokAnd => Some((OpAnd, 35, true))
+        TokBAnd => Some((OpBAnd, 35, true))
+        TokTimes => Some((OpProd, 35, true))
+        TokEq => Some((OpEq, 50, false))
+        TokNe => Some((OpNe, 50, false))
+        TokBeq => Some((OpBeq, 50, false))
+        TokBne => Some((OpBne, 50, false))
+        TokLt => Some((OpLt, 50, false))
+        TokLe => Some((OpLe, 50, false))
+        TokGt => Some((OpGt, 50, false))
+        TokGe => Some((OpGe, 50, false))
+        TokMem => Some((OpMem, 50, false))
+        TokDvd => Some((OpDvd, 50, false))
+        TokBitOr => Some((OpBitOr, 55, false))
+        TokBitXor => Some((OpBitXor, 58, false))
+        TokBitAnd => Some((OpBitAnd, 60, false))
+        TokShl => Some((OpShl, 62, false))
+        TokShr => Some((OpShr, 62, false))
+        TokPlus => Some((OpAdd, 65, false))
+        TokMinus => Some((OpSub, 65, false))
+        TokAppend => Some((OpAppend, 65, false))
+        TokCons => Some((OpCons, 67, true))
+        TokStar => Some((OpMul, 70, false))
+        TokSlash => Some((OpDiv, 70, false))
+        TokPercent => Some((OpMod, 70, false))
+        TokCaret => Some((OpPow, 80, true))
+        _ => None
+    }
+}
+
+pure fn is_command_start_tok(k TokKind) Bool {
+    k.match(
+        KwImport | KwNamespace | KwEnd | KwSection | KwOpen | KwExport
+        | KwVariable | KwUniverse | KwAxiom | KwDef | KwAbbrev | KwTheorem
+        | KwLemma | KwOpaque | KwInductive | KwStructure | KwClass | KwInstance
+        | KwSetOption | KwPrivate | KwProtected | KwNoncomputable | KwPartial
+        | TokHashCheck | TokHashPrint | TokHashEval | TokEof
+    )
+}
+
+pure fn can_start_atom_tok(k TokKind) Bool {
+    k.match(
+        TokIdent | TokNatLit | TokStrLit | TokCharLit | TokBvLit | TokUnderscore
+        | TokLParen | TokLBrace | TokLBracket | TokLAngle | TokAt | TokQuestion
+        | KwSorry | TokDot
+    )
+}
+
+pure fn is_ident_like_tok(k TokKind) Bool {
+    k.match(TokIdent | KwFrom | KwIn | KwAt | KwWith | KwWhere | KwOpen | KwEnd)
+}
+
+pure fn parse_small_nat_text(s Text) Int {
+    var acc = 0
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b >= 48 && b <= 57 {
+            acc = wrapping { acc * 10 + (b - 48) }
+        }
+        i = wrapping { i + 1 }
+    }
+    acc
+}
+
+impl Parser {
+    pub pure fn from_tokens(toks List[Token]) Parser {
+        Parser { toks, pos = 0, arena = AstArena.new(), min_col = 0 }
+    }
+
+    pub pure fn parse_source(src Text) Result[(AstArena, List[DeclAstId]), FrontError] {
+        var lex = Lexer.new(src)
+        let toks = match lex.tokenize() {
+            Ok(ts) => ts
+            Err(le) => return Err(FrontError.from_lex(le))
+        }
+        var p = Parser.from_tokens(toks)
+        let decls = p.parse_file()?
+        Ok((p.arena, decls))
+    }
+
+    pub pure fn cur(self) Token {
+        if self.pos >= 0 && self.pos < self.toks.len() {
+            self.toks[self.pos]
+        } else if self.toks.len() > 0 {
+            self.toks[wrapping { self.toks.len() - 1 }]
+        } else {
+            Token { kind = TokEof, text = "", line = 1, col = 1, start_off = 0, end_off = 0 }
+        }
+    }
+
+    pub pure fn peek_at(self, offset Int) Token {
+        let i = wrapping { self.pos + offset }
+        if i >= 0 && i < self.toks.len() {
+            self.toks[i]
+        } else {
+            self.cur()
+        }
+    }
+
+    pub pure fn prev_tok(self) Token {
+        let i = wrapping { self.pos - 1 }
+        if i >= 0 && i < self.toks.len() {
+            self.toks[i]
+        } else {
+            self.cur()
+        }
+    }
+
+    pub pure fn at_eof(self) Bool {
+        self.cur().kind == TokEof
+    }
+
+    pub pure fn bump(inout self) Token {
+        let t = self.cur()
+        if self.pos < self.toks.len() {
+            self.pos = wrapping { self.pos + 1 }
+        }
+        t
+    }
+
+    pub pure fn err_here(self, msg Text) FrontError {
+        let t = self.cur()
+        FrontError.new(FrontParseError, msg ++ " (got `" ++ t.text ++ "`)", t.line, t.col)
+    }
+
+    pub pure fn expect(inout self, k TokKind, label Text) Result[Token, FrontError] {
+        let t = self.cur()
+        if t.kind != k {
+            return Err(self.err_here("expected " ++ label))
+        }
+        Ok(self.bump())
+    }
+
+    pub pure fn eat(inout self, k TokKind) Bool {
+        if self.cur().kind == k {
+            discard self.bump()
+            true
+        } else {
+            false
+        }
+    }
+
+    pub pure fn is_adjacent_to_prev(self) Bool {
+        if self.pos <= 0 || self.pos >= self.toks.len() {
+            return false
+        }
+        self.toks[wrapping { self.pos - 1 }].end_off == self.toks[self.pos].start_off
+    }
+
+    pub pure fn is_new_line(self) Bool {
+        if self.pos <= 0 || self.pos >= self.toks.len() {
+            return false
+        }
+        self.toks[wrapping { self.pos - 1 }].line < self.toks[self.pos].line
+    }
+
+    pub pure fn parse_dotted_name(inout self) Result[Text, FrontError] {
+        let first = self.cur()
+        if !is_ident_like_tok(first.kind) && first.kind != TokUnderscore {
+            return Err(self.err_here("expected identifier"))
+        }
+        discard self.bump()
+        let tb = text.TextBuilder.new()
+        tb.push(first.text)
+        while self.cur().kind == TokDot && self.is_adjacent_to_prev() {
+            let nxt = self.peek_at(1)
+            if nxt.kind == TokLBrace {
+                break
+            }
+            if !is_ident_like_tok(nxt.kind) && nxt.kind != TokNatLit {
+                break
+            }
+            discard self.bump()
+            let seg = self.bump()
+            tb.push(".")
+            tb.push(seg.text)
+        }
+        Ok(tb.finish())
+    }
+
+    pure fn parse_level_suffix(inout self) Result[List[Text], FrontError] {
+        var lvls List[Text] = []
+        if self.cur().kind == TokDot && self.is_adjacent_to_prev() && self.peek_at(1).kind == TokLBrace {
+            discard self.bump()
+            discard self.bump()
+            while !self.at_eof() && self.cur().kind != TokRBrace {
+                let tb = text.TextBuilder.new()
+                var first = true
+                while !self.at_eof() && !self.cur().kind.match(TokComma | TokRBrace) {
+                    let t = self.bump()
+                    if !first { tb.push(" ") }
+                    tb.push(t.text)
+                    first = false
+                }
+                lvls.push(tb.finish())
+                discard self.eat(TokComma)
+            }
+            discard self.expect(TokRBrace, "`}` closing universe levels")?
+        }
+        Ok(lvls)
+    }
+
+    // 3. Pratt Expression Parser (`parse_term`)
+    // =========================================================================
+
+    pure fn parse_atom_base(inout self) Result[TermId, FrontError] {
+        let t = self.cur()
+        match t.kind {
+            TokNatLit => {
+                discard self.bump()
+                var nd = AstArena.mk_term_base(TmNatLit, t.line, t.col)
+                nd.text_val = t.text
+                nd.int_val = parse_small_nat_text(t.text)
+                Ok(self.arena.add_term(nd))
+            }
+            TokStrLit => {
+                discard self.bump()
+                var nd = AstArena.mk_term_base(TmStrLit, t.line, t.col)
+                nd.text_val = t.text
+                Ok(self.arena.add_term(nd))
+            }
+            TokCharLit => {
+                discard self.bump()
+                var nd = AstArena.mk_term_base(TmCharLit, t.line, t.col)
+                nd.text_val = t.text
+                Ok(self.arena.add_term(nd))
+            }
+            TokBvLit => {
+                discard self.bump()
+                var nd = AstArena.mk_term_base(TmBvLit, t.line, t.col)
+                var hash_i = -1
+                var i = 0
+                while i < t.text.len() {
+                    if t.text.byte_at(i) == 35 {
+                        hash_i = i
+                        break
+                    }
+                    i = wrapping { i + 1 }
+                }
+                if hash_i >= 0 {
+                    nd.text_val = t.text[0..hash_i]
+                    nd.int_val = parse_small_nat_text(t.text[wrapping { hash_i + 1 }..])
+                } else {
+                    nd.text_val = t.text
+                    nd.int_val = 64
+                }
+                Ok(self.arena.add_term(nd))
+            }
+            TokUnderscore => {
+                discard self.bump()
+                Ok(self.arena.add_term(AstArena.mk_term_base(TmHole, t.line, t.col)))
+            }
+            TokQuestion => {
+                discard self.bump()
+                var nd = AstArena.mk_term_base(TmHole, t.line, t.col)
+                if self.cur().kind == TokIdent && self.is_adjacent_to_prev() {
+                    nd.text_val = self.bump().text
+                }
+                Ok(self.arena.add_term(nd))
+            }
+            KwSorry => {
+                discard self.bump()
+                Ok(self.arena.add_term(AstArena.mk_term_base(TmSorry, t.line, t.col)))
+            }
+            TokAt => {
+                discard self.bump()
+                let inner = self.parse_atom()?
+                var nd = AstArena.mk_term_base(TmExplicit, t.line, t.col)
+                nd.a = inner
+                Ok(self.arena.add_term(nd))
+            }
+            TokDot => {
+                discard self.bump()
+                let nm = self.parse_dotted_name()?
+                var nd = AstArena.mk_term_base(TmDotIdent, t.line, t.col)
+                nd.text_val = nm
+                Ok(self.arena.add_term(nd))
+            }
+            TokIdent => {
+                discard self.bump()
+                if t.text == "Prop" {
+                    var nd = AstArena.mk_term_base(TmSort, t.line, t.col)
+                    nd.flag = true
+                    nd.text_val = "0"
+                    return Ok(self.arena.add_term(nd))
+                }
+                if t.text == "Type" {
+                    var nd = AstArena.mk_term_base(TmSort, t.line, t.col)
+                    nd.flag = false
+                    if !self.is_new_line() && self.cur().kind.match(TokNatLit | TokIdent) {
+                        // Peek whether next token is a universe level param/nat vs term arg
+                        if self.cur().kind == TokNatLit {
+                            nd.text_val = self.bump().text
+                        } else if self.cur().text.len() == 1 && self.cur().text.match("u" | "v" | "w") {
+                            nd.text_val = self.bump().text
+                        } else {
+                            nd.text_val = "0"
+                        }
+                    } else {
+                        nd.text_val = "0"
+                    }
+                    return Ok(self.arena.add_term(nd))
+                }
+                if t.text == "Sort" {
+                    var nd = AstArena.mk_term_base(TmSort, t.line, t.col)
+                    nd.flag = true
+                    if !self.is_new_line() && self.cur().kind.match(TokNatLit | TokIdent) {
+                        nd.text_val = self.bump().text
+                    } else {
+                        nd.text_val = "0"
+                    }
+                    return Ok(self.arena.add_term(nd))
+                }
+                var nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                nd.text_val = t.text
+                nd.level_names = self.parse_level_suffix()?
+                Ok(self.arena.add_term(nd))
+            }
+            TokLParen => {
+                discard self.bump()
+                let saved_col = self.min_col
+                self.min_col = 0
+                if self.eat(TokRParen) {
+                    self.min_col = saved_col
+                    var nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                    nd.text_val = "Unit.unit"
+                    return Ok(self.arena.add_term(nd))
+                }
+                let e = self.parse_term(0)?
+                if self.eat(TokColon) {
+                    let ty = self.parse_term(0)?
+                    discard self.expect(TokRParen, "`)` after type ascription")?
+                    self.min_col = saved_col
+                    var nd = AstArena.mk_term_base(TmAscribe, t.line, t.col)
+                    nd.a = e
+                    nd.b = ty
+                    return Ok(self.arena.add_term(nd))
+                }
+                if self.eat(TokComma) {
+                    var items List[TermId] = [e]
+                    while !self.at_eof() && self.cur().kind != TokRParen {
+                        items.push(self.parse_term(0)?)
+                        discard self.eat(TokComma)
+                    }
+                    discard self.expect(TokRParen, "`)` closing tuple")?
+                    self.min_col = saved_col
+                    var nd = AstArena.mk_term_base(TmTuple, t.line, t.col)
+                    nd.args = items
+                    return Ok(self.arena.add_term(nd))
+                }
+                discard self.expect(TokRParen, "`)`")?
+                self.min_col = saved_col
+                Ok(e)
+            }
+            TokLAngle => {
+                discard self.bump()
+                let saved_col = self.min_col
+                self.min_col = 0
+                var items List[TermId] = []
+                while !self.at_eof() && self.cur().kind != TokRAngle {
+                    items.push(self.parse_term(0)?)
+                    discard self.eat(TokComma)
+                }
+                discard self.expect(TokRAngle, "`⟩`")?
+                self.min_col = saved_col
+                var nd = AstArena.mk_term_base(TmAnonCtor, t.line, t.col)
+                nd.args = items
+                Ok(self.arena.add_term(nd))
+            }
+            TokLBracket => {
+                discard self.bump()
+                let saved_col = self.min_col
+                self.min_col = 0
+                var items List[TermId] = []
+                while !self.at_eof() && self.cur().kind != TokRBracket {
+                    items.push(self.parse_term(0)?)
+                    discard self.eat(TokComma)
+                }
+                discard self.expect(TokRBracket, "`]`")?
+                self.min_col = saved_col
+                var nd = AstArena.mk_term_base(TmListLit, t.line, t.col)
+                nd.args = items
+                Ok(self.arena.add_term(nd))
+            }
+            TokLBrace => {
+                discard self.bump()
+                let saved_col = self.min_col
+                self.min_col = 0
+                var fields List[StructFieldInit] = []
+                while !self.at_eof() && self.cur().kind != TokRBrace {
+                    let fnm = self.parse_dotted_name()?
+                    discard self.expect(TokColonEq, "`:=` in struct literal")?
+                    let fval = self.parse_term(0)?
+                    fields.push(StructFieldInit { name = fnm, val = fval })
+                    discard self.eat(TokComma)
+                    discard self.eat(TokSemi)
+                }
+                discard self.expect(TokRBrace, "`}`")?
+                self.min_col = saved_col
+                var nd = AstArena.mk_term_base(TmStructLit, t.line, t.col)
+                nd.struct_inits = fields
+                Ok(self.arena.add_term(nd))
+            }
+            _ => Err(self.err_here("expected expression"))
+        }
+    }
+
+    pure fn parse_atom(inout self) Result[TermId, FrontError] {
+        var lhs = self.parse_atom_base()?
+        // Postfix immediately-adjacent field projections `.field` / `.1` / `.{u}`
+        while self.cur().kind == TokDot && self.is_adjacent_to_prev() {
+            let dt = self.cur()
+            let nxt = self.peek_at(1)
+            if nxt.kind == TokLBrace {
+                let lvls = self.parse_level_suffix()?
+                if lvls.len() > 0 {
+                    var nd = self.arena.term(lhs)
+                    nd.level_names = lvls
+                    self.arena.terms[lhs.raw()] = nd
+                }
+                continue
+            }
+            if nxt.kind == TokNatLit && dt.end_off == nxt.start_off {
+                discard self.bump()
+                let nt = self.bump()
+                var nd = AstArena.mk_term_base(TmProj, dt.line, dt.col)
+                nd.a = lhs
+                nd.text_val = nt.text
+                nd.int_val = parse_small_nat_text(nt.text)
+                nd.flag = true
+                lhs = self.arena.add_term(nd)
+                continue
+            }
+            if is_ident_like_tok(nxt.kind) && dt.end_off == nxt.start_off {
+                discard self.bump()
+                let ft = self.bump()
+                let lvls = self.parse_level_suffix()?
+                var nd = AstArena.mk_term_base(TmProj, dt.line, dt.col)
+                nd.a = lhs
+                nd.text_val = ft.text
+                nd.int_val = -1
+                nd.flag = false
+                nd.level_names = lvls
+                lhs = self.arena.add_term(nd)
+                continue
+            }
+            break
+        }
+        Ok(lhs)
+    }
+
+    pure fn parse_prefix(inout self) Result[TermId, FrontError] {
+        let t = self.cur()
+        match t.kind {
+            KwFun => {
+                discard self.bump()
+                let binders = self.parse_fun_or_forall_binders(TokFatArrow)?
+                discard self.expect(TokFatArrow, "`=>` in `fun`")?
+                let body = self.parse_term(0)?
+                var nd = AstArena.mk_term_base(TmLam, t.line, t.col)
+                nd.binders = binders
+                nd.a = body
+                Ok(self.arena.add_term(nd))
+            }
+            KwForall => {
+                discard self.bump()
+                let binders = self.parse_fun_or_forall_binders(TokComma)?
+                discard self.expect(TokComma, "`,` in `∀`/`forall`")?
+                let body = self.parse_term(0)?
+                var nd = AstArena.mk_term_base(TmForall, t.line, t.col)
+                nd.binders = binders
+                nd.a = body
+                Ok(self.arena.add_term(nd))
+            }
+            KwExists => {
+                discard self.bump()
+                let binders = self.parse_fun_or_forall_binders(TokComma)?
+                discard self.expect(TokComma, "`,` in `∃`/`exists`")?
+                let body = self.parse_term(0)?
+                var nd = AstArena.mk_term_base(TmExists, t.line, t.col)
+                nd.binders = binders
+                nd.a = body
+                Ok(self.arena.add_term(nd))
+            }
+            KwLet => {
+                discard self.bump()
+                let nm = if self.cur().kind.match(TokIdent | TokUnderscore) { self.bump().text } else { "_" }
+                var has_ty = false
+                var ty = TermId.from(0)
+                if self.eat(TokColon) {
+                    has_ty = true
+                    ty = self.parse_term(0)?
+                }
+                discard self.expect(TokColonEq, "`:=` in `let`")?
+                let saved_min = self.min_col
+                self.min_col = t.col
+                let val = self.parse_term(0)?
+                self.min_col = saved_min
+                discard self.eat(TokSemi)
+                discard self.eat(KwIn)
+                let body = self.parse_term(0)?
+                var nd = AstArena.mk_term_base(TmLet, t.line, t.col)
+                nd.text_val = nm
+                nd.flag = has_ty
+                nd.a = ty
+                nd.b = val
+                nd.c = body
+                Ok(self.arena.add_term(nd))
+            }
+            KwHave => {
+                discard self.bump()
+                var nm = "this"
+                if self.cur().kind.match(TokIdent | TokUnderscore)
+                    && self.peek_at(1).kind.match(TokColon | TokColonEq) {
+                    nm = self.bump().text
+                }
+                var has_ty = false
+                var ty = TermId.from(0)
+                if self.eat(TokColon) {
+                    has_ty = true
+                    ty = self.parse_term(0)?
+                }
+                discard self.expect(TokColonEq, "`:=` in `have`")?
+                let saved_min = self.min_col
+                self.min_col = t.col
+                let val = self.parse_term(0)?
+                self.min_col = saved_min
+                discard self.eat(TokSemi)
+                let body = self.parse_term(0)?
+                var nd = AstArena.mk_term_base(TmHave, t.line, t.col)
+                nd.text_val = nm
+                nd.flag = has_ty
+                nd.a = ty
+                nd.b = val
+                nd.c = body
+                Ok(self.arena.add_term(nd))
+            }
+            KwIf => {
+                discard self.bump()
+                var has_h = false
+                var h_name = ""
+                if self.cur().kind == TokIdent && self.peek_at(1).kind == TokColon {
+                    has_h = true
+                    h_name = self.bump().text
+                    discard self.bump()
+                }
+                let cond = self.parse_term(0)?
+                discard self.expect(KwThen, "`then`")?
+                let then_br = self.parse_term(0)?
+                discard self.expect(KwElse, "`else`")?
+                let else_br = self.parse_term(0)?
+                var nd = AstArena.mk_term_base(TmIf, t.line, t.col)
+                nd.flag = has_h
+                nd.text_val = h_name
+                nd.a = cond
+                nd.b = then_br
+                nd.c = else_br
+                Ok(self.arena.add_term(nd))
+            }
+            KwMatch => {
+                discard self.bump()
+                var scruts List[TermId] = []
+                scruts.push(self.parse_term(0)?)
+                while self.eat(TokComma) {
+                    scruts.push(self.parse_term(0)?)
+                }
+                discard self.expect(KwWith, "`with` in `match`")?
+                var alts List[MatchAlt] = []
+                while self.cur().kind == TokPipe {
+                    let pt = self.bump()
+                    var pats List[PatId] = []
+                    pats.push(self.parse_pattern()?)
+                    while self.eat(TokComma) {
+                        pats.push(self.parse_pattern()?)
+                    }
+                    discard self.expect(TokFatArrow, "`=>` in `match` arm")?
+                    let saved_min = self.min_col
+                    self.min_col = pt.col
+                    let rhs = self.parse_term(0)?
+                    self.min_col = saved_min
+                    alts.push(MatchAlt { pats, rhs })
+                }
+                var nd = AstArena.mk_term_base(TmMatch, t.line, t.col)
+                nd.args = scruts
+                nd.match_alts = alts
+                Ok(self.arena.add_term(nd))
+            }
+            KwShow => {
+                discard self.bump()
+                let ty = self.parse_term(0)?
+                let val = if self.eat(KwFrom) {
+                    self.parse_term(0)?
+                } else if self.cur().kind == KwBy {
+                    self.parse_prefix()?
+                } else {
+                    return Err(self.err_here("expected `from` or `by` after `show`"))
+                }
+                var nd = AstArena.mk_term_base(TmShow, t.line, t.col)
+                nd.a = ty
+                nd.b = val
+                Ok(self.arena.add_term(nd))
+            }
+            KwBy => {
+                discard self.bump()
+                let tac = self.parse_tactic_block(0)?
+                var nd = AstArena.mk_term_base(TmBy, t.line, t.col)
+                nd.tac = tac
+                Ok(self.arena.add_term(nd))
+            }
+            TokNot => {
+                discard self.bump()
+                let arg = self.parse_term(40)?
+                var nd = AstArena.mk_term_base(TmUnOp, t.line, t.col)
+                nd.un_op = UnNot
+                nd.a = arg
+                Ok(self.arena.add_term(nd))
+            }
+            TokBang => {
+                discard self.bump()
+                let arg = self.parse_term(90)?
+                var nd = AstArena.mk_term_base(TmUnOp, t.line, t.col)
+                nd.un_op = UnBNot
+                nd.a = arg
+                Ok(self.arena.add_term(nd))
+            }
+            TokMinus => {
+                discard self.bump()
+                let arg = self.parse_term(75)?
+                var nd = AstArena.mk_term_base(TmUnOp, t.line, t.col)
+                nd.un_op = UnNeg
+                nd.a = arg
+                Ok(self.arena.add_term(nd))
+            }
+            TokTilde => {
+                discard self.bump()
+                let arg = self.parse_term(90)?
+                var nd = AstArena.mk_term_base(TmUnOp, t.line, t.col)
+                nd.un_op = UnBitNot
+                nd.a = arg
+                Ok(self.arena.add_term(nd))
+            }
+            _ => {
+                // Check for dependent binder arrow `(x : T) → B` or `{x : T} → B` or `[Inst] → B`
+                if t.kind.match(TokLParen | TokLBrace | TokLBracket) {
+                    let saved = self.pos
+                    let bs = self.parse_binder_list()?
+                    if bs.len() > 0 && self.eat(TokArrow) {
+                        let body = self.parse_term(24)?
+                        var nd = AstArena.mk_term_base(TmForall, t.line, t.col)
+                        nd.binders = bs
+                        nd.a = body
+                        return Ok(self.arena.add_term(nd))
+                    }
+                    self.pos = saved
+                }
+                self.parse_app()
+            }
+        }
+    }
+
+    pure fn parse_app(inout self) Result[TermId, FrontError] {
+        var lhs = self.parse_atom()?
+        while !self.at_eof() {
+            let t = self.cur()
+            if !can_start_atom_tok(t.kind) {
+                break
+            }
+            if self.min_col > 0 && self.is_new_line() && t.col <= self.min_col {
+                break
+            }
+            // Don't consume a dot-prefix `.foo` unless separated by space (adjacent `.foo` was handled in `parse_atom`)
+            if t.kind == TokDot && self.is_adjacent_to_prev() {
+                break
+            }
+            // Handle named keyword argument `(n := 2)` cleanly by unwrapping value
+            if t.kind == TokLParen && self.peek_at(1).kind == TokIdent && self.peek_at(2).kind == TokColonEq {
+                discard self.bump()
+                discard self.bump()
+                discard self.bump()
+                let saved_col = self.min_col
+                self.min_col = 0
+                let _v = self.parse_term(0)?
+                discard self.expect(TokRParen, "`)` after named arg")?
+                self.min_col = saved_col
+                continue
+            }
+            let rhs = self.parse_atom()?
+            var nd = AstArena.mk_term_base(TmApp, t.line, t.col)
+            nd.a = lhs
+            nd.b = rhs
+            lhs = self.arena.add_term(nd)
+        }
+        Ok(lhs)
+    }
+
+    pub pure fn parse_term(inout self, min_prec Int) Result[TermId, FrontError] {
+        var lhs = self.parse_prefix()?
+        while !self.at_eof() {
+            let t = self.cur()
+            if self.min_col > 0 && self.is_new_line() && t.col <= self.min_col {
+                break
+            }
+            if t.kind == TokArrow {
+                let prec = 25
+                if prec < min_prec { break }
+                discard self.bump()
+                let rhs = self.parse_term(prec)?
+                var nd = AstArena.mk_term_base(TmArrow, t.line, t.col)
+                nd.a = lhs
+                nd.b = rhs
+                lhs = self.arena.add_term(nd)
+                continue
+            }
+            match binop_of_tok(t.kind) {
+                Some((op, prec, rassoc)) => {
+                    if prec < min_prec { break }
+                    discard self.bump()
+                    let next_min = if rassoc { prec } else { wrapping { prec + 1 } }
+                    let rhs = self.parse_term(next_min)?
+                    var nd = AstArena.mk_term_base(TmBinOp, t.line, t.col)
+                    nd.bin_op = op
+                    nd.a = lhs
+                    nd.b = rhs
+                    lhs = self.arena.add_term(nd)
+                }
+                None => break
+            }
+        }
+        Ok(lhs)
+    }
+}

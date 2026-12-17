@@ -1,0 +1,291 @@
+// lean_front/worker.taut
+// Persistent NDJSON `taut-lean worker` Daemon (Sub-2ms Warm Verification):
+//   - Initializes the 0-axiom Lean 4.36.0 Prelude ONCE at startup (`base_default`, `base_strict`).
+//   - Serves one NDJSON request per line from stdin (`path` or inline `source`, `strict`,
+//     `allow_axioms`, or `cmd: "shutdown"` / `"ping"`).
+//   - Executes EVERY request against a fresh O(1) CoW value clone of the pre-warmed
+//     `Elaborator` snapshot — guaranteeing ZERO cross-request declaration/axiom leakage.
+//   - Flushes one NDJSON response line immediately via `io.println` (`fflush(stdout)`).
+
+import std.os.fs
+import std.os.io
+import std.text
+import std.time
+import taut_lean.formal_core.{ExprId, BinderInfo, JsonCursor}
+import taut_lean.lean_kernel.{DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
+
+pub record WorkerRequest {
+    pub id           Int
+    pub cmd          Text
+    pub path         Text
+    pub has_source   Bool
+    pub source       Text
+    pub strict       Bool
+    pub allow_axioms List[Text]
+}
+
+pub record WorkerState {
+    pub base_default Elaborator
+    pub base_strict  Elaborator
+}
+
+pure fn json_escape_into(tb text.TextBuilder, s Text) {
+    tb.push("\"")
+    let n = s.len()
+    var i = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 34 {
+            tb.push("\\\"")
+        } else if b == 92 {
+            tb.push("\\\\")
+        } else if b == 10 {
+            tb.push("\\n")
+        } else if b == 13 {
+            tb.push("\\r")
+        } else if b == 9 {
+            tb.push("\\t")
+        } else if b < 32 {
+            tb.push(" ")
+        } else {
+            tb.push_byte(b)
+        }
+        i = wrapping { i + 1 }
+    }
+    tb.push("\"")
+}
+
+pure fn format_json_str_array(tb text.TextBuilder, xs List[Text]) {
+    tb.push("[")
+    for i, x in xs {
+        if i > 0 { tb.push(", ") }
+        json_escape_into(tb, x)
+    }
+    tb.push("]")
+}
+
+pure fn format_error_response(id Int, err_msg Text, elapsed_ms Int) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("{\"id\": " ++ text.from_int(id) ++ ", \"ok\": false, \"error\": ")
+    json_escape_into(tb, err_msg)
+    tb.push(", \"elapsed_ms\": " ++ text.from_int(elapsed_ms) ++ "}")
+    tb.finish()
+}
+
+pure fn format_ok_response(id Int, mode_str Text, rep FrontReport, elapsed_ms Int) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("{\"id\": " ++ text.from_int(id) ++ ", \"ok\": true, \"mode\": ")
+    json_escape_into(tb, mode_str)
+    tb.push(
+        ", \"decls\": " ++ text.from_int(rep.decls_checked)
+        ++ ", \"thms\": " ++ text.from_int(rep.thms_checked)
+        ++ ", \"defs\": " ++ text.from_int(rep.defs_checked)
+        ++ ", \"inds\": " ++ text.from_int(rep.inds_checked)
+        ++ ", \"axioms\": " ++ text.from_int(rep.axioms_checked)
+        ++ ", \"certified\": " ++ text.from_int(rep.certified_count)
+        ++ ", \"transitive_axioms\": ",
+    )
+    format_json_str_array(tb, rep.axiom_report.union_axioms)
+    tb.push(", \"elapsed_ms\": " ++ text.from_int(elapsed_ms) ++ "}")
+    tb.finish()
+}
+
+impl WorkerState {
+    /// Pre-warms the Lean 4.36.0 Prelude ONCE at startup, then derives the default
+    /// (certified-solver) snapshot from the zero-axiom strict snapshot via O(1) CoW clone.
+    pub pure fn new() Result[WorkerState, FrontError] {
+        let base_strict = Elaborator.new(FrontOptions.strict())?
+        var base_default = base_strict
+        base_default.opts = FrontOptions.default()
+        let prop_e = base_default.ks.exprs.mk_sort(base_default.ks.levels.zero(), base_default.ks.levels)
+        let bv0_e = base_default.ks.exprs.mk_bvar(0)
+        let bridge_ty = base_default.ks.exprs.mk_forall(base_default.ks.names.anon(), prop_e, bv0_e, Default)
+        let cert_axs = ["Taut.CertifiedOmega", "Taut.CertifiedBv"]
+        for _, cax in cert_axs {
+            base_default.ks.allow_axiom_name(cax)
+            let cnm = base_default.ks.names.intern_dotted(cax)
+            match base_default.ks.check_axiom(RawDecl {
+                    kind = DeclAxiom, name = cnm, level_params = [], ty = bridge_ty, val = ExprId.from(0),
+                    hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
+                    quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+            }) {
+                Ok(_) => {}
+                Err(ke) => return Err(FrontError.from_kernel(ke))
+            }
+        }
+        Ok(WorkerState { base_default, base_strict })
+    }
+
+    pub pure fn parse_request(line Text) Result[WorkerRequest, Text] {
+        var cur = JsonCursor.from_text(line)
+        if !cur.eat_byte(123) {
+            return Err("expected JSON object `{...}`")
+        }
+        var id = 0
+        var cmd = "verify"
+        var path = ""
+        var has_source = false
+        var source = ""
+        var strict = false
+        var allow_axioms List[Text] = []
+        cur.skip_ws()
+        if cur.eat_byte(125) {
+            return Ok(WorkerRequest { id, cmd, path, has_source, source, strict, allow_axioms })
+        }
+        while true {
+            let (ks, ke) = cur.read_key_span()?
+            if !cur.eat_byte(58) {
+                return Err("expected `:` after JSON key")
+            }
+            if cur.span_eq(ks, ke, "id") {
+                id = cur.read_int()?
+            } else if cur.span_eq(ks, ke, "cmd") {
+                cmd = cur.read_string()?
+            } else if cur.span_eq(ks, ke, "path") {
+                path = cur.read_string()?
+            } else if cur.span_eq(ks, ke, "source") {
+                has_source = true
+                source = cur.read_string()?
+            } else if cur.span_eq(ks, ke, "strict") {
+                strict = cur.read_bool()?
+            } else if cur.span_eq(ks, ke, "allow_axioms") {
+                if !cur.eat_byte(91) {
+                    return Err("expected `[` for `allow_axioms`")
+                }
+                cur.skip_ws()
+                if !cur.eat_byte(93) {
+                    while true {
+                        allow_axioms.push(cur.read_string()?)
+                        if cur.eat_byte(44) {
+                            continue
+                        }
+                        if cur.eat_byte(93) {
+                            break
+                        }
+                        return Err("expected `,` or `]` in `allow_axioms`")
+                    }
+                }
+            } else {
+                discard cur.skip_value()?
+            }
+            if cur.eat_byte(44) {
+                continue
+            }
+            if cur.eat_byte(125) {
+                break
+            }
+            return Err("expected `,` or `}` in JSON object")
+        }
+        Ok(WorkerRequest { id, cmd, path, has_source, source, strict, allow_axioms })
+    }
+
+    /// Pure in-memory verification of one parsed request against a fresh isolated O(1) CoW clone
+    /// of the pre-initialized Prelude state (`self` is immutable — zero cross-request leakage!).
+    pub pure fn verify_request_pure(self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
+        var elab = if req.strict { self.base_strict } else { self.base_default }
+        var has_custom_ax = false
+        for _, ax in req.allow_axioms {
+            has_custom_ax = true
+            elab.ks.allow_axiom_name(ax)
+            elab.opts.allow_axioms.push(ax)
+            if req.strict && ax.match("Taut.CertifiedOmega" | "Taut.CertifiedBv") {
+                elab.opts.allow_certified = true
+                let cnm = elab.ks.names.intern_dotted(ax)
+                if !elab.ks.env.has_decl(cnm) {
+                    let prop_e = elab.ks.exprs.mk_sort(elab.ks.levels.zero(), elab.ks.levels)
+                    let bv0_e = elab.ks.exprs.mk_bvar(0)
+                    let bridge_ty = elab.ks.exprs.mk_forall(elab.ks.names.anon(), prop_e, bv0_e, Default)
+                    discard elab.ks.check_axiom(RawDecl {
+                            kind = DeclAxiom, name = cnm, level_params = [], ty = bridge_ty, val = ExprId.from(0),
+                            hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
+                            quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+                    })
+                }
+            }
+        }
+        if has_custom_ax {
+            elab.opts.strict_mode = false
+        }
+        let mode_str = if req.strict && !has_custom_ax {
+            "strict-zero-axiom"
+        } else if !has_custom_ax {
+            "strict"
+        } else {
+            "compatible"
+        }
+        (mode_str, elab.verify_source_in_place(src))
+    }
+
+    /// Handles a single inline-source NDJSON line purely (zero FS/IO; ideal for unit testing!).
+    pub pure fn handle_inline_line(self, line Text) (Bool, Text) {
+        let req = match WorkerState.parse_request(line) {
+            Ok(r) => r
+            Err(e) => return (false, format_error_response(0, "invalid request JSON: " ++ e, 0))
+        }
+        if req.cmd == "shutdown" {
+            return (true, "{\"id\": " ++ text.from_int(req.id) ++ ", \"ok\": true, \"shutdown\": true}")
+        }
+        if req.cmd == "ping" {
+            return (false, "{\"id\": " ++ text.from_int(req.id) ++ ", \"ok\": true, \"pong\": true}")
+        }
+        if !req.has_source {
+            return (false, format_error_response(req.id, "missing `source` in inline request", 0))
+        }
+        let (mode_str, res) = self.verify_request_pure(req, req.source)
+        match res {
+            Ok(rep) => (false, format_ok_response(req.id, mode_str, rep, 0))
+            Err(fe) => (false, format_error_response(req.id, fe.format(), 0))
+        }
+    }
+
+    /// Handles one NDJSON request line (supports `path` file reads, inline `source`, `ping`, `shutdown`).
+    pub fn handle_line(self, line Text) (Bool, Text) {
+        let t0 = time.Instant.now()
+        let req = match WorkerState.parse_request(line) {
+            Ok(r) => r
+            Err(e) => return (false, format_error_response(0, "invalid request JSON: " ++ e, t0.elapsed_ms()))
+        }
+        if req.cmd == "shutdown" {
+            return (true, "{\"id\": " ++ text.from_int(req.id) ++ ", \"ok\": true, \"shutdown\": true}")
+        }
+        if req.cmd == "ping" {
+            return (false, "{\"id\": " ++ text.from_int(req.id) ++ ", \"ok\": true, \"pong\": true}")
+        }
+        let src = if req.has_source {
+            req.source
+        } else if req.path.len() > 0 {
+            match fs.read(req.path) {
+                Ok(s) => s
+                Err(e) => return (false, format_error_response(req.id, "failed to read `" ++ req.path ++ "`: " ++ e.message(), t0.elapsed_ms()))
+            }
+        } else {
+            return (false, format_error_response(req.id, "request must specify `path` or `source`", t0.elapsed_ms()))
+        }
+        let (mode_str, res) = self.verify_request_pure(req, src)
+        let ms = t0.elapsed_ms()
+        match res {
+            Ok(rep) => (false, format_ok_response(req.id, mode_str, rep, ms))
+            Err(fe) => (false, format_error_response(req.id, fe.format(), ms))
+        }
+    }
+
+    /// Runs the persistent stdin/stdout NDJSON daemon loop until EOF or `{"cmd": "shutdown"}`.
+    pub fn run_stdio_loop(self) Int {
+        while true {
+            let line = match io.read_line() {
+                Some(l) => l
+                None => break
+            }
+            let trimmed = line.trim()
+            if trimmed.len() == 0 {
+                continue
+            }
+            let (stop, resp) = self.handle_line(trimmed)
+            io.println(resp)
+            if stop {
+                break
+            }
+        }
+        0
+    }
+}

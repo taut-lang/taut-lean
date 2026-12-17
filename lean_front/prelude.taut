@@ -1,0 +1,581 @@
+// lean_front/prelude.taut
+// 100% Kernel-Checked Lean 4.36.0 Standard Prelude (0 custom axioms!):
+//   - Logic & Equality: `True`, `False`, `Empty`, `Unit`, `PUnit`, `Eq`, `And`, `Or`,
+//     `Not`, `Ne`, `Iff`, `Exists`, `Subtype`, `Decidable`, `decide`, `of_decide_eq_true`, `ite`, `dite`.
+//   - Data Types: `Bool`, `Nat`, `Int`, `Char`, `List`, `String`, `Option`, `Prod`, `Sum`,
+//     `UInt8`, `UInt16`, `UInt32`, `UInt64`, `BitVec`.
+//   - Arithmetic, BitVec, and 0-axiom decidability (`Bool.decEq`, `Nat.decEq`, `Int.decEq`).
+//   - Typeclasses (`Inhabited`, `Add`..`Dvd`, `DecidableEq`), standard instances in `TypeclassEnv`,
+//     0-axiom theorems (`Eq.symm`, `Eq.trans`, `Nat.*`, `List.*`), and Taut bitwise helpers.
+
+import std.text
+import taut_lean.formal_core.{NameId, LevelId, ExprId, BinderInfo, BigNat}
+import taut_lean.lean_kernel.{KernelState, HintKind, DeclKind, DefSafety, QuotKind, RawDecl}
+import taut_lean.lean_meta.{TypeclassEnv}
+
+pub record StructFieldMap {
+    pub struct_name NameId
+    pub ctor_name   NameId
+    pub num_params  Int
+    pub fields      List[Text]
+}
+
+pub record PreludeState {
+    pub struct_maps List[StructFieldMap]
+}
+
+// =========================================================================
+// 1. Compact Prelude S-Expression Builder (zero E0820 exclusivity friction)
+// =========================================================================
+
+pure fn px_uint(s Text, start Int) Int {
+    var acc = 0
+    var i = start
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { break }
+        acc = wrapping { acc * 10 + (b - 48) }
+        i = wrapping { i + 1 }
+    }
+    acc
+}
+
+pure fn px_tokenize(src Text) List[Text] {
+    var out List[Text] = []
+    let n = src.len()
+    var i = 0
+    while i < n {
+        let b = src.byte_at(i)
+        if b.match(32 | 10 | 9 | 13) {
+            i = wrapping { i + 1 }
+        } else if b.match(40 | 41) {
+            out.push(src[i..wrapping { i + 1 }])
+            i = wrapping { i + 1 }
+        } else {
+            let st = i
+            while i < n && !src.byte_at(i).match(32 | 10 | 9 | 13 | 40 | 41) {
+                i = wrapping { i + 1 }
+            }
+            out.push(src[st..i])
+        }
+    }
+    out
+}
+
+pure fn px_level(inout ks KernelState, tok Text) LevelId {
+    if tok == "0" { return ks.levels.zero() }
+    if tok == "1" { return ks.levels.mk_nat(1) }
+    if tok == "2" { return ks.levels.mk_nat(2) }
+    if tok == "u+1" {
+        let nm = ks.names.intern_dotted("u")
+        let lu = ks.levels.mk_param(nm)
+        return ks.levels.mk_succ(lu)
+    }
+    if tok == "v+1" {
+        let nm = ks.names.intern_dotted("v")
+        let lv = ks.levels.mk_param(nm)
+        return ks.levels.mk_succ(lv)
+    }
+    if tok == "maxuv+1" {
+        let unm = ks.names.intern_dotted("u")
+        let vnm = ks.names.intern_dotted("v")
+        let lu = ks.levels.mk_param(unm)
+        let lv = ks.levels.mk_param(vnm)
+        let mx = ks.levels.mk_max(lu, lv)
+        return ks.levels.mk_succ(mx)
+    }
+    let nm = ks.names.intern_dotted(tok)
+    ks.levels.mk_param(nm)
+}
+
+pure fn px_parse(inout ks KernelState, toks List[Text], inout pos Int) ExprId {
+    if pos >= toks.len() { return ks.exprs.mk_bvar(0) }
+    let tok = toks[pos]
+    pos = wrapping { pos + 1 }
+    if tok == "(" {
+        let head = if pos < toks.len() { toks[pos] } else { "" }
+        if head == "Proj" {
+            pos = wrapping { pos + 1 }
+            let snm = if pos < toks.len() { toks[pos] } else { "" }
+            pos = wrapping { pos + 1 }
+            let pidx = if pos < toks.len() { px_uint(toks[pos], 0) } else { 0 }
+            pos = wrapping { pos + 1 }
+            let arg = px_parse(ks, toks, pos)
+            if pos < toks.len() && toks[pos] == ")" { pos = wrapping { pos + 1 } }
+            let nm = ks.names.intern_dotted(snm)
+            return ks.exprs.mk_proj(nm, if pidx >= 0 { pidx } else { 0 }, arg)
+        }
+        if head.match("Pi" | "Pi*" | "PiI" | "PiC" | "Lam" | "Lam*" | "LamI" | "LamC") {
+            pos = wrapping { pos + 1 }
+            var items List[ExprId] = []
+            while pos < toks.len() && toks[pos] != ")" { items.push(px_parse(ks, toks, pos)) }
+            if pos < toks.len() { pos = wrapping { pos + 1 } }
+            let n = items.len()
+            if n < 2 { return ks.exprs.mk_bvar(0) }
+            let anon = ks.names.anon()
+            let bi = if head.match("PiI" | "LamI") {
+                Implicit
+            } else if head.match("PiC" | "LamC") {
+                InstImplicit
+            } else {
+                Default
+            }
+            let is_lam = head.match("Lam" | "Lam*" | "LamI" | "LamC")
+            var res = items[wrapping { n - 1 }]
+            var k = wrapping { n - 2 }
+            while k >= 0 {
+                res = if is_lam { ks.exprs.mk_lam(anon, items[k], res, bi) } else { ks.exprs.mk_forall(anon, items[k], res, bi) }
+                k = wrapping { k - 1 }
+            }
+            return res
+        }
+        var items List[ExprId] = []
+        while pos < toks.len() && toks[pos] != ")" { items.push(px_parse(ks, toks, pos)) }
+        if pos < toks.len() { pos = wrapping { pos + 1 } }
+        if items.len() == 0 { return ks.exprs.mk_bvar(0) }
+        var args List[ExprId] = []
+        for idx, it in items { if idx > 0 { args.push(it) } }
+        return ks.exprs.mk_apps(items[0], args)
+    }
+    if tok == "EMPTYSTR" { return ks.exprs.mk_str_val("") }
+    if tok.len() >= 2 && tok.byte_at(0) == 35 {
+        let idx = px_uint(tok, 1)
+        return ks.exprs.mk_bvar(if idx >= 0 { idx } else { 0 })
+    }
+    if tok.len() >= 1 && tok.byte_at(0) >= 48 && tok.byte_at(0) <= 57 {
+        let v = px_uint(tok, 0)
+        return ks.exprs.mk_nat_val(BigNat.from_int(if v >= 0 { v } else { 0 }))
+    }
+    if tok == "Prop" {
+        let z = ks.levels.zero()
+        return ks.exprs.mk_sort(z, ks.levels)
+    }
+    if tok == "Type0" {
+        let l1 = ks.levels.mk_nat(1)
+        return ks.exprs.mk_sort(l1, ks.levels)
+    }
+    if tok == "SortU" {
+        let lu = px_level(ks, "u")
+        return ks.exprs.mk_sort(lu, ks.levels)
+    }
+    if tok == "TypeU" {
+        let lu1 = px_level(ks, "u+1")
+        return ks.exprs.mk_sort(lu1, ks.levels)
+    }
+    if tok == "TypeV" {
+        let lv1 = px_level(ks, "v+1")
+        return ks.exprs.mk_sort(lv1, ks.levels)
+    }
+    var slash = -1
+    var si = 0
+    while si < tok.len() {
+        if tok.byte_at(si) == 47 {
+            slash = si
+            break
+        }
+        si = wrapping { si + 1 }
+    }
+    if slash > 0 {
+        let nm = ks.names.intern_dotted(tok[0..slash])
+        var lvls List[LevelId] = []
+        var st = wrapping { slash + 1 }
+        var j = st
+        while j <= tok.len() {
+            if j == tok.len() || tok.byte_at(j) == 44 {
+                lvls.push(px_level(ks, tok[st..j]))
+                st = wrapping { j + 1 }
+            }
+            j = wrapping { j + 1 }
+        }
+        return ks.exprs.mk_const(nm, lvls, ks.levels)
+    }
+    let nm = ks.names.intern_dotted(tok)
+    ks.exprs.mk_const0(nm)
+}
+
+pure fn px(inout ks KernelState, src Text) ExprId {
+    let toks = px_tokenize(src)
+    var pos = 0
+    px_parse(ks, toks, pos)
+}
+
+pure fn p_def(
+    inout ks KernelState,
+    name Text,
+    lps List[NameId],
+    ty_s Text,
+    val_s Text,
+    hint HintKind,
+    h Int
+) Result[Bool, FrontError] {
+    let ty = px(ks, ty_s)
+    let val = px(ks, val_s)
+    IndBuilder.register_def(ks, name, lps, ty, val, hint, h)
+}
+
+pure fn p_opaque(inout ks KernelState, name Text, lps List[NameId], ty_s Text, val_s Text) Result[Bool, FrontError] {
+    let ty = px(ks, ty_s)
+    let val = px(ks, val_s)
+    let nm = ks.names.intern_dotted(name)
+    match ks.check_opaque(RawDecl {
+            kind = DeclOpaque, name = nm, level_params = lps, ty, val,
+            hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
+            quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+    }) {
+        Ok(_) => Ok(true)
+        Err(ke) => Err(FrontError.from_kernel(ke))
+    }
+}
+
+pure fn p_thm(inout ks KernelState, name Text, lps List[NameId], ty_s Text, val_s Text) Result[Bool, FrontError] {
+    let ty = px(ks, ty_s)
+    let val = px(ks, val_s)
+    IndBuilder.register_thm(ks, name, lps, ty, val)
+}
+
+pure fn p_inst(inout ks KernelState, inout tc TypeclassEnv, name Text, ty_s Text, val_s Text) Result[Bool, FrontError] {
+    let empty_lp List[NameId] = []
+    discard p_def(ks, name, empty_lp, ty_s, val_s, HintRegular, 2)?
+    match tc.add_instance_dotted(ks, name, 100) {
+        Ok(_) => Ok(true)
+        Err(me) => Err(FrontError.from_meta(me))
+    }
+}
+
+pure fn mk_p(inout ks KernelState, nm Text, ty_s Text, bi BinderInfo) ParamSpec {
+    let id = ks.names.intern_dotted(nm)
+    let ty = px(ks, ty_s)
+    let fv = ks.lctx.push_decl(ty)
+    ParamSpec { name = id, ty, fv, bi }
+}
+
+pure fn mk_f(inout ks KernelState, nm Text, ty ExprId, is_prop Bool, is_rec Bool) FieldSpec {
+    let id = ks.names.intern_dotted(nm)
+    let fv = ks.lctx.push_decl(ty)
+    FieldSpec { name = id, ty, fv, bi = Default, is_prop, is_rec, rec_idx = [] }
+}
+
+// =========================================================================
+// 2. `PreludeState`: Kernel-Checked Standard Prelude Installation
+// =========================================================================
+
+impl PreludeState {
+    pub pure fn new() PreludeState {
+        PreludeState { struct_maps = [] }
+    }
+
+    pub pure fn add_struct(inout self, struct_name NameId, ctor_name NameId, num_params Int, fields List[Text]) {
+        self.struct_maps.push(StructFieldMap { struct_name, ctor_name, num_params, fields })
+    }
+
+    pub pure fn find_struct(self, nm NameId) Option[StructFieldMap] {
+        var i = wrapping { self.struct_maps.len() - 1 }
+        while i >= 0 {
+            if self.struct_maps[i].struct_name == nm { return Some(self.struct_maps[i]) }
+            i = wrapping { i - 1 }
+        }
+        None
+    }
+
+    pure fn reg_ind_simple(
+        inout self,
+        inout ks KernelState,
+        name Text,
+        lps List[NameId],
+        params List[ParamSpec],
+        indices List[ParamSpec],
+        res_lvl Text,
+        ctors List[CtorSpec],
+    ) Result[Bool, FrontError] {
+        let nm = ks.names.intern_dotted(name)
+        let rl = px_level(ks, res_lvl)
+        IndBuilder.register_inductive(ks, IndSpec { name = nm, level_params = lps, params, indices, res_level = rl, ctors })
+    }
+
+    pub pure fn install_all(inout self, inout ks KernelState, inout tc TypeclassEnv) Result[Bool, FrontError] {
+        discard self.install_inductives(ks)?
+        discard self.install_core_ops(ks)?
+        discard self.install_classes_and_theorems(ks, tc)?
+        Ok(true)
+    }
+
+    pure fn install_inductives(inout self, inout ks KernelState) Result[Bool, FrontError] {
+        let u_nm = ks.names.intern_dotted("u")
+        let v_nm = ks.names.intern_dotted("v")
+        let elp List[NameId] = []
+
+        // True, False, Empty, Unit, PUnit
+        let c_ti = ks.names.intern_dotted("True.intro")
+        discard self.reg_ind_simple(
+            ks,
+            "True",
+            elp,
+            [],
+            [],
+            "0",
+            [CtorSpec { name = c_ti, fields = [], ret_idx = [] }]
+        )?
+        discard self.reg_ind_simple(ks, "False", elp, [], [], "0", [])?
+        discard self.reg_ind_simple(ks, "Empty", elp, [], [], "1", [])?
+        let c_uu = ks.names.intern_dotted("Unit.unit")
+        discard self.reg_ind_simple(
+            ks,
+            "Unit",
+            elp,
+            [],
+            [],
+            "1",
+            [CtorSpec { name = c_uu, fields = [], ret_idx = [] }]
+        )?
+        let c_pu = ks.names.intern_dotted("PUnit.unit")
+        discard self.reg_ind_simple(
+            ks,
+            "PUnit",
+            [u_nm],
+            [],
+            [],
+            "u",
+            [CtorSpec { name = c_pu, fields = [], ret_idx = [] }]
+        )?
+        discard p_def(ks, "Not", elp, "(Pi Prop Prop)", "(Lam Prop (Pi #0 False))", HintAbbrev, 1)?
+
+        // Bool, Nat, Int
+        let c_bf = ks.wk.bool_false
+        let c_bt = ks.wk.bool_true
+        discard self.reg_ind_simple(ks, "Bool", elp, [], [], "1", [
+                CtorSpec { name = c_bf, fields = [], ret_idx = [] },
+                CtorSpec { name = c_bt, fields = [], ret_idx = [] },
+        ])?
+        let nat_c = ks.exprs.mk_const0(ks.wk.nat)
+        let f_ns = mk_f(ks, "n", nat_c, false, true)
+        discard self.reg_ind_simple(ks, "Nat", elp, [], [], "1", [
+                CtorSpec { name = ks.wk.nat_zero, fields = [], ret_idx = [] },
+                CtorSpec { name = ks.wk.nat_succ, fields = [f_ns], ret_idx = [] },
+        ])?
+        let c_ion = ks.names.intern_dotted("Int.ofNat")
+        let c_ins = ks.names.intern_dotted("Int.negSucc")
+        let f_i1 = mk_f(ks, "n", nat_c, false, false)
+        let f_i2 = mk_f(ks, "n", nat_c, false, false)
+        discard self.reg_ind_simple(ks, "Int", elp, [], [], "1", [
+                CtorSpec { name = c_ion, fields = [f_i1], ret_idx = [] },
+                CtorSpec { name = c_ins, fields = [f_i2], ret_idx = [] },
+        ])?
+
+        // Eq.{u} (with K-rule) & Ne.{u}
+        let eq_p0 = mk_p(ks, "α", "SortU", Implicit)
+        let eq_p0e = ks.exprs.mk_fvar(eq_p0.fv)
+        let eq_a_nm = ks.names.intern_dotted("a")
+        let eq_a_fv = ks.lctx.push_decl(eq_p0e)
+        let eq_p1 = ParamSpec { name = eq_a_nm, ty = eq_p0e, fv = eq_a_fv, bi = Default }
+        let eq_b_nm = ks.names.intern_dotted("b")
+        let eq_b_fv = ks.lctx.push_decl(eq_p0e)
+        let eq_ix = ParamSpec { name = eq_b_nm, ty = eq_p0e, fv = eq_b_fv, bi = Default }
+        let eq_ae = ks.exprs.mk_fvar(eq_a_fv)
+        discard self.reg_ind_simple(ks, "Eq", [u_nm], [eq_p0, eq_p1], [eq_ix], "0", [
+                CtorSpec { name = ks.wk.eq_refl, fields = [], ret_idx = [eq_ae] },
+        ])?
+        discard p_def(
+            ks,
+            "Ne",
+            [u_nm],
+            "(PiI SortU (Pi* #0 #1 Prop))",
+            "(LamI SortU (Lam* #0 #1 (Not (Eq/u #2 #1 #0))))",
+            HintAbbrev,
+            2
+        )?
+
+        // And, Or, Iff, Exists, Subtype, Decidable
+        let ap = mk_p(ks, "a", "Prop", Default); let bp = mk_p(ks, "b", "Prop", Default)
+        let ape = ks.exprs.mk_fvar(ap.fv); let bpe = ks.exprs.mk_fvar(bp.fv)
+        let f_al = mk_f(ks, "left", ape, true, false); let f_ar = mk_f(ks, "right", bpe, true, false)
+        let c_ai = ks.names.intern_dotted("And.intro")
+        discard self.reg_ind_simple(
+            ks,
+            "And",
+            elp,
+            [ap, bp],
+            [],
+            "0",
+            [CtorSpec { name = c_ai, fields = [f_al, f_ar], ret_idx = [] }]
+        )?
+        let op1 = mk_p(ks, "a", "Prop", Default); let op2 = mk_p(ks, "b", "Prop", Default)
+        let o1e = ks.exprs.mk_fvar(op1.fv); let o2e = ks.exprs.mk_fvar(op2.fv)
+        let f_ol = mk_f(ks, "h", o1e, true, false)
+        let f_or = mk_f(ks, "h", o2e, true, false)
+        let c_ol = ks.names.intern_dotted("Or.inl"); let c_or = ks.names.intern_dotted("Or.inr")
+        discard self.reg_ind_simple(ks, "Or", elp, [op1, op2], [], "0", [
+                CtorSpec { name = c_ol, fields = [f_ol], ret_idx = [] },
+                CtorSpec { name = c_or, fields = [f_or], ret_idx = [] },
+        ])?
+        let ip1 = mk_p(ks, "a", "Prop", Default); let ip2 = mk_p(ks, "b", "Prop", Default)
+        let i1e = ks.exprs.mk_fvar(ip1.fv); let i2e = ks.exprs.mk_fvar(ip2.fv)
+        let an = ks.names.anon()
+        let imp_ty = ks.exprs.mk_forall(an, i1e, i2e, Default)
+        let impr_ty = ks.exprs.mk_forall(an, i2e, i1e, Default)
+        let f_imp = mk_f(ks, "mp", imp_ty, true, false)
+        let f_impr = mk_f(ks, "mpr", impr_ty, true, false)
+        let c_ii = ks.names.intern_dotted("Iff.intro")
+        discard self.reg_ind_simple(
+            ks,
+            "Iff",
+            elp,
+            [ip1, ip2],
+            [],
+            "0",
+            [CtorSpec { name = c_ii, fields = [f_imp, f_impr], ret_idx = [] }]
+        )?
+
+        let ex_a = mk_p(ks, "α", "SortU", Implicit)
+        let ex_ae = ks.exprs.mk_fvar(ex_a.fv)
+        let prop_e = px(ks, "Prop")
+        let ex_pty = ks.exprs.mk_forall(an, ex_ae, prop_e, Default)
+        let ex_pfv = ks.lctx.push_decl(ex_pty)
+        let ex_p = ParamSpec { name = ks.names.intern_dotted("p"), ty = ex_pty, fv = ex_pfv, bi = Default }
+        let ex_w = mk_f(ks, "w", ex_ae, false, false)
+        let ex_pe = ks.exprs.mk_fvar(ex_pfv)
+        let ex_we = ks.exprs.mk_fvar(ex_w.fv)
+        let ex_pw = ks.exprs.mk_app(ex_pe, ex_we)
+        let ex_h = mk_f(ks, "h", ex_pw, true, false)
+        let c_ex = ks.names.intern_dotted("Exists.intro")
+        discard self.reg_ind_simple(
+            ks,
+            "Exists",
+            [u_nm],
+            [ex_a, ex_p],
+            [],
+            "0",
+            [CtorSpec { name = c_ex, fields = [ex_w, ex_h], ret_idx = [] }]
+        )?
+
+        let st_a = mk_p(ks, "α", "TypeU", Implicit)
+        let st_ae = ks.exprs.mk_fvar(st_a.fv)
+        let st_pty = ks.exprs.mk_forall(an, st_ae, prop_e, Default)
+        let st_pfv = ks.lctx.push_decl(st_pty)
+        let st_p = ParamSpec { name = ks.names.intern_dotted("p"), ty = st_pty, fv = st_pfv, bi = Default }
+        let st_val = mk_f(ks, "val", st_ae, false, false)
+        let st_pe = ks.exprs.mk_fvar(st_pfv)
+        let st_ve = ks.exprs.mk_fvar(st_val.fv)
+        let st_pv = ks.exprs.mk_app(st_pe, st_ve)
+        let st_pr = mk_f(ks, "property", st_pv, true, false)
+        let c_st = ks.names.intern_dotted("Subtype.mk")
+        discard self.reg_ind_simple(
+            ks,
+            "Subtype",
+            [u_nm],
+            [st_a, st_p],
+            [],
+            "u+1",
+            [CtorSpec { name = c_st, fields = [st_val, st_pr], ret_idx = [] }]
+        )?
+        let st_nm = ks.names.intern_dotted("Subtype")
+        self.add_struct(st_nm, c_st, 2, ["val", "property"])
+
+        let dp = mk_p(ks, "p", "Prop", Default)
+        let dpe = ks.exprs.mk_fvar(dp.fv)
+        let not_c = px(ks, "Not")
+        let not_dpe = ks.exprs.mk_app(not_c, dpe)
+        let f_df = mk_f(ks, "h", not_dpe, true, false)
+        let f_dt = mk_f(ks, "h", dpe, true, false)
+        let c_df = ks.names.intern_dotted("Decidable.isFalse")
+        let c_dt = ks.names.intern_dotted("Decidable.isTrue")
+        discard self.reg_ind_simple(ks, "Decidable", elp, [dp], [], "1", [
+                CtorSpec { name = c_df, fields = [f_df], ret_idx = [] },
+                CtorSpec { name = c_dt, fields = [f_dt], ret_idx = [] },
+        ])?
+
+        // Char, List.{u}, String, Option.{u}, Prod.{u,v}, Sum.{u,v}, UInt8..64, BitVec
+        let f_ch = mk_f(ks, "val", nat_c, false, false)
+        discard self.reg_ind_simple(
+            ks,
+            "Char",
+            elp,
+            [],
+            [],
+            "1",
+            [CtorSpec { name = ks.wk.char_of_nat, fields = [f_ch], ret_idx = [] }]
+        )?
+        let la = mk_p(ks, "α", "TypeU", Default)
+        let lae = ks.exprs.mk_fvar(la.fv)
+        let lu = px_level(ks, "u")
+        let list_c = ks.exprs.mk_const(ks.wk.list_ty, [lu], ks.levels)
+        let list_a = ks.exprs.mk_app(list_c, lae)
+        let f_lhd = mk_f(ks, "head", lae, false, false)
+        let f_ltl = mk_f(ks, "tail", list_a, false, true)
+        discard self.reg_ind_simple(ks, "List", [u_nm], [la], [], "u+1", [
+                CtorSpec { name = ks.wk.list_nil, fields = [], ret_idx = [] },
+                CtorSpec { name = ks.wk.list_cons, fields = [f_lhd, f_ltl], ret_idx = [] },
+        ])?
+        let list_ch = px(ks, "(List/0 Char)")
+        let f_str = mk_f(ks, "data", list_ch, false, false)
+        discard self.reg_ind_simple(
+            ks,
+            "String",
+            elp,
+            [],
+            [],
+            "1",
+            [CtorSpec { name = ks.wk.string_of_list, fields = [f_str], ret_idx = [] }]
+        )?
+        let oa = mk_p(ks, "α", "TypeU", Default)
+        let oae = ks.exprs.mk_fvar(oa.fv)
+        let f_os = mk_f(ks, "val", oae, false, false)
+        let c_on = ks.names.intern_dotted("Option.none"); let c_os = ks.names.intern_dotted("Option.some")
+        discard self.reg_ind_simple(ks, "Option", [u_nm], [oa], [], "u+1", [
+                CtorSpec { name = c_on, fields = [], ret_idx = [] },
+                CtorSpec { name = c_os, fields = [f_os], ret_idx = [] },
+        ])?
+        let pa = mk_p(ks, "α", "TypeU", Default); let pb = mk_p(ks, "β", "TypeV", Default)
+        let pae = ks.exprs.mk_fvar(pa.fv); let pbe = ks.exprs.mk_fvar(pb.fv)
+        let f_p1 = mk_f(ks, "fst", pae, false, false)
+        let f_p2 = mk_f(ks, "snd", pbe, false, false)
+        let c_pmk = ks.names.intern_dotted("Prod.mk")
+        discard self.reg_ind_simple(
+            ks,
+            "Prod",
+            [u_nm, v_nm],
+            [pa, pb],
+            [],
+            "maxuv+1",
+            [CtorSpec { name = c_pmk, fields = [f_p1, f_p2], ret_idx = [] }]
+        )?
+        let prod_nm = ks.names.intern_dotted("Prod")
+        self.add_struct(prod_nm, c_pmk, 2, ["fst", "snd"])
+
+        let sa = mk_p(ks, "α", "TypeU", Default); let sb = mk_p(ks, "β", "TypeV", Default)
+        let sae = ks.exprs.mk_fvar(sa.fv); let sbe = ks.exprs.mk_fvar(sb.fv)
+        let f_sl = mk_f(ks, "val", sae, false, false)
+        let f_sr = mk_f(ks, "val", sbe, false, false)
+        let c_sl = ks.names.intern_dotted("Sum.inl"); let c_sr = ks.names.intern_dotted("Sum.inr")
+        discard self.reg_ind_simple(ks, "Sum", [u_nm, v_nm], [sa, sb], [], "maxuv+1", [
+                CtorSpec { name = c_sl, fields = [f_sl], ret_idx = [] },
+                CtorSpec { name = c_sr, fields = [f_sr], ret_idx = [] },
+        ])?
+        let uints = ["UInt8", "UInt16", "UInt32", "UInt64"]
+        for _, unm in uints {
+            let fc = mk_f(ks, "val", nat_c, false, false)
+            let cn = ks.names.intern_dotted(unm ++ ".ofNat")
+            discard self.reg_ind_simple(
+                ks,
+                unm,
+                elp,
+                [],
+                [],
+                "1",
+                [CtorSpec { name = cn, fields = [fc], ret_idx = [] }]
+            )?
+        }
+        let bvw = mk_p(ks, "w", "Nat", Default)
+        let f_bv = mk_f(ks, "val", nat_c, false, false)
+        let c_bv = ks.names.intern_dotted("BitVec.ofNat")
+        discard self.reg_ind_simple(
+            ks,
+            "BitVec",
+            elp,
+            [bvw],
+            [],
+            "1",
+            [CtorSpec { name = c_bv, fields = [f_bv], ret_idx = [] }]
+        )?
+        Ok(true)
+    }
+}
