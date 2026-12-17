@@ -1,0 +1,393 @@
+// formal_core/smt2_solver.taut
+// Lean-independent, self-certifying SMT-LIB2 Solver Fast-Path (`QF_LIA`, `QF_BV`, `QF_UFLIA`).
+//
+// Fail-Closed Soundness Contract:
+//   - NEVER returns `Smt2Unsat` without independently re-verifying the emitted proof
+//     certificate (`FarkasCert` / `OmegaCert` / `BvCert` / `LratCert` / `SmtCert`).
+//   - NEVER returns `Smt2Sat` without independently evaluating the extracted `Smt2Model`
+//     against EVERY original parsed assertion in `Smt2Script` (`Smt2Model.verify_script`).
+//   - Any unsupported construct, nonlinear arithmetic, non-constant div/mod, general
+//     non-constant bvmul, recursive define-fun, sort mismatch, or fuel exhaustion
+//     fails closed to `Smt2Unknown(reason)`.
+
+import std.ffi
+import std.text
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum Smt2Status {
+    Smt2Unsat   = 0
+    Smt2Sat     = 1
+    Smt2Unknown = 2
+    Smt2Error   = 3
+}
+
+pub record Smt2SolveResult {
+    pub status    Smt2Status
+    pub certified Bool
+    pub cert_kind Text
+    pub reason    Text
+    pub model     Smt2Model
+}
+
+impl Smt2SolveResult {
+    pub pure fn unsat(cert_kind Text) Smt2SolveResult {
+        Smt2SolveResult { status = Smt2Unsat, certified = true, cert_kind, reason = "", model = Smt2Model.empty() }
+    }
+
+    pub pure fn sat(model Smt2Model) Smt2SolveResult {
+        Smt2SolveResult { status = Smt2Sat, certified = false, cert_kind = "", reason = "", model }
+    }
+
+    pub pure fn unknown(reason Text) Smt2SolveResult {
+        Smt2SolveResult { status = Smt2Unknown, certified = false, cert_kind = "", reason, model = Smt2Model.empty() }
+    }
+
+    pub pure fn err(msg Text) Smt2SolveResult {
+        Smt2SolveResult { status = Smt2Error, certified = false, cert_kind = "", reason = msg, model = Smt2Model.empty() }
+    }
+}
+
+// =========================================================================
+// 1. Model Extraction & Conjunctive Fast-Path Extractors (`LowerCtx`)
+// =========================================================================
+
+impl LowerCtx {
+    pure fn build_model(
+        self,
+        bool_vals List[Bool],
+        lia_vals List[BigInt],
+        bv_vals List[BigNat],
+        euf_vals List[Int],
+    ) Smt2Model {
+        var m = Smt2Model.empty()
+        for _, v in self.vars {
+            match v.sort.kind {
+                SortBool => {
+                    let b = v.bool_idx >= 0 && v.bool_idx < bool_vals.len() && bool_vals[v.bool_idx]
+                    m.set_binding(v.name, Smt2Val.mk_bool(b))
+                }
+                SortInt => {
+                    let iv = if v.lia_var >= 0 && v.lia_var < lia_vals.len() {
+                        lia_vals[v.lia_var]
+                    } else {
+                        BigInt.zero()
+                    }
+                    m.set_binding(v.name, Smt2Val.mk_int(iv))
+                }
+                SortBv => {
+                    let bv = if v.bv_var >= 0 && v.bv_var < bv_vals.len() {
+                        bv_vals[v.bv_var]
+                    } else {
+                        BigNat.zero()
+                    }
+                    m.set_binding(v.name, Smt2Val.mk_bv(v.sort.width, bv))
+                }
+            }
+        }
+        let true_cls = if self.uf_has_bool && self.uf_true_t.raw() < euf_vals.len() {
+            euf_vals[self.uf_true_t.raw()]
+        } else {
+            -1
+        }
+        for _, app in self.uf_apps {
+            var avals List[BigInt] = []
+            for _, av in app.arg_vars {
+                let iv = if av >= 0 && av < lia_vals.len() { lia_vals[av] } else { BigInt.zero() }
+                avals.push(iv)
+            }
+            if app.is_bool {
+                let rb = app.ret_term >= 0 && app.ret_term < euf_vals.len() && euf_vals[app.ret_term] == true_cls
+                m.add_uf_bool(app.name, avals, rb)
+            } else {
+                let rv = if app.ret_var >= 0 && app.ret_var < lia_vals.len() {
+                    lia_vals[app.ret_var]
+                } else {
+                    BigInt.zero()
+                }
+                m.add_uf_int(app.name, avals, rv)
+            }
+        }
+        m
+    }
+
+    pure fn extract_conj_lia_form(self, fid SmtFormId, inout op OmegaProblem, depth Int) Bool {
+        if depth > 128 || fid.raw() >= self.prob.forms.len() { return false }
+        let f = self.prob.forms[fid.raw()]
+        let d1 = wrapping { depth + 1 }
+        match f.kind {
+            SmtBoolConst => {
+                if !f.bool_val { op.add_le([], BigInt.from_int(-1)) }
+                true
+            }
+            SmtAnd => {
+                for _, ch in f.args {
+                    if !self.extract_conj_lia_form(ch, op, d1) { return false }
+                }
+                true
+            }
+            SmtAtomRef => {
+                if f.idx < 0 || f.idx >= self.prob.atoms.len() { return false }
+                let at = self.prob.atoms[f.idx]
+                match at.kind {
+                    SmtAtomLe => {
+                        op.add_le(at.terms, at.rhs)
+                        true
+                    }
+                    SmtAtomLt => {
+                        op.add_lt(at.terms, at.rhs)
+                        true
+                    }
+                    _ => false
+                }
+            }
+            SmtNot => {
+                if f.a.raw() >= self.prob.forms.len() { return false }
+                let ch = self.prob.forms[f.a.raw()]
+                match ch.kind {
+                    SmtBoolConst => {
+                        if ch.bool_val { op.add_le([], BigInt.from_int(-1)) }
+                        true
+                    }
+                    SmtAtomRef => {
+                        if ch.idx < 0 || ch.idx >= self.prob.atoms.len() { return false }
+                        let at = self.prob.atoms[ch.idx]
+                        match at.kind {
+                            SmtAtomLe => {
+                                op.add_gt(at.terms, at.rhs)
+                                true
+                            }
+                            SmtAtomLt => {
+                                op.add_ge(at.terms, at.rhs)
+                                true
+                            }
+                            _ => false
+                        }
+                    }
+                    SmtAnd => {
+                        if ch.args.len() != 2 { return false }
+                        let i0 = ch.args[0].raw()
+                        let i1 = ch.args[1].raw()
+                        if i0 >= self.prob.forms.len() || i1 >= self.prob.forms.len() { return false }
+                        let f0 = self.prob.forms[i0]
+                        let f1 = self.prob.forms[i1]
+                        if f0.kind != SmtAtomRef || f1.kind != SmtAtomRef { return false }
+                        if f0.idx < 0 || f0.idx >= self.prob.atoms.len() || f1.idx < 0
+                            || f1.idx >= self.prob.atoms.len() {
+                            return false
+                        }
+                        let a0 = self.prob.atoms[f0.idx]
+                        let a1 = self.prob.atoms[f1.idx]
+                        if a0.kind == SmtAtomLe && a1.kind == SmtAtomLe
+                            && lia_same_lhs(lia_negate_terms(a0.terms), a1.terms)
+                            && a0.rhs.negate().eq(a1.rhs)
+                        {
+                            op.add_neq(a0.terms, a0.rhs)
+                            return true
+                        }
+                        false
+                    }
+                    _ => false
+                }
+            }
+            _ => false
+        }
+    }
+
+    pure fn try_extract_omega(self) Option[OmegaProblem] {
+        if self.prob.euf_terms.len() > 0 || self.prob.bv_query.terms.len() > 0 || self.prob.num_bool_vars > 0 {
+            return None
+        }
+        var op = if self.prob.num_lia_vars >= 0 { OmegaProblem.with_vars(self.prob.num_lia_vars) } else { OmegaProblem.new() }
+        for _, af in self.prob.assertions {
+            if !self.extract_conj_lia_form(af, op, 0) { return None }
+        }
+        Some(op)
+    }
+
+    pure fn extract_conj_bv_form(self, fid SmtFormId, inout atoms List[BvAtom], inout has_false Bool, depth Int) Bool {
+        if depth > 128 || fid.raw() >= self.prob.forms.len() { return false }
+        let f = self.prob.forms[fid.raw()]
+        let d1 = wrapping { depth + 1 }
+        match f.kind {
+            SmtBoolConst => {
+                if !f.bool_val { has_false = true }
+                true
+            }
+            SmtAnd => {
+                for _, ch in f.args {
+                    if !self.extract_conj_bv_form(ch, atoms, has_false, d1) { return false }
+                }
+                true
+            }
+            SmtAtomRef => {
+                if f.idx < 0 || f.idx >= self.prob.atoms.len() { return false }
+                let at = self.prob.atoms[f.idx]
+                if at.kind == SmtAtomBv { atoms.push(at.bv_atom); true } else { false }
+            }
+            SmtNot => {
+                if f.a.raw() >= self.prob.forms.len() { return false }
+                let ch = self.prob.forms[f.a.raw()]
+                match ch.kind {
+                    SmtBoolConst => {
+                        if ch.bool_val { has_false = true }
+                        true
+                    }
+                    SmtAtomRef => {
+                        if ch.idx < 0 || ch.idx >= self.prob.atoms.len() { return false }
+                        let at = self.prob.atoms[ch.idx]
+                        if at.kind == SmtAtomBv { atoms.push(at.bv_atom.negate()); true } else { false }
+                    }
+                    _ => false
+                }
+            }
+            _ => false
+        }
+    }
+
+    pure fn try_extract_bv(self) Option[(BvQuery, Bool)] {
+        if self.prob.euf_terms.len() > 0 || self.prob.num_lia_vars > 0 || self.prob.num_bool_vars > 0 {
+            return None
+        }
+        var atoms List[BvAtom] = []
+        var has_false = false
+        for _, af in self.prob.assertions {
+            if !self.extract_conj_bv_form(af, atoms, has_false, 0) { return None }
+        }
+        Some((BvQuery { num_vars = self.prob.bv_query.num_vars, terms = self.prob.bv_query.terms, atoms }, has_false))
+    }
+}
+
+// =========================================================================
+// 2. Public Self-Certifying `Smt2Solver` Entrypoint
+// =========================================================================
+
+pub record Smt2Solver {
+    pub fuel Int
+}
+
+impl Smt2Solver {
+    pub pure fn new(fuel Int) Smt2Solver { Smt2Solver { fuel } }
+    pub pure fn default_fuel() Int { 10000 }
+
+    /// Parses and solves an SMT-LIB2 script string with mandatory certificate/model verification.
+    pub pure fn solve_text(self, src Text) Smt2SolveResult {
+        let script = match Smt2Parser.parse_script(src) {
+            Ok(s) => s
+            Err(e) => return Smt2SolveResult.err("SMT-LIB2 parse error: " ++ e)
+        }
+        self.solve_script(script)
+    }
+
+    /// Solves a parsed `Smt2Script` with fail-closed certificate re-checking (UNSAT)
+    /// and independent original-AST model verification (SAT).
+    pub pure fn solve_script(self, script Smt2Script) Smt2SolveResult {
+        if self.fuel <= 0 { return Smt2SolveResult.unknown("fuel exhausted") }
+        if script.unsupported.len() > 0 { return Smt2SolveResult.unknown(script.unsupported) }
+        if !script.has_check { return Smt2SolveResult.unknown("missing check-sat") }
+        var ctx = match LowerCtx.init(script) {
+            Ok(c) => c
+            Err(reason) => return Smt2SolveResult.unknown(reason)
+        }
+        for _, aid in script.assertions {
+            let lv = match ctx.lower_expr(script, aid, [], [], 0) {
+                Ok(v) => v
+                Err(reason) => return Smt2SolveResult.unknown(reason)
+            }
+            if lv.kind != LvBool { return Smt2SolveResult.unknown("non-Bool assertion") }
+            ctx.prob.assert_form(lv.form_id)
+        }
+        if script.assertions.len() == 0 {
+            let empty_m = ctx.build_model([], [], [], [])
+            if empty_m.verify_script(script) { return Smt2SolveResult.sat(empty_m) }
+            return Smt2SolveResult.unknown("empty-assertion model check failed")
+        }
+        // Fast-Path 1: Direct conjunctive QF_LIA -> OmegaSolver + independent OmegaCert/FarkasCert verify
+        match ctx.try_extract_omega() {
+            Some(op) => {
+                match OmegaSolver.new(self.fuel).solve(op) {
+                    OmegaUnsat(ocert) => {
+                        match ocert.verify(op) {
+                            Ok(true) => {
+                                let ck = if ocert.nodes.len() == 1 && ocert.nodes[0].kind == OmegaFarkas {
+                                    "farkas"
+                                } else {
+                                    "omega"
+                                }
+                                return Smt2SolveResult.unsat(ck)
+                            }
+                            _ => return Smt2SolveResult.unknown("omega certificate failed independent verification")
+                        }
+                    }
+                    OmegaSat(lia_vals) => {
+                        let m = ctx.build_model([], lia_vals, [], [])
+                        if m.verify_script(script) { return Smt2SolveResult.sat(m) }
+                        return Smt2SolveResult.unknown("lia model failed independent verification")
+                    }
+                    OmegaUnknown => return Smt2SolveResult.unknown("omega fuel exhausted")
+                }
+            }
+            None => {}
+        }
+        // Fast-Path 2: Direct conjunctive QF_BV -> BvSolver + independent BvCert verify
+        match ctx.try_extract_bv() {
+            Some((bv_q, has_false)) => {
+                if has_false {
+                    let cnf = CnfFormula { num_vars = 1, clauses = [[1], [-1]] }
+                    let lcert = LratCert.new([LratStep.add(ClauseId.from(3), [], [ClauseId.from(1), ClauseId.from(2)])])
+                    match lcert.verify(cnf) {
+                        Ok(true) => return Smt2SolveResult.unsat("lrat")
+                        _ => return Smt2SolveResult.unknown("lrat certificate failed verification")
+                    }
+                }
+                match BvSolver.new(self.fuel).solve(bv_q) {
+                    BvUnsat(bcert) => {
+                        match bcert.verify(bv_q) {
+                            Ok(true) => return Smt2SolveResult.unsat("bv")
+                            _ => return Smt2SolveResult.unknown("bv certificate failed independent verification")
+                        }
+                    }
+                    BvSat(bv_vals) => {
+                        let m = ctx.build_model([], [], bv_vals, [])
+                        if m.verify_script(script) { return Smt2SolveResult.sat(m) }
+                        return Smt2SolveResult.unknown("bv model failed independent verification")
+                    }
+                    BvUnknown => return Smt2SolveResult.unknown("bv fuel exhausted")
+                }
+            }
+            None => {}
+        }
+        // General Path: Full CDCL(T) + Nelson-Oppen -> SmtCore + independent SmtCert verify
+        let rounds = if self.fuel < 64 { self.fuel } else { 64 }
+        let core = SmtCore.new(rounds, self.fuel, self.fuel)
+        match core.solve(ctx.prob) {
+            SmtUnsat(scert) => {
+                match scert.verify(ctx.prob) {
+                    Ok(true) => {
+                        var ck = "smt"
+                        if scert.lemmas.len() == 0 {
+                            ck = "lrat"
+                        } else {
+                            var all_euf = true
+                            for _, lem in scert.lemmas {
+                                if lem.final_p.kind != ProofEuf || lem.bridges.len() > 0 {
+                                    all_euf = false
+                                    break
+                                }
+                            }
+                            if all_euf { ck = "euf" }
+                        }
+                        Smt2SolveResult.unsat(ck)
+                    }
+                    _ => Smt2SolveResult.unknown("smt certificate failed independent verification")
+                }
+            }
+            SmtSat(smodel) => {
+                let m = ctx.build_model(smodel.bool_vals, smodel.lia_vals, smodel.bv_vals, smodel.euf_vals)
+                if m.verify_script(script) { return Smt2SolveResult.sat(m) }
+                Smt2SolveResult.unknown("smt model failed independent verification")
+            }
+            SmtUnknown(reason) => Smt2SolveResult.unknown(reason)
+        }
+    }
+}

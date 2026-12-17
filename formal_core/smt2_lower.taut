@@ -1,0 +1,849 @@
+// formal_core/smt2_lower.taut
+// Lean-independent SMT-LIB2 -> `SmtProblem` Lowering (`QF_LIA`, `QF_BV`, `QF_UFLIA`).
+// Translates parsed `Smt2Script` declarations, non-recursive `define-fun`s, parallel `let`
+// bindings, Euclidean `div`/`mod` (constant divisor), `ite` lifting, constant-factor
+// `bvmul`, and Nelson-Oppen EUF+LIA purification into `SmtProblem`.
+
+import std.ffi
+import std.text
+
+@ffi.repr(UInt8)
+@derive(Eq)
+enum LowerKind {
+    LvBool = 0
+    LvInt  = 1
+    LvBv   = 2
+}
+
+record LowerVal {
+    kind      LowerKind
+    form_id   SmtFormId
+    lin_terms List[LinearTerm]
+    lin_off   BigInt
+    has_euf   Bool
+    euf_term  TermId
+    bv_id     BvTermId
+    bv_w      Int
+    bv_is_c   Bool
+    bv_cval   BigNat
+}
+
+impl LowerVal {
+    pure fn mk_bool(f SmtFormId) LowerVal {
+        LowerVal {
+            kind = LvBool, form_id = f, lin_terms = [], lin_off = BigInt.zero(),
+            has_euf = false, euf_term = TermId.from(0), bv_id = BvTermId.from(0),
+            bv_w = 0, bv_is_c = false, bv_cval = BigNat.zero(),
+        }
+    }
+
+    pure fn mk_lin(terms List[LinearTerm], off BigInt) LowerVal {
+        LowerVal {
+            kind = LvInt, form_id = SmtFormId.from(0), lin_terms = lia_canon_terms(terms), lin_off = off,
+            has_euf = false, euf_term = TermId.from(0), bv_id = BvTermId.from(0),
+            bv_w = 0, bv_is_c = false, bv_cval = BigNat.zero(),
+        }
+    }
+
+    pure fn mk_shared_int(v VarId, tid TermId) LowerVal {
+        LowerVal {
+            kind = LvInt, form_id = SmtFormId.from(0),
+            lin_terms = [LinearTerm { var_id = v, coeff = BigInt.one() }], lin_off = BigInt.zero(),
+            has_euf = true, euf_term = tid, bv_id = BvTermId.from(0),
+            bv_w = 0, bv_is_c = false, bv_cval = BigNat.zero(),
+        }
+    }
+
+    pure fn mk_bv(id BvTermId, w Int) LowerVal {
+        LowerVal {
+            kind = LvBv, form_id = SmtFormId.from(0), lin_terms = [], lin_off = BigInt.zero(),
+            has_euf = false, euf_term = TermId.from(0), bv_id = id,
+            bv_w = w, bv_is_c = false, bv_cval = BigNat.zero(),
+        }
+    }
+
+    pure fn mk_bv_const(id BvTermId, w Int, val BigNat) LowerVal {
+        LowerVal {
+            kind = LvBv, form_id = SmtFormId.from(0), lin_terms = [], lin_off = BigInt.zero(),
+            has_euf = false, euf_term = TermId.from(0), bv_id = id,
+            bv_w = w, bv_is_c = true, bv_cval = val.bit_and(smt2_bv_mask(w)),
+        }
+    }
+
+    pure fn matches_sort(self, s Smt2Sort) Bool {
+        match s.kind {
+            SortBool => self.kind == LvBool
+            SortInt => self.kind == LvInt
+            SortBv => self.kind == LvBv && self.bv_w == s.width
+        }
+    }
+
+    pure fn scale_int(self, k BigInt) LowerVal {
+        if k.is_zero() { return LowerVal.mk_lin([], BigInt.zero()) }
+        if k.eq(BigInt.one()) { return self }
+        var out List[LinearTerm] = []
+        for _, t in self.lin_terms {
+            out.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.mul(k) })
+        }
+        LowerVal.mk_lin(out, self.lin_off.mul(k))
+    }
+
+    pure fn add_int(self, other LowerVal) LowerVal {
+        var out = self.lin_terms
+        for _, t in other.lin_terms { out.push(t) }
+        LowerVal.mk_lin(out, self.lin_off.add(other.lin_off))
+    }
+
+    pure fn sub_int(self, other LowerVal) LowerVal {
+        var out = self.lin_terms
+        for _, t in other.lin_terms {
+            out.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.negate() })
+        }
+        LowerVal.mk_lin(out, self.lin_off.sub(other.lin_off))
+    }
+}
+
+record LocalBinding {
+    name Text
+    val  LowerVal
+}
+
+record LowerVarInfo {
+    name     Text
+    sort     Smt2Sort
+    bool_idx Int
+    lia_var  Int
+    euf_term Int
+    bv_var   Int
+    bv_tid   BvTermId
+}
+
+record LowerUfApp {
+    name     Text
+    is_bool  Bool
+    arg_vars List[Int]
+    ret_var  Int
+    ret_term Int
+}
+
+record LowerDivEntry {
+    terms List[LinearTerm]
+    off   BigInt
+    div   BigInt
+    q_var VarId
+    r_var VarId
+}
+
+record LowerCtx {
+    prob         SmtProblem
+    has_uf       Bool
+    vars         List[LowerVarInfo]
+    uf_apps      List[LowerUfApp]
+    div_cache    List[LowerDivEntry]
+    next_euf_sym Int
+    uf_true_t    TermId
+    uf_has_bool  Bool
+}
+
+pure fn smt2_text_in_list(xs List[Text], target Text) Bool {
+    for _, s in xs {
+        if s == target { return true }
+    }
+    false
+}
+
+impl LowerCtx {
+    pure fn init(script Smt2Script) Result[LowerCtx, Text] {
+        var prob = SmtProblem.new()
+        var has_uf = false
+        var has_bool_uf = false
+        for _, d in script.decls {
+            if d.arg_sorts.len() > 0 {
+                has_uf = true
+                for _, ps in d.arg_sorts {
+                    if ps.kind != SortInt {
+                        return Err("UF with non-Int argument sort unsupported")
+                    }
+                }
+                if d.ret_sort.kind == SortBool {
+                    has_bool_uf = true
+                } else if d.ret_sort.kind != SortInt {
+                    return Err("UF with non-Int/Bool return sort unsupported")
+                }
+            }
+        }
+        var uf_true_t = TermId.from(0)
+        if has_bool_uf {
+            uf_true_t = prob.mk_euf_const(1)
+            let uf_false_t = prob.mk_euf_const(2)
+            let neq_tf = prob.mk_neq(uf_true_t, uf_false_t)
+            prob.assert_form(neq_tf)
+        }
+        var vars List[LowerVarInfo] = []
+        var next_sym = 100000
+        for _, d in script.decls {
+            if d.arg_sorts.len() == 0 {
+                match d.ret_sort.kind {
+                    SortBool => {
+                        let bidx = prob.num_bool_vars
+                        discard prob.mk_bool_var()
+                        vars.push(LowerVarInfo {
+                                name = d.name, sort = d.ret_sort, bool_idx = bidx,
+                                lia_var = -1, euf_term = -1, bv_var = -1, bv_tid = BvTermId.from(0),
+                        })
+                    }
+                    SortInt => {
+                        if has_uf {
+                            let (tid, vid) = prob.mk_shared_const(next_sym)
+                            next_sym = wrapping { next_sym + 1 }
+                            vars.push(LowerVarInfo {
+                                    name = d.name, sort = d.ret_sort, bool_idx = -1,
+                                    lia_var = vid.raw(), euf_term = tid.raw(), bv_var = -1, bv_tid = BvTermId.from(0),
+                            })
+                        } else {
+                            let vid = prob.mk_lia_var()
+                            vars.push(LowerVarInfo {
+                                    name = d.name, sort = d.ret_sort, bool_idx = -1,
+                                    lia_var = vid.raw(), euf_term = -1, bv_var = -1, bv_tid = BvTermId.from(0),
+                            })
+                        }
+                    }
+                    SortBv => {
+                        if d.ret_sort.width < 1 || d.ret_sort.width > 256 {
+                            return Err("BitVec variable width unsupported")
+                        }
+                        let bvid = prob.bv_query.num_vars
+                        let btid = prob.bv_query.mk_var(d.ret_sort.width)
+                        vars.push(LowerVarInfo {
+                                name = d.name, sort = d.ret_sort, bool_idx = -1,
+                                lia_var = -1, euf_term = -1, bv_var = bvid, bv_tid = btid,
+                        })
+                    }
+                }
+            }
+        }
+        Ok(LowerCtx {
+                prob, has_uf, vars, uf_apps = [], div_cache = [], next_euf_sym = next_sym,
+                uf_true_t, uf_has_bool = has_bool_uf,
+        })
+    }
+
+    pure fn assert_lin_eq_global(inout self, lhs LowerVal, rhs LowerVal) {
+        let diff = lhs.sub_int(rhs)
+        let f_le = self.prob.mk_le(diff.lin_terms, diff.lin_off.negate())
+        let f_ge = self.prob.mk_ge(diff.lin_terms, diff.lin_off.negate())
+        self.prob.assert_form(f_le)
+        self.prob.assert_form(f_ge)
+    }
+
+    pure fn mk_lin_eq_form(inout self, a LowerVal, b LowerVal) SmtFormId {
+        if a.has_euf && b.has_euf {
+            return self.prob.mk_eq(a.euf_term, b.euf_term)
+        }
+        let diff = a.sub_int(b)
+        if diff.lin_terms.len() == 0 {
+            return self.prob.mk_bool_const(diff.lin_off.is_zero())
+        }
+        let f_le = self.prob.mk_le(diff.lin_terms, diff.lin_off.negate())
+        let f_ge = self.prob.mk_ge(diff.lin_terms, diff.lin_off.negate())
+        self.prob.mk_and([f_le, f_ge])
+    }
+
+    pure fn mk_val_eq_form(inout self, a LowerVal, b LowerVal) Result[SmtFormId, Text] {
+        if a.kind != b.kind { return Err("sort mismatch in `=`") }
+        match a.kind {
+            LvBool => {
+                let nb = self.prob.mk_not(b.form_id)
+                Ok(self.prob.mk_ite(a.form_id, b.form_id, nb))
+            }
+            LvInt => Ok(self.mk_lin_eq_form(a, b))
+            LvBv => {
+                if a.bv_w != b.bv_w { return Err("BitVec width mismatch in `=`") }
+                Ok(self.prob.mk_bv_atom(BvAtom.new(BvPredEq, a.bv_id, b.bv_id)))
+            }
+        }
+    }
+
+    pure fn purify_int_to_euf(inout self, v LowerVal) (TermId, Int) {
+        if v.has_euf && v.lin_terms.len() == 1 && v.lin_off.is_zero() && v.lin_terms[0].coeff.eq(BigInt.one()) {
+            return (v.euf_term, v.lin_terms[0].var_id.raw())
+        }
+        let sym = self.next_euf_sym
+        self.next_euf_sym = wrapping { self.next_euf_sym + 1 }
+        let (tid, vid) = self.prob.mk_shared_const(sym)
+        self.assert_lin_eq_global(LowerVal.mk_shared_int(vid, tid), v)
+        (tid, vid.raw())
+    }
+
+    pure fn lower_div_mod(inout self, is_div Bool, a LowerVal, d LowerVal) Result[LowerVal, Text] {
+        if a.kind != LvInt || d.kind != LvInt { return Err("div/mod requires Int operands") }
+        if d.lin_terms.len() != 0 { return Err("non-constant div/mod divisor unsupported") }
+        if d.lin_off.is_zero() { return Err("div/mod by zero unsupported") }
+        if a.lin_terms.len() == 0 {
+            let res = if is_div { Smt2Val.euc_div(a.lin_off, d.lin_off) } else { Smt2Val.euc_mod(a.lin_off, d.lin_off) }
+            return match res {
+                Some(v) => Ok(LowerVal.mk_lin([], v))
+                None => Err("div/mod constant fold failed")
+            }
+        }
+        for _, ent in self.div_cache {
+            if ent.div.eq(d.lin_off) && ent.off.eq(a.lin_off) && lia_same_lhs(ent.terms, a.lin_terms) {
+                let cv = if is_div { ent.q_var } else { ent.r_var }
+                return Ok(LowerVal.mk_lin([LinearTerm { var_id = cv, coeff = BigInt.one() }], BigInt.zero()))
+            }
+        }
+        let q_var = self.prob.mk_lia_var()
+        let r_var = self.prob.mk_lia_var()
+        self.div_cache.push(LowerDivEntry { terms = a.lin_terms, off = a.lin_off, div = d.lin_off, q_var, r_var })
+        var eq_terms = a.lin_terms
+        eq_terms.push(LinearTerm { var_id = q_var, coeff = d.lin_off.negate() })
+        eq_terms.push(LinearTerm { var_id = r_var, coeff = BigInt.from_int(-1) })
+        let eq_rhs = a.lin_off.negate()
+        let f1 = self.prob.mk_le(eq_terms, eq_rhs)
+        let f2 = self.prob.mk_ge(eq_terms, eq_rhs)
+        let rt = [LinearTerm { var_id = r_var, coeff = BigInt.one() }]
+        let f3 = self.prob.mk_ge(rt, BigInt.zero())
+        let f4 = self.prob.mk_le(rt, BigInt.from_bignat(d.lin_off.abs_nat()).sub(BigInt.one()))
+        self.prob.assert_form(f1)
+        self.prob.assert_form(f2)
+        self.prob.assert_form(f3)
+        self.prob.assert_form(f4)
+        let out_v = if is_div { q_var } else { r_var }
+        Ok(LowerVal.mk_lin([LinearTerm { var_id = out_v, coeff = BigInt.one() }], BigInt.zero()))
+    }
+
+    pure fn lower_ite(inout self, c LowerVal, t LowerVal, e LowerVal) Result[LowerVal, Text] {
+        if c.kind != LvBool || t.kind != e.kind { return Err("sort mismatch in `ite`") }
+        if c.form_id.raw() < self.prob.forms.len() {
+            let cf = self.prob.forms[c.form_id.raw()]
+            if cf.kind == SmtBoolConst {
+                if t.kind == LvBv && t.bv_w != e.bv_w { return Err("BitVec width mismatch in `ite`") }
+                return Ok(if cf.bool_val { t } else { e })
+            }
+        }
+        match t.kind {
+            LvBool => Ok(LowerVal.mk_bool(self.prob.mk_ite(c.form_id, t.form_id, e.form_id)))
+            LvInt => {
+                let res = if self.has_uf {
+                    let sym = self.next_euf_sym
+                    self.next_euf_sym = wrapping { self.next_euf_sym + 1 }
+                    let (tid, vid) = self.prob.mk_shared_const(sym)
+                    LowerVal.mk_shared_int(vid, tid)
+                } else {
+                    let vid = self.prob.mk_lia_var()
+                    LowerVal.mk_lin([LinearTerm { var_id = vid, coeff = BigInt.one() }], BigInt.zero())
+                }
+                let eq_t = self.mk_lin_eq_form(res, t)
+                let eq_e = self.mk_lin_eq_form(res, e)
+                let imp_t = self.prob.mk_implies(c.form_id, eq_t)
+                let nc = self.prob.mk_not(c.form_id)
+                let imp_e = self.prob.mk_implies(nc, eq_e)
+                self.prob.assert_form(imp_t)
+                self.prob.assert_form(imp_e)
+                Ok(res)
+            }
+            LvBv => {
+                if t.bv_w != e.bv_w || t.bv_w < 1 { return Err("BitVec width mismatch in `ite`") }
+                let v_tid = self.prob.bv_query.mk_var(t.bv_w)
+                let eq_t = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, v_tid, t.bv_id))
+                let eq_e = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, v_tid, e.bv_id))
+                let imp_t = self.prob.mk_implies(c.form_id, eq_t)
+                let nc = self.prob.mk_not(c.form_id)
+                let imp_e = self.prob.mk_implies(nc, eq_e)
+                self.prob.assert_form(imp_t)
+                self.prob.assert_form(imp_e)
+                Ok(LowerVal.mk_bv(v_tid, t.bv_w))
+            }
+        }
+    }
+
+    pure fn lower_bvmul(inout self, a LowerVal, b LowerVal) Result[LowerVal, Text] {
+        if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 || a.bv_w > 256 {
+            return Err("bvmul sort/width mismatch")
+        }
+        let w = a.bv_w
+        if a.bv_is_c && b.bv_is_c {
+            let prod = a.bv_cval.mul(b.bv_cval).bit_and(smt2_bv_mask(w))
+            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, prod), w, prod))
+        }
+        let (x, c) = if a.bv_is_c {
+            (b, a.bv_cval)
+        } else if b.bv_is_c {
+            (a, b.bv_cval)
+        } else {
+            return Err("non-constant bvmul unsupported")
+        }
+        if c.is_zero() {
+            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, BigNat.zero()), w, BigNat.zero()))
+        }
+        if c.is_one() { return Ok(x) }
+        var shifts List[Int] = []
+        var k = 0
+        while k < w {
+            if !c.shift_right(BigNat.from_int(k)).bit_and(BigNat.one()).is_zero() {
+                shifts.push(k)
+                if shifts.len() > 12 { return Err("bvmul constant popcount too high") }
+            }
+            k = k + 1
+        }
+        var acc = BvTermId.from(0)
+        for i, sh in shifts {
+            let term = if sh == 0 {
+                x.bv_id
+            } else {
+                let csh = self.prob.bv_query.mk_const_int(w, sh)
+                self.prob.bv_query.mk_shl(x.bv_id, csh)
+            }
+            acc = if i == 0 { term } else { self.prob.bv_query.mk_add(acc, term) }
+        }
+        Ok(LowerVal.mk_bv(acc, w))
+    }
+
+    pure fn lower_bv_bin(inout self, op Text, a LowerVal, b LowerVal) Result[LowerVal, Text] {
+        if op == "bvmul" { return self.lower_bvmul(a, b) }
+        if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 {
+            return Err("bv op sort/width mismatch: " ++ op)
+        }
+        let w = a.bv_w
+        if op == "bvadd" {
+            let id = self.prob.bv_query.mk_add(a.bv_id, b.bv_id)
+            if a.bv_is_c && b.bv_is_c {
+                return Ok(LowerVal.mk_bv_const(id, w, a.bv_cval.add(b.bv_cval)))
+            }
+            return Ok(LowerVal.mk_bv(id, w))
+        }
+        if op == "bvsub" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_sub(a.bv_id, b.bv_id), w)) }
+        if op == "bvand" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_and(a.bv_id, b.bv_id), w)) }
+        if op == "bvor" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_or(a.bv_id, b.bv_id), w)) }
+        if op == "bvxor" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_xor(a.bv_id, b.bv_id), w)) }
+        if op == "bvnand" {
+            let t = self.prob.bv_query.mk_and(a.bv_id, b.bv_id)
+            return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_not(t), w))
+        }
+        if op == "bvnor" {
+            let t = self.prob.bv_query.mk_or(a.bv_id, b.bv_id)
+            return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_not(t), w))
+        }
+        if op == "bvxnor" {
+            let t = self.prob.bv_query.mk_xor(a.bv_id, b.bv_id)
+            return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_not(t), w))
+        }
+        if op == "bvcomp" {
+            let eq = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, a.bv_id, b.bv_id))
+            let b1 = LowerVal.mk_bv_const(self.prob.bv_query.mk_const(1, BigNat.one()), 1, BigNat.one())
+            let b0 = LowerVal.mk_bv_const(self.prob.bv_query.mk_const(1, BigNat.zero()), 1, BigNat.zero())
+            return self.lower_ite(LowerVal.mk_bool(eq), b1, b0)
+        }
+        if op == "bvshl" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_shl(a.bv_id, b.bv_id), w)) }
+        if op == "bvlshr" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_lshr(a.bv_id, b.bv_id), w)) }
+        if op == "bvashr" { return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_ashr(a.bv_id, b.bv_id), w)) }
+        if op == "bvult" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredUlt, a.bv_id, b.bv_id)))) }
+        if op == "bvule" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredUle, a.bv_id, b.bv_id)))) }
+        if op == "bvugt" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredUlt, b.bv_id, a.bv_id)))) }
+        if op == "bvuge" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredUle, b.bv_id, a.bv_id)))) }
+        if op == "bvslt" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredSlt, a.bv_id, b.bv_id)))) }
+        if op == "bvsle" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredSle, a.bv_id, b.bv_id)))) }
+        if op == "bvsgt" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredSlt, b.bv_id, a.bv_id)))) }
+        if op == "bvsge" { return Ok(LowerVal.mk_bool(self.prob.mk_bv_atom(BvAtom.new(BvPredSle, b.bv_id, a.bv_id)))) }
+        Err("unsupported operator: " ++ op)
+    }
+
+    pure fn lower_idx_app(inout self, op Text, pa Int, pb Int, a LowerVal) Result[LowerVal, Text] {
+        if a.kind != LvBv || a.bv_w < 1 { return Err("indexed op requires BitVec") }
+        let w = a.bv_w
+        if op == "extract" {
+            if pb < 0 || pa < pb || pa >= w { return Err("extract indices out of range") }
+            let nw = wrapping { pa - pb + 1 }
+            return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_extract(a.bv_id, pa, pb), nw))
+        }
+        if op == "zero_extend" || op == "sign_extend" {
+            if pa < 0 { return Err("negative extend amount") }
+            if pa == 0 { return Ok(a) }
+            let nw = wrapping { w + pa }
+            if nw > 256 { return Err("extended BitVec width exceeds 256") }
+            let tid = if op == "zero_extend" {
+                self.prob.bv_query.mk_zext(a.bv_id, nw)
+            } else {
+                self.prob.bv_query.mk_sext(a.bv_id, nw)
+            }
+            return Ok(LowerVal.mk_bv(tid, nw))
+        }
+        if op == "repeat" {
+            if pa < 1 { return Err("repeat count must be >= 1") }
+            let nw = wrapping { w * pa }
+            if nw > 256 { return Err("repeat BitVec width exceeds 256") }
+            var cur = a.bv_id
+            var k = 1
+            while k < pa {
+                cur = self.prob.bv_query.mk_concat(cur, a.bv_id)
+                k = wrapping { k + 1 }
+            }
+            return Ok(LowerVal.mk_bv(cur, nw))
+        }
+        Err("unsupported indexed op: " ++ op)
+    }
+
+    pure fn lower_builtin_app(inout self, op Text, vals List[LowerVal]) Result[LowerVal, Text] {
+        let n = vals.len()
+        if op == "not" {
+            if n != 1 || vals[0].kind != LvBool { return Err("bad `not`") }
+            return Ok(LowerVal.mk_bool(self.prob.mk_not(vals[0].form_id)))
+        }
+        if op == "and" {
+            if n == 0 { return Ok(LowerVal.mk_bool(self.prob.mk_bool_const(true))) }
+            var fs List[SmtFormId] = []
+            for _, v in vals {
+                if v.kind != LvBool { return Err("bad `and` sort") }
+                fs.push(v.form_id)
+            }
+            if fs.len() == 1 { return Ok(LowerVal.mk_bool(fs[0])) }
+            return Ok(LowerVal.mk_bool(self.prob.mk_and(fs)))
+        }
+        if op == "or" {
+            if n == 0 { return Ok(LowerVal.mk_bool(self.prob.mk_bool_const(false))) }
+            var fs List[SmtFormId] = []
+            for _, v in vals {
+                if v.kind != LvBool { return Err("bad `or` sort") }
+                fs.push(v.form_id)
+            }
+            if fs.len() == 1 { return Ok(LowerVal.mk_bool(fs[0])) }
+            return Ok(LowerVal.mk_bool(self.prob.mk_or(fs)))
+        }
+        if op == "=>" {
+            if n < 2 { return Err("bad `=>`") }
+            for _, v in vals { if v.kind != LvBool { return Err("bad `=>` sort") } }
+            var acc = vals[wrapping { n - 1 }].form_id
+            var i = wrapping { n - 2 }
+            while i >= 0 {
+                acc = self.prob.mk_implies(vals[i].form_id, acc)
+                i = wrapping { i - 1 }
+            }
+            return Ok(LowerVal.mk_bool(acc))
+        }
+        if op == "xor" {
+            if n < 2 || vals[0].kind != LvBool { return Err("bad `xor`") }
+            var acc = vals[0].form_id
+            var i = 1
+            while i < n {
+                if vals[i].kind != LvBool { return Err("bad `xor` sort") }
+                let nb = self.prob.mk_not(vals[i].form_id)
+                acc = self.prob.mk_ite(acc, nb, vals[i].form_id)
+                i = wrapping { i + 1 }
+            }
+            return Ok(LowerVal.mk_bool(acc))
+        }
+        if op == "ite" {
+            if n != 3 { return Err("bad `ite` arity") }
+            return self.lower_ite(vals[0], vals[1], vals[2])
+        }
+        if op == "=" {
+            if n < 2 { return Err("bad `=`") }
+            if n == 2 { return Ok(LowerVal.mk_bool(self.mk_val_eq_form(vals[0], vals[1])?)) }
+            var eqs List[SmtFormId] = []
+            var i = 0
+            while i + 1 < n {
+                eqs.push(self.mk_val_eq_form(vals[i], vals[wrapping { i + 1 }])?)
+                i = wrapping { i + 1 }
+            }
+            return Ok(LowerVal.mk_bool(self.prob.mk_and(eqs)))
+        }
+        if op == "distinct" {
+            if n < 2 { return Err("bad `distinct`") }
+            if n > 24 { return Err("distinct arity too large") }
+            if n == 2 {
+                let eq = self.mk_val_eq_form(vals[0], vals[1])?
+                return Ok(LowerVal.mk_bool(self.prob.mk_not(eq)))
+            }
+            var neqs List[SmtFormId] = []
+            var i = 0
+            while i < n {
+                var j = wrapping { i + 1 }
+                while j < n {
+                    let eq = self.mk_val_eq_form(vals[i], vals[j])?
+                    neqs.push(self.prob.mk_not(eq))
+                    j = wrapping { j + 1 }
+                }
+                i = wrapping { i + 1 }
+            }
+            return Ok(LowerVal.mk_bool(self.prob.mk_and(neqs)))
+        }
+        if op == "+" {
+            if n < 1 || vals[0].kind != LvInt { return Err("bad `+`") }
+            var acc = vals[0]
+            var i = 1
+            while i < n {
+                if vals[i].kind != LvInt { return Err("bad `+` sort") }
+                acc = acc.add_int(vals[i])
+                i = wrapping { i + 1 }
+            }
+            return Ok(acc)
+        }
+        if op == "-" {
+            if n < 1 || vals[0].kind != LvInt { return Err("bad `-`") }
+            if n == 1 { return Ok(vals[0].scale_int(BigInt.from_int(-1))) }
+            var acc = vals[0]
+            var i = 1
+            while i < n {
+                if vals[i].kind != LvInt { return Err("bad `-` sort") }
+                acc = acc.sub_int(vals[i])
+                i = wrapping { i + 1 }
+            }
+            return Ok(acc)
+        }
+        if op == "*" {
+            if n < 2 || vals[0].kind != LvInt { return Err("bad `*`") }
+            var acc = vals[0]
+            var i = 1
+            while i < n {
+                let cur = vals[i]
+                if cur.kind != LvInt { return Err("bad `*` sort") }
+                if acc.lin_terms.len() == 0 {
+                    acc = cur.scale_int(acc.lin_off)
+                } else if cur.lin_terms.len() == 0 {
+                    acc = acc.scale_int(cur.lin_off)
+                } else {
+                    return Err("nonlinear integer multiplication unsupported")
+                }
+                i = wrapping { i + 1 }
+            }
+            return Ok(acc)
+        }
+        if op == "abs" {
+            if n != 1 || vals[0].kind != LvInt { return Err("bad `abs`") }
+            let ge0 = self.prob.mk_ge(vals[0].lin_terms, vals[0].lin_off.negate())
+            return self.lower_ite(LowerVal.mk_bool(ge0), vals[0], vals[0].scale_int(BigInt.from_int(-1)))
+        }
+        if op == "div" || op == "mod" {
+            if n != 2 { return Err("bad `div`/`mod` arity") }
+            return self.lower_div_mod(op == "div", vals[0], vals[1])
+        }
+        if op.match("<" | "<=" | ">" | ">=") {
+            if n < 2 { return Err("bad int comparison") }
+            for _, v in vals { if v.kind != LvInt { return Err("bad int comparison sort") } }
+            var cmps List[SmtFormId] = []
+            var i = 0
+            while i + 1 < n {
+                let a = vals[i]
+                let b = vals[wrapping { i + 1 }]
+                let diff = if op.match("<" | "<=") { a.sub_int(b) } else { b.sub_int(a) }
+                let strict = op == "<" || op == ">"
+                let f = if diff.lin_terms.len() == 0 {
+                    let ok = if strict { diff.lin_off.is_neg() } else { diff.lin_off.le(BigInt.zero()) }
+                    self.prob.mk_bool_const(ok)
+                } else if strict {
+                    self.prob.mk_lt(diff.lin_terms, diff.lin_off.negate())
+                } else {
+                    self.prob.mk_le(diff.lin_terms, diff.lin_off.negate())
+                }
+                cmps.push(f)
+                i = wrapping { i + 1 }
+            }
+            if cmps.len() == 1 { return Ok(LowerVal.mk_bool(cmps[0])) }
+            return Ok(LowerVal.mk_bool(self.prob.mk_and(cmps)))
+        }
+        if op == "bvnot" {
+            if n != 1 || vals[0].kind != LvBv || vals[0].bv_w < 1 { return Err("bad `bvnot`") }
+            let id = self.prob.bv_query.mk_not(vals[0].bv_id)
+            if vals[0].bv_is_c {
+                return Ok(LowerVal.mk_bv_const(id, vals[0].bv_w, smt2_bv_mask(vals[0].bv_w).bit_xor(vals[0].bv_cval)))
+            }
+            return Ok(LowerVal.mk_bv(id, vals[0].bv_w))
+        }
+        if op == "bvneg" {
+            if n != 1 || vals[0].kind != LvBv { return Err("bad `bvneg`") }
+            let w = vals[0].bv_w
+            if w < 1 { return Err("bad `bvneg`") }
+            let id = self.prob.bv_query.mk_neg(vals[0].bv_id)
+            if vals[0].bv_is_c {
+                let p = BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.zero()
+                return Ok(LowerVal.mk_bv_const(id, w, p.sub(vals[0].bv_cval)))
+            }
+            return Ok(LowerVal.mk_bv(id, w))
+        }
+        if op == "concat" {
+            if n < 2 || vals[0].kind != LvBv || vals[0].bv_w < 1 { return Err("bad `concat`") }
+            var cur = vals[0]
+            var i = 1
+            while i < n {
+                let nxt = vals[i]
+                if nxt.kind != LvBv || nxt.bv_w < 1 { return Err("bad `concat` sort") }
+                let nw = wrapping { cur.bv_w + nxt.bv_w }
+                if nw > 256 { return Err("concat width exceeds 256") }
+                cur = LowerVal.mk_bv(self.prob.bv_query.mk_concat(cur.bv_id, nxt.bv_id), nw)
+                i = wrapping { i + 1 }
+            }
+            return Ok(cur)
+        }
+        if op.match("bvadd" | "bvmul" | "bvand" | "bvor" | "bvxor") && n >= 2 {
+            var cur = vals[0]
+            var i = 1
+            while i < n {
+                cur = self.lower_bv_bin(op, cur, vals[i])?
+                i = wrapping { i + 1 }
+            }
+            return Ok(cur)
+        }
+        if n == 2 {
+            return self.lower_bv_bin(op, vals[0], vals[1])
+        }
+        Err("unsupported operator: " ++ op)
+    }
+
+    pure fn lower_sym(
+        inout self,
+        script Smt2Script,
+        name Text,
+        env List[LocalBinding],
+        active_defs List[Text],
+        depth Int,
+    ) Result[LowerVal, Text] {
+        var i = wrapping { env.len() - 1 }
+        while i >= 0 {
+            if env[i].name == name { return Ok(env[i].val) }
+            i = wrapping { i - 1 }
+        }
+        for _, v in self.vars {
+            if v.name == name {
+                match v.sort.kind {
+                    SortBool => {
+                        let fid = self.prob.forms.len()
+                        let z = SmtFormId.from(0)
+                        self.prob.forms.push(SmtForm {
+                                kind = SmtBoolVar, bool_val = false, idx = v.bool_idx,
+                                a = z, b = z, c = z, args = [],
+                        })
+                        return Ok(LowerVal.mk_bool(SmtFormId.from(fid)))
+                    }
+                    SortInt => {
+                        if v.lia_var < 0 { return Err("invalid Int var") }
+                        let vid = VarId.from(v.lia_var)
+                        if v.euf_term >= 0 {
+                            return Ok(LowerVal.mk_shared_int(vid, TermId.from(v.euf_term)))
+                        }
+                        return Ok(LowerVal.mk_lin([LinearTerm { var_id = vid, coeff = BigInt.one() }], BigInt.zero()))
+                    }
+                    SortBv => return Ok(LowerVal.mk_bv(v.bv_tid, v.sort.width))
+                }
+            }
+        }
+        let dfi = script.find_def_idx(name)
+        if dfi >= 0 {
+            let def = script.defs[dfi]
+            if def.param_names.len() == 0 {
+                if smt2_text_in_list(active_defs, name) { return Err("recursive define-fun unsupported") }
+                var next_ad = active_defs
+                next_ad.push(name)
+                let res = self.lower_expr(script, def.body, [], next_ad, wrapping { depth + 1 })?
+                if !res.matches_sort(def.ret_sort) { return Err("define-fun return sort mismatch") }
+                return Ok(res)
+            }
+        }
+        Err("unknown symbol: " ++ name)
+    }
+
+    pure fn lower_expr(
+        inout self,
+        script Smt2Script,
+        eid Smt2ExprId,
+        env List[LocalBinding],
+        active_defs List[Text],
+        depth Int,
+    ) Result[LowerVal, Text] {
+        if depth > 128 { return Err("lowering recursion depth exceeded") }
+        let idx = eid.raw()
+        if idx >= script.exprs.len() { return Err("expr id out of bounds") }
+        let e = script.exprs[idx]
+        let d1 = wrapping { depth + 1 }
+        match e.kind {
+            E2Bool => Ok(LowerVal.mk_bool(self.prob.mk_bool_const(e.bool_val)))
+            E2Int => Ok(LowerVal.mk_lin([], e.int_val))
+            E2BvLit => {
+                if e.param_a < 1 || e.param_a > 256 { return Err("BitVec literal width unsupported") }
+                let tid = self.prob.bv_query.mk_const(e.param_a, e.nat_val)
+                Ok(LowerVal.mk_bv_const(tid, e.param_a, e.nat_val))
+            }
+            E2Sym => self.lower_sym(script, e.name, env, active_defs, depth)
+            E2Let => {
+                if smt2_has_dup_names(e.bind_names) || e.args.len() != 1 { return Err("invalid let") }
+                var lvals List[LowerVal] = []
+                for _, bv in e.bind_vals {
+                    lvals.push(self.lower_expr(script, bv, env, active_defs, d1)?)
+                }
+                var next_env = env
+                for i, bn in e.bind_names {
+                    next_env.push(LocalBinding { name = bn, val = lvals[i] })
+                }
+                self.lower_expr(script, e.args[0], next_env, active_defs, d1)
+            }
+            E2IdxApp => {
+                if e.args.len() != 1 { return Err("indexed op expects 1 arg") }
+                let av = self.lower_expr(script, e.args[0], env, active_defs, d1)?
+                self.lower_idx_app(e.name, e.param_a, e.param_b, av)
+            }
+            E2App => {
+                if e.args.len() == 0 && e.name != "and" && e.name != "or" {
+                    return self.lower_sym(script, e.name, env, active_defs, depth)
+                }
+                var vals List[LowerVal] = []
+                for _, a in e.args {
+                    vals.push(self.lower_expr(script, a, env, active_defs, d1)?)
+                }
+                let dfi = script.find_def_idx(e.name)
+                if dfi >= 0 {
+                    let def = script.defs[dfi]
+                    if def.param_names.len() != vals.len() || smt2_has_dup_names(def.param_names) {
+                        return Err("define-fun arity/param mismatch")
+                    }
+                    if smt2_text_in_list(active_defs, e.name) { return Err("recursive define-fun unsupported") }
+                    var call_env List[LocalBinding] = []
+                    for i, pn in def.param_names {
+                        if !vals[i].matches_sort(def.param_sorts[i]) { return Err("define-fun arg sort mismatch") }
+                        call_env.push(LocalBinding { name = pn, val = vals[i] })
+                    }
+                    var next_ad = active_defs
+                    next_ad.push(e.name)
+                    let res = self.lower_expr(script, def.body, call_env, next_ad, d1)?
+                    if !res.matches_sort(def.ret_sort) { return Err("define-fun return sort mismatch") }
+                    return Ok(res)
+                }
+                let dci = script.find_decl_idx(e.name)
+                if dci >= 0 {
+                    let decl = script.decls[dci]
+                    if decl.arg_sorts.len() != vals.len() { return Err("UF arity mismatch") }
+                    var arg_tids List[TermId] = []
+                    var arg_vids List[Int] = []
+                    for i, ps in decl.arg_sorts {
+                        if !vals[i].matches_sort(ps) { return Err("UF arg sort mismatch") }
+                        let (atid, avid) = self.purify_int_to_euf(vals[i])
+                        arg_tids.push(atid)
+                        arg_vids.push(avid)
+                    }
+                    let fsym = wrapping { 1000 + dci }
+                    let app_t = self.prob.mk_euf_app(fsym, arg_tids)
+                    if decl.ret_sort.kind == SortInt {
+                        let ex_v = self.prob.term_lia_var[app_t.raw()]
+                        let vid = if ex_v >= 0 {
+                            VarId.from(ex_v)
+                        } else {
+                            let nv = self.prob.mk_lia_var()
+                            self.prob.link_euf_lia(app_t, nv)
+                            nv
+                        }
+                        self.uf_apps.push(LowerUfApp {
+                                name = e.name, is_bool = false, arg_vars = arg_vids,
+                                ret_var = vid.raw(), ret_term = app_t.raw(),
+                        })
+                        return Ok(LowerVal.mk_shared_int(vid, app_t))
+                    }
+                    let eq_true = self.prob.mk_eq(app_t, self.uf_true_t)
+                    self.uf_apps.push(LowerUfApp {
+                            name = e.name, is_bool = true, arg_vars = arg_vids,
+                            ret_var = -1, ret_term = app_t.raw(),
+                    })
+                    return Ok(LowerVal.mk_bool(eq_true))
+                }
+                self.lower_builtin_app(e.name, vals)
+            }
+        }
+    }
+}

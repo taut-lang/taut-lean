@@ -3,6 +3,7 @@
 // Usage:
 //   taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--verbose] <bundle.ndjson>
 //   taut-lean verify-file [--strict] [--allow-axiom <name>]... [--verbose] <file.lean>
+//   taut-lean solve-smt2 [--fuel <n>] [--verbose] <file.smt2>
 //   taut-lean worker
 //   taut-lean --help
 
@@ -11,7 +12,7 @@ import std.os.fs
 import std.os.io
 import std.text
 import std.time
-import taut_lean.formal_core.{KernelError}
+import taut_lean.formal_core.{KernelError, Smt2Status, Smt2Solver}
 import taut_lean.lean_kernel.{KernelState, CheckOptions, CheckSummary, CheckStats}
 import taut_lean.lean_front.{FrontOptions, Elaborator, WorkerState}
 
@@ -24,6 +25,7 @@ pub record CliConfig {
     pub allow_axioms    List[Text]
     pub roots_file      Text
     pub bundle_path     Text
+    pub fuel            Int
 }
 
 pure fn usage_text() Text {
@@ -31,13 +33,34 @@ pure fn usage_text() Text {
         ++ "USAGE:\n"
         ++ "  taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--verbose] <bundle.ndjson>\n"
         ++ "  taut-lean verify-file [--strict] [--allow-axiom <name>]... [--verbose] <file.lean>\n"
+        ++ "  taut-lean solve-smt2 [--fuel <n>] [--verbose] <file.smt2>\n"
         ++ "  taut-lean worker\n"
         ++ "  taut-lean --help\n"
         ++ "OPTIONS:\n"
         ++ "  --strict              Strict axiom budget (check: propext/choice/Quot.sound; verify-file: zero axioms)\n"
         ++ "  --allow-axiom <name>  Compatible mode: allow additional named axiom (repeatable)\n"
         ++ "  --roots <file>        Verify and audit transitive axioms for newline-separated root theorems\n"
+        ++ "  --fuel <n>            Step fuel budget for solve-smt2 (default: 10000)\n"
         ++ "  --verbose             Print timing, #check/#print axioms, and per-root axiom breakdown\n"
+}
+
+pure fn parse_nonneg_flag_int(s Text) Result[Int, Text] {
+    let t = s.trim()
+    let n = t.len()
+    if n == 0 || n > 12 {
+        return Err("invalid integer value: " ++ s)
+    }
+    var acc = 0
+    var i = 0
+    while i < n {
+        let b = t.byte_at(i)
+        if b < 48 || b > 57 {
+            return Err("invalid integer value: " ++ s)
+        }
+        acc = wrapping { acc * 10 + (b - 48) }
+        i = wrapping { i + 1 }
+    }
+    Ok(acc)
 }
 
 pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
@@ -52,6 +75,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
                 allow_axioms = empty_ax,
                 roots_file = "",
                 bundle_path = "",
+                fuel = Smt2Solver.default_fuel(),
         })
     }
     var subcmd = ""
@@ -62,6 +86,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
     var allow_axioms List[Text] = []
     var roots_file = ""
     var bundle_path = ""
+    var fuel = Smt2Solver.default_fuel()
     var i = 0
     while i < argv.len() {
         let tok = argv[i]
@@ -109,6 +134,19 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
             i = wrapping { i + 1 }
             continue
         }
+        if tok == "--fuel" {
+            if i + 1 >= argv.len() {
+                return Err("missing value for --fuel")
+            }
+            fuel = parse_nonneg_flag_int(argv[wrapping { i + 1 }])?
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok.starts_with("--fuel=") {
+            fuel = parse_nonneg_flag_int(tok[7..])?
+            i = wrapping { i + 1 }
+            continue
+        }
         if tok.starts_with("-") {
             return Err("unknown option: " ++ tok)
         }
@@ -131,13 +169,20 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
                 allow_axioms,
                 roots_file,
                 bundle_path,
+                fuel,
         })
     }
-    if !subcmd.match("check" | "verify-file" | "worker") {
-        return Err("expected subcommand `check`, `verify-file`, or `worker`, got `" ++ subcmd ++ "`")
+    if !subcmd.match("check" | "verify-file" | "solve-smt2" | "worker") {
+        return Err("expected subcommand `check`, `verify-file`, `solve-smt2`, or `worker`, got `" ++ subcmd ++ "`")
     }
     if subcmd != "worker" && bundle_path.len() == 0 {
-        let label = if subcmd == "verify-file" { "<file.lean>" } else { "<bundle.ndjson>" }
+        let label = if subcmd == "verify-file" {
+            "<file.lean>"
+        } else if subcmd == "solve-smt2" {
+            "<file.smt2>"
+        } else {
+            "<bundle.ndjson>"
+        }
         return Err("missing " ++ label ++ " path")
     }
     Ok(CliConfig {
@@ -149,6 +194,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
             allow_axioms,
             roots_file,
             bundle_path,
+            fuel,
     })
 }
 
@@ -239,6 +285,43 @@ fn run_verify_file(cfg CliConfig) Int {
     0
 }
 
+fn run_solve_smt2(cfg CliConfig) Int {
+    let src = match fs.read(cfg.bundle_path) {
+        Ok(s) => s
+        Err(e) => {
+            io.eprintln("error: failed to read `" ++ cfg.bundle_path ++ "`: " ++ e.message())
+            return 2
+        }
+    }
+    let t0 = time.Instant.now()
+    let res = Smt2Solver.new(cfg.fuel).solve_text(src)
+    let ms = t0.elapsed_ms()
+    match res.status {
+        Smt2Unsat => {
+            io.println("UNSAT [certified=" ++ res.cert_kind ++ "]")
+            if cfg.verbose { io.println("  elapsed=" ++ text.from_int(ms) ++ "ms") }
+            0
+        }
+        Smt2Sat => {
+            io.println("SAT")
+            if cfg.verbose {
+                io.println("  model=" ++ res.model.to_json())
+                io.println("  elapsed=" ++ text.from_int(ms) ++ "ms")
+            }
+            0
+        }
+        Smt2Unknown => {
+            io.println("UNKNOWN [" ++ res.reason ++ "]")
+            if cfg.verbose { io.println("  elapsed=" ++ text.from_int(ms) ++ "ms") }
+            0
+        }
+        Smt2Error => {
+            io.eprintln("error: " ++ res.reason)
+            2
+        }
+    }
+}
+
 pub fn run_cli(argv List[Text]) Int {
     let cfg = match parse_cli_args(argv) {
         Ok(c) => c
@@ -254,6 +337,9 @@ pub fn run_cli(argv List[Text]) Int {
     }
     if cfg.subcmd == "verify-file" {
         return run_verify_file(cfg)
+    }
+    if cfg.subcmd == "solve-smt2" {
+        return run_solve_smt2(cfg)
     }
     if cfg.subcmd == "worker" {
         let ws = match WorkerState.new() {

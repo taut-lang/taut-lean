@@ -1,0 +1,842 @@
+// formal_core/smt2_parser.taut
+// Lean-independent, zero-unsafe SMT-LIB2 S-expression lexer & command/AST parser.
+// Supports the full `taut-prove` QF_LIA / QF_BV / QF_UFLIA surface:
+//   - `;` comments, `|quoted symbols|`, `#x...`, `#b...`, `(_ bvN W)`
+//   - `(set-logic ...)`, `(set-option ...)`, `(set-info ...)`, `(declare-const ...)`,
+//     `(declare-fun ...)`, `(define-fun ...)`, `(assert ...)`, `(push/pop ...)`,
+//     `(check-sat)`, `(check-sat-using ...)`, `(get-model)`, `(exit)`
+//   - Exact `BigInt` / `BigNat` literals, `let` parallel bindings, indexed BV ops
+//     (`(_ extract hi lo)`, `(_ zero_extend k)`, `(_ sign_extend k)`, `(_ repeat n)`).
+// Valid SMT-LIB2 constructs outside the certified fragment record `script.unsupported`
+// so `Smt2Solver` fails closed to `unknown` without crashing; malformed syntax returns `Err`.
+
+import std.ffi
+import std.text
+
+/// Arena handle for a parsed SMT-LIB2 expression inside `Smt2Script`.
+@derive(Eq, Ord, Hash, Display)
+pub type Smt2ExprId = Int where self >= 0
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum Smt2SortKind {
+    SortBool = 0
+    SortInt  = 1
+    SortBv   = 2
+}
+
+pub record Smt2Sort {
+    pub kind  Smt2SortKind
+    pub width Int
+}
+
+impl Smt2Sort {
+    pub pure fn bool_sort() Smt2Sort { Smt2Sort { kind = SortBool, width = 0 } }
+    pub pure fn int_sort() Smt2Sort { Smt2Sort { kind = SortInt, width = 0 } }
+    pub pure fn bv_sort(width Int) Smt2Sort { Smt2Sort { kind = SortBv, width } }
+
+    pub pure fn eq(self, other Smt2Sort) Bool {
+        self.kind == other.kind && self.width == other.width
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum Smt2ExprKind {
+    E2Bool   = 0
+    E2Int    = 1
+    E2BvLit  = 2
+    E2Sym    = 3
+    E2App    = 4
+    E2IdxApp = 5
+    E2Let    = 6
+}
+
+pub record Smt2Expr {
+    pub kind       Smt2ExprKind
+    pub bool_val   Bool
+    pub int_val    BigInt
+    pub nat_val    BigNat
+    pub name       Text
+    pub param_a    Int
+    pub param_b    Int
+    pub args       List[Smt2ExprId]
+    pub bind_names List[Text]
+    pub bind_vals  List[Smt2ExprId]
+}
+
+pub record Smt2Decl {
+    pub name      Text
+    pub arg_sorts List[Smt2Sort]
+    pub ret_sort  Smt2Sort
+}
+
+pub record Smt2FunDef {
+    pub name        Text
+    pub param_names List[Text]
+    pub param_sorts List[Smt2Sort]
+    pub ret_sort    Smt2Sort
+    pub body        Smt2ExprId
+}
+
+pub record Smt2Script {
+    pub logic       Text
+    pub decls       List[Smt2Decl]
+    pub defs        List[Smt2FunDef]
+    pub exprs       List[Smt2Expr]
+    pub assertions  List[Smt2ExprId]
+    pub has_check   Bool
+    pub unsupported Text
+}
+
+impl Smt2Script {
+    pub pure fn new() Smt2Script {
+        Smt2Script {
+            logic = "",
+            decls = [],
+            defs = [],
+            exprs = [],
+            assertions = [],
+            has_check = false,
+            unsupported = "",
+        }
+    }
+
+    pub pure fn find_decl_idx(self, name Text) Int {
+        var i = wrapping { self.decls.len() - 1 }
+        while i >= 0 {
+            if self.decls[i].name == name { return i }
+            i = wrapping { i - 1 }
+        }
+        -1
+    }
+
+    pub pure fn find_def_idx(self, name Text) Int {
+        var i = wrapping { self.defs.len() - 1 }
+        while i >= 0 {
+            if self.defs[i].name == name { return i }
+            i = wrapping { i - 1 }
+        }
+        -1
+    }
+}
+
+pure fn smt2_is_sym_char(b Int) Bool {
+    if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+        return true
+    }
+    b.match(33 | 36 | 37 | 38 | 42 | 43 | 45 | 46 | 47 | 60 | 61 | 62 | 63 | 64 | 94 | 95 | 126)
+}
+
+pure fn smt2_hex_val(b Int) Int {
+    if b >= 48 && b <= 57 { return wrapping { b - 48 } }
+    if b >= 65 && b <= 70 { return wrapping { b - 55 } }
+    if b >= 97 && b <= 102 { return wrapping { b - 87 } }
+    -1
+}
+
+pure fn smt2_parse_small_nonneg(s Text) Option[Int] {
+    let n = s.len()
+    if n == 0 || n > 12 { return None }
+    var acc = 0
+    var i = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return None }
+        acc = wrapping { acc * 10 + (b - 48) }
+        i = wrapping { i + 1 }
+    }
+    Some(acc)
+}
+
+record PushFrame {
+    decls_len Int
+    defs_len  Int
+    asrt_len  Int
+}
+
+pub record Smt2Parser {
+    src         Text
+    pos         Int
+    len         Int
+    line        Int
+    exprs       List[Smt2Expr]
+    unsupported Text
+}
+
+impl Smt2Parser {
+    pub pure fn new(src Text) Smt2Parser {
+        Smt2Parser { src, pos = 0, len = src.len(), line = 1, exprs = [], unsupported = "" }
+    }
+
+    pure fn note_unsupported(inout self, reason Text) {
+        if self.unsupported.len() == 0 {
+            self.unsupported = reason
+        }
+    }
+
+    pure fn err_at(self, msg Text) Text {
+        "line " ++ text.from_int(self.line) ++ ": " ++ msg
+    }
+
+    pure fn push_expr(inout self, e Smt2Expr) Smt2ExprId {
+        let id = self.exprs.len()
+        self.exprs.push(e)
+        Smt2ExprId.from(id)
+    }
+
+    pure fn mk_bool_expr(inout self, v Bool) Smt2ExprId {
+        self.push_expr(Smt2Expr {
+                kind = E2Bool, bool_val = v, int_val = BigInt.zero(), nat_val = BigNat.zero(),
+                name = "", param_a = 0, param_b = 0, args = [], bind_names = [], bind_vals = [],
+        })
+    }
+
+    pure fn mk_int_expr(inout self, v BigInt) Smt2ExprId {
+        self.push_expr(Smt2Expr {
+                kind = E2Int, bool_val = false, int_val = v, nat_val = BigNat.zero(),
+                name = "", param_a = 0, param_b = 0, args = [], bind_names = [], bind_vals = [],
+        })
+    }
+
+    pure fn mk_bv_expr(inout self, w Int, v BigNat) Smt2ExprId {
+        self.push_expr(Smt2Expr {
+                kind = E2BvLit, bool_val = false, int_val = BigInt.zero(), nat_val = v,
+                name = "", param_a = w, param_b = 0, args = [], bind_names = [], bind_vals = [],
+        })
+    }
+
+    pure fn mk_sym_expr(inout self, name Text) Smt2ExprId {
+        self.push_expr(Smt2Expr {
+                kind = E2Sym, bool_val = false, int_val = BigInt.zero(), nat_val = BigNat.zero(),
+                name, param_a = 0, param_b = 0, args = [], bind_names = [], bind_vals = [],
+        })
+    }
+
+    pure fn skip_ws(inout self) {
+        var p = self.pos
+        let n = self.len
+        var ln = self.line
+        while p < n {
+            let b = self.src.byte_at(p)
+            if b.match(32 | 9 | 13) {
+                p = wrapping { p + 1 }
+            } else if b == 10 {
+                p = wrapping { p + 1 }
+                ln = wrapping { ln + 1 }
+            } else if b == 59 {
+                p = wrapping { p + 1 }
+                while p < n && self.src.byte_at(p) != 10 {
+                    p = wrapping { p + 1 }
+                }
+            } else {
+                break
+            }
+        }
+        self.pos = p
+        self.line = ln
+    }
+
+    pure fn peek(inout self) Int {
+        self.skip_ws()
+        if self.pos < self.len { self.src.byte_at(self.pos) } else { -1 }
+    }
+
+    pure fn expect_char(inout self, ch Int, label Text) Result[Bool, Text] {
+        let b = self.peek()
+        if b != ch {
+            return Err(self.err_at("expected `" ++ label ++ "`"))
+        }
+        self.pos = wrapping { self.pos + 1 }
+        Ok(true)
+    }
+
+    pure fn read_string_lit(inout self) Result[Text, Text] {
+        self.skip_ws()
+        if self.pos >= self.len || self.src.byte_at(self.pos) != 34 {
+            return Err(self.err_at("expected string literal"))
+        }
+        self.pos = wrapping { self.pos + 1 }
+        let tb = text.TextBuilder.new()
+        while self.pos < self.len {
+            let b = self.src.byte_at(self.pos)
+            self.pos = wrapping { self.pos + 1 }
+            if b == 10 { self.line = wrapping { self.line + 1 } }
+            if b == 34 {
+                if self.pos < self.len && self.src.byte_at(self.pos) == 34 {
+                    self.pos = wrapping { self.pos + 1 }
+                    tb.push_byte(34)
+                } else {
+                    return Ok(tb.finish())
+                }
+            } else {
+                tb.push_byte(b)
+            }
+        }
+        Err(self.err_at("unterminated string literal"))
+    }
+
+    pure fn read_symbol(inout self) Result[(Text, Bool), Text] {
+        self.skip_ws()
+        if self.pos >= self.len {
+            return Err(self.err_at("unexpected EOF expecting symbol"))
+        }
+        let b0 = self.src.byte_at(self.pos)
+        if b0 == 124 {
+            self.pos = wrapping { self.pos + 1 }
+            let start = self.pos
+            while self.pos < self.len {
+                let b = self.src.byte_at(self.pos)
+                if b == 124 {
+                    let sym = self.src[start..self.pos]
+                    self.pos = wrapping { self.pos + 1 }
+                    return Ok((sym, true))
+                }
+                if b == 92 {
+                    return Err(self.err_at("backslash disallowed inside quoted symbol"))
+                }
+                if b == 10 { self.line = wrapping { self.line + 1 } }
+                self.pos = wrapping { self.pos + 1 }
+            }
+            return Err(self.err_at("unterminated |quoted symbol|"))
+        }
+        if b0 >= 48 && b0 <= 57 {
+            return Err(self.err_at("unexpected numeral where symbol expected"))
+        }
+        if !smt2_is_sym_char(b0) {
+            return Err(self.err_at("unexpected byte " ++ text.from_int(b0) ++ " expecting symbol"))
+        }
+        let start = self.pos
+        while self.pos < self.len && smt2_is_sym_char(self.src.byte_at(self.pos)) {
+            self.pos = wrapping { self.pos + 1 }
+        }
+        Ok((self.src[start..self.pos], false))
+    }
+
+    pure fn read_bv_hash_lit(inout self) Result[(Int, BigNat), Text] {
+        self.pos = wrapping { self.pos + 1 }
+        if self.pos >= self.len {
+            return Err(self.err_at("truncated # bitvector literal"))
+        }
+        let kind = self.src.byte_at(self.pos)
+        self.pos = wrapping { self.pos + 1 }
+        if kind == 120 {
+            let start = self.pos
+            var acc = BigNat.zero()
+            let sh4 = BigNat.from_int(4)
+            while self.pos < self.len {
+                let d = smt2_hex_val(self.src.byte_at(self.pos))
+                if d < 0 { break }
+                acc = (acc.shift_left(sh4) ?? BigNat.zero()).add(BigNat.from_int(d))
+                self.pos = wrapping { self.pos + 1 }
+            }
+            let digits = wrapping { self.pos - start }
+            if digits == 0 { return Err(self.err_at("empty #x hex literal")) }
+            let w = wrapping { digits * 4 }
+            if w > 4096 { return Err(self.err_at("bitvector literal width exceeds 4096")) }
+            return Ok((w, acc))
+        }
+        if kind == 98 {
+            let start = self.pos
+            var acc = BigNat.zero()
+            let sh1 = BigNat.one()
+            while self.pos < self.len {
+                let b = self.src.byte_at(self.pos)
+                if b != 48 && b != 49 { break }
+                acc = acc.shift_left(sh1) ?? BigNat.zero()
+                if b == 49 { acc = acc.add(BigNat.one()) }
+                self.pos = wrapping { self.pos + 1 }
+            }
+            let digits = wrapping { self.pos - start }
+            if digits == 0 { return Err(self.err_at("empty #b binary literal")) }
+            if digits > 4096 { return Err(self.err_at("bitvector literal width exceeds 4096")) }
+            return Ok((digits, acc))
+        }
+        Err(self.err_at("expected `#x` or `#b` after `#`"))
+    }
+
+    pure fn read_numeral_text(inout self) Result[(Text, Bool), Text] {
+        self.skip_ws()
+        let start = self.pos
+        while self.pos < self.len {
+            let b = self.src.byte_at(self.pos)
+            if b < 48 || b > 57 { break }
+            self.pos = wrapping { self.pos + 1 }
+        }
+        if self.pos == start {
+            return Err(self.err_at("expected decimal numeral"))
+        }
+        let whole = self.src[start..self.pos]
+        if self.pos < self.len && self.src.byte_at(self.pos) == 46 {
+            self.pos = wrapping { self.pos + 1 }
+            let fstart = self.pos
+            while self.pos < self.len {
+                let b = self.src.byte_at(self.pos)
+                if b < 48 || b > 57 { break }
+                self.pos = wrapping { self.pos + 1 }
+            }
+            if self.pos == fstart {
+                return Err(self.err_at("expected digits after decimal point"))
+            }
+            return Ok((whole, true))
+        }
+        Ok((whole, false))
+    }
+
+    pure fn skip_sexpr(inout self, depth Int) Result[Bool, Text] {
+        if depth > 256 {
+            return Err(self.err_at("S-expression nesting depth exceeded"))
+        }
+        let b = self.peek()
+        if b < 0 { return Err(self.err_at("unexpected EOF in S-expression")) }
+        if b == 41 { return Err(self.err_at("unexpected `)`")) }
+        if b == 40 {
+            self.pos = wrapping { self.pos + 1 }
+            let d1 = wrapping { depth + 1 }
+            while true {
+                let nb = self.peek()
+                if nb < 0 { return Err(self.err_at("unclosed `(` in S-expression")) }
+                if nb == 41 {
+                    self.pos = wrapping { self.pos + 1 }
+                    return Ok(true)
+                }
+                discard self.skip_sexpr(d1)?
+            }
+            return Ok(true)
+        }
+        if b == 34 {
+            discard self.read_string_lit()?
+            return Ok(true)
+        }
+        if b == 124 {
+            discard self.read_symbol()?
+            return Ok(true)
+        }
+        if b == 35 {
+            discard self.read_bv_hash_lit()?
+            return Ok(true)
+        }
+        if b == 58 {
+            self.pos = wrapping { self.pos + 1 }
+            while self.pos < self.len && smt2_is_sym_char(self.src.byte_at(self.pos)) {
+                self.pos = wrapping { self.pos + 1 }
+            }
+            return Ok(true)
+        }
+        if b >= 48 && b <= 57 {
+            discard self.read_numeral_text()?
+            return Ok(true)
+        }
+        if smt2_is_sym_char(b) {
+            while self.pos < self.len && smt2_is_sym_char(self.src.byte_at(self.pos)) {
+                self.pos = wrapping { self.pos + 1 }
+            }
+            return Ok(true)
+        }
+        Err(self.err_at("unexpected byte " ++ text.from_int(b) ++ " in S-expression"))
+    }
+
+    pure fn skip_rest_of_list(inout self, depth Int) Result[Bool, Text] {
+        while true {
+            let b = self.peek()
+            if b < 0 { return Err(self.err_at("unclosed `(`")) }
+            if b == 41 {
+                self.pos = wrapping { self.pos + 1 }
+                return Ok(true)
+            }
+            discard self.skip_sexpr(depth)?
+        }
+        Ok(true)
+    }
+
+    pure fn parse_sort(inout self) Result[Smt2Sort, Text] {
+        let b = self.peek()
+        if b < 0 { return Err(self.err_at("unexpected EOF expecting sort")) }
+        if b == 40 {
+            self.pos = wrapping { self.pos + 1 }
+            let (head, _) = self.read_symbol()?
+            if head == "_" {
+                let (sname, _) = self.read_symbol()?
+                if sname == "BitVec" {
+                    let (wtxt, is_dec) = self.read_numeral_text()?
+                    discard self.expect_char(41, ")")?
+                    if is_dec { return Err(self.err_at("BitVec width must be integer")) }
+                    let w = match smt2_parse_small_nonneg(wtxt) {
+                        Some(v) => v
+                        None => return Err(self.err_at("invalid BitVec width"))
+                    }
+                    if w < 1 || w > 4096 {
+                        self.note_unsupported("BitVec width out of range")
+                        return Ok(Smt2Sort.int_sort())
+                    }
+                    return Ok(Smt2Sort.bv_sort(w))
+                }
+                discard self.skip_rest_of_list(1)?
+                self.note_unsupported("unsupported sort: " ++ sname)
+                return Ok(Smt2Sort.int_sort())
+            }
+            discard self.skip_rest_of_list(1)?
+            self.note_unsupported("unsupported sort: " ++ head)
+            return Ok(Smt2Sort.int_sort())
+        }
+        let (name, _) = self.read_symbol()?
+        if name == "Bool" { return Ok(Smt2Sort.bool_sort()) }
+        if name == "Int" { return Ok(Smt2Sort.int_sort()) }
+        self.note_unsupported("unsupported sort: " ++ name)
+        Ok(Smt2Sort.int_sort())
+    }
+
+    pure fn parse_indexed_bv_const(inout self, sub Text) Result[Smt2ExprId, Text] {
+        let ntxt = sub[2..]
+        let val = match BigNat.from_decimal(ntxt) {
+            Ok(v) => v
+            Err(_) => return Err(self.err_at("invalid indexed bv constant `" ++ sub ++ "`"))
+        }
+        let (wtxt, is_dec) = self.read_numeral_text()?
+        discard self.expect_char(41, ")")?
+        if is_dec { return Err(self.err_at("bv width must be integer")) }
+        let w = match smt2_parse_small_nonneg(wtxt) {
+            Some(v) => v
+            None => return Err(self.err_at("invalid bv width"))
+        }
+        if w < 1 || w > 4096 {
+            self.note_unsupported("BitVec width out of range")
+            return Ok(self.mk_bool_expr(false))
+        }
+        let limit = BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.zero()
+        if !limit.is_zero() && val.cmp(limit) >= 0 {
+            return Err(self.err_at("bv literal exceeds width"))
+        }
+        Ok(self.mk_bv_expr(w, val))
+    }
+
+    pure fn parse_compound_head_app(inout self, depth Int) Result[Smt2ExprId, Text] {
+        self.pos = wrapping { self.pos + 1 }
+        let (ih, _) = self.read_symbol()?
+        if ih != "_" {
+            discard self.skip_rest_of_list(depth)?
+            discard self.skip_rest_of_list(depth)?
+            self.note_unsupported("unsupported compound operator: " ++ ih)
+            return Ok(self.mk_bool_expr(false))
+        }
+        let (op, _) = self.read_symbol()?
+        var idxs List[Int] = []
+        var bad_idx = false
+        while true {
+            let nb = self.peek()
+            if nb < 0 { return Err(self.err_at("unclosed indexed operator")) }
+            if nb == 41 {
+                self.pos = wrapping { self.pos + 1 }
+                break
+            }
+            if nb >= 48 && nb <= 57 {
+                let (itxt, is_dec) = self.read_numeral_text()?
+                if is_dec {
+                    bad_idx = true
+                } else {
+                    match smt2_parse_small_nonneg(itxt) {
+                        Some(v) => idxs.push(v)
+                        None => { bad_idx = true }
+                    }
+                }
+            } else {
+                discard self.skip_sexpr(depth)?
+                bad_idx = true
+            }
+        }
+        var args List[Smt2ExprId] = []
+        let d1 = wrapping { depth + 1 }
+        while true {
+            let ab = self.peek()
+            if ab < 0 { return Err(self.err_at("unclosed indexed application")) }
+            if ab == 41 {
+                self.pos = wrapping { self.pos + 1 }
+                break
+            }
+            args.push(self.parse_expr(d1)?)
+        }
+        if bad_idx {
+            self.note_unsupported("unsupported indexed op: " ++ op)
+            return Ok(self.mk_bool_expr(false))
+        }
+        if op == "extract" && idxs.len() == 2 && args.len() == 1 {
+            return Ok(self.push_expr(Smt2Expr {
+                        kind = E2IdxApp, bool_val = false, int_val = BigInt.zero(), nat_val = BigNat.zero(),
+                        name = op, param_a = idxs[0], param_b = idxs[1], args, bind_names = [], bind_vals = [],
+            }))
+        }
+        if op.match("zero_extend" | "sign_extend" | "repeat") && idxs.len() == 1 && args.len() == 1 {
+            return Ok(self.push_expr(Smt2Expr {
+                        kind = E2IdxApp, bool_val = false, int_val = BigInt.zero(), nat_val = BigNat.zero(),
+                        name = op, param_a = idxs[0], param_b = 0, args, bind_names = [], bind_vals = [],
+            }))
+        }
+        self.note_unsupported("unsupported indexed op: " ++ op)
+        Ok(self.mk_bool_expr(false))
+    }
+
+    pure fn parse_let_expr(inout self, depth Int) Result[Smt2ExprId, Text] {
+        discard self.expect_char(40, "(")?
+        var bnames List[Text] = []
+        var bvals List[Smt2ExprId] = []
+        let d1 = wrapping { depth + 1 }
+        while true {
+            let nb = self.peek()
+            if nb < 0 { return Err(self.err_at("unclosed let bindings")) }
+            if nb == 41 {
+                self.pos = wrapping { self.pos + 1 }
+                break
+            }
+            discard self.expect_char(40, "(")?
+            let (vn, _) = self.read_symbol()?
+            let ve = self.parse_expr(d1)?
+            discard self.expect_char(41, ")")?
+            bnames.push(vn)
+            bvals.push(ve)
+        }
+        if bnames.len() == 0 {
+            return Err(self.err_at("empty let binding list"))
+        }
+        let body = self.parse_expr(d1)?
+        discard self.expect_char(41, ")")?
+        Ok(self.push_expr(Smt2Expr {
+                    kind = E2Let, bool_val = false, int_val = BigInt.zero(), nat_val = BigNat.zero(),
+                    name = "let", param_a = 0, param_b = 0, args = [body], bind_names = bnames, bind_vals = bvals,
+        }))
+    }
+
+    pure fn parse_expr(inout self, depth Int) Result[Smt2ExprId, Text] {
+        if depth > 192 {
+            discard self.skip_sexpr(0)?
+            self.note_unsupported("expression depth exceeded")
+            return Ok(self.mk_bool_expr(false))
+        }
+        let b = self.peek()
+        if b < 0 { return Err(self.err_at("unexpected EOF in expression")) }
+        if b == 41 { return Err(self.err_at("unexpected `)` in expression")) }
+        if b == 40 {
+            self.pos = wrapping { self.pos + 1 }
+            let hb = self.peek()
+            if hb == 40 {
+                return self.parse_compound_head_app(depth)
+            }
+            let (op, _) = self.read_symbol()?
+            if op == "_" {
+                let (sub, _) = self.read_symbol()?
+                if sub.starts_with("bv") && sub.len() > 2 {
+                    return self.parse_indexed_bv_const(sub)
+                }
+                discard self.skip_rest_of_list(depth)?
+                self.note_unsupported("unsupported indexed term: " ++ sub)
+                return Ok(self.mk_bool_expr(false))
+            }
+            if op == "let" {
+                return self.parse_let_expr(depth)
+            }
+            if op.match("forall" | "exists" | "match" | "lambda" | "!" | "as") {
+                discard self.skip_rest_of_list(depth)?
+                self.note_unsupported("unsupported construct: " ++ op)
+                return Ok(self.mk_bool_expr(false))
+            }
+            var args List[Smt2ExprId] = []
+            let d1 = wrapping { depth + 1 }
+            while true {
+                let ab = self.peek()
+                if ab < 0 { return Err(self.err_at("unclosed `(` in application `" ++ op ++ "`")) }
+                if ab == 41 {
+                    self.pos = wrapping { self.pos + 1 }
+                    break
+                }
+                args.push(self.parse_expr(d1)?)
+            }
+            return Ok(self.push_expr(Smt2Expr {
+                        kind = E2App, bool_val = false, int_val = BigInt.zero(), nat_val = BigNat.zero(),
+                        name = op, param_a = 0, param_b = 0, args, bind_names = [], bind_vals = [],
+            }))
+        }
+        if b == 34 {
+            discard self.read_string_lit()?
+            self.note_unsupported("string literals unsupported")
+            return Ok(self.mk_bool_expr(false))
+        }
+        if b == 35 {
+            let (w, val) = self.read_bv_hash_lit()?
+            return Ok(self.mk_bv_expr(w, val))
+        }
+        if b >= 48 && b <= 57 {
+            let (ntxt, is_dec) = self.read_numeral_text()?
+            if is_dec {
+                self.note_unsupported("decimal/real literals unsupported")
+                return Ok(self.mk_int_expr(BigInt.zero()))
+            }
+            let nat = match BigNat.from_decimal(ntxt) {
+                Ok(v) => v
+                Err(e) => return Err(self.err_at(e))
+            }
+            return Ok(self.mk_int_expr(BigInt.from_bignat(nat)))
+        }
+        let (sym, is_quoted) = self.read_symbol()?
+        if !is_quoted && sym == "true" { return Ok(self.mk_bool_expr(true)) }
+        if !is_quoted && sym == "false" { return Ok(self.mk_bool_expr(false)) }
+        Ok(self.mk_sym_expr(sym))
+    }
+
+    pure fn parse_push_pop_count(inout self) Result[Int, Text] {
+        let nb = self.peek()
+        if nb == 41 {
+            self.pos = wrapping { self.pos + 1 }
+            return Ok(1)
+        }
+        let (ntxt, is_dec) = self.read_numeral_text()?
+        discard self.expect_char(41, ")")?
+        if is_dec { return Err(self.err_at("push/pop count must be integer")) }
+        match smt2_parse_small_nonneg(ntxt) {
+            Some(v) => Ok(v)
+            None => Err(self.err_at("invalid push/pop count"))
+        }
+    }
+
+    /// Parses an SMT-LIB2 script into `Smt2Script`.
+    pub pure fn parse_script(src Text) Result[Smt2Script, Text] {
+        var p = Smt2Parser.new(src)
+        var script = Smt2Script.new()
+        var frames List[PushFrame] = []
+        var snap_decls List[Smt2Decl] = []
+        var snap_defs List[Smt2FunDef] = []
+        var snap_asrts List[Smt2ExprId] = []
+        while true {
+            let b = p.peek()
+            if b < 0 { break }
+            if b != 40 {
+                return Err(p.err_at("expected `(` starting SMT-LIB2 command"))
+            }
+            p.pos = wrapping { p.pos + 1 }
+            let (cmd, _) = p.read_symbol()?
+            if cmd == "set-logic" {
+                let (lg, _) = p.read_symbol()?
+                discard p.expect_char(41, ")")?
+                script.logic = lg
+            } else if cmd.match("set-option" | "set-info" | "get-model") {
+                discard p.skip_rest_of_list(0)?
+            } else if cmd == "exit" {
+                discard p.expect_char(41, ")")?
+                break
+            } else if cmd == "declare-const" {
+                let (name, _) = p.read_symbol()?
+                let sort = p.parse_sort()?
+                discard p.expect_char(41, ")")?
+                if script.find_decl_idx(name) >= 0 || script.find_def_idx(name) >= 0 {
+                    p.note_unsupported("duplicate declaration: " ++ name)
+                } else {
+                    script.decls.push(Smt2Decl { name, arg_sorts = [], ret_sort = sort })
+                }
+            } else if cmd == "declare-fun" {
+                let (name, _) = p.read_symbol()?
+                discard p.expect_char(40, "(")?
+                var asorts List[Smt2Sort] = []
+                while true {
+                    let nb = p.peek()
+                    if nb < 0 { return Err(p.err_at("unclosed declare-fun arg sorts")) }
+                    if nb == 41 {
+                        p.pos = wrapping { p.pos + 1 }
+                        break
+                    }
+                    asorts.push(p.parse_sort()?)
+                }
+                let rsort = p.parse_sort()?
+                discard p.expect_char(41, ")")?
+                if script.find_decl_idx(name) >= 0 || script.find_def_idx(name) >= 0 {
+                    p.note_unsupported("duplicate declaration: " ++ name)
+                } else {
+                    script.decls.push(Smt2Decl { name, arg_sorts = asorts, ret_sort = rsort })
+                }
+            } else if cmd == "define-fun" {
+                let (name, _) = p.read_symbol()?
+                discard p.expect_char(40, "(")?
+                var pnames List[Text] = []
+                var psorts List[Smt2Sort] = []
+                while true {
+                    let nb = p.peek()
+                    if nb < 0 { return Err(p.err_at("unclosed define-fun params")) }
+                    if nb == 41 {
+                        p.pos = wrapping { p.pos + 1 }
+                        break
+                    }
+                    discard p.expect_char(40, "(")?
+                    let (pn, _) = p.read_symbol()?
+                    let ps = p.parse_sort()?
+                    discard p.expect_char(41, ")")?
+                    pnames.push(pn)
+                    psorts.push(ps)
+                }
+                let rsort = p.parse_sort()?
+                let body = p.parse_expr(0)?
+                discard p.expect_char(41, ")")?
+                if script.find_decl_idx(name) >= 0 || script.find_def_idx(name) >= 0 {
+                    p.note_unsupported("duplicate define-fun: " ++ name)
+                } else {
+                    script.defs.push(Smt2FunDef {
+                            name, param_names = pnames, param_sorts = psorts, ret_sort = rsort, body,
+                    })
+                }
+            } else if cmd == "assert" {
+                let eid = p.parse_expr(0)?
+                discard p.expect_char(41, ")")?
+                script.assertions.push(eid)
+            } else if cmd == "push" {
+                let cnt = p.parse_push_pop_count()?
+                var k = 0
+                while k < cnt {
+                    frames.push(PushFrame {
+                            decls_len = script.decls.len(),
+                            defs_len = script.defs.len(),
+                            asrt_len = script.assertions.len(),
+                    })
+                    k = wrapping { k + 1 }
+                }
+            } else if cmd == "pop" {
+                let cnt = p.parse_push_pop_count()?
+                if cnt > frames.len() {
+                    p.note_unsupported("push/pop mismatch")
+                } else {
+                    var k = 0
+                    while k < cnt {
+                        match frames.pop() {
+                            Some(fr) => {
+                                while script.decls.len() > fr.decls_len { discard script.decls.pop() }
+                                while script.defs.len() > fr.defs_len { discard script.defs.pop() }
+                                while script.assertions.len() > fr.asrt_len { discard script.assertions.pop() }
+                            }
+                            None => p.note_unsupported("push/pop mismatch")
+                        }
+                        k = wrapping { k + 1 }
+                    }
+                }
+            } else if cmd.match("check-sat" | "check-sat-using") {
+                discard p.skip_rest_of_list(0)?
+                if script.has_check {
+                    p.note_unsupported("multiple check-sat unsupported")
+                } else {
+                    script.has_check = true
+                    snap_decls = script.decls
+                    snap_defs = script.defs
+                    snap_asrts = script.assertions
+                }
+            } else {
+                discard p.skip_rest_of_list(0)?
+                p.note_unsupported("unsupported command: " ++ cmd)
+            }
+        }
+        if frames.len() != 0 {
+            p.note_unsupported("push/pop mismatch")
+        }
+        if script.has_check {
+            script.decls = snap_decls
+            script.defs = snap_defs
+            script.assertions = snap_asrts
+        }
+        script.exprs = p.exprs
+        script.unsupported = p.unsupported
+        Ok(script)
+    }
+}

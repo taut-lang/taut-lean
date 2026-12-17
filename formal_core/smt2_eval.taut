@@ -1,0 +1,758 @@
+// formal_core/smt2_eval.taut
+// Lean-independent, exact `BigInt`/`BigNat` SMT-LIB2 AST Evaluator & Model Verifier.
+// Independently evaluates every original parsed assertion in `Smt2Script` against a
+// candidate `Smt2Model` (Bool, Int, arbitrary-width BitVec, and congruent finite UF
+// graphs) so `Smt2Solver` NEVER emits an unverified `sat` result.
+
+import std.ffi
+import std.text
+
+pure fn smt2_bv_mask(width Int) BigNat {
+    if width <= 0 { return BigNat.zero() }
+    (BigNat.one().shift_left(BigNat.from_int(width)) ?? BigNat.zero()).pred()
+}
+
+pure fn smt2_hex_char(n Int) Int {
+    if n < 10 { wrapping { 48 + n } } else { wrapping { 87 + n } }
+}
+
+pure fn smt2_format_bv_lit(width Int, val BigNat) Text {
+    if width < 1 || width > 4096 { return "#b0" }
+    let tb = text.TextBuilder.new()
+    if width >= 4 && width % 4 == 0 {
+        tb.push("#x")
+        let nibs = width / 4
+        var i = nibs - 1
+        let mask4 = BigNat.from_int(15)
+        while i >= 0 {
+            let sh_bits = i * 4
+            let sh = BigNat.from_int(sh_bits)
+            let d = val.shift_right(sh).bit_and(mask4).to_small_opt() ?? 0
+            tb.push_byte(smt2_hex_char(d))
+            i = wrapping { i - 1 }
+        }
+    } else {
+        tb.push("#b")
+        var i = width - 1
+        while i >= 0 {
+            let sh = BigNat.from_int(i)
+            let bit = !val.shift_right(sh).bit_and(BigNat.one()).is_zero()
+            tb.push_byte(if bit { 49 } else { 48 })
+            i = wrapping { i - 1 }
+        }
+    }
+    tb.finish()
+}
+
+pure fn smt2_json_escape_into(tb text.TextBuilder, s Text) {
+    tb.push("\"")
+    let n = s.len()
+    var i = 0
+    while i < n {
+        let b = s.byte_at(i)
+        if b == 34 {
+            tb.push("\\\"")
+        } else if b == 92 {
+            tb.push("\\\\")
+        } else if b == 10 {
+            tb.push("\\n")
+        } else if b == 13 {
+            tb.push("\\r")
+        } else if b == 9 {
+            tb.push("\\t")
+        } else if b < 32 {
+            tb.push(" ")
+        } else {
+            tb.push_byte(b)
+        }
+        i = wrapping { i + 1 }
+    }
+    tb.push("\"")
+}
+
+pure fn smt2_has_dup_names(names List[Text]) Bool {
+    var i = 0
+    while i < names.len() {
+        var j = wrapping { i + 1 }
+        while j < names.len() {
+            if names[i] == names[j] { return true }
+            j = wrapping { j + 1 }
+        }
+        i = wrapping { i + 1 }
+    }
+    false
+}
+
+pure fn smt2_bigint_list_eq(a List[BigInt], b List[BigInt]) Bool {
+    if a.len() != b.len() { return false }
+    for i, x in a {
+        if !x.eq(b[i]) { return false }
+    }
+    true
+}
+
+// =========================================================================
+// 1. Exact Evaluated Values (`Smt2Val`) & Model Structures (`Smt2Model`)
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum Smt2ValKind {
+    V2Bool = 0
+    V2Int  = 1
+    V2Bv   = 2
+}
+
+pub record Smt2Val {
+    pub kind   Smt2ValKind
+    pub bval   Bool
+    pub ival   BigInt
+    pub bv_w   Int
+    pub bv_val BigNat
+}
+
+impl Smt2Val {
+    pub pure fn mk_bool(b Bool) Smt2Val {
+        Smt2Val { kind = V2Bool, bval = b, ival = BigInt.zero(), bv_w = 0, bv_val = BigNat.zero() }
+    }
+
+    pub pure fn mk_int(v BigInt) Smt2Val {
+        Smt2Val { kind = V2Int, bval = false, ival = v, bv_w = 0, bv_val = BigNat.zero() }
+    }
+
+    pub pure fn mk_bv(w Int, v BigNat) Smt2Val {
+        let masked = v.bit_and(smt2_bv_mask(w))
+        Smt2Val { kind = V2Bv, bval = false, ival = BigInt.zero(), bv_w = w, bv_val = masked }
+    }
+
+    pub pure fn same_sort(self, other Smt2Val) Bool {
+        self.kind == other.kind && (self.kind != V2Bv || self.bv_w == other.bv_w)
+    }
+
+    pub pure fn matches_sort(self, s Smt2Sort) Bool {
+        match s.kind {
+            SortBool => self.kind == V2Bool
+            SortInt => self.kind == V2Int
+            SortBv => self.kind == V2Bv && self.bv_w == s.width && s.width >= 1
+        }
+    }
+
+    pub pure fn val_eq(self, other Smt2Val) Option[Bool] {
+        if !self.same_sort(other) { return None }
+        match self.kind {
+            V2Bool => Some(self.bval == other.bval)
+            V2Int => Some(self.ival.eq(other.ival))
+            V2Bv => Some(self.bv_val.eq(other.bv_val))
+        }
+    }
+
+    pub pure fn bv_to_signed(v BigNat, width Int) BigInt {
+        if width < 1 { return BigInt.zero() }
+        let sign_bit = BigNat.one().shift_left(BigNat.from_int(width - 1)) ?? BigNat.zero()
+        let uv = BigInt.from_bignat(v)
+        if v.cmp(sign_bit) >= 0 { uv.sub(BigInt.pow2(width)) } else { uv }
+    }
+
+    /// Exact SMT-LIB2 Euclidean division `div(a, d)`: `a = d * q + r` with `0 <= r < |d|`.
+    pub pure fn euc_div(a BigInt, d BigInt) Option[BigInt] {
+        if d.is_zero() { return None }
+        let q_pos = a.div_floor_pos(d.abs_nat())
+        Some(if d.is_neg() { q_pos.negate() } else { q_pos })
+    }
+
+    /// Exact SMT-LIB2 Euclidean remainder `mod(a, d)`: `r = a - d * div(a, d)` in `[0, |d| - 1]`.
+    pub pure fn euc_mod(a BigInt, d BigInt) Option[BigInt] {
+        let q = Smt2Val.euc_div(a, d)?
+        Some(a.sub(d.mul(q)))
+    }
+
+    pub pure fn to_smt_string(self) Text {
+        match self.kind {
+            V2Bool => if self.bval { "true" } else { "false" }
+            V2Int => self.ival.to_decimal()
+            V2Bv => smt2_format_bv_lit(self.bv_w, self.bv_val)
+        }
+    }
+}
+
+pub record Smt2ModelBinding {
+    pub name Text
+    pub val  Smt2Val
+}
+
+pub record UfIntEntry {
+    pub args List[BigInt]
+    pub ret  BigInt
+}
+
+pub record UfIntTable {
+    pub name    Text
+    pub entries List[UfIntEntry]
+}
+
+pub record UfBoolEntry {
+    pub args List[BigInt]
+    pub ret  Bool
+}
+
+pub record UfBoolTable {
+    pub name    Text
+    pub entries List[UfBoolEntry]
+}
+
+pub record Smt2Model {
+    pub bindings     List[Smt2ModelBinding]
+    pub uf_int_tbls  List[UfIntTable]
+    pub uf_bool_tbls List[UfBoolTable]
+}
+
+// =========================================================================
+// 2. Exact Bitvector Operator Evaluator
+// =========================================================================
+
+pure fn smt2_eval_bv_bin(op Text, a Smt2Val, b Smt2Val) Result[Smt2Val, Text] {
+    if a.kind != V2Bv || b.kind != V2Bv || a.bv_w != b.bv_w || a.bv_w < 1 {
+        return Err("bv binary op sort/width mismatch")
+    }
+    let w = a.bv_w
+    let m = smt2_bv_mask(w)
+    let av = a.bv_val
+    let bv = b.bv_val
+    if op == "bvadd" { return Ok(Smt2Val.mk_bv(w, av.add(bv).bit_and(m))) }
+    if op == "bvsub" {
+        let p = BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.zero()
+        return Ok(Smt2Val.mk_bv(w, p.add(av).sub(bv).bit_and(m)))
+    }
+    if op == "bvmul" { return Ok(Smt2Val.mk_bv(w, av.mul(bv).bit_and(m))) }
+    if op == "bvand" { return Ok(Smt2Val.mk_bv(w, av.bit_and(bv))) }
+    if op == "bvor" { return Ok(Smt2Val.mk_bv(w, av.bit_or(bv))) }
+    if op == "bvxor" { return Ok(Smt2Val.mk_bv(w, av.bit_xor(bv))) }
+    if op == "bvnand" { return Ok(Smt2Val.mk_bv(w, m.bit_xor(av.bit_and(bv)))) }
+    if op == "bvnor" { return Ok(Smt2Val.mk_bv(w, m.bit_xor(av.bit_or(bv)))) }
+    if op == "bvxnor" { return Ok(Smt2Val.mk_bv(w, m.bit_xor(av.bit_xor(bv)))) }
+    if op == "bvcomp" {
+        return Ok(Smt2Val.mk_bv(1, if av.eq(bv) { BigNat.one() } else { BigNat.zero() }))
+    }
+    if op == "bvshl" {
+        if bv.cmp(BigNat.from_int(w)) >= 0 { return Ok(Smt2Val.mk_bv(w, BigNat.zero())) }
+        return Ok(Smt2Val.mk_bv(w, (av.shift_left(bv) ?? BigNat.zero()).bit_and(m)))
+    }
+    if op == "bvlshr" {
+        if bv.cmp(BigNat.from_int(w)) >= 0 { return Ok(Smt2Val.mk_bv(w, BigNat.zero())) }
+        return Ok(Smt2Val.mk_bv(w, av.shift_right(bv)))
+    }
+    if op == "bvashr" {
+        let sign = !av.shift_right(BigNat.from_int(w - 1)).is_zero()
+        if bv.cmp(BigNat.from_int(w)) >= 0 {
+            return Ok(Smt2Val.mk_bv(w, if sign { m } else { BigNat.zero() }))
+        }
+        let lo = av.shift_right(bv)
+        let sh_i = bv.to_small_opt() ?? w
+        let keep = wrapping { w - sh_i }
+        let res = if !sign || bv.is_zero() { lo } else { lo.bit_or(m.bit_xor(smt2_bv_mask(keep))) }
+        return Ok(Smt2Val.mk_bv(w, res))
+    }
+    if op == "bvult" { return Ok(Smt2Val.mk_bool(av.cmp(bv) < 0)) }
+    if op == "bvule" { return Ok(Smt2Val.mk_bool(av.cmp(bv) <= 0)) }
+    if op == "bvugt" { return Ok(Smt2Val.mk_bool(av.cmp(bv) > 0)) }
+    if op == "bvuge" { return Ok(Smt2Val.mk_bool(av.cmp(bv) >= 0)) }
+    if op == "bvslt" { return Ok(Smt2Val.mk_bool(Smt2Val.bv_to_signed(av, w).lt(Smt2Val.bv_to_signed(bv, w)))) }
+    if op == "bvsle" { return Ok(Smt2Val.mk_bool(Smt2Val.bv_to_signed(av, w).le(Smt2Val.bv_to_signed(bv, w)))) }
+    if op == "bvsgt" { return Ok(Smt2Val.mk_bool(Smt2Val.bv_to_signed(av, w).gt(Smt2Val.bv_to_signed(bv, w)))) }
+    if op == "bvsge" { return Ok(Smt2Val.mk_bool(Smt2Val.bv_to_signed(av, w).ge(Smt2Val.bv_to_signed(bv, w)))) }
+    Err("unsupported bv op: " ++ op)
+}
+
+pure fn smt2_eval_idx_app(op Text, pa Int, pb Int, a Smt2Val) Result[Smt2Val, Text] {
+    if a.kind != V2Bv || a.bv_w < 1 {
+        return Err("indexed op requires BitVec operand")
+    }
+    let w = a.bv_w
+    if op == "extract" {
+        if pb < 0 || pa < pb || pa >= w { return Err("extract indices out of range") }
+        let nw = wrapping { pa - pb + 1 }
+        let out = a.bv_val.shift_right(BigNat.from_int(pb)).bit_and(smt2_bv_mask(nw))
+        return Ok(Smt2Val.mk_bv(nw, out))
+    }
+    if op == "zero_extend" {
+        if pa < 0 { return Err("negative zero_extend") }
+        let nw = wrapping { w + pa }
+        if nw > 4096 { return Err("zero_extend width too large") }
+        return Ok(Smt2Val.mk_bv(nw, a.bv_val))
+    }
+    if op == "sign_extend" {
+        if pa < 0 { return Err("negative sign_extend") }
+        let nw = wrapping { w + pa }
+        if nw > 4096 { return Err("sign_extend width too large") }
+        let sign = !a.bv_val.shift_right(BigNat.from_int(w - 1)).is_zero()
+        let out = if sign && pa > 0 {
+            a.bv_val.bit_or(smt2_bv_mask(nw).bit_xor(smt2_bv_mask(w)))
+        } else {
+            a.bv_val
+        }
+        return Ok(Smt2Val.mk_bv(nw, out))
+    }
+    if op == "repeat" {
+        if pa < 1 { return Err("repeat count must be >= 1") }
+        let nw = wrapping { w * pa }
+        if nw > 4096 { return Err("repeat width too large") }
+        var acc = BigNat.zero()
+        let sh = BigNat.from_int(w)
+        var k = 0
+        while k < pa {
+            acc = (acc.shift_left(sh) ?? BigNat.zero()).bit_or(a.bv_val)
+            k = wrapping { k + 1 }
+        }
+        return Ok(Smt2Val.mk_bv(nw, acc))
+    }
+    Err("unsupported indexed op: " ++ op)
+}
+
+// =========================================================================
+// 3. `Smt2Model` Methods & Independent Script Verifier
+// =========================================================================
+
+impl Smt2Model {
+    pub pure fn empty() Smt2Model {
+        Smt2Model { bindings = [], uf_int_tbls = [], uf_bool_tbls = [] }
+    }
+
+    pub pure fn set_binding(inout self, name Text, val Smt2Val) {
+        for i, b in self.bindings {
+            if b.name == name {
+                self.bindings[i] = Smt2ModelBinding { name, val }
+                return
+            }
+        }
+        self.bindings.push(Smt2ModelBinding { name, val })
+    }
+
+    pub pure fn add_uf_int(inout self, name Text, args List[BigInt], ret BigInt) {
+        for i, tbl in self.uf_int_tbls {
+            if tbl.name == name {
+                self.uf_int_tbls[i].entries.push(UfIntEntry { args, ret })
+                return
+            }
+        }
+        self.uf_int_tbls.push(UfIntTable { name, entries = [UfIntEntry { args, ret }] })
+    }
+
+    pub pure fn add_uf_bool(inout self, name Text, args List[BigInt], ret Bool) {
+        for i, tbl in self.uf_bool_tbls {
+            if tbl.name == name {
+                self.uf_bool_tbls[i].entries.push(UfBoolEntry { args, ret })
+                return
+            }
+        }
+        self.uf_bool_tbls.push(UfBoolTable { name, entries = [UfBoolEntry { args, ret }] })
+    }
+
+    pub pure fn lookup_binding(self, name Text) Option[Smt2Val] {
+        for _, b in self.bindings {
+            if b.name == name { return Some(b.val) }
+        }
+        None
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        for i, b in self.bindings {
+            if i > 0 { tb.push(", ") }
+            smt2_json_escape_into(tb, b.name)
+            tb.push(": ")
+            smt2_json_escape_into(tb, b.val.to_smt_string())
+        }
+        tb.push("}")
+        tb.finish()
+    }
+
+    pure fn check_uf_congruence(self) Bool {
+        for _, tbl in self.uf_int_tbls {
+            var i = 0
+            while i < tbl.entries.len() {
+                var j = wrapping { i + 1 }
+                while j < tbl.entries.len() {
+                    if smt2_bigint_list_eq(tbl.entries[i].args, tbl.entries[j].args)
+                        && !tbl.entries[i].ret.eq(tbl.entries[j].ret)
+                    {
+                        return false
+                    }
+                    j = wrapping { j + 1 }
+                }
+                i = wrapping { i + 1 }
+            }
+        }
+        for _, tbl in self.uf_bool_tbls {
+            var i = 0
+            while i < tbl.entries.len() {
+                var j = wrapping { i + 1 }
+                while j < tbl.entries.len() {
+                    if smt2_bigint_list_eq(tbl.entries[i].args, tbl.entries[j].args)
+                        && tbl.entries[i].ret != tbl.entries[j].ret
+                    {
+                        return false
+                    }
+                    j = wrapping { j + 1 }
+                }
+                i = wrapping { i + 1 }
+            }
+        }
+        true
+    }
+
+    pure fn lookup_uf(self, name Text, ret_sort Smt2Sort, arg_vals List[Smt2Val]) Result[Smt2Val, Text] {
+        var iargs List[BigInt] = []
+        for _, av in arg_vals {
+            if av.kind != V2Int { return Err("non-Int UF argument") }
+            iargs.push(av.ival)
+        }
+        if ret_sort.kind == SortInt {
+            for _, tbl in self.uf_int_tbls {
+                if tbl.name == name {
+                    for _, ent in tbl.entries {
+                        if smt2_bigint_list_eq(ent.args, iargs) {
+                            return Ok(Smt2Val.mk_int(ent.ret))
+                        }
+                    }
+                }
+            }
+            return Err("missing UF Int entry for " ++ name)
+        }
+        if ret_sort.kind == SortBool {
+            for _, tbl in self.uf_bool_tbls {
+                if tbl.name == name {
+                    for _, ent in tbl.entries {
+                        if smt2_bigint_list_eq(ent.args, iargs) {
+                            return Ok(Smt2Val.mk_bool(ent.ret))
+                        }
+                    }
+                }
+            }
+            return Err("missing UF Bool entry for " ++ name)
+        }
+        Err("unsupported UF return sort")
+    }
+
+    pure fn eval_builtin_app(op Text, vals List[Smt2Val]) Result[Smt2Val, Text] {
+        let n = vals.len()
+        if op == "not" {
+            if n != 1 || vals[0].kind != V2Bool { return Err("bad `not`") }
+            return Ok(Smt2Val.mk_bool(!vals[0].bval))
+        }
+        if op == "and" {
+            var acc = true
+            for _, v in vals {
+                if v.kind != V2Bool { return Err("bad `and`") }
+                if !v.bval { acc = false }
+            }
+            return Ok(Smt2Val.mk_bool(acc))
+        }
+        if op == "or" {
+            var acc = false
+            for _, v in vals {
+                if v.kind != V2Bool { return Err("bad `or`") }
+                if v.bval { acc = true }
+            }
+            return Ok(Smt2Val.mk_bool(acc))
+        }
+        if op == "=>" {
+            if n < 2 { return Err("bad `=>`") }
+            for _, v in vals {
+                if v.kind != V2Bool { return Err("bad `=>` sort") }
+            }
+            var acc = vals[wrapping { n - 1 }].bval
+            var i = wrapping { n - 2 }
+            while i >= 0 {
+                acc = !vals[i].bval || acc
+                i = wrapping { i - 1 }
+            }
+            return Ok(Smt2Val.mk_bool(acc))
+        }
+        if op == "xor" {
+            if n < 2 || vals[0].kind != V2Bool { return Err("bad `xor`") }
+            var acc = vals[0].bval
+            var i = 1
+            while i < n {
+                if vals[i].kind != V2Bool { return Err("bad `xor` sort") }
+                acc = acc != vals[i].bval
+                i = wrapping { i + 1 }
+            }
+            return Ok(Smt2Val.mk_bool(acc))
+        }
+        if op == "ite" {
+            if n != 3 || vals[0].kind != V2Bool || !vals[1].same_sort(vals[2]) {
+                return Err("bad `ite`")
+            }
+            return Ok(if vals[0].bval { vals[1] } else { vals[2] })
+        }
+        if op == "=" {
+            if n < 2 { return Err("bad `=`") }
+            var ok = true
+            var i = 0
+            while i + 1 < n {
+                match vals[i].val_eq(vals[wrapping { i + 1 }]) {
+                    Some(eq) => { if !eq { ok = false } }
+                    None => return Err("sort mismatch in `=`")
+                }
+                i = wrapping { i + 1 }
+            }
+            return Ok(Smt2Val.mk_bool(ok))
+        }
+        if op == "distinct" {
+            if n < 2 { return Err("bad `distinct`") }
+            var ok = true
+            var i = 0
+            while i < n {
+                var j = wrapping { i + 1 }
+                while j < n {
+                    match vals[i].val_eq(vals[j]) {
+                        Some(eq) => { if eq { ok = false } }
+                        None => return Err("sort mismatch in `distinct`")
+                    }
+                    j = wrapping { j + 1 }
+                }
+                i = wrapping { i + 1 }
+            }
+            return Ok(Smt2Val.mk_bool(ok))
+        }
+        if op == "+" {
+            if n < 1 { return Err("bad `+`") }
+            var acc = BigInt.zero()
+            for _, v in vals {
+                if v.kind != V2Int { return Err("bad `+` sort") }
+                acc = acc.add(v.ival)
+            }
+            return Ok(Smt2Val.mk_int(acc))
+        }
+        if op == "-" {
+            if n < 1 || vals[0].kind != V2Int { return Err("bad `-`") }
+            if n == 1 { return Ok(Smt2Val.mk_int(vals[0].ival.negate())) }
+            var acc = vals[0].ival
+            var i = 1
+            while i < n {
+                if vals[i].kind != V2Int { return Err("bad `-` sort") }
+                acc = acc.sub(vals[i].ival)
+                i = wrapping { i + 1 }
+            }
+            return Ok(Smt2Val.mk_int(acc))
+        }
+        if op == "*" {
+            if n < 2 { return Err("bad `*`") }
+            var acc = BigInt.one()
+            for _, v in vals {
+                if v.kind != V2Int { return Err("bad `*` sort") }
+                acc = acc.mul(v.ival)
+            }
+            return Ok(Smt2Val.mk_int(acc))
+        }
+        if op == "abs" {
+            if n != 1 || vals[0].kind != V2Int { return Err("bad `abs`") }
+            return Ok(Smt2Val.mk_int(BigInt.from_bignat(vals[0].ival.abs_nat())))
+        }
+        if op == "div" || op == "mod" {
+            if n != 2 || vals[0].kind != V2Int || vals[1].kind != V2Int { return Err("bad `div`/`mod`") }
+            let res = if op == "div" {
+                Smt2Val.euc_div(vals[0].ival, vals[1].ival)
+            } else {
+                Smt2Val.euc_mod(vals[0].ival, vals[1].ival)
+            }
+            return match res {
+                Some(v) => Ok(Smt2Val.mk_int(v))
+                None => Err("div/mod by zero")
+            }
+        }
+        if op.match("<" | "<=" | ">" | ">=") {
+            if n < 2 { return Err("bad int comparison") }
+            for _, v in vals {
+                if v.kind != V2Int { return Err("bad int comparison sort") }
+            }
+            var ok = true
+            var i = 0
+            while i + 1 < n {
+                let c = vals[i].ival.cmp(vals[wrapping { i + 1 }].ival)
+                let step = if op == "<" {
+                    c < 0
+                } else if op == "<=" {
+                    c <= 0
+                } else if op == ">" {
+                    c > 0
+                } else {
+                    c >= 0
+                }
+                if !step { ok = false }
+                i = wrapping { i + 1 }
+            }
+            return Ok(Smt2Val.mk_bool(ok))
+        }
+        if op == "bvnot" {
+            if n != 1 || vals[0].kind != V2Bv || vals[0].bv_w < 1 { return Err("bad `bvnot`") }
+            return Ok(Smt2Val.mk_bv(vals[0].bv_w, smt2_bv_mask(vals[0].bv_w).bit_xor(vals[0].bv_val)))
+        }
+        if op == "bvneg" {
+            if n != 1 || vals[0].kind != V2Bv { return Err("bad `bvneg`") }
+            let w = vals[0].bv_w
+            if w < 1 { return Err("bad `bvneg`") }
+            let p = BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.zero()
+            return Ok(Smt2Val.mk_bv(w, p.sub(vals[0].bv_val).bit_and(smt2_bv_mask(w))))
+        }
+        if op == "concat" {
+            if n < 2 { return Err("bad `concat`") }
+            var cur = vals[0]
+            if cur.kind != V2Bv || cur.bv_w < 1 { return Err("bad `concat` sort") }
+            var i = 1
+            while i < n {
+                let nxt = vals[i]
+                if nxt.kind != V2Bv || nxt.bv_w < 1 { return Err("bad `concat` sort") }
+                let nw = wrapping { cur.bv_w + nxt.bv_w }
+                if nw > 4096 { return Err("concat width too large") }
+                let shifted = (cur.bv_val.shift_left(BigNat.from_int(nxt.bv_w)) ?? BigNat.zero()).bit_or(nxt.bv_val)
+                cur = Smt2Val.mk_bv(nw, shifted)
+                i = wrapping { i + 1 }
+            }
+            return Ok(cur)
+        }
+        if op.match("bvadd" | "bvmul" | "bvand" | "bvor" | "bvxor") && n >= 2 {
+            var cur = vals[0]
+            var i = 1
+            while i < n {
+                cur = smt2_eval_bv_bin(op, cur, vals[i])?
+                i = wrapping { i + 1 }
+            }
+            return Ok(cur)
+        }
+        if n == 2 {
+            return smt2_eval_bv_bin(op, vals[0], vals[1])
+        }
+        Err("unsupported operator in evaluator: " ++ op)
+    }
+
+    pure fn eval_sym(self, script Smt2Script, name Text, env List[Smt2ModelBinding], depth Int) Result[Smt2Val, Text] {
+        var i = wrapping { env.len() - 1 }
+        while i >= 0 {
+            if env[i].name == name { return Ok(env[i].val) }
+            i = wrapping { i - 1 }
+        }
+        match self.lookup_binding(name) {
+            Some(v) => return Ok(v)
+            None => {}
+        }
+        let dfi = script.find_def_idx(name)
+        if dfi >= 0 {
+            let def = script.defs[dfi]
+            if def.param_names.len() == 0 {
+                let v = self.eval_expr(script, def.body, [], wrapping { depth + 1 })?
+                if !v.matches_sort(def.ret_sort) { return Err("define-fun return sort mismatch") }
+                return Ok(v)
+            }
+        }
+        Err("unbound symbol in evaluator: " ++ name)
+    }
+
+    pure fn eval_expr(
+        self,
+        script Smt2Script,
+        eid Smt2ExprId,
+        env List[Smt2ModelBinding],
+        depth Int,
+    ) Result[Smt2Val, Text] {
+        if depth > 128 { return Err("evaluator recursion depth exceeded") }
+        let idx = eid.raw()
+        if idx >= script.exprs.len() { return Err("expr id out of bounds") }
+        let e = script.exprs[idx]
+        let d1 = wrapping { depth + 1 }
+        match e.kind {
+            E2Bool => Ok(Smt2Val.mk_bool(e.bool_val))
+            E2Int => Ok(Smt2Val.mk_int(e.int_val))
+            E2BvLit => {
+                if e.param_a < 1 || e.nat_val.cmp(smt2_bv_mask(e.param_a)) > 0 {
+                    return Err("bv literal out of range")
+                }
+                Ok(Smt2Val.mk_bv(e.param_a, e.nat_val))
+            }
+            E2Sym => self.eval_sym(script, e.name, env, depth)
+            E2Let => {
+                if smt2_has_dup_names(e.bind_names) || e.args.len() != 1 {
+                    return Err("invalid let expression")
+                }
+                var evaled List[Smt2Val] = []
+                for _, bv in e.bind_vals {
+                    evaled.push(self.eval_expr(script, bv, env, d1)?)
+                }
+                var next_env = env
+                for i, bn in e.bind_names {
+                    next_env.push(Smt2ModelBinding { name = bn, val = evaled[i] })
+                }
+                self.eval_expr(script, e.args[0], next_env, d1)
+            }
+            E2IdxApp => {
+                if e.args.len() != 1 { return Err("indexed op expects 1 arg") }
+                let av = self.eval_expr(script, e.args[0], env, d1)?
+                smt2_eval_idx_app(e.name, e.param_a, e.param_b, av)
+            }
+            E2App => {
+                if e.args.len() == 0 && e.name != "and" && e.name != "or" {
+                    return self.eval_sym(script, e.name, env, depth)
+                }
+                var vals List[Smt2Val] = []
+                for _, a in e.args {
+                    vals.push(self.eval_expr(script, a, env, d1)?)
+                }
+                let dfi = script.find_def_idx(e.name)
+                if dfi >= 0 {
+                    let def = script.defs[dfi]
+                    if def.param_names.len() != vals.len() || smt2_has_dup_names(def.param_names) {
+                        return Err("define-fun arity/param mismatch")
+                    }
+                    var call_env List[Smt2ModelBinding] = []
+                    for i, pn in def.param_names {
+                        if !vals[i].matches_sort(def.param_sorts[i]) {
+                            return Err("define-fun arg sort mismatch")
+                        }
+                        call_env.push(Smt2ModelBinding { name = pn, val = vals[i] })
+                    }
+                    let res = self.eval_expr(script, def.body, call_env, d1)?
+                    if !res.matches_sort(def.ret_sort) { return Err("define-fun return sort mismatch") }
+                    return Ok(res)
+                }
+                let dci = script.find_decl_idx(e.name)
+                if dci >= 0 {
+                    let decl = script.decls[dci]
+                    if decl.arg_sorts.len() != vals.len() { return Err("UF arity mismatch") }
+                    for i, ps in decl.arg_sorts {
+                        if !vals[i].matches_sort(ps) { return Err("UF arg sort mismatch") }
+                    }
+                    return self.lookup_uf(e.name, decl.ret_sort, vals)
+                }
+                Smt2Model.eval_builtin_app(e.name, vals)
+            }
+        }
+    }
+
+    /// Independently checks that `self` satisfies every declared constant sort,
+    /// UF congruence, and EVERY original parsed assertion in `script`.
+    pub pure fn verify_script(self, script Smt2Script) Bool {
+        if script.unsupported.len() > 0 { return false }
+        if !self.check_uf_congruence() { return false }
+        for _, d in script.decls {
+            if d.arg_sorts.len() == 0 {
+                match self.lookup_binding(d.name) {
+                    Some(v) => {
+                        if !v.matches_sort(d.ret_sort) { return false }
+                        if v.kind == V2Bv && v.bv_val.cmp(smt2_bv_mask(v.bv_w)) > 0 { return false }
+                    }
+                    None => return false
+                }
+            }
+        }
+        for _, aid in script.assertions {
+            match self.eval_expr(script, aid, [], 0) {
+                Ok(v) => {
+                    if v.kind != V2Bool || !v.bval { return false }
+                }
+                Err(_) => return false
+            }
+        }
+        true
+    }
+}
