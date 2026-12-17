@@ -1,9 +1,11 @@
 // lean_front/worker.taut
-// Persistent NDJSON `taut-lean worker` Daemon (Sub-2ms Warm Verification):
-//   - Initializes the 0-axiom Lean 4.36.0 Prelude ONCE at startup (`base_default`, `base_strict`).
+// Persistent NDJSON `taut-lean worker` Daemon (~1ms Cold SMT2 & Sub-2ms Warm Lean Verification):
+//   - Starts in O(1) without loading the Lean Prelude so `ping` and `solve_smt2` start in ~1ms.
+//   - Lazily initializes the 0-axiom Lean 4.36.0 Prelude ONCE on the first `.lean` verify
+//     request (`base_strict`, `base_default`).
 //   - Serves one NDJSON request per line from stdin (`path` or inline `source`, `strict`,
-//     `allow_axioms`, or `cmd: "shutdown"` / `"ping"`).
-//   - Executes EVERY request against a fresh O(1) CoW value clone of the pre-warmed
+//     `allow_axioms`, `cmd: "solve_smt2"`, or `cmd: "shutdown"` / `"ping"`).
+//   - Executes EVERY `.lean` request against a fresh O(1) CoW value clone of the cached
 //     `Elaborator` snapshot — guaranteeing ZERO cross-request declaration/axiom leakage.
 //   - Flushes one NDJSON response line immediately via `io.println` (`fflush(stdout)`).
 
@@ -28,8 +30,9 @@ pub record WorkerRequest {
 }
 
 pub record WorkerState {
-    pub base_default Elaborator
-    pub base_strict  Elaborator
+    pub prelude_ready Bool
+    pub base_default  Option[Elaborator]
+    pub base_strict   Option[Elaborator]
 }
 
 pure fn json_escape_into(tb text.TextBuilder, s Text) {
@@ -119,9 +122,27 @@ pure fn format_ok_response(id Int, mode_str Text, rep FrontReport, elapsed_ms In
 }
 
 impl WorkerState {
-    /// Pre-warms the Lean 4.36.0 Prelude ONCE at startup, then derives the default
-    /// (certified-solver) snapshot from the zero-axiom strict snapshot via O(1) CoW clone.
-    pub pure fn new() Result[WorkerState, FrontError] {
+    /// Creates a lightweight worker state in O(1) without loading the Lean 4.36.0 Prelude.
+    /// `ping`, `shutdown`, and `solve_smt2` execute immediately without Prelude init cost;
+    /// `.lean` verification lazily warms `base_strict` & `base_default` once on first use.
+    pub pure fn new() WorkerState {
+        WorkerState { prelude_ready = false, base_default = None, base_strict = None }
+    }
+
+    /// Eagerly pre-warms the Lean 4.36.0 Prelude snapshots upfront.
+    pub pure fn new_eager() Result[WorkerState, FrontError] {
+        var ws = WorkerState.new()
+        discard ws.ensure_prelude()?
+        Ok(ws)
+    }
+
+    /// Lazily initializes the Lean 4.36.0 Prelude ONCE on the first `.lean` verify request,
+    /// deriving the default (certified-solver) snapshot from the zero-axiom strict snapshot
+    /// via O(1) CoW clone.
+    pub pure fn ensure_prelude(inout self) Result[Bool, FrontError] {
+        if self.prelude_ready {
+            return Ok(true)
+        }
         let base_strict = Elaborator.new(FrontOptions.strict())?
         var base_default = base_strict
         base_default.opts = FrontOptions.default()
@@ -141,7 +162,10 @@ impl WorkerState {
                 Err(ke) => return Err(FrontError.from_kernel(ke))
             }
         }
-        Ok(WorkerState { base_default, base_strict })
+        self.base_strict = Some(base_strict)
+        self.base_default = Some(base_default)
+        self.prelude_ready = true
+        Ok(true)
     }
 
     pub pure fn parse_request(line Text) Result[WorkerRequest, Text] {
@@ -216,9 +240,30 @@ impl WorkerState {
     }
 
     /// Pure in-memory verification of one parsed request against a fresh isolated O(1) CoW clone
-    /// of the pre-initialized Prelude state (`self` is immutable — zero cross-request leakage!).
-    pub pure fn verify_request_pure(self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
-        var elab = if req.strict { self.base_strict } else { self.base_default }
+    /// of the lazily initialized Prelude snapshot (zero cross-request leakage!).
+    pub pure fn verify_request_pure(inout self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
+        let mode_str = if req.strict && req.allow_axioms.len() == 0 {
+            "strict-zero-axiom"
+        } else if req.allow_axioms.len() == 0 {
+            "strict"
+        } else {
+            "compatible"
+        }
+        match self.ensure_prelude() {
+            Ok(_) => {}
+            Err(fe) => return (mode_str, Err(fe))
+        }
+        var elab = if req.strict {
+            match self.base_strict {
+                Some(e) => e
+                None => return (mode_str, Err(FrontError.at0(FrontElabError, "worker strict prelude not initialized")))
+            }
+        } else {
+            match self.base_default {
+                Some(e) => e
+                None => return (mode_str, Err(FrontError.at0(FrontElabError, "worker default prelude not initialized")))
+            }
+        }
         var has_custom_ax = false
         for _, ax in req.allow_axioms {
             has_custom_ax = true
@@ -242,18 +287,11 @@ impl WorkerState {
         if has_custom_ax {
             elab.opts.strict_mode = false
         }
-        let mode_str = if req.strict && !has_custom_ax {
-            "strict-zero-axiom"
-        } else if !has_custom_ax {
-            "strict"
-        } else {
-            "compatible"
-        }
         (mode_str, elab.verify_source_in_place(src))
     }
 
     /// Handles a single inline-source NDJSON line purely (zero FS/IO; ideal for unit testing!).
-    pub pure fn handle_inline_line(self, line Text) (Bool, Text) {
+    pub pure fn handle_inline_line(inout self, line Text) (Bool, Text) {
         let req = match WorkerState.parse_request(line) {
             Ok(r) => r
             Err(e) => return (false, format_error_response(0, "invalid request JSON: " ++ e, 0))
@@ -281,8 +319,8 @@ impl WorkerState {
         }
     }
 
-    /// Handles one NDJSON request line (supports `path` file reads, inline `source`, `ping`, `shutdown`).
-    pub fn handle_line(self, line Text) (Bool, Text) {
+    /// Handles one NDJSON request line (supports `path` file reads, inline `source`, `solve_smt2`, `ping`, `shutdown`).
+    pub fn handle_line(inout self, line Text) (Bool, Text) {
         let t0 = time.Instant.now()
         let req = match WorkerState.parse_request(line) {
             Ok(r) => r
@@ -327,7 +365,7 @@ impl WorkerState {
     }
 
     /// Runs the persistent stdin/stdout NDJSON daemon loop until EOF or `{"cmd": "shutdown"}`.
-    pub fn run_stdio_loop(self) Int {
+    pub fn run_stdio_loop(inout self) Int {
         while true {
             let line = match io.read_line() {
                 Some(l) => l
