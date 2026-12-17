@@ -1,0 +1,537 @@
+// formal_core/sat.taut
+// Lean-independent Self-Certifying CDCL SAT Solver (LRAT-Producing).
+// Features 2-watched-literals unit propagation, 1-UIP conflict analysis with
+// activity + phase-saving branching, exact LRAT RUP hint recording, bounded
+// step fuel (fail-closed `SatUnknown`), and independent model verification.
+
+import std.text
+
+/// Result of `SatSolver.solve(cnf, max_steps)`.
+pub enum SatResult {
+    Sat(List[Bool])
+    Unsat(LratCert)
+    Unknown
+}
+
+record SatClause {
+    id   ClauseId
+    lits List[Int]
+}
+
+pure fn sat_abs(lit Int) Int {
+    if lit > 0 { lit } else { wrapping { 0 - lit } }
+}
+
+pure fn sat_lit_slot(lit Int) Int {
+    if lit > 0 {
+        wrapping { lit * 2 }
+    } else {
+        wrapping { (0 - lit) * 2 + 1 }
+    }
+}
+
+/// Self-certifying CDCL SAT solver emitting independently checkable `LratCert`s.
+pub record SatSolver {
+    num_vars    Int
+    clauses     List[SatClause]
+    watches     List[List[Int]]
+    // Per-variable state (1..=num_vars): val in {0, 1, -1}
+    val         List[Int]
+    level       List[Int]
+    reason      List[Int]
+    activity    List[Int]
+    saved_phase List[Int]
+    // Trail & decision level boundaries
+    trail       List[Int]
+    trail_lim   List[Int]
+    qhead       Int
+    // LRAT proof log & next fresh 1-based clause ID
+    next_cid    Int
+    lrat_steps  List[LratStep]
+    // Reusable scratch buffers for 1-UIP analysis
+    seen        List[UInt8]
+    l0_need     List[UInt8]
+}
+
+impl SatSolver {
+    pub pure fn new(num_vars Int) SatSolver
+        requires num_vars >= 0
+    {
+        var watches List[List[Int]] = []
+        let wlen = wrapping { (num_vars + 1) * 2 }
+        var wi = 0
+        while wi < wlen {
+            watches.push([])
+            wi = wrapping { wi + 1 }
+        }
+        var val List[Int] = []
+        var level List[Int] = []
+        var reason List[Int] = []
+        var activity List[Int] = []
+        var saved_phase List[Int] = []
+        var seen List[UInt8] = []
+        var l0_need List[UInt8] = []
+        var vi = 0
+        while vi <= num_vars {
+            val.push(0)
+            level.push(0)
+            reason.push(-1)
+            activity.push(0)
+            saved_phase.push(-1)
+            seen.push(0u8)
+            l0_need.push(0u8)
+            vi = wrapping { vi + 1 }
+        }
+        SatSolver {
+            num_vars,
+            clauses = [],
+            watches,
+            val,
+            level,
+            reason,
+            activity,
+            saved_phase,
+            trail = [],
+            trail_lim = [],
+            qhead = 0,
+            next_cid = 1,
+            lrat_steps = [],
+            seen,
+            l0_need,
+        }
+    }
+
+    /// Independently checks that a boolean model satisfies every clause of `cnf`.
+    pub pure fn verify_model(cnf CnfFormula, model List[Bool]) Bool {
+        if cnf.num_vars < 0 || model.len() <= cnf.num_vars {
+            return false
+        }
+        var ci = 0
+        while ci < cnf.clauses.len() {
+            let cl = cnf.clauses[ci]
+            var sat = false
+            var li = 0
+            while li < cl.len() {
+                let lit = cl[li]
+                let v = sat_abs(lit)
+                if lit == 0 || v > cnf.num_vars {
+                    return false
+                }
+                let mv = model[v]
+                if (lit > 0 && mv) || (lit < 0 && !mv) {
+                    sat = true
+                    break
+                }
+                li = wrapping { li + 1 }
+            }
+            if !sat {
+                return false
+            }
+            ci = wrapping { ci + 1 }
+        }
+        true
+    }
+
+    pure fn cur_level(self) Int {
+        self.trail_lim.len()
+    }
+
+    pure fn lit_val(self, lit Int) Int {
+        let v = sat_abs(lit)
+        let cur = self.val[v]
+        if cur == 0 {
+            0
+        } else if lit > 0 {
+            cur
+        } else {
+            wrapping { 0 - cur }
+        }
+    }
+
+    pure fn enqueue(inout self, lit Int, reason_cidx Int) {
+        let v = sat_abs(lit)
+        self.val[v] = if lit > 0 { 1 } else { -1 }
+        self.level[v] = self.cur_level()
+        self.reason[v] = reason_cidx
+        self.trail.push(lit)
+    }
+
+    pure fn backtrack(inout self, target_level Int) {
+        if self.cur_level() <= target_level {
+            return
+        }
+        let lim = self.trail_lim[target_level]
+        while self.trail.len() > lim {
+            let lit = self.trail.pop() ?? 0
+            let v = sat_abs(lit)
+            self.saved_phase[v] = self.val[v]
+            self.val[v] = 0
+            self.reason[v] = -1
+        }
+        while self.trail_lim.len() > target_level {
+            discard self.trail_lim.pop()
+        }
+        self.qhead = lim
+    }
+
+    /// Two-watched-literals Boolean Constraint Propagation. Returns conflicting clause index or `-1`.
+    pure fn propagate(inout self) Int {
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead]
+            self.qhead = wrapping { self.qhead + 1 }
+            let false_lit = wrapping { 0 - p }
+            let wslot = sat_lit_slot(false_lit)
+            let wlist = self.watches[wslot]
+            self.watches[wslot] = []
+            var kept List[Int] = []
+            var confl = -1
+            var wi = 0
+            while wi < wlist.len() {
+                let cidx = wlist[wi]
+                if confl >= 0 {
+                    kept.push(cidx)
+                    wi = wrapping { wi + 1 }
+                    continue
+                }
+                var cl = self.clauses[cidx]
+                if cl.lits[0] == false_lit {
+                    let tmp = cl.lits[0]
+                    cl.lits[0] = cl.lits[1]
+                    cl.lits[1] = tmp
+                    self.clauses[cidx] = cl
+                }
+                let first = cl.lits[0]
+                if self.lit_val(first) == 1 {
+                    kept.push(cidx)
+                    wi = wrapping { wi + 1 }
+                    continue
+                }
+                // Look for replacement watched literal in cl.lits[2..].
+                var found = false
+                var k = 2
+                while k < cl.lits.len() {
+                    if self.lit_val(cl.lits[k]) != -1 {
+                        let tmp = cl.lits[1]
+                        cl.lits[1] = cl.lits[k]
+                        cl.lits[k] = tmp
+                        let new_slot = sat_lit_slot(cl.lits[1])
+                        self.clauses[cidx] = cl
+                        self.watches[new_slot].push(cidx)
+                        found = true
+                        break
+                    }
+                    k = wrapping { k + 1 }
+                }
+                if !found {
+                    kept.push(cidx)
+                    if self.lit_val(first) == -1 {
+                        confl = cidx
+                    } else {
+                        self.enqueue(first, cidx)
+                    }
+                }
+                wi = wrapping { wi + 1 }
+            }
+            var ki = 0
+            while ki < kept.len() {
+                self.watches[wslot].push(kept[ki])
+                ki = wrapping { ki + 1 }
+            }
+            if confl >= 0 {
+                return confl
+            }
+        }
+        -1
+    }
+
+    pure fn alloc_clause_id(inout self) ClauseId {
+        let cid = self.next_cid
+        self.next_cid = wrapping { self.next_cid + 1 }
+        if cid >= 1 { ClauseId.from(cid) } else { ClauseId.from(1) }
+    }
+
+    /// Builds exact level-0 LRAT RUP hints from `l0_need` in forward trail order.
+    pure fn collect_l0_hints(inout self, l0_end Int) List[ClauseId] {
+        // Backward closure over level-0 trail reasons.
+        var ti = wrapping { l0_end - 1 }
+        while ti >= 0 {
+            let v = sat_abs(self.trail[ti])
+            if self.l0_need[v] != 0u8 {
+                let ridx = self.reason[v]
+                if ridx >= 0 {
+                    let rlits = self.clauses[ridx].lits
+                    var li = 0
+                    while li < rlits.len() {
+                        let rv = sat_abs(rlits[li])
+                        self.l0_need[rv] = 1u8
+                        li = wrapping { li + 1 }
+                    }
+                }
+            }
+            ti = wrapping { ti - 1 }
+        }
+        // Emit needed level-0 unit reasons in strict forward trail order and clear `l0_need`.
+        var hints List[ClauseId] = []
+        ti = 0
+        while ti < l0_end {
+            let v = sat_abs(self.trail[ti])
+            if self.l0_need[v] != 0u8 {
+                self.l0_need[v] = 0u8
+                let ridx = self.reason[v]
+                if ridx >= 0 {
+                    hints.push(self.clauses[ridx].id)
+                }
+            }
+            ti = wrapping { ti + 1 }
+        }
+        hints
+    }
+
+    /// Emits the final empty-clause LRAT step for a level-0 conflict on `confl_idx`.
+    pure fn finish_unsat_at_l0(inout self, confl_idx Int) LratCert {
+        let clits = self.clauses[confl_idx].lits
+        var li = 0
+        while li < clits.len() {
+            let v = sat_abs(clits[li])
+            self.l0_need[v] = 1u8
+            li = wrapping { li + 1 }
+        }
+        var hints = self.collect_l0_hints(self.trail.len())
+        hints.push(self.clauses[confl_idx].id)
+        let eid = self.alloc_clause_id()
+        let empty_lits List[Int] = []
+        self.lrat_steps.push(LratStep.add(eid, empty_lits, hints))
+        LratCert.new(self.lrat_steps)
+    }
+
+    /// 1-UIP conflict analysis at `dl > 0`: returns `(learned_lits, bt_level, lrat_hints)`.
+    pure fn analyze_conflict(inout self, confl_idx Int) (List[Int], Int, List[ClauseId]) {
+        let dl = self.cur_level()
+        var learned List[Int] = [0]
+        var res_clauses List[Int] = []
+        var touched List[Int] = []
+        var count = 0
+
+        // Seed with conflict clause literals.
+        res_clauses.push(confl_idx)
+        let c_lits = self.clauses[confl_idx].lits
+        var li = 0
+        while li < c_lits.len() {
+            let l = c_lits[li]
+            let v = sat_abs(l)
+            if self.seen[v] == 0u8 {
+                self.seen[v] = 1u8
+                touched.push(v)
+                self.activity[v] = wrapping { self.activity[v] + 1 }
+                if self.level[v] == dl {
+                    count = wrapping { count + 1 }
+                } else if self.level[v] > 0 {
+                    learned.push(l)
+                } else {
+                    self.l0_need[v] = 1u8
+                }
+            }
+            li = wrapping { li + 1 }
+        }
+
+        // Resolve backwards along current decision level until 1-UIP (`count == 0`).
+        var ti = wrapping { self.trail.len() - 1 }
+        while ti >= 0 {
+            let p = self.trail[ti]
+            let pv = sat_abs(p)
+            if self.seen[pv] != 0u8 {
+                count = wrapping { count - 1 }
+                if count == 0 {
+                    learned[0] = wrapping { 0 - p }
+                    break
+                }
+                let ridx = self.reason[pv]
+                if ridx >= 0 {
+                    res_clauses.push(ridx)
+                    let rlits = self.clauses[ridx].lits
+                    var rli = 0
+                    while rli < rlits.len() {
+                        let rl = rlits[rli]
+                        let rv = sat_abs(rl)
+                        if self.seen[rv] == 0u8 {
+                            self.seen[rv] = 1u8
+                            touched.push(rv)
+                            self.activity[rv] = wrapping { self.activity[rv] + 1 }
+                            if self.level[rv] == dl {
+                                count = wrapping { count + 1 }
+                            } else if self.level[rv] > 0 {
+                                learned.push(rl)
+                            } else {
+                                self.l0_need[rv] = 1u8
+                            }
+                        }
+                        rli = wrapping { rli + 1 }
+                    }
+                }
+            }
+            ti = wrapping { ti - 1 }
+        }
+
+        // Clear `seen` marks.
+        var k = 0
+        while k < touched.len() {
+            self.seen[touched[k]] = 0u8
+            k = wrapping { k + 1 }
+        }
+
+        // Compute backtrack level and place highest-level literal into `learned[1]`.
+        var bt_level = 0
+        if learned.len() > 1 {
+            var best_i = 1
+            var best_lv = self.level[sat_abs(learned[1])]
+            var j = 2
+            while j < learned.len() {
+                let lv = self.level[sat_abs(learned[j])]
+                if lv > best_lv {
+                    best_lv = lv
+                    best_i = j
+                }
+                j = wrapping { j + 1 }
+            }
+            if best_i != 1 {
+                let tmp = learned[1]
+                learned[1] = learned[best_i]
+                learned[best_i] = tmp
+            }
+            bt_level = best_lv
+        }
+
+        // Exact LRAT RUP hints: level-0 prefix in forward trail order + `rev(res_clauses)`.
+        let l0_end = if self.trail_lim.len() > 0 { self.trail_lim[0] } else { self.trail.len() }
+        var hints = self.collect_l0_hints(l0_end)
+        var ri = wrapping { res_clauses.len() - 1 }
+        while ri >= 0 {
+            hints.push(self.clauses[res_clauses[ri]].id)
+            ri = wrapping { ri - 1 }
+        }
+        (learned, bt_level, hints)
+    }
+
+    pure fn pick_branch_lit(self) Int {
+        var best_v = 0
+        var best_act = -1
+        var v = 1
+        while v <= self.num_vars {
+            if self.val[v] == 0 && self.activity[v] > best_act {
+                best_act = self.activity[v]
+                best_v = v
+            }
+            v = wrapping { v + 1 }
+        }
+        if best_v == 0 {
+            return 0
+        }
+        if self.saved_phase[best_v] > 0 {
+            best_v
+        } else {
+            wrapping { 0 - best_v }
+        }
+    }
+
+    /// Solves `cnf` within `max_steps` propagation/decision steps, returning either
+    /// a verified `Sat(model)`, an LRAT-certified `Unsat(LratCert)`, or `Unknown`.
+    pub pure fn solve(cnf CnfFormula, max_steps Int) SatResult {
+        if cnf.num_vars < 0 || max_steps <= 0 {
+            return Unknown
+        }
+        var solver = SatSolver.new(cnf.num_vars)
+        // Load original clauses (1-based IDs matching `cnf.clauses` order).
+        var early_empty_idx = -1
+        var early_confl_idx = -1
+        var ci = 0
+        while ci < cnf.clauses.len() {
+            let raw = cnf.clauses[ci]
+            // Validate literals & detect tautology (`p` and `-p` both present).
+            var taut = false
+            var li = 0
+            while li < raw.len() {
+                let lit = raw[li]
+                let v = sat_abs(lit)
+                if lit == 0 || v > cnf.num_vars {
+                    return Unknown
+                }
+                var lj = wrapping { li + 1 }
+                while lj < raw.len() {
+                    if wrapping { raw[lj] + lit } == 0 {
+                        taut = true
+                    }
+                    lj = wrapping { lj + 1 }
+                }
+                li = wrapping { li + 1 }
+            }
+            let cid = solver.alloc_clause_id()
+            let cidx = solver.clauses.len()
+            solver.clauses.push(SatClause { id = cid, lits = raw })
+            if raw.len() == 0 && early_empty_idx < 0 {
+                early_empty_idx = cidx
+            } else if !taut && raw.len() == 1 && early_empty_idx < 0 && early_confl_idx < 0 {
+                let u = raw[0]
+                let uv = solver.lit_val(u)
+                if uv == -1 {
+                    early_confl_idx = cidx
+                } else if uv == 0 {
+                    solver.enqueue(u, cidx)
+                }
+            } else if !taut && raw.len() >= 2 {
+                let s0 = sat_lit_slot(raw[0])
+                let s1 = sat_lit_slot(raw[1])
+                solver.watches[s0].push(cidx)
+                solver.watches[s1].push(cidx)
+            }
+            ci = wrapping { ci + 1 }
+        }
+        if early_empty_idx >= 0 {
+            let eid = solver.alloc_clause_id()
+            let empty_lits List[Int] = []
+            solver.lrat_steps.push(LratStep.add(eid, empty_lits, [solver.clauses[early_empty_idx].id]))
+            return Unsat(LratCert.new(solver.lrat_steps))
+        }
+        if early_confl_idx >= 0 {
+            return Unsat(solver.finish_unsat_at_l0(early_confl_idx))
+        }
+
+        // Main CDCL loop.
+        var steps = 0
+        while steps < max_steps {
+            steps = wrapping { steps + 1 }
+            let confl = solver.propagate()
+            if confl >= 0 {
+                if solver.cur_level() == 0 {
+                    return Unsat(solver.finish_unsat_at_l0(confl))
+                }
+                let (learned, bt_level, hints) = solver.analyze_conflict(confl)
+                let new_cid = solver.alloc_clause_id()
+                solver.lrat_steps.push(LratStep.add(new_cid, learned, hints))
+                let new_cidx = solver.clauses.len()
+                solver.clauses.push(SatClause { id = new_cid, lits = learned })
+                solver.backtrack(bt_level)
+                if learned.len() >= 2 {
+                    let s0 = sat_lit_slot(learned[0])
+                    let s1 = sat_lit_slot(learned[1])
+                    solver.watches[s0].push(new_cidx)
+                    solver.watches[s1].push(new_cidx)
+                }
+                solver.enqueue(learned[0], new_cidx)
+            } else {
+                let branch = solver.pick_branch_lit()
+                if branch == 0 {
+                    var model List[Bool] = [false]
+                    var v = 1
+                    while v <= solver.num_vars {
+                        model.push(solver.val[v] > 0)
+                        v = wrapping { v + 1 }
+                    }
+                    return Sat(model)
+                }
+                solver.trail_lim.push(solver.trail.len())
+                solver.enqueue(branch, -1)
+            }
+        }
+        Unknown
+    }
+}

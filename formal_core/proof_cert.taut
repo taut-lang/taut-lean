@@ -1,0 +1,728 @@
+// formal_core/proof_cert.taut
+// Lean-independent, zero-Z3, fail-closed Independent Proof Certificate Checker:
+//   1. `FarkasCert`   — Exact `BigInt` LIA/LRA Farkas UNSAT verification (zero i128 overflow)
+//   2. `EufCert`      — EUF congruence-closure proof trace (`AssertEq`/`Refl`/`Symm`/`Trans`/`Congr`)
+//   3. `BvBoundsCert` — Exact `BigInt` bitvector/interval propagation & `lo > hi` contradiction
+//   4. `LratCert`     — Propositional CNF LRAT RUP addition/deletion checker deriving `[]`
+
+import std.ffi
+import std.text
+
+// =========================================================================
+// 1. Exact `BigInt` Farkas LIA/LRA UNSAT Certificate Checker
+// =========================================================================
+
+pub record LinearTerm {
+    pub var_id VarId
+    pub coeff  BigInt
+}
+
+/// Linear inequality `sum_k (terms[k].coeff * x_{var_id}) <= rhs` (or `< rhs` when `strict`).
+pub record LinearIneq {
+    pub terms  List[LinearTerm]
+    pub rhs    BigInt
+    pub strict Bool
+}
+
+pub record FarkasWeight {
+    pub ineq_idx Int
+    pub mult     BigInt
+}
+
+pub record FarkasCert {
+    pub weights List[FarkasWeight]
+}
+
+impl FarkasCert {
+    pub pure fn new(weights List[FarkasWeight]) FarkasCert {
+        FarkasCert { weights }
+    }
+
+    /// Independently checks that a nonnegative `BigInt` combination cancels every variable
+    /// to exact `0` and produces a strictly unsatisfiable RHS (`0 <= rhs < 0` or `0 < rhs <= 0`).
+    pub pure fn verify(self, ineqs List[LinearIneq]) Result[Bool, CertErr] {
+        let nw = self.weights.len()
+        if nw == 0 {
+            return Err(CertErr.new(CertEmpty, 0, "Farkas certificate has no weights"))
+        }
+        var var_sums List[BigInt] = []
+        var sum_rhs = BigInt.zero()
+        var any_strict = false
+        var wi = 0
+        while wi < nw {
+            let w = self.weights[wi]
+            if w.ineq_idx < 0 || w.ineq_idx >= ineqs.len() {
+                return Err(CertErr.new(CertBadIndex, wi, "Farkas inequality index out of bounds"))
+            }
+            if w.mult.is_neg() {
+                return Err(CertErr.new(CertNegMultiplier, wi, "negative Farkas multiplier rejected"))
+            }
+            if !w.mult.is_zero() {
+                let iq = ineqs[w.ineq_idx]
+                if iq.strict {
+                    any_strict = true
+                }
+                sum_rhs = sum_rhs.add(w.mult.mul(iq.rhs))
+                var ti = 0
+                while ti < iq.terms.len() {
+                    let t = iq.terms[ti]
+                    let vid = t.var_id.raw()
+                    while var_sums.len() <= vid {
+                        var_sums.push(BigInt.zero())
+                    }
+                    let delta = w.mult.mul(t.coeff)
+                    var_sums[vid] = var_sums[vid].add(delta)
+                    ti = wrapping { ti + 1 }
+                }
+            }
+            wi = wrapping { wi + 1 }
+        }
+        var vi = 0
+        while vi < var_sums.len() {
+            if !var_sums[vi].is_zero() {
+                return Err(CertErr.new(
+                        CertUncanceledVar,
+                        vi,
+                        "variable x" ++ text.from_int(vi) ++ " has nonzero combined coeff " ++ var_sums[vi].to_decimal(),
+                ))
+            }
+            vi = wrapping { vi + 1 }
+        }
+        let unsat = if any_strict {
+            sum_rhs.le(BigInt.zero())
+        } else {
+            sum_rhs.is_neg()
+        }
+        if !unsat {
+            return Err(CertErr.new(
+                    CertNotNegativeRhs,
+                    nw,
+                    "combined RHS does not derive contradiction: " ++ sum_rhs.to_decimal(),
+            ))
+        }
+        Ok(true)
+    }
+}
+
+// =========================================================================
+// 3. EUF Congruence Closure Certificate Checker
+// =========================================================================
+
+pub record EufTerm {
+    pub sym  Int
+    pub args List[TermId]
+}
+
+pub record EufProblem {
+    pub terms        List[EufTerm]
+    pub asserted_eqs List[(TermId, TermId)]
+    pub goal_lhs     TermId
+    pub goal_rhs     TermId
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum EufStepKind {
+    EufAssertEq = 0
+    EufRefl     = 1
+    EufSymm     = 2
+    EufTrans    = 3
+    EufCongr    = 4
+}
+
+pub record EufStep {
+    pub kind      EufStepKind
+    pub lhs       TermId
+    pub rhs       TermId
+    pub ref_a     Int
+    pub ref_b     Int
+    pub arg_steps List[Int]
+}
+
+impl EufStep {
+    pub pure fn assert_eq(lhs TermId, rhs TermId, eq_idx Int) EufStep {
+        let empty List[Int] = []
+        EufStep { kind = EufAssertEq, lhs, rhs, ref_a = eq_idx, ref_b = -1, arg_steps = empty }
+    }
+
+    pub pure fn refl(t TermId) EufStep {
+        let empty List[Int] = []
+        EufStep { kind = EufRefl, lhs = t, rhs = t, ref_a = -1, ref_b = -1, arg_steps = empty }
+    }
+
+    pub pure fn symm(lhs TermId, rhs TermId, prev Int) EufStep {
+        let empty List[Int] = []
+        EufStep { kind = EufSymm, lhs, rhs, ref_a = prev, ref_b = -1, arg_steps = empty }
+    }
+
+    pub pure fn trans(lhs TermId, rhs TermId, prev_a Int, prev_b Int) EufStep {
+        let empty List[Int] = []
+        EufStep { kind = EufTrans, lhs, rhs, ref_a = prev_a, ref_b = prev_b, arg_steps = empty }
+    }
+
+    pub pure fn congr(lhs TermId, rhs TermId, arg_steps List[Int]) EufStep {
+        EufStep { kind = EufCongr, lhs, rhs, ref_a = -1, ref_b = -1, arg_steps }
+    }
+}
+
+pub record EufCert {
+    pub steps List[EufStep]
+}
+
+impl EufCert {
+    pub pure fn new(steps List[EufStep]) EufCert {
+        EufCert { steps }
+    }
+
+    /// Independently checks every EUF derivation step and verifies that the final
+    /// step proves `prob.goal_lhs == prob.goal_rhs` (contradicting the goal disequality).
+    pub pure fn verify(self, prob EufProblem) Result[Bool, CertErr] {
+        let nterms = prob.terms.len()
+        if prob.goal_lhs.raw() >= nterms || prob.goal_rhs.raw() >= nterms {
+            return Err(CertErr.new(CertBadIndex, 0, "EUF goal term out of bounds"))
+        }
+        let nsteps = self.steps.len()
+        if nsteps == 0 {
+            return Err(CertErr.new(CertEmpty, 0, "EUF certificate has no steps"))
+        }
+        var d_lhs List[TermId] = []
+        var d_rhs List[TermId] = []
+        var si = 0
+        while si < nsteps {
+            let st = self.steps[si]
+            if st.lhs.raw() >= nterms || st.rhs.raw() >= nterms {
+                return Err(CertErr.new(CertBadIndex, si, "EUF step term ID out of bounds"))
+            }
+            match st.kind {
+                EufAssertEq => {
+                    if st.ref_a < 0 || st.ref_a >= prob.asserted_eqs.len() {
+                        return Err(CertErr.new(CertBadIndex, si, "EUF asserted equality index out of bounds"))
+                    }
+                    let (al, ar) = prob.asserted_eqs[st.ref_a]
+                    if al != st.lhs || ar != st.rhs {
+                        return Err(CertErr.new(CertBadStep, si, "EUF AssertEq endpoints mismatch"))
+                    }
+                }
+                EufRefl => {
+                    if st.lhs != st.rhs {
+                        return Err(CertErr.new(CertBadStep, si, "EUF Refl requires lhs == rhs"))
+                    }
+                }
+                EufSymm => {
+                    if st.ref_a < 0 || st.ref_a >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "EUF Symm references invalid prior step"))
+                    }
+                    if d_lhs[st.ref_a] != st.rhs || d_rhs[st.ref_a] != st.lhs {
+                        return Err(CertErr.new(CertBadStep, si, "EUF Symm endpoints mismatch"))
+                    }
+                }
+                EufTrans => {
+                    if st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0 || st.ref_b >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "EUF Trans references invalid prior step"))
+                    }
+                    if d_lhs[st.ref_a] != st.lhs
+                        || d_rhs[st.ref_a] != d_lhs[st.ref_b]
+                        || d_rhs[st.ref_b] != st.rhs
+                    {
+                        return Err(CertErr.new(CertBadStep, si, "EUF Trans chain mismatch"))
+                    }
+                }
+                EufCongr => {
+                    let tl = prob.terms[st.lhs.raw()]
+                    let tr = prob.terms[st.rhs.raw()]
+                    let arity = tl.args.len()
+                    if tl.sym != tr.sym || tr.args.len() != arity || st.arg_steps.len() != arity {
+                        return Err(CertErr.new(CertBadCongruence, si, "EUF Congr symbol or arity mismatch"))
+                    }
+                    var k = 0
+                    while k < arity {
+                        let ps = st.arg_steps[k]
+                        if ps < 0 || ps >= si {
+                            return Err(CertErr.new(CertBadIndex, si, "EUF Congr arg step out of range"))
+                        }
+                        if d_lhs[ps] != tl.args[k] || d_rhs[ps] != tr.args[k] {
+                            return Err(CertErr.new(CertBadCongruence, si, "EUF Congr argument proof mismatch"))
+                        }
+                        k = wrapping { k + 1 }
+                    }
+                }
+            }
+            d_lhs.push(st.lhs)
+            d_rhs.push(st.rhs)
+            si = wrapping { si + 1 }
+        }
+        let last = wrapping { nsteps - 1 }
+        if d_lhs[last] != prob.goal_lhs || d_rhs[last] != prob.goal_rhs {
+            return Err(CertErr.new(CertNotContradiction, last, "EUF final step does not match goal disequality"))
+        }
+        Ok(true)
+    }
+}
+
+// =========================================================================
+// 4. Exact `BigInt` Bitvector / Interval Bounds Certificate Checker
+// =========================================================================
+
+pub record BvVarSpec {
+    pub width   Int
+    pub signed  Bool
+    pub init_lo BigInt
+    pub init_hi BigInt
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum BvConstraintKind {
+    BvCRange    = 0
+    BvCEq       = 1
+    BvCLe       = 2
+    BvCLt       = 3
+    BvCAddExact = 4
+    BvCSubExact = 5
+    BvCAddMod   = 6
+}
+
+pub record BvConstraint {
+    pub kind BvConstraintKind
+    pub out  VarId
+    pub a    VarId
+    pub b    VarId
+    pub lo   BigInt
+    pub hi   BigInt
+}
+
+pub record BvProblem {
+    pub vars        List[BvVarSpec]
+    pub constraints List[BvConstraint]
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum BvStepKind {
+    BvStepInit          = 0
+    BvStepRange         = 1
+    BvStepIntersect     = 2
+    BvStepEqLeft        = 3
+    BvStepEqRight       = 4
+    BvStepLeUpper       = 5
+    BvStepLeLower       = 6
+    BvStepLtUpper       = 7
+    BvStepLtLower       = 8
+    BvStepAddExact      = 9
+    BvStepSubExact      = 10
+    BvStepAddMod        = 11
+    BvStepContradiction = 12
+}
+
+pub record BvBoundsStep {
+    pub kind   BvStepKind
+    pub var_id VarId
+    pub c_idx  Int
+    pub ref_a  Int
+    pub ref_b  Int
+}
+
+pub record BvBoundsCert {
+    pub steps List[BvBoundsStep]
+}
+
+pure fn bv_domain(width Int, signed Bool) Result[(BigInt, BigInt), CertErr] {
+    if width < 1 || width > 4096 {
+        return Err(CertErr.new(CertBadBounds, 0, "bitvector width must be in 1..=4096"))
+    }
+    if signed {
+        let half = BigInt.pow2(width - 1)
+        Ok((half.negate(), half.sub(BigInt.one())))
+    } else {
+        let full = BigInt.pow2(width)
+        Ok((BigInt.zero(), full.sub(BigInt.one())))
+    }
+}
+
+impl BvBoundsCert {
+    pub pure fn new(steps List[BvBoundsStep]) BvBoundsCert {
+        BvBoundsCert { steps }
+    }
+
+    /// Independently recomputes exact `BigInt` intervals at every step and certifies
+    /// that the final step proves an empty interval (`lo > hi`).
+    pub pure fn verify(self, prob BvProblem) Result[Bool, CertErr] {
+        let nvars = prob.vars.len()
+        let ncons = prob.constraints.len()
+        let nsteps = self.steps.len()
+        if nsteps == 0 {
+            return Err(CertErr.new(CertEmpty, 0, "BvBounds certificate has no steps"))
+        }
+        var dom_lo List[BigInt] = []
+        var dom_hi List[BigInt] = []
+        var vi = 0
+        while vi < nvars {
+            let (dl, dh) = bv_domain(prob.vars[vi].width, prob.vars[vi].signed)?
+            dom_lo.push(dl)
+            dom_hi.push(dh)
+            vi = wrapping { vi + 1 }
+        }
+        var d_var List[VarId] = []
+        var d_lo List[BigInt] = []
+        var d_hi List[BigInt] = []
+        var proved_unsat = false
+        var si = 0
+        while si < nsteps {
+            let st = self.steps[si]
+            let vid = st.var_id.raw()
+            if st.kind != BvStepContradiction && vid >= nvars {
+                return Err(CertErr.new(CertBadIndex, si, "BvBounds variable index out of bounds"))
+            }
+            var out_v = st.var_id
+            var lo = BigInt.zero()
+            var hi = BigInt.zero()
+            match st.kind {
+                BvStepInit => {
+                    let vs = prob.vars[vid]
+                    lo = dom_lo[vid].max(vs.init_lo)
+                    hi = dom_hi[vid].min(vs.init_hi)
+                }
+                BvStepRange => {
+                    if st.c_idx < 0 || st.c_idx >= ncons {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepRange constraint index out of bounds"))
+                    }
+                    let c = prob.constraints[st.c_idx]
+                    if c.kind != BvCRange || c.out != st.var_id {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepRange constraint mismatch"))
+                    }
+                    lo = dom_lo[vid].max(c.lo)
+                    hi = dom_hi[vid].min(c.hi)
+                }
+                BvStepIntersect => {
+                    if st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0 || st.ref_b >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepIntersect prior ref out of bounds"))
+                    }
+                    if d_var[st.ref_a] != st.var_id || d_var[st.ref_b] != st.var_id {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepIntersect variable mismatch"))
+                    }
+                    lo = d_lo[st.ref_a].max(d_lo[st.ref_b])
+                    hi = d_hi[st.ref_a].min(d_hi[st.ref_b])
+                }
+                BvStepEqLeft | BvStepEqRight => {
+                    if st.c_idx < 0 || st.c_idx >= ncons || st.ref_a < 0 || st.ref_a >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepEq index out of bounds"))
+                    }
+                    let c = prob.constraints[st.c_idx]
+                    let ok_eq = if st.kind == BvStepEqLeft {
+                        c.kind == BvCEq && c.a == st.var_id && d_var[st.ref_a] == c.b
+                    } else {
+                        c.kind == BvCEq && c.b == st.var_id && d_var[st.ref_a] == c.a
+                    }
+                    if !ok_eq {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepEq mismatch"))
+                    }
+                    lo = dom_lo[vid].max(d_lo[st.ref_a])
+                    hi = dom_hi[vid].min(d_hi[st.ref_a])
+                }
+                BvStepLeUpper | BvStepLtUpper | BvStepLeLower | BvStepLtLower => {
+                    let bad_ref = st.c_idx < 0 || st.c_idx >= ncons || st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0
+                        || st.ref_b >= si
+                    if bad_ref {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepLe/Lt index out of bounds"))
+                    }
+                    let c = prob.constraints[st.c_idx]
+                    let is_upper = st.kind == BvStepLeUpper || st.kind == BvStepLtUpper
+                    let is_strict = st.kind == BvStepLtUpper || st.kind == BvStepLtLower
+                    let want_k = if is_strict { BvCLt } else { BvCLe }
+                    let want_v = if is_upper { c.a } else { c.b }
+                    if c.kind != want_k || want_v != st.var_id || d_var[st.ref_a] != c.a || d_var[st.ref_b] != c.b {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepLe/Lt constraint mismatch"))
+                    }
+                    if is_upper {
+                        let bound = if is_strict { d_hi[st.ref_b].sub(BigInt.one()) } else { d_hi[st.ref_b] }
+                        lo = d_lo[st.ref_a]
+                        hi = d_hi[st.ref_a].min(bound)
+                    } else {
+                        let bound = if is_strict { d_lo[st.ref_a].add(BigInt.one()) } else { d_lo[st.ref_a] }
+                        lo = d_lo[st.ref_b].max(bound)
+                        hi = d_hi[st.ref_b]
+                    }
+                }
+                BvStepAddExact | BvStepSubExact => {
+                    let bad_ref = st.c_idx < 0 || st.c_idx >= ncons || st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0
+                        || st.ref_b >= si
+                    if bad_ref {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepAdd/SubExact index out of bounds"))
+                    }
+                    let c = prob.constraints[st.c_idx]
+                    let want_k = if st.kind == BvStepAddExact { BvCAddExact } else { BvCSubExact }
+                    if c.kind != want_k || c.out != st.var_id || d_var[st.ref_a] != c.a || d_var[st.ref_b] != c.b {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepAdd/SubExact constraint mismatch"))
+                    }
+                    if st.kind == BvStepAddExact {
+                        lo = dom_lo[vid].max(d_lo[st.ref_a].add(d_lo[st.ref_b]))
+                        hi = dom_hi[vid].min(d_hi[st.ref_a].add(d_hi[st.ref_b]))
+                    } else {
+                        lo = dom_lo[vid].max(d_lo[st.ref_a].sub(d_hi[st.ref_b]))
+                        hi = dom_hi[vid].min(d_hi[st.ref_a].sub(d_lo[st.ref_b]))
+                    }
+                }
+                BvStepAddMod => {
+                    if st.c_idx < 0 || st.c_idx >= ncons || st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0
+                        || st.ref_b >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepAddMod index out of bounds"))
+                    }
+                    let c = prob.constraints[st.c_idx]
+                    if c.kind != BvCAddMod || c.out != st.var_id || d_var[st.ref_a] != c.a || d_var[st.ref_b] != c.b {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepAddMod constraint mismatch"))
+                    }
+                    let s_lo = d_lo[st.ref_a].add(d_lo[st.ref_b])
+                    let s_hi = d_hi[st.ref_a].add(d_hi[st.ref_b])
+                    if s_lo.gt(s_hi) {
+                        lo = s_lo
+                        hi = s_hi
+                    } else {
+                        let w = prob.vars[vid].width
+                        let mod_nat = if w >= 1 { BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.one() } else { BigNat.one() }
+                        let dl = dom_lo[vid]
+                        let q_lo = s_lo.sub(dl).div_floor_pos(mod_nat)
+                        let q_hi = s_hi.sub(dl).div_floor_pos(mod_nat)
+                        if q_lo.eq(q_hi) {
+                            let shift = q_lo.mul(BigInt.from_bignat(mod_nat))
+                            lo = s_lo.sub(shift)
+                            hi = s_hi.sub(shift)
+                        } else {
+                            lo = dl
+                            hi = dom_hi[vid]
+                        }
+                    }
+                }
+                BvStepContradiction => {
+                    if st.ref_a < 0 || st.ref_a >= si {
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepContradiction ref out of bounds"))
+                    }
+                    if !d_lo[st.ref_a].gt(d_hi[st.ref_a]) {
+                        return Err(CertErr.new(
+                                CertNotContradiction,
+                                si,
+                                "interval is non-empty: [" ++ d_lo[st.ref_a].to_decimal() ++ ", " ++ d_hi[st.ref_a].to_decimal() ++ "]",
+                        ))
+                    }
+                    out_v = d_var[st.ref_a]
+                    lo = d_lo[st.ref_a]
+                    hi = d_hi[st.ref_a]
+                    proved_unsat = true
+                }
+            }
+            d_var.push(out_v)
+            d_lo.push(lo)
+            d_hi.push(hi)
+            si = wrapping { si + 1 }
+        }
+        if !proved_unsat {
+            return Err(CertErr.new(CertNotContradiction, nsteps, "BvBounds certificate never derived lo > hi"))
+        }
+        Ok(true)
+    }
+}
+
+// =========================================================================
+// 5. Propositional LRAT Resolution Certificate Checker
+// =========================================================================
+
+pub record CnfFormula {
+    pub num_vars Int
+    pub clauses  List[List[Int]]
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum LratStepKind {
+    LratAdd    = 0
+    LratDelete = 1
+}
+
+pub record LratStep {
+    pub kind      LratStepKind
+    pub clause_id ClauseId
+    pub lits      List[Int]
+    pub hints     List[ClauseId]
+    pub del_ids   List[ClauseId]
+}
+
+impl LratStep {
+    pub pure fn add(clause_id ClauseId, lits List[Int], hints List[ClauseId]) LratStep {
+        let empty_del List[ClauseId] = []
+        LratStep { kind = LratAdd, clause_id, lits, hints, del_ids = empty_del }
+    }
+
+    pub pure fn del(del_ids List[ClauseId]) LratStep {
+        let empty_lits List[Int] = []
+        let empty_hints List[ClauseId] = []
+        LratStep { kind = LratDelete, clause_id = ClauseId.from(1), lits = empty_lits, hints = empty_hints, del_ids }
+    }
+}
+
+pub record LratCert {
+    pub steps List[LratStep]
+}
+
+pure fn abs_lit_var(lit Int) Int {
+    if lit > 0 { lit } else { wrapping { 0 - lit } }
+}
+
+pure fn lrat_reset_trail(inout assign List[Int], trail List[Int]) {
+    var ti = 0
+    while ti < trail.len() {
+        assign[trail[ti]] = 0
+        ti = wrapping { ti + 1 }
+    }
+}
+
+impl LratCert {
+    pub pure fn new(steps List[LratStep]) LratCert {
+        LratCert { steps }
+    }
+
+    /// Independently checks every LRAT addition (via exact RUP hint replay) and
+    /// deletion step, certifying derivation of the empty clause `[]`.
+    pub pure fn verify(self, cnf CnfFormula) Result[Bool, CertErr] {
+        if cnf.num_vars < 0 {
+            return Err(CertErr.new(CertBadIndex, 0, "negative num_vars in CNF"))
+        }
+        let nsteps = self.steps.len()
+        if nsteps == 0 {
+            return Err(CertErr.new(CertEmpty, 0, "LRAT certificate has no steps"))
+        }
+        // Clause table indexed directly by 1-based ClauseId.
+        var active_clauses List[List[Int]] = [[]]
+        var active_present List[UInt8] = [0u8]
+        var ci = 0
+        while ci < cnf.clauses.len() {
+            let cl = cnf.clauses[ci]
+            var li = 0
+            while li < cl.len() {
+                let lit = cl[li]
+                let v = abs_lit_var(lit)
+                if lit == 0 || v > cnf.num_vars {
+                    return Err(CertErr.new(CertBadIndex, 0, "original CNF literal out of range"))
+                }
+                li = wrapping { li + 1 }
+            }
+            active_clauses.push(cl)
+            active_present.push(1u8)
+            ci = wrapping { ci + 1 }
+        }
+
+        // Reusable O(trail)-reset assignment array: 0 = unassigned, 1 = true, -1 = false.
+        var assign List[Int] = []
+        var vi = 0
+        while vi <= cnf.num_vars {
+            assign.push(0)
+            vi = wrapping { vi + 1 }
+        }
+        var derived_empty = false
+        var si = 0
+        while si < nsteps {
+            let st = self.steps[si]
+            if st.kind == LratDelete {
+                var di = 0
+                while di < st.del_ids.len() {
+                    let did = st.del_ids[di].raw()
+                    if did >= active_present.len() || active_present[did] == 0u8 {
+                        return Err(CertErr.new(CertBadLratHint, si, "LRAT delete references inactive clause"))
+                    }
+                    active_present[did] = 0u8
+                    active_clauses[did] = []
+                    di = wrapping { di + 1 }
+                }
+                si = wrapping { si + 1 }
+                continue
+            }
+            let cid = st.clause_id.raw()
+            if cid < active_present.len() && active_present[cid] != 0u8 {
+                return Err(CertErr.new(CertBadLratHint, si, "LRAT add reuses active clause ID"))
+            }
+            var trail List[Int] = []
+            var taut = false
+            var li = 0
+            while li < st.lits.len() {
+                let lit = st.lits[li]
+                let v = abs_lit_var(lit)
+                if lit == 0 || v > cnf.num_vars {
+                    return Err(CertErr.new(CertBadIndex, si, "LRAT added literal out of range"))
+                }
+                let want = if lit > 0 { -1 } else { 1 }
+                let cur = assign[v]
+                if cur == 0 {
+                    assign[v] = want
+                    trail.push(v)
+                } else if cur != want {
+                    taut = true
+                    break
+                }
+                li = wrapping { li + 1 }
+            }
+            if taut {
+                lrat_reset_trail(assign, trail)
+                return Err(CertErr.new(CertNotRup, si, "LRAT added clause is tautological"))
+            }
+            var conflict = false
+            var hi = 0
+            while hi < st.hints.len() {
+                if conflict {
+                    lrat_reset_trail(assign, trail)
+                    return Err(CertErr.new(CertBadLratHint, si, "spurious hint after conflict in LRAT step"))
+                }
+                let hid = st.hints[hi].raw()
+                if hid >= active_present.len() || active_present[hid] == 0u8 {
+                    lrat_reset_trail(assign, trail)
+                    return Err(CertErr.new(CertBadLratHint, si, "LRAT hint references missing/deleted clause"))
+                }
+                let hcl = active_clauses[hid]
+                var sat = false
+                var unassigned = 0
+                var unit_lit = 0
+                var kli = 0
+                while kli < hcl.len() {
+                    let clit = hcl[kli]
+                    let cv = abs_lit_var(clit)
+                    let cur = assign[cv]
+                    if cur == 0 {
+                        unassigned = wrapping { unassigned + 1 }
+                        unit_lit = clit
+                    } else if (clit > 0 && cur == 1) || (clit < 0 && cur == -1) {
+                        sat = true
+                        break
+                    }
+                    kli = wrapping { kli + 1 }
+                }
+                if sat || unassigned > 1 {
+                    lrat_reset_trail(assign, trail)
+                    return Err(CertErr.new(CertNotRup, si, "LRAT hint clause is neither unit nor conflicting"))
+                }
+                if unassigned == 0 {
+                    conflict = true
+                } else {
+                    let uv = abs_lit_var(unit_lit)
+                    assign[uv] = if unit_lit > 0 { 1 } else { -1 }
+                    trail.push(uv)
+                }
+                hi = wrapping { hi + 1 }
+            }
+            lrat_reset_trail(assign, trail)
+            if !conflict {
+                return Err(CertErr.new(CertNotRup, si, "LRAT hints did not reach RUP conflict"))
+            }
+            while active_present.len() <= cid {
+                active_present.push(0u8)
+                active_clauses.push([])
+            }
+            active_present[cid] = 1u8
+            active_clauses[cid] = st.lits
+            if st.lits.len() == 0 {
+                derived_empty = true
+            }
+            si = wrapping { si + 1 }
+        }
+        if !derived_empty {
+            return Err(CertErr.new(CertMissingEmptyClause, nsteps, "LRAT proof never derived the empty clause"))
+        }
+        Ok(true)
+    }
+}

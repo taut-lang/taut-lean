@@ -1,0 +1,594 @@
+// formal_core/egraph.taut
+// Lean-independent Proof-Producing Congruence Closure & E-Graph Engine.
+// Uses path-compressed Union-Find + Nieuwenhuis–Oliveras proof forest so every
+// equivalence or contradiction found by `rebuild()` exports a minimal, cycle-free
+// `EufCert` independently verifiable by `proof_cert.EufCert.verify(...)`.
+
+import std.text
+
+pub record ENode {
+    pub id   ENodeId
+    pub sym  Int
+    pub args List[ENodeId]
+}
+
+record PendingMerge {
+    a          Int
+    b          Int
+    is_congr   Bool
+    assert_idx Int
+}
+
+pure fn hash_sig(sym Int, args List[Int]) Int {
+    var h = wrapping { sym * 11400714819323198485 ^ 1469598103934665603 }
+    var i = 0
+    while i < args.len() {
+        h = wrapping { (h ^ args[i]) * 1099511628211 }
+        i = wrapping { i + 1 }
+    }
+    h
+}
+
+/// Proof-producing E-Graph with congruence closure and `EufCert` extraction.
+pub record EGraph {
+    pub nodes        List[ENode]
+    pub asserted_eqs List[(TermId, TermId)]
+    uf_parent        List[Int]
+    uf_rank          List[Int]
+    class_parents    List[List[Int]]
+    // Proof forest (acyclic undirected tree per E-class, re-rooted on merge)
+    pf_parent        List[Int]
+    pf_orig_lhs      List[TermId]
+    pf_orig_rhs      List[TermId]
+    pf_is_congr      List[UInt8]
+    pf_assert_idx    List[Int]
+    pf_flipped       List[UInt8]
+    // Open-addressed hash table for raw-node dedup (`(sym, raw_args) -> node_id`)
+    raw_slots        List[Int]
+    raw_mask         Int
+    raw_count        Int
+    // Open-addressed hash table for canonical congruence lookup (`(sym, canon_args) -> node_id`)
+    sig_slots        List[Int]
+    sig_mask         Int
+    sig_count        Int
+    // Dirty worklists
+    pending_merges   List[PendingMerge]
+    dirty_classes    List[EClassId]
+}
+
+impl EGraph {
+    pub pure fn new() EGraph {
+        let init_cap = 256
+        var raw_slots List[Int] = []
+        var sig_slots List[Int] = []
+        var i = 0
+        while i < init_cap {
+            raw_slots.push(-1)
+            sig_slots.push(-1)
+            i = wrapping { i + 1 }
+        }
+        EGraph {
+            nodes = [],
+            asserted_eqs = [],
+            uf_parent = [],
+            uf_rank = [],
+            class_parents = [],
+            pf_parent = [],
+            pf_orig_lhs = [],
+            pf_orig_rhs = [],
+            pf_is_congr = [],
+            pf_assert_idx = [],
+            pf_flipped = [],
+            raw_slots,
+            raw_mask = wrapping { init_cap - 1 },
+            raw_count = 0,
+            sig_slots,
+            sig_mask = wrapping { init_cap - 1 },
+            sig_count = 0,
+            pending_merges = [],
+            dirty_classes = [],
+        }
+    }
+
+    pub pure fn num_nodes(self) Int {
+        self.nodes.len()
+    }
+
+    /// Path-compressed Union-Find representative (returns `EClassId`).
+    pub pure fn find(inout self, id EClassId) EClassId {
+        let idx = id.raw()
+        if idx >= self.uf_parent.len() {
+            return id
+        }
+        var root = idx
+        while self.uf_parent[root] != root {
+            root = self.uf_parent[root]
+        }
+        var cur = idx
+        while self.uf_parent[cur] != root {
+            let nxt = self.uf_parent[cur]
+            self.uf_parent[cur] = root
+            cur = nxt
+        }
+        if root >= 0 { EClassId.from(root) } else { id }
+    }
+
+    /// Non-mutating Union-Find representative lookup.
+    pub pure fn find_ro(self, idx Int) Int {
+        if idx < 0 || idx >= self.uf_parent.len() {
+            return idx
+        }
+        var cur = idx
+        while self.uf_parent[cur] != cur {
+            cur = self.uf_parent[cur]
+        }
+        cur
+    }
+
+    pub pure fn are_equal(inout self, a EClassId, b EClassId) Bool {
+        let ra = self.find(a)
+        let rb = self.find(b)
+        ra == rb
+    }
+
+    pure fn node_raw_eq(self, nid Int, sym Int, args List[Int]) Bool {
+        let nd = self.nodes[nid]
+        if nd.sym != sym || nd.args.len() != args.len() {
+            return false
+        }
+        var i = 0
+        while i < args.len() {
+            if nd.args[i].raw() != args[i] {
+                return false
+            }
+            i = wrapping { i + 1 }
+        }
+        true
+    }
+
+    pure fn node_canon_eq(self, nid Int, sym Int, cargs List[Int]) Bool {
+        let nd = self.nodes[nid]
+        if nd.sym != sym || nd.args.len() != cargs.len() {
+            return false
+        }
+        var i = 0
+        while i < cargs.len() {
+            if self.find_ro(nd.args[i].raw()) != cargs[i] {
+                return false
+            }
+            i = wrapping { i + 1 }
+        }
+        true
+    }
+
+    pure fn canonical_args(inout self, args List[ENodeId]) List[Int] {
+        var out List[Int] = []
+        var i = 0
+        while i < args.len() {
+            let r = self.find(EClassId.from(args[i].raw()))
+            out.push(r.raw())
+            i = wrapping { i + 1 }
+        }
+        out
+    }
+
+    pure fn grow_raw_table(inout self) {
+        let new_cap = wrapping { self.raw_slots.len() * 2 }
+        let new_mask = wrapping { new_cap - 1 }
+        var ns List[Int] = []
+        var i = 0
+        while i < new_cap {
+            ns.push(-1)
+            i = wrapping { i + 1 }
+        }
+        var ni = 0
+        while ni < self.nodes.len() {
+            let nd = self.nodes[ni]
+            var rargs List[Int] = []
+            var k = 0
+            while k < nd.args.len() {
+                rargs.push(nd.args[k].raw())
+                k = wrapping { k + 1 }
+            }
+            var slot = hash_sig(nd.sym, rargs) & new_mask
+            while ns[slot] >= 0 {
+                slot = wrapping { slot + 1 } & new_mask
+            }
+            ns[slot] = ni
+            ni = wrapping { ni + 1 }
+        }
+        self.raw_slots = ns
+        self.raw_mask = new_mask
+    }
+
+    pure fn rebuild_sig_table(inout self, new_cap Int) {
+        let new_mask = wrapping { new_cap - 1 }
+        var ns List[Int] = []
+        var i = 0
+        while i < new_cap {
+            ns.push(-1)
+            i = wrapping { i + 1 }
+        }
+        self.sig_slots = ns
+        self.sig_mask = new_mask
+        self.sig_count = 0
+        var ni = 0
+        while ni < self.nodes.len() {
+            let nd = self.nodes[ni]
+            if nd.args.len() > 0 {
+                let cargs = self.canonical_args(nd.args)
+                self.sig_insert_or_queue(ni, nd.sym, cargs)
+            }
+            ni = wrapping { ni + 1 }
+        }
+    }
+
+    pure fn sig_insert_or_queue(inout self, nid Int, sym Int, cargs List[Int]) {
+        if wrapping { (self.sig_count + 1) * 10 } >= wrapping { self.sig_slots.len() * 7 } {
+            let nc = wrapping { self.sig_slots.len() * 2 }
+            self.rebuild_sig_table(nc)
+            return
+        }
+        let h = hash_sig(sym, cargs)
+        var slot = h & self.sig_mask
+        while true {
+            let cand = self.sig_slots[slot]
+            if cand < 0 {
+                self.sig_slots[slot] = nid
+                self.sig_count = wrapping { self.sig_count + 1 }
+                return
+            }
+            if cand == nid {
+                return
+            }
+            if self.node_canon_eq(cand, sym, cargs) {
+                if self.find_ro(cand) != self.find_ro(nid) {
+                    self.pending_merges.push(PendingMerge {
+                            a = nid,
+                            b = cand,
+                            is_congr = true,
+                            assert_idx = -1,
+                    })
+                }
+                return
+            }
+            slot = wrapping { slot + 1 } & self.sig_mask
+        }
+    }
+
+    /// Interns a concrete term `(sym, args)` and returns its `ENodeId` (which doubles as
+    /// its initial `EClassId` and `TermId` for `EufCert` export).
+    pub pure fn add_term(inout self, sym Int, args List[ENodeId]) ENodeId {
+        var rargs List[Int] = []
+        var i = 0
+        while i < args.len() {
+            rargs.push(args[i].raw())
+            i = wrapping { i + 1 }
+        }
+        let rh = hash_sig(sym, rargs)
+        var slot = rh & self.raw_mask
+        while true {
+            let cand = self.raw_slots[slot]
+            if cand < 0 {
+                break
+            }
+            if self.node_raw_eq(cand, sym, rargs) {
+                return ENodeId.from(cand)
+            }
+            slot = wrapping { slot + 1 } & self.raw_mask
+        }
+        let id = self.nodes.len()
+        let nid = ENodeId.from(id)
+        self.nodes.push(ENode { id = nid, sym, args })
+        self.uf_parent.push(id)
+        self.uf_rank.push(0)
+        self.class_parents.push([])
+        self.pf_parent.push(-1)
+        self.pf_orig_lhs.push(TermId.from(id))
+        self.pf_orig_rhs.push(TermId.from(id))
+        self.pf_is_congr.push(0u8)
+        self.pf_assert_idx.push(-1)
+        self.pf_flipped.push(0u8)
+        self.raw_slots[slot] = id
+        self.raw_count = wrapping { self.raw_count + 1 }
+        if wrapping { self.raw_count * 10 } >= wrapping { self.raw_slots.len() * 7 } {
+            self.grow_raw_table()
+        }
+        // Register as parent of each argument's current equivalence class.
+        if args.len() > 0 {
+            var cargs List[Int] = []
+            i = 0
+            while i < args.len() {
+                let rc = self.find(EClassId.from(args[i].raw())).raw()
+                cargs.push(rc)
+                self.class_parents[rc].push(id)
+                i = wrapping { i + 1 }
+            }
+            self.sig_insert_or_queue(id, sym, cargs)
+        }
+        nid
+    }
+
+    pub pure fn add_const(inout self, sym Int) ENodeId {
+        let empty List[ENodeId] = []
+        self.add_term(sym, empty)
+    }
+
+    /// Re-roots `a`'s proof tree so `a` becomes root, then links `a -> b`.
+    /// Requires `find(a) != find(b)` so the proof forest remains strictly acyclic.
+    pure fn link_proof_forest(inout self, a Int, b Int, is_congr Bool, assert_idx Int)
+        requires a >= 0 && b >= 0
+    {
+        var path List[Int] = []
+        var cur = a
+        while cur >= 0 {
+            path.push(cur)
+            cur = self.pf_parent[cur]
+        }
+        var i = wrapping { path.len() - 2 }
+        while i >= 0 {
+            let child = path[i]
+            let par = path[wrapping { i + 1 }]
+            self.pf_parent[par] = child
+            self.pf_orig_lhs[par] = self.pf_orig_lhs[child]
+            self.pf_orig_rhs[par] = self.pf_orig_rhs[child]
+            self.pf_is_congr[par] = self.pf_is_congr[child]
+            self.pf_assert_idx[par] = self.pf_assert_idx[child]
+            self.pf_flipped[par] = if self.pf_flipped[child] == 0u8 { 1u8 } else { 0u8 }
+            i = wrapping { i - 1 }
+        }
+        self.pf_parent[a] = b
+        self.pf_orig_lhs[a] = TermId.from(a)
+        self.pf_orig_rhs[a] = TermId.from(b)
+        self.pf_is_congr[a] = if is_congr { 1u8 } else { 0u8 }
+        self.pf_assert_idx[a] = assert_idx
+        self.pf_flipped[a] = 0u8
+    }
+
+    pure fn apply_merge(inout self, a Int, b Int, is_congr Bool, assert_idx Int) {
+        if a < 0 || b < 0 || a >= self.nodes.len() || b >= self.nodes.len() {
+            return
+        }
+        let ra = self.find(EClassId.from(a)).raw()
+        let rb = self.find(EClassId.from(b)).raw()
+        if ra == rb {
+            return
+        }
+        self.link_proof_forest(a, b, is_congr, assert_idx)
+        // Union by rank; migrate parent lists to surviving root.
+        var keep = ra
+        var drop = rb
+        if self.uf_rank[ra] < self.uf_rank[rb] {
+            keep = rb
+            drop = ra
+        } else if self.uf_rank[ra] == self.uf_rank[rb] {
+            self.uf_rank[ra] = wrapping { self.uf_rank[ra] + 1 }
+        }
+        self.uf_parent[drop] = keep
+        let moved = self.class_parents[drop]
+        self.class_parents[drop] = []
+        var i = 0
+        while i < moved.len() {
+            self.class_parents[keep].push(moved[i])
+            i = wrapping { i + 1 }
+        }
+        self.dirty_classes.push(EClassId.from(keep))
+    }
+
+    /// Asserts an external equality `a == b` (recorded in `asserted_eqs` for `EufCert`).
+    pub pure fn assert_eq(inout self, a ENodeId, b ENodeId) Int {
+        let idx = self.asserted_eqs.len()
+        self.asserted_eqs.push((TermId.from(a.raw()), TermId.from(b.raw())))
+        self.pending_merges.push(PendingMerge {
+                a = a.raw(),
+                b = b.raw(),
+                is_congr = false,
+                assert_idx = idx,
+        })
+        idx
+    }
+
+    /// Runs the congruence-closure worklist until fixpoint (`pending_merges` & `dirty_classes` empty).
+    pub pure fn rebuild(inout self) {
+        while self.pending_merges.len() > 0 || self.dirty_classes.len() > 0 {
+            while self.pending_merges.len() > 0 {
+                let batch = self.pending_merges
+                self.pending_merges = []
+                var i = 0
+                while i < batch.len() {
+                    let pm = batch[i]
+                    self.apply_merge(pm.a, pm.b, pm.is_congr, pm.assert_idx)
+                    i = wrapping { i + 1 }
+                }
+            }
+            if self.dirty_classes.len() > 0 {
+                let dirty = self.dirty_classes
+                self.dirty_classes = []
+                var di = 0
+                while di < dirty.len() {
+                    let root = self.find(dirty[di]).raw()
+                    let pars = self.class_parents[root]
+                    var pi = 0
+                    while pi < pars.len() {
+                        let pnid = pars[pi]
+                        let pnd = self.nodes[pnid]
+                        if pnd.args.len() > 0 {
+                            let cargs = self.canonical_args(pnd.args)
+                            self.sig_insert_or_queue(pnid, pnd.sym, cargs)
+                        }
+                        pi = wrapping { pi + 1 }
+                    }
+                    di = wrapping { di + 1 }
+                }
+            }
+        }
+    }
+
+    /// Recursively emits `EufStep` proof steps proving `a == b` using the proof forest.
+    pure fn explain_rec(
+        self,
+        a TermId,
+        b TermId,
+        inout steps List[EufStep],
+        inout memo IntPairCache,
+    ) Result[Int, CertErr] {
+        let cached = memo.get(a.raw(), b.raw())
+        if cached >= 0 {
+            return Ok(cached)
+        }
+        if a == b {
+            let sid = steps.len()
+            steps.push(EufStep.refl(a))
+            memo.set(a.raw(), b.raw(), sid)
+            return Ok(sid)
+        }
+        // Find LCA path in proof forest.
+        var path_a List[Int] = []
+        var ca = a.raw()
+        while ca >= 0 {
+            path_a.push(ca)
+            ca = self.pf_parent[ca]
+        }
+        var path_b List[Int] = []
+        var cb = b.raw()
+        var lca_idx_a = -1
+        while cb >= 0 {
+            var j = 0
+            while j < path_a.len() {
+                if path_a[j] == cb {
+                    lca_idx_a = j
+                    break
+                }
+                j = wrapping { j + 1 }
+            }
+            path_b.push(cb)
+            if lca_idx_a >= 0 {
+                break
+            }
+            cb = self.pf_parent[cb]
+        }
+        if lca_idx_a < 0 {
+            return Err(CertErr.new(CertNotContradiction, 0, "terms are not equivalent in EGraph"))
+        }
+        // Collect directed proof-forest edges from `a` up to LCA, then down to `b`.
+        var edge_nodes List[Int] = []
+        var edge_rev List[UInt8] = []
+        var i = 0
+        while i < lca_idx_a {
+            let nd = path_a[i]
+            edge_nodes.push(nd)
+            // Walking `nd -> pf_parent[nd]` follows `orig_lhs -> orig_rhs` iff `pf_flipped == 0`.
+            edge_rev.push(self.pf_flipped[nd])
+            i = wrapping { i + 1 }
+        }
+        var k = wrapping { path_b.len() - 2 }
+        while k >= 0 {
+            let nd = path_b[k]
+            edge_nodes.push(nd)
+            // Walking `pf_parent[nd] -> nd` is opposite of `nd -> pf_parent[nd]`.
+            edge_rev.push(if self.pf_flipped[nd] == 0u8 { 1u8 } else { 0u8 })
+            k = wrapping { k - 1 }
+        }
+        var cur_step = -1
+        var cur_end = a
+        var ei = 0
+        while ei < edge_nodes.len() {
+            let en = edge_nodes[ei]
+            let rev = edge_rev[ei] != 0u8
+            let ol = self.pf_orig_lhs[en]
+            let orh = self.pf_orig_rhs[en]
+            var base_step = 0
+            if self.pf_is_congr[en] == 0u8 {
+                base_step = steps.len()
+                steps.push(EufStep.assert_eq(ol, orh, self.pf_assert_idx[en]))
+            } else {
+                let tl = self.nodes[ol.raw()]
+                let tr = self.nodes[orh.raw()]
+                var asteps List[Int] = []
+                var ai = 0
+                while ai < tl.args.len() {
+                    let asid = self.explain_rec(
+                        TermId.from(tl.args[ai].raw()),
+                        TermId.from(tr.args[ai].raw()),
+                        steps,
+                        memo,
+                    )?
+                    asteps.push(asid)
+                    ai = wrapping { ai + 1 }
+                }
+                base_step = steps.len()
+                steps.push(EufStep.congr(ol, orh, asteps))
+            }
+            var dir_step = base_step
+            var next_end = orh
+            if rev {
+                dir_step = steps.len()
+                steps.push(EufStep.symm(orh, ol, base_step))
+                next_end = ol
+            }
+            if cur_step < 0 {
+                cur_step = dir_step
+                cur_end = next_end
+            } else {
+                let tsid = steps.len()
+                steps.push(EufStep.trans(a, next_end, cur_step, dir_step))
+                cur_step = tsid
+                cur_end = next_end
+            }
+            ei = wrapping { ei + 1 }
+        }
+        if cur_step < 0 || cur_end != b {
+            return Err(CertErr.new(CertBadStep, 0, "internal EGraph proof chain mismatch"))
+        }
+        memo.set(a.raw(), b.raw(), cur_step)
+        Ok(cur_step)
+    }
+
+    /// Exports the E-graph's terms + asserted equalities + goal disequality as an `EufProblem`.
+    pub pure fn to_euf_problem(self, goal_lhs ENodeId, goal_rhs ENodeId) EufProblem {
+        var terms List[EufTerm] = []
+        var i = 0
+        while i < self.nodes.len() {
+            let nd = self.nodes[i]
+            var targs List[TermId] = []
+            var k = 0
+            while k < nd.args.len() {
+                targs.push(TermId.from(nd.args[k].raw()))
+                k = wrapping { k + 1 }
+            }
+            terms.push(EufTerm { sym = nd.sym, args = targs })
+            i = wrapping { i + 1 }
+        }
+        EufProblem {
+            terms,
+            asserted_eqs = self.asserted_eqs,
+            goal_lhs = TermId.from(goal_lhs.raw()),
+            goal_rhs = TermId.from(goal_rhs.raw()),
+        }
+    }
+
+    /// Produces a concrete `EufCert` proving `a == b` (failing closed if `a` and `b` are not equal).
+    pub pure fn explain(inout self, a ENodeId, b ENodeId) Result[EufCert, CertErr] {
+        self.rebuild()
+        if a.raw() >= self.nodes.len() || b.raw() >= self.nodes.len() {
+            return Err(CertErr.new(CertBadIndex, 0, "EGraph.explain node out of bounds"))
+        }
+        let ra = self.find(EClassId.from(a.raw()))
+        let rb = self.find(EClassId.from(b.raw()))
+        if ra != rb {
+            return Err(CertErr.new(CertNotContradiction, 0, "terms are not equivalent in EGraph"))
+        }
+        var steps List[EufStep] = []
+        var memo = IntPairCache.new(128)
+        discard self.explain_rec(TermId.from(a.raw()), TermId.from(b.raw()), steps, memo)?
+        Ok(EufCert.new(steps))
+    }
+
+    /// Runs `rebuild()`, extracts `(EufProblem, EufCert)` for `lhs == rhs`, and returns both
+    /// ready for independent checking via `cert.verify(prob)`.
+    pub pure fn certify_eq(inout self, lhs ENodeId, rhs ENodeId) Result[(EufProblem, EufCert), CertErr] {
+        let cert = self.explain(lhs, rhs)?
+        let prob = self.to_euf_problem(lhs, rhs)
+        Ok((prob, cert))
+    }
+}
