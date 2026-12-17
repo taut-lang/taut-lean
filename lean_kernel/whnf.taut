@@ -1,0 +1,632 @@
+// lean_kernel/whnf.taut
+// Weak-Head Normal Form (`whnf_core` and cached `whnf`) implementing Lean 4.36.0
+// exact reduction rules: beta (batched telescopes), zeta (`LetE` + let-FVars),
+// delta (definitions), iota (recursors + K-reduction + structure eta),
+// quotient (`Quot.lift` / `Quot.ind`), projection (`Proj`), and native
+// `Nat` / `String` literal reductions.
+
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    ErrKind, KernelError, BigNat,
+}
+
+const MAX_WHNF_STEPS Int = 2000000
+
+impl KernelState {
+    /// Expands `NatVal(n)` one constructor step (`Nat.zero` or `Nat.succ (NatVal (n - 1))`).
+    pub pure fn nat_lit_to_ctor(inout self, e ExprId) ExprId {
+        let v = self.exprs.nat_val(e)
+        if v.is_zero() {
+            return self.exprs.mk_const0(self.wk.nat_zero)
+        }
+        let pred_v = v.pred()
+        let pred_e = self.exprs.mk_nat_val(pred_v)
+        let succ_c = self.exprs.mk_const0(self.wk.nat_succ)
+        self.exprs.mk_app(succ_c, pred_e)
+    }
+
+    /// Expands `StrVal(s)` to `String.ofList (List.cons.{0} Char (Char.ofNat cp0) ... (List.nil.{0} Char))`.
+    pub pure fn str_lit_to_ctor(inout self, e ExprId) ExprId {
+        let s = self.exprs.str_val(e)
+        let n = s.len()
+        var cps List[Int] = []
+        var i = 0
+        while i < n {
+            let b0 = s.byte_at(i)
+            if b0 < 128 {
+                cps.push(b0)
+                i = wrapping { i + 1 }
+            } else if (b0 & 224) == 192 && i + 1 < n {
+                let b1 = s.byte_at(wrapping { i + 1 })
+                let cp = wrapping { ((b0 & 31) << 6) | (b1 & 63) }
+                cps.push(cp)
+                i = wrapping { i + 2 }
+            } else if (b0 & 240) == 224 && i + 2 < n {
+                let b1 = s.byte_at(wrapping { i + 1 })
+                let b2 = s.byte_at(wrapping { i + 2 })
+                let cp = wrapping { ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63) }
+                cps.push(cp)
+                i = wrapping { i + 3 }
+            } else if (b0 & 248) == 240 && i + 3 < n {
+                let b1 = s.byte_at(wrapping { i + 1 })
+                let b2 = s.byte_at(wrapping { i + 2 })
+                let b3 = s.byte_at(wrapping { i + 3 })
+                let cp = wrapping { ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63) }
+                cps.push(cp)
+                i = wrapping { i + 4 }
+            } else {
+                cps.push(b0)
+                i = wrapping { i + 1 }
+            }
+        }
+        let z_lvls = [LevelId.from(0)]
+        let char_ty = self.exprs.mk_const0(self.wk.char_ty)
+        let char_of_nat = self.exprs.mk_const0(self.wk.char_of_nat)
+        let nil_c = self.exprs.mk_const(self.wk.list_nil, z_lvls, self.levels)
+        let cons_c = self.exprs.mk_const(self.wk.list_cons, z_lvls, self.levels)
+        let cons_char = self.exprs.mk_app(cons_c, char_ty)
+        var acc = self.exprs.mk_app(nil_c, char_ty)
+        var k = wrapping { cps.len() - 1 }
+        while k >= 0 {
+            let cp = cps[k]
+            let cp_nn = if cp >= 0 { cp } else { 0 }
+            let nat_e = self.exprs.mk_nat_val(BigNat.from_int(cp_nn))
+            let ch_e = self.exprs.mk_app(char_of_nat, nat_e)
+            let step = self.exprs.mk_app(cons_char, ch_e)
+            acc = self.exprs.mk_app(step, acc)
+            k = wrapping { k - 1 }
+        }
+        let of_list = self.exprs.mk_const0(self.wk.string_of_list)
+        self.exprs.mk_app(of_list, acc)
+    }
+
+    pure fn expr_to_bignat(inout self, e0 ExprId) Result[Option[BigNat], KernelError] {
+        var cur = e0
+        var succs = 0
+        while succs >= 0 && succs < MAX_WHNF_STEPS {
+            let w = self.whnf(cur)?
+            let nd = self.exprs.node(w)
+            if nd.tag == NatVal {
+                var v = self.exprs.nat_val(w)
+                if succs > 0 {
+                    v = v.add(BigNat.from_int(succs))
+                }
+                return Ok(Some(v))
+            }
+            if nd.tag == Const && NameId.from(nd.a.as(Int)) == self.wk.nat_zero {
+                return Ok(Some(BigNat.from_int(succs)))
+            }
+            if nd.tag == App {
+                let f = ExprId.from(nd.a.as(Int))
+                let fnd = self.exprs.node(f)
+                if fnd.tag == Const && NameId.from(fnd.a.as(Int)) == self.wk.nat_succ {
+                    cur = ExprId.from(nd.b.as(Int))
+                    succs = wrapping { succs + 1 }
+                    continue
+                }
+            }
+            return Ok(None)
+        }
+        Ok(None)
+    }
+
+    pure fn is_nat_prim(self, nm NameId) Bool {
+        nm == self.wk.nat_add
+            || nm == self.wk.nat_sub
+            || nm == self.wk.nat_mul
+            || nm == self.wk.nat_pow
+            || nm == self.wk.nat_gcd
+            || nm == self.wk.nat_mod
+            || nm == self.wk.nat_div
+            || nm == self.wk.nat_beq
+            || nm == self.wk.nat_ble
+            || nm == self.wk.nat_land
+            || nm == self.wk.nat_lor
+            || nm == self.wk.nat_xor
+            || nm == self.wk.nat_shl
+            || nm == self.wk.nat_shr
+    }
+
+    pure fn reduce_nat(inout self, nm NameId, args List[ExprId]) Result[Option[ExprId], KernelError] {
+        if args.len() < 2 {
+            return Ok(None)
+        }
+        let a = match self.expr_to_bignat(args[0])? {
+            None => { return Ok(None) }
+            Some(v) => v
+        }
+        let b = match self.expr_to_bignat(args[1])? {
+            None => { return Ok(None) }
+            Some(v) => v
+        }
+        var out_opt Option[ExprId] = None
+        if nm == self.wk.nat_add {
+            out_opt = Some(self.exprs.mk_nat_val(a.add(b)))
+        } else if nm == self.wk.nat_sub {
+            out_opt = Some(self.exprs.mk_nat_val(a.sub(b)))
+        } else if nm == self.wk.nat_mul {
+            out_opt = Some(self.exprs.mk_nat_val(a.mul(b)))
+        } else if nm == self.wk.nat_div {
+            out_opt = Some(self.exprs.mk_nat_val(a.div_val(b)))
+        } else if nm == self.wk.nat_mod {
+            out_opt = Some(self.exprs.mk_nat_val(a.mod_val(b)))
+        } else if nm == self.wk.nat_gcd {
+            out_opt = Some(self.exprs.mk_nat_val(a.gcd(b)))
+        } else if nm == self.wk.nat_land {
+            out_opt = Some(self.exprs.mk_nat_val(a.bit_and(b)))
+        } else if nm == self.wk.nat_lor {
+            out_opt = Some(self.exprs.mk_nat_val(a.bit_or(b)))
+        } else if nm == self.wk.nat_xor {
+            out_opt = Some(self.exprs.mk_nat_val(a.bit_xor(b)))
+        } else if nm == self.wk.nat_shr {
+            out_opt = Some(self.exprs.mk_nat_val(a.shift_right(b)))
+        } else if nm == self.wk.nat_pow {
+            match a.pow(b) {
+                Some(p) => { out_opt = Some(self.exprs.mk_nat_val(p)) }
+                None => { return Ok(None) }
+            }
+        } else if nm == self.wk.nat_shl {
+            match a.shift_left(b) {
+                Some(s) => { out_opt = Some(self.exprs.mk_nat_val(s)) }
+                None => { return Ok(None) }
+            }
+        } else if nm == self.wk.nat_beq {
+            let bnm = if a.eq(b) { self.wk.bool_true } else { self.wk.bool_false }
+            out_opt = Some(self.exprs.mk_const0(bnm))
+        } else if nm == self.wk.nat_ble {
+            let bnm = if a.le(b) { self.wk.bool_true } else { self.wk.bool_false }
+            out_opt = Some(self.exprs.mk_const0(bnm))
+        }
+        match out_opt {
+            None => Ok(None)
+            Some(res) => Ok(Some(self.apply_tail_args(res, args, 2)))
+        }
+    }
+
+    pure fn apply_tail_args(inout self, head ExprId, args List[ExprId], start Int) ExprId {
+        var cur = head
+        let n = args.len()
+        var i = start
+        while i < n {
+            cur = self.exprs.mk_app(cur, args[i])
+            i = wrapping { i + 1 }
+        }
+        cur
+    }
+
+    /// Expands a neutral expression of a structure-like inductive into `ctor params (e.0) ... (e.(k-1))`.
+    pure fn to_ctor_when_structure(inout self, ind_name NameId, e ExprId) Result[Option[ExprId], KernelError] {
+        let ind_didx = self.env.lookup_idx(ind_name)
+        if ind_didx < 0 {
+            return Ok(None)
+        }
+        let ind_decl = self.env.get_decl(ind_didx)
+        if ind_decl.kind != DeclInd {
+            return Ok(None)
+        }
+        let info = self.env.ind_infos[ind_decl.aux_idx]
+        if !info.is_structure_like || info.ctors.len() != 1 {
+            return Ok(None)
+        }
+        let ty = self.infer_type_only(e)?
+        let ty_w = self.whnf(ty)?
+        let (th, targs) = self.exprs.unwind_app(ty_w)
+        let th_nd = self.exprs.node(th)
+        if th_nd.tag != Const || NameId.from(th_nd.a.as(Int)) != ind_name {
+            return Ok(None)
+        }
+        if targs.len() != info.num_params {
+            return Ok(None)
+        }
+        let ctor_name = info.ctors[0]
+        let ctor_didx = self.env.lookup_idx(ctor_name)
+        if ctor_didx < 0 {
+            return Ok(None)
+        }
+        let ctor_info = self.env.ctor_infos[self.env.get_decl(ctor_didx).aux_idx]
+        let us = self.exprs.const_levels(th)
+        var cur = self.exprs.mk_const(ctor_name, us, self.levels)
+        cur = self.exprs.mk_apps(cur, targs)
+        var j = 0
+        while j >= 0 && j < ctor_info.num_fields {
+            let proj = self.exprs.mk_proj(ind_name, j, e)
+            cur = self.exprs.mk_app(cur, proj)
+            j = wrapping { j + 1 }
+        }
+        Ok(Some(cur))
+    }
+
+    /// Reduces a Lean 4 recursor application (standard iota, K-like elimination,
+    /// Nat/String literal expansion, and structure-eta expansion).
+    pure fn reduce_recursor(
+        inout self,
+        rec_decl DeclEntry,
+        us List[LevelId],
+        args List[ExprId],
+    ) Result[Option[ExprId], KernelError] {
+        let rinfo = self.env.rec_infos[rec_decl.aux_idx]
+        let major_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+        if args.len() <= major_idx {
+            return Ok(None)
+        }
+        let major0 = args[major_idx]
+        var major = major0
+        if rinfo.k {
+            // K-reduction (e.g. `Eq.rec`, `True.rec`, `HEq.rec`): sound iff `major_type == ctor_type`.
+            if rinfo.rules.len() != 1 || rinfo.all.len() != 1 {
+                return Ok(None)
+            }
+            let rule = rinfo.rules[0]
+            let mty0 = self.infer_type_only(major0)?
+            let mty = self.whnf(mty0)?
+            let (mh, margs) = self.exprs.unwind_app(mty)
+            let mh_nd = self.exprs.node(mh)
+            if mh_nd.tag != Const || NameId.from(mh_nd.a.as(Int)) != rinfo.all[0] {
+                return Ok(None)
+            }
+            if margs.len() < rinfo.num_params {
+                return Ok(None)
+            }
+            let ind_us = self.exprs.const_levels(mh)
+            var synth = self.exprs.mk_const(rule.ctor, ind_us, self.levels)
+            var p = 0
+            while p < rinfo.num_params {
+                synth = self.exprs.mk_app(synth, margs[p])
+                p = wrapping { p + 1 }
+            }
+            let synth_ty = self.infer_type_only(synth)?
+            let eq_ok = self.is_def_eq(mty, synth_ty)?
+            if !eq_ok {
+                return Ok(None)
+            }
+            let rhs_inst = self.exprs.subst_level_params(rule.rhs, rec_decl.level_params, us, self.levels)
+            let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+            var res = rhs_inst
+            var i = 0
+            while i < prefix_len {
+                res = self.exprs.mk_app(res, args[i])
+                i = wrapping { i + 1 }
+            }
+            res = self.apply_tail_args(res, args, wrapping { major_idx + 1 })
+            return Ok(Some(res))
+        }
+        // Standard iota reduction
+        major = self.whnf(major0)?
+        let mnd = self.exprs.node(major)
+        if mnd.tag == NatVal {
+            major = self.nat_lit_to_ctor(major)
+        } else if mnd.tag == StrVal {
+            let expanded = self.str_lit_to_ctor(major)
+            major = self.whnf(expanded)?
+        }
+        var (ch, cargs) = self.exprs.unwind_app(major)
+        var ch_nd = self.exprs.node(ch)
+        var matched_idx = -1
+        if ch_nd.tag == Const {
+            let cnm = NameId.from(ch_nd.a.as(Int))
+            var ri = 0
+            while ri < rinfo.rules.len() {
+                if rinfo.rules[ri].ctor == cnm {
+                    matched_idx = ri
+                    break
+                }
+                ri = wrapping { ri + 1 }
+            }
+        }
+        if matched_idx < 0 {
+            // Try structure-eta expansion for non-recursive 1-constructor non-Prop inductives
+            // (including nested auxiliary recursors over structures like `Array`).
+            var struct_ind_opt Option[NameId] = None
+            if rinfo.rules.len() == 1 {
+                let cdidx = self.env.lookup_idx(rinfo.rules[0].ctor)
+                if cdidx >= 0 {
+                    let cdecl = self.env.get_decl(cdidx)
+                    if cdecl.kind == DeclCtor {
+                        struct_ind_opt = Some(self.env.ctor_infos[cdecl.aux_idx].induct)
+                    }
+                }
+            }
+            match struct_ind_opt {
+                Some(sind) => {
+                    match self.to_ctor_when_structure(sind, major)? {
+                        Some(expanded) => {
+                            let (ch2, cargs2) = self.exprs.unwind_app(expanded)
+                            ch = ch2
+                            cargs = cargs2
+                            ch_nd = self.exprs.node(ch)
+                            if ch_nd.tag == Const {
+                                let cnm = NameId.from(ch_nd.a.as(Int))
+                                var ri = 0
+                                while ri < rinfo.rules.len() {
+                                    if rinfo.rules[ri].ctor == cnm {
+                                        matched_idx = ri
+                                        break
+                                    }
+                                    ri = wrapping { ri + 1 }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        if matched_idx < 0 {
+            return Ok(None)
+        }
+        let rule = rinfo.rules[matched_idx]
+        // Use the matched constructor's `num_params` (differs from `rinfo.num_params` for nested auxiliary recursors!).
+        var ctor_np = rinfo.num_params
+        let rc_didx = self.env.lookup_idx(rule.ctor)
+        if rc_didx >= 0 {
+            let rc_decl = self.env.get_decl(rc_didx)
+            if rc_decl.kind == DeclCtor {
+                ctor_np = self.env.ctor_infos[rc_decl.aux_idx].num_params
+            }
+        }
+        let expected_cargs = wrapping { ctor_np + rule.nfields }
+        if cargs.len() != expected_cargs {
+            return Ok(None)
+        }
+        let rhs_inst = self.exprs.subst_level_params(rule.rhs, rec_decl.level_params, us, self.levels)
+        let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+        var res = rhs_inst
+        var i = 0
+        while i < prefix_len {
+            res = self.exprs.mk_app(res, args[i])
+            i = wrapping { i + 1 }
+        }
+        var f = 0
+        while f < rule.nfields {
+            res = self.exprs.mk_app(res, cargs[wrapping { ctor_np + f }])
+            f = wrapping { f + 1 }
+        }
+        res = self.apply_tail_args(res, args, wrapping { major_idx + 1 })
+        Ok(Some(res))
+    }
+
+    pure fn reduce_quot(inout self, qkind QuotKind, args List[ExprId]) Result[Option[ExprId], KernelError] {
+        var major_idx = -1
+        var fn_idx = -1
+        if qkind == QuotLift {
+            major_idx = 5
+            fn_idx = 3
+        } else if qkind == QuotInd {
+            major_idx = 4
+            fn_idx = 3
+        } else {
+            return Ok(None)
+        }
+        if args.len() <= major_idx {
+            return Ok(None)
+        }
+        let major_w = self.whnf(args[major_idx])?
+        let (mh, margs) = self.exprs.unwind_app(major_w)
+        let mh_nd = self.exprs.node(mh)
+        if mh_nd.tag != Const || NameId.from(mh_nd.a.as(Int)) != self.wk.quot_mk || margs.len() != 3 {
+            return Ok(None)
+        }
+        let base = self.exprs.mk_app(args[fn_idx], margs[2])
+        Ok(Some(self.apply_tail_args(base, args, wrapping { major_idx + 1 })))
+    }
+
+    pure fn reduce_proj(inout self, tn NameId, idx Int, s_expr ExprId) Result[Option[ExprId], KernelError] {
+        var s = self.whnf(s_expr)?
+        if self.exprs.node(s).tag == StrVal {
+            let expanded = self.str_lit_to_ctor(s)
+            s = self.whnf(expanded)?
+        }
+        let (ch, cargs) = self.exprs.unwind_app(s)
+        let ch_nd = self.exprs.node(ch)
+        if ch_nd.tag != Const {
+            return Ok(None)
+        }
+        let cnm = NameId.from(ch_nd.a.as(Int))
+        let didx = self.env.lookup_idx(cnm)
+        if didx < 0 {
+            return Ok(None)
+        }
+        let cdecl = self.env.get_decl(didx)
+        if cdecl.kind != DeclCtor {
+            return Ok(None)
+        }
+        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        if cinfo.induct != tn || idx < 0 || idx >= cinfo.num_fields {
+            return Ok(None)
+        }
+        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
+            return Ok(None)
+        }
+        Ok(Some(cargs[wrapping { cinfo.num_params + idx }]))
+    }
+
+    /// Performs 1 step of delta unfolding for a let-bound `FVar` or `DefVal` head.
+    pub pure fn unfold_definition_step(inout self, e ExprId) Option[ExprId] {
+        let (head, args) = self.exprs.unwind_app(e)
+        let hnd = self.exprs.node(head)
+        if hnd.tag == FVar {
+            let fv = FVarId.from(hnd.a.as(Int))
+            match self.lctx.get_val(fv) {
+                Some(v) => {
+                    return Some(self.exprs.mk_apps(v, args))
+                }
+                None => { return None }
+            }
+        }
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            let didx = self.env.lookup_idx(nm)
+            if didx < 0 {
+                return None
+            }
+            let decl = self.env.get_decl(didx)
+            if decl.kind != DeclDef {
+                return None
+            }
+            let us = self.exprs.const_levels(head)
+            if us.len() != decl.level_params.len() {
+                return None
+            }
+            let body = self.exprs.subst_level_params(decl.val, decl.level_params, us, self.levels)
+            return Some(self.exprs.mk_apps(body, args))
+        }
+        None
+    }
+
+    /// WHNF without delta unfolding of `DefVal`s or let-bound `FVar`s (used by lazy delta).
+    pub pure fn whnf_core(inout self, e0 ExprId) Result[ExprId, KernelError] {
+        let nd0 = self.exprs.node(e0)
+        match nd0.tag {
+            BVar | FVar | Sort | Const | Lam | ForallE | NatVal | StrVal => {
+                return Ok(e0)
+            }
+            _ => {}
+        }
+        let cached = self.whnf_core_cache.get(e0.raw())
+        if cached >= 0 {
+            return Ok(ExprId.from(cached))
+        }
+        var cur = e0
+        var steps = 0
+        while steps < MAX_WHNF_STEPS {
+            steps = wrapping { steps + 1 }
+            let nd = self.exprs.node(cur)
+            match nd.tag {
+                BVar | FVar | Sort | Const | Lam | ForallE | NatVal | StrVal => {
+                    self.whnf_core_cache_set(e0.raw(), cur.raw())
+                    return Ok(cur)
+                }
+                LetE => {
+                    let val = ExprId.from(nd.b.as(Int))
+                    let body = ExprId.from(nd.c.as(Int))
+                    cur = self.expr_inst1(body, val)
+                }
+                Proj => {
+                    let s_expr = ExprId.from(nd.a.as(Int))
+                    let tn = NameId.from(nd.b.as(Int))
+                    let pidx = nd.c.as(Int)
+                    match self.reduce_proj(tn, pidx, s_expr)? {
+                        Some(r) => { cur = r }
+                        None => {
+                            self.whnf_core_cache_set(e0.raw(), cur.raw())
+                            return Ok(cur)
+                        }
+                    }
+                }
+                App => {
+                    let (head0, args) = self.exprs.unwind_app(cur)
+                    let head = self.whnf_core(head0)?
+                    let hnd = self.exprs.node(head)
+                    if hnd.tag == Lam {
+                        // Batched beta reduction across consecutive lambda binders.
+                        var lam_cur = head
+                        var subst List[ExprId] = []
+                        var k = 0
+                        while k < args.len() && self.exprs.node(lam_cur).tag == Lam {
+                            subst.push(args[k])
+                            let lnd = self.exprs.node(lam_cur)
+                            lam_cur = ExprId.from(lnd.b.as(Int))
+                            k = wrapping { k + 1 }
+                        }
+                        let inst = self.expr_inst_rev(lam_cur, subst)
+                        cur = self.apply_tail_args(inst, args, k)
+                        continue
+                    }
+                    if hnd.tag == Const {
+                        let nm = NameId.from(hnd.a.as(Int))
+                        if self.is_nat_prim(nm) {
+                            match self.reduce_nat(nm, args)? {
+                                Some(r) => {
+                                    cur = r
+                                    continue
+                                }
+                                None => {}
+                            }
+                        }
+                        let didx = self.env.lookup_idx(nm)
+                        if didx >= 0 {
+                            let decl = self.env.get_decl(didx)
+                            if decl.kind == DeclRec {
+                                let us = self.exprs.const_levels(head)
+                                match self.reduce_recursor(decl, us, args)? {
+                                    Some(r) => {
+                                        cur = r
+                                        continue
+                                    }
+                                    None => {}
+                                }
+                            } else if decl.kind == DeclQuot {
+                                match self.reduce_quot(decl.quot_kind, args)? {
+                                    Some(r) => {
+                                        cur = r
+                                        continue
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                    let out = if head == head0 { cur } else { self.expr_mk_apps(head, args) }
+                    self.whnf_core_cache_set(e0.raw(), out.raw())
+                    return Ok(out)
+                }
+            }
+        }
+        Err(self.err(FuelExhausted, "whnf_core exceeded step limit"))
+    }
+
+    /// Full cached Weak-Head Normal Form (with delta unfolding).
+    pub pure fn whnf(inout self, e0 ExprId) Result[ExprId, KernelError] {
+        let nd0 = self.exprs.node(e0)
+        if nd0.tag == Sort || nd0.tag == Lam || nd0.tag == ForallE
+            || nd0.tag == BVar || nd0.tag == NatVal || nd0.tag == StrVal
+        {
+            return Ok(e0)
+        }
+        let cached = self.whnf_cache.get(e0.raw())
+        if cached >= 0 {
+            return Ok(ExprId.from(cached))
+        }
+        if self.rec_depth > 4096 {
+            return Err(self.err(
+                    FuelExhausted,
+                    "recursion depth exceeded in whnf("
+                    ++ self.exprs.format_short(e0, self.names, self.levels, 0)
+                    ++ ")",
+            ))
+        }
+        self.rec_depth = wrapping { self.rec_depth + 1 }
+        var cur = e0
+        var steps = 0
+        while steps < MAX_WHNF_STEPS {
+            steps = wrapping { steps + 1 }
+            if steps > 1 {
+                let c2 = self.whnf_cache.get(cur.raw())
+                if c2 >= 0 {
+                    self.rec_depth = wrapping { self.rec_depth - 1 }
+                    self.whnf_cache_set(e0.raw(), c2)
+                    return Ok(ExprId.from(c2))
+                }
+            }
+            let t = match self.whnf_core(cur) {
+                Ok(v) => v
+                Err(e) => {
+                    self.rec_depth = wrapping { self.rec_depth - 1 }
+                    return Err(e)
+                }
+            }
+            match self.unfold_definition_step(t) {
+                Some(next) => { cur = next }
+                None => {
+                    self.rec_depth = wrapping { self.rec_depth - 1 }
+                    self.whnf_cache_set(e0.raw(), t.raw())
+                    return Ok(t)
+                }
+            }
+        }
+        self.rec_depth = wrapping { self.rec_depth - 1 }
+        Err(self.err(FuelExhausted, "whnf exceeded step limit"))
+    }
+}

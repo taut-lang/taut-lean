@@ -1,0 +1,717 @@
+// lean_kernel/inductive.taut
+// Lean 4.36.0 Inductive Type Checking (Normal, Mutual, Reflexive, and Nested):
+//   - Mutual inductive block validation (shared universe params & parameters)
+//   - Universe predicativity (`Type u` fields <= `u`; impredicative `Prop` allowed)
+//   - Strict positivity checking + nested inductive unfolding (`List`, `Array`, etc.)
+//   - Subsingleton / index-determined (`Acc`) `Prop -> Type` large-elimination gate
+//   - K-like elimination guard (`Eq`, `True`, `HEq`)
+//   - Delegates recursor synthesis & verification to `inductive_rec.taut`.
+
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    BinderInfo, ErrKind, KernelError,
+}
+
+record CheckedField {
+    fv         FVarId
+    fv_e       ExprId
+    name       NameId
+    ty         ExprId
+    bi         BinderInfo
+    is_prop    Bool
+    rec_ind    Int          // -1 if non-recursive, else index in `checked_inds` (incl. nested aux)
+    rec_args   List[ExprId]
+    rec_arg_fv List[FVarId]
+    rec_arg_nm List[NameId]
+    rec_arg_ty List[ExprId]
+    rec_arg_bi List[BinderInfo]
+    rec_idx    List[ExprId]
+}
+
+record CheckedCtor {
+    ctor_name    NameId
+    ctor_lvls    List[LevelId]
+    fixed_params List[ExprId]
+    type_idx     Int
+    fields       List[CheckedField]
+    ret_idx      List[ExprId]
+    has_rec      Bool
+}
+
+record CheckedInd {
+    is_aux       Bool
+    head_name    NameId
+    head_lvls    List[LevelId]
+    fixed_params List[ExprId]
+    num_indices  Int
+    res_level    LevelId
+    is_prop      Bool
+    idx_fvs      List[FVarId]
+    idx_fves     List[ExprId]
+    idx_names    List[NameId]
+    idx_tys      List[ExprId]
+    idx_bis      List[BinderInfo]
+}
+
+record PendingAux {
+    aux_type_idx Int
+    outer_ind    NameId
+    outer_us     List[LevelId]
+    outer_params List[ExprId]
+}
+
+impl KernelState {
+    pure fn name_list_eq(self, a List[NameId], b List[NameId]) Bool {
+        if a.len() != b.len() {
+            return false
+        }
+        var i = 0
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false
+            }
+            i = wrapping { i + 1 }
+        }
+        true
+    }
+
+    pure fn find_name_idx(self, xs List[NameId], target NameId) Int {
+        var i = 0
+        while i < xs.len() {
+            if xs[i] == target {
+                return i
+            }
+            i = wrapping { i + 1 }
+        }
+        -1
+    }
+
+    pub pure fn make_param_levels(inout self, lps List[NameId]) List[LevelId] {
+        var out List[LevelId] = []
+        var i = 0
+        while i < lps.len() {
+            out.push(self.level_mk_param(lps[i]))
+            i = wrapping { i + 1 }
+        }
+        out
+    }
+
+    /// Checks strict positivity of a constructor field `fty` against `ind_names`,
+    /// automatically unfolding valid nested inductive containers (`List`, `Array`, etc.).
+    pure fn check_field_positivity(
+        inout self,
+        fty ExprId,
+        ind_names List[NameId],
+        ind_lps List[LevelId],
+        param_fves List[ExprId],
+        num_orig Int,
+        inout checked_inds List[CheckedInd],
+        inout pending List[PendingAux],
+    ) Result[(Int, List[FVarId], List[ExprId], List[NameId], List[ExprId], List[BinderInfo], List[ExprId]), KernelError] {
+        let empty_fv List[FVarId] = []
+        let empty_e List[ExprId] = []
+        let empty_n List[NameId] = []
+        let empty_bi List[BinderInfo] = []
+        if !self.exprs.mentions_any_const(fty, ind_names) {
+            return Ok((-1, empty_fv, empty_e, empty_n, empty_e, empty_bi, empty_e))
+        }
+        var cur = fty
+        var arg_fvs List[FVarId] = []
+        var arg_fves List[ExprId] = []
+        var arg_nms List[NameId] = []
+        var arg_tys List[ExprId] = []
+        var arg_bis List[BinderInfo] = []
+        while true {
+            cur = self.whnf(cur)?
+            let nd = self.exprs.node(cur)
+            if nd.tag != ForallE {
+                break
+            }
+            let dom = ExprId.from(nd.a.as(Int))
+            if self.exprs.mentions_any_const(dom, ind_names) {
+                return Err(self.err(
+                        InvalidInductive,
+                        "non-positive occurrence of inductive type in constructor field domain",
+                ))
+            }
+            let fv = self.lctx_push_decl(dom)
+            let fv_e = self.expr_mk_fvar(fv)
+            arg_fvs.push(fv)
+            arg_fves.push(fv_e)
+            arg_nms.push(NameId.from(nd.c.as(Int)))
+            arg_tys.push(dom)
+            arg_bis.push(self.exprs.binder_info(cur))
+            cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), fv_e)
+        }
+        let (hd, args) = self.exprs.unwind_app(cur)
+        let hnd = self.exprs.node(hd)
+        if hnd.tag != Const {
+            return Err(self.err(InvalidInductive, "non-positive inductive occurrence in field target"))
+        }
+        let target_nm = NameId.from(hnd.a.as(Int))
+        let q = self.find_name_idx(ind_names, target_nm)
+        if q >= 0 {
+            let us = self.exprs.const_levels(hd)
+            if !self.level_is_def_eq_list(us, ind_lps) {
+                return Err(self.err(InvalidInductive, "recursive field universe mismatch"))
+            }
+            let np = param_fves.len()
+            let ni = checked_inds[q].num_indices
+            if args.len() != wrapping { np + ni } {
+                return Err(self.err(InvalidInductive, "recursive field arity mismatch"))
+            }
+            var p = 0
+            while p < np {
+                if !self.is_def_eq(args[p], param_fves[p])? {
+                    return Err(self.err(InvalidInductive, "recursive field parameter mismatch"))
+                }
+                p = wrapping { p + 1 }
+            }
+            var rec_idx List[ExprId] = []
+            var j = 0
+            while j < ni {
+                let idx_arg = args[wrapping { np + j }]
+                if self.exprs.mentions_any_const(idx_arg, ind_names) {
+                    return Err(self.err(InvalidInductive, "inductive type occurs in recursive field index"))
+                }
+                rec_idx.push(idx_arg)
+                j = wrapping { j + 1 }
+            }
+            return Ok((q, arg_fvs, arg_fves, arg_nms, arg_tys, arg_bis, rec_idx))
+        }
+        // Nested inductive occurrence: `target_nm` must be an already-declared inductive type
+        // whose parameters mention `ind_names` and whose indices do not!
+        let gdidx = self.env.lookup_idx(target_nm)
+        if gdidx < 0 || self.env.get_decl(gdidx).kind != DeclInd {
+            return Err(self.err(
+                    InvalidInductive,
+                    "invalid non-positive inductive occurrence under non-inductive: " ++ self.names.format(target_nm),
+            ))
+        }
+        let ginfo = self.env.ind_infos[self.env.get_decl(gdidx).aux_idx]
+        if args.len() != wrapping { ginfo.num_params + ginfo.num_indices } {
+            return Err(self.err(InvalidInductive, "nested inductive application arity mismatch"))
+        }
+        var g_params List[ExprId] = []
+        var any_param_mentions = false
+        var p = 0
+        while p < ginfo.num_params {
+            let pa = args[p]
+            if self.exprs.mentions_any_const(pa, ind_names) {
+                any_param_mentions = true
+            }
+            g_params.push(pa)
+            p = wrapping { p + 1 }
+        }
+        if !any_param_mentions {
+            return Err(self.err(InvalidInductive, "inductive occurs only in indices of nested container"))
+        }
+        var rec_idx List[ExprId] = []
+        var j = 0
+        while j < ginfo.num_indices {
+            let ia = args[wrapping { ginfo.num_params + j }]
+            if self.exprs.mentions_any_const(ia, ind_names) {
+                return Err(self.err(InvalidInductive, "inductive occurs in nested container index"))
+            }
+            rec_idx.push(ia)
+            j = wrapping { j + 1 }
+        }
+        let g_us = self.exprs.const_levels(hd)
+        let aux_q = self.intern_nested_aux(target_nm, g_us, g_params, num_orig, checked_inds, pending)?
+        Ok((aux_q, arg_fvs, arg_fves, arg_nms, arg_tys, arg_bis, rec_idx))
+    }
+
+    pure fn wrap_forall_fvs(
+        inout self,
+        fvs List[FVarId],
+        nms List[NameId],
+        tys List[ExprId],
+        bis List[BinderInfo],
+        body0 ExprId,
+    ) ExprId {
+        var res = body0
+        var i = wrapping { fvs.len() - 1 }
+        while i >= 0 {
+            let abs_body = self.expr_abstract_fvars(res, [fvs[i]])
+            res = self.expr_mk_forall(nms[i], tys[i], abs_body, bis[i])
+            i = wrapping { i - 1 }
+        }
+        res
+    }
+
+    pure fn wrap_lam_fvs(
+        inout self,
+        fvs List[FVarId],
+        nms List[NameId],
+        tys List[ExprId],
+        bis List[BinderInfo],
+        body0 ExprId,
+    ) ExprId {
+        var res = body0
+        var i = wrapping { fvs.len() - 1 }
+        while i >= 0 {
+            let abs_body = self.expr_abstract_fvars(res, [fvs[i]])
+            res = self.expr_mk_lam(nms[i], tys[i], abs_body, bis[i])
+            i = wrapping { i - 1 }
+        }
+        res
+    }
+
+    /// Checks and registers an entire Lean 4 inductive block (`types`, `ctors`, `recs`).
+    pub pure fn check_inductive_block(inout self, block RawIndBlock) Result[Bool, KernelError] {
+        let num_orig = block.types.len()
+        if num_orig == 0 {
+            return Err(self.err(InvalidInductive, "empty inductive block"))
+        }
+        let lps = block.types[0].level_params
+        let np = block.types[0].num_params
+        var ind_names List[NameId] = []
+        var ti = 0
+        while ti < num_orig {
+            let t = block.types[ti]
+            discard self.check_decl_common(t.name, t.level_params, t.ty, t.is_unsafe)?
+            if !self.name_list_eq(t.level_params, lps) {
+                return Err(self.err(InvalidInductive, "mismatched levelParams in mutual inductive"))
+            }
+            if t.num_params != np || t.num_params < 0 || t.num_indices < 0 {
+                return Err(self.err(InvalidInductive, "mismatched numParams/numIndices in inductive"))
+            }
+            ind_names.push(t.name)
+            ti = wrapping { ti + 1 }
+        }
+
+        self.reset_per_decl()
+        self.active_lparams = lps
+        let ind_lvls = self.make_param_levels(lps)
+
+        // Step 1: Check every original inductive type signature and peel params + indices.
+        var param_fvs List[FVarId] = []
+        var param_fves List[ExprId] = []
+        var param_nms List[NameId] = []
+        var param_tys List[ExprId] = []
+        var param_bis List[BinderInfo] = []
+        var checked_inds List[CheckedInd] = []
+
+        ti = 0
+        while ti < num_orig {
+            let t = block.types[ti]
+            discard self.ensure_type(t.ty, false)?
+            var cur = t.ty
+            var p = 0
+            while p < np {
+                cur = self.whnf(cur)?
+                let nd = self.exprs.node(cur)
+                if nd.tag != ForallE {
+                    return Err(self.err(InvalidInductive, "inductive type has fewer params than numParams"))
+                }
+                let dom = ExprId.from(nd.a.as(Int))
+                if ti == 0 {
+                    let fv = self.lctx_push_decl(dom)
+                    let fv_e = self.expr_mk_fvar(fv)
+                    param_fvs.push(fv)
+                    param_fves.push(fv_e)
+                    param_nms.push(NameId.from(nd.c.as(Int)))
+                    param_tys.push(dom)
+                    param_bis.push(self.exprs.binder_info(cur))
+                } else if !self.is_def_eq(dom, param_tys[p])? {
+                    return Err(self.err(InvalidInductive, "mutual inductive parameter type mismatch"))
+                }
+                cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), param_fves[p])
+                p = wrapping { p + 1 }
+            }
+            var idx_fvs List[FVarId] = []
+            var idx_fves List[ExprId] = []
+            var idx_names List[NameId] = []
+            var idx_tys List[ExprId] = []
+            var idx_bis List[BinderInfo] = []
+            var ii = 0
+            while ii < t.num_indices {
+                cur = self.whnf(cur)?
+                let nd = self.exprs.node(cur)
+                if nd.tag != ForallE {
+                    return Err(self.err(InvalidInductive, "inductive type has fewer indices than numIndices"))
+                }
+                let dom = ExprId.from(nd.a.as(Int))
+                let fv = self.lctx_push_decl(dom)
+                let fv_e = self.expr_mk_fvar(fv)
+                idx_fvs.push(fv)
+                idx_fves.push(fv_e)
+                idx_names.push(NameId.from(nd.c.as(Int)))
+                idx_tys.push(dom)
+                idx_bis.push(self.exprs.binder_info(cur))
+                cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), fv_e)
+                ii = wrapping { ii + 1 }
+            }
+            let res_u = self.ensure_sort(cur)?
+            let res_u_norm = self.level_normalize(res_u)
+            let is_prop = self.levels.is_zero(res_u_norm)
+            if ti > 0 && !self.level_is_def_eq(res_u_norm, checked_inds[0].res_level) {
+                return Err(self.err(InvalidInductive, "mutual inductive universe mismatch"))
+            }
+            checked_inds.push(CheckedInd {
+                    is_aux = false,
+                    head_name = t.name,
+                    head_lvls = ind_lvls,
+                    fixed_params = param_fves,
+                    num_indices = t.num_indices,
+                    res_level = res_u_norm,
+                    is_prop,
+                    idx_fvs,
+                    idx_fves,
+                    idx_names,
+                    idx_tys,
+                    idx_bis,
+            })
+            ti = wrapping { ti + 1 }
+        }
+
+        // Step 2: Register preliminary inductive entries so constructors can typecheck against them.
+        var ind_aux_indices List[Int] = []
+        ti = 0
+        while ti < num_orig {
+            let t = block.types[ti]
+            let ci = checked_inds[ti]
+            let aux = self.env.add_ind_info(IndInfo {
+                    num_params = t.num_params,
+                    num_indices = t.num_indices,
+                    num_nested = t.num_nested,
+                    is_rec = t.is_rec,
+                    is_reflexive = t.is_reflexive,
+                    is_prop = ci.is_prop,
+                    is_structure_like = false,
+                    is_unit_like = false,
+                    ctors = t.ctors,
+                    all = ind_names,
+            })
+            ind_aux_indices.push(aux)
+            discard self.env.add_entry(DeclEntry {
+                    kind = DeclInd,
+                    name = t.name,
+                    level_params = t.level_params,
+                    ty = t.ty,
+                    val = ExprId.from(0),
+                    has_val = false,
+                    hint_kind = HintOpaque,
+                    hint_height = 0,
+                    safety = SafetySafe,
+                    quot_kind = QuotType,
+                    is_unsafe = t.is_unsafe,
+                    aux_idx = aux,
+            })
+            ti = wrapping { ti + 1 }
+        }
+
+        // Step 3: Check every original constructor + unfold nested auxiliary inductives!
+        var checked_ctors List[CheckedCtor] = []
+        var pending_aux List[PendingAux] = []
+        var any_rec = false
+        var ci_idx = 0
+        while ci_idx < block.ctors.len() {
+            let c = block.ctors[ci_idx]
+            discard self.check_decl_common(c.name, c.level_params, c.ty, c.is_unsafe)?
+            if !self.name_list_eq(c.level_params, lps) || c.num_params != np || c.num_fields < 0 {
+                return Err(self.err(InvalidInductive, "constructor header mismatch: " ++ self.names.format(c.name)))
+            }
+            let owner_idx = self.find_name_idx(ind_names, c.induct)
+            if owner_idx < 0 {
+                return Err(self.err(InvalidInductive, "constructor references inductive outside block"))
+            }
+            let owner = checked_inds[owner_idx]
+            discard self.ensure_type(c.ty, false)?
+            var cur = c.ty
+            var p = 0
+            while p < np {
+                cur = self.whnf(cur)?
+                let nd = self.exprs.node(cur)
+                if nd.tag != ForallE {
+                    return Err(self.err(InvalidInductive, "constructor has fewer params than numParams"))
+                }
+                let dom = ExprId.from(nd.a.as(Int))
+                if !self.is_def_eq(dom, param_tys[p])? {
+                    return Err(self.err(InvalidInductive, "constructor param type mismatch"))
+                }
+                cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), param_fves[p])
+                p = wrapping { p + 1 }
+            }
+            var fields List[CheckedField] = []
+            var ctor_has_rec = false
+            var fi = 0
+            while fi < c.num_fields {
+                cur = self.whnf(cur)?
+                let nd = self.exprs.node(cur)
+                if nd.tag != ForallE {
+                    return Err(self.err(InvalidInductive, "constructor has fewer fields than numFields"))
+                }
+                let dom = ExprId.from(nd.a.as(Int))
+                let field_u = self.ensure_type(dom, true)?
+                let field_u_norm = self.level_normalize(field_u)
+                let field_is_prop = self.levels.is_zero(field_u_norm)
+                if !owner.is_prop && !self.level_is_geq(owner.res_level, field_u_norm) {
+                    return Err(self.err(
+                            UniverseError,
+                            "inductive constructor field universe exceeds inductive universe in " ++ self.names.format(c.name),
+                    ))
+                }
+                let (rec_q, r_fvs, r_fves, r_nms, r_tys, r_bis, r_idx) = self.check_field_positivity(
+                    dom,
+                    ind_names,
+                    ind_lvls,
+                    param_fves,
+                    num_orig,
+                    checked_inds,
+                    pending_aux,
+                )?
+                if rec_q >= 0 {
+                    ctor_has_rec = true
+                    any_rec = true
+                }
+                let fv = self.lctx_push_decl(dom)
+                let fv_e = self.expr_mk_fvar(fv)
+                fields.push(CheckedField {
+                        fv,
+                        fv_e,
+                        name = NameId.from(nd.c.as(Int)),
+                        ty = dom,
+                        bi = self.exprs.binder_info(cur),
+                        is_prop = field_is_prop,
+                        rec_ind = rec_q,
+                        rec_args = r_fves,
+                        rec_arg_fv = r_fvs,
+                        rec_arg_nm = r_nms,
+                        rec_arg_ty = r_tys,
+                        rec_arg_bi = r_bis,
+                        rec_idx = r_idx,
+                })
+                cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), fv_e)
+                fi = wrapping { fi + 1 }
+            }
+            cur = self.whnf(cur)?
+            let (rh, rargs) = self.exprs.unwind_app(cur)
+            let rnd = self.exprs.node(rh)
+            if rnd.tag != Const || NameId.from(rnd.a.as(Int)) != c.induct {
+                return Err(self.err(InvalidInductive, "constructor return type head mismatch: " ++ self.names.format(c.name)))
+            }
+            let rus = self.exprs.const_levels(rh)
+            if !self.level_is_def_eq_list(rus, ind_lvls) {
+                return Err(self.err(InvalidInductive, "constructor return type universe mismatch"))
+            }
+            if rargs.len() != wrapping { np + owner.num_indices } {
+                return Err(self.err(InvalidInductive, "constructor return type arity mismatch"))
+            }
+            p = 0
+            while p < np {
+                if !self.is_def_eq(rargs[p], param_fves[p])? {
+                    return Err(self.err(InvalidInductive, "constructor return type param mismatch"))
+                }
+                p = wrapping { p + 1 }
+            }
+            var ret_idx List[ExprId] = []
+            var j = 0
+            while j < owner.num_indices {
+                let ia = rargs[wrapping { np + j }]
+                if self.exprs.mentions_any_const(ia, ind_names) {
+                    return Err(self.err(InvalidInductive, "inductive type occurs in constructor return index"))
+                }
+                ret_idx.push(ia)
+                j = wrapping { j + 1 }
+            }
+            let caux = self.env.add_ctor_info(CtorInfo {
+                    induct = c.induct,
+                    cidx = c.cidx,
+                    num_params = c.num_params,
+                    num_fields = c.num_fields,
+            })
+            discard self.env.add_entry(DeclEntry {
+                    kind = DeclCtor,
+                    name = c.name,
+                    level_params = c.level_params,
+                    ty = c.ty,
+                    val = ExprId.from(0),
+                    has_val = false,
+                    hint_kind = HintOpaque,
+                    hint_height = 0,
+                    safety = SafetySafe,
+                    quot_kind = QuotType,
+                    is_unsafe = c.is_unsafe,
+                    aux_idx = caux,
+            })
+            checked_ctors.push(CheckedCtor {
+                    ctor_name = c.name,
+                    ctor_lvls = ind_lvls,
+                    fixed_params = param_fves,
+                    type_idx = owner_idx,
+                    fields,
+                    ret_idx,
+                    has_rec = ctor_has_rec,
+            })
+            ci_idx = wrapping { ci_idx + 1 }
+        }
+
+        // Step 3b: Expand nested auxiliary constructors in FIFO worklist order!
+        var pi = 0
+        while pi < pending_aux.len() {
+            let pa = pending_aux[pi]
+            let g_didx = self.env.lookup_idx(pa.outer_ind)
+            let g_info = self.env.ind_infos[self.env.get_decl(g_didx).aux_idx]
+            let aux_owner = checked_inds[pa.aux_type_idx]
+            var gci = 0
+            while gci < g_info.ctors.len() {
+                let gc_name = g_info.ctors[gci]
+                let gc_decl = self.env.get_decl(self.env.lookup_idx(gc_name))
+                let gc_info = self.env.ctor_infos[gc_decl.aux_idx]
+                var cur = self.expr_subst_lparams(gc_decl.ty, gc_decl.level_params, pa.outer_us)
+                var p = 0
+                while p < gc_info.num_params {
+                    cur = self.whnf(cur)?
+                    let nd = self.exprs.node(cur)
+                    if nd.tag != ForallE {
+                        return Err(self.err(InvalidInductive, "malformed nested ctor params"))
+                    }
+                    cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), pa.outer_params[p])
+                    p = wrapping { p + 1 }
+                }
+                var fields List[CheckedField] = []
+                var fi = 0
+                while fi < gc_info.num_fields {
+                    cur = self.whnf(cur)?
+                    let nd = self.exprs.node(cur)
+                    if nd.tag != ForallE {
+                        return Err(self.err(InvalidInductive, "malformed nested ctor fields"))
+                    }
+                    let dom = ExprId.from(nd.a.as(Int))
+                    let field_u = self.ensure_type(dom, true)?
+                    let field_u_norm = self.level_normalize(field_u)
+                    let (rec_q, r_fvs, r_fves, r_nms, r_tys, r_bis, r_idx) = self.check_field_positivity(
+                        dom,
+                        ind_names,
+                        ind_lvls,
+                        param_fves,
+                        num_orig,
+                        checked_inds,
+                        pending_aux,
+                    )?
+                    let fv = self.lctx_push_decl(dom)
+                    let fv_e = self.expr_mk_fvar(fv)
+                    fields.push(CheckedField {
+                            fv,
+                            fv_e,
+                            name = NameId.from(nd.c.as(Int)),
+                            ty = dom,
+                            bi = self.exprs.binder_info(cur),
+                            is_prop = self.levels.is_zero(field_u_norm),
+                            rec_ind = rec_q,
+                            rec_args = r_fves,
+                            rec_arg_fv = r_fvs,
+                            rec_arg_nm = r_nms,
+                            rec_arg_ty = r_tys,
+                            rec_arg_bi = r_bis,
+                            rec_idx = r_idx,
+                    })
+                    cur = self.expr_inst1(ExprId.from(nd.b.as(Int)), fv_e)
+                    fi = wrapping { fi + 1 }
+                }
+                cur = self.whnf(cur)?
+                let (_, rargs) = self.exprs.unwind_app(cur)
+                var ret_idx List[ExprId] = []
+                var j = 0
+                while j < aux_owner.num_indices {
+                    ret_idx.push(rargs[wrapping { gc_info.num_params + j }])
+                    j = wrapping { j + 1 }
+                }
+                checked_ctors.push(CheckedCtor {
+                        ctor_name = gc_name,
+                        ctor_lvls = pa.outer_us,
+                        fixed_params = pa.outer_params,
+                        type_idx = pa.aux_type_idx,
+                        fields,
+                        ret_idx,
+                        has_rec = true,
+                })
+                gci = wrapping { gci + 1 }
+            }
+            pi = wrapping { pi + 1 }
+        }
+
+        // Step 4: Determine large-elim, K-like, structure-like, and unit-like properties.
+        let total_types = checked_inds.len()
+        let is_prop_block = checked_inds[0].is_prop
+        var can_elim_to_type = !is_prop_block
+        var k_allowed = false
+        if is_prop_block && total_types == 1 {
+            if checked_ctors.len() == 0 {
+                can_elim_to_type = true
+            } else if checked_ctors.len() == 1 {
+                let c0 = checked_ctors[0]
+                if c0.fields.len() == 0 {
+                    k_allowed = true
+                }
+                var all_ok = true
+                var fi = 0
+                while fi < c0.fields.len() {
+                    let fld = c0.fields[fi]
+                    if !fld.is_prop {
+                        var in_ret_idx = false
+                        var ri = 0
+                        while ri < c0.ret_idx.len() {
+                            let ind_nd = self.exprs.node(c0.ret_idx[ri])
+                            if ind_nd.tag == FVar && FVarId.from(ind_nd.a.as(Int)) == fld.fv {
+                                in_ret_idx = true
+                                break
+                            }
+                            ri = wrapping { ri + 1 }
+                        }
+                        if !in_ret_idx {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    fi = wrapping { fi + 1 }
+                }
+                can_elim_to_type = all_ok
+            }
+        }
+        let is_struct = !is_prop_block && total_types == 1 && !any_rec
+            && checked_inds[0].num_indices == 0 && checked_ctors.len() == 1
+        let is_unit = is_struct && checked_ctors[0].fields.len() == 0
+
+        ti = 0
+        while ti < num_orig {
+            let aux = ind_aux_indices[ti]
+            let prev = self.env.ind_infos[aux]
+            self.env.ind_infos[aux] = IndInfo {
+                num_params = prev.num_params,
+                num_indices = prev.num_indices,
+                num_nested = prev.num_nested,
+                is_rec = any_rec,
+                is_reflexive = prev.is_reflexive,
+                is_prop = prev.is_prop,
+                is_structure_like = is_struct,
+                is_unit_like = is_unit,
+                ctors = prev.ctors,
+                all = prev.all,
+            }
+            ti = wrapping { ti + 1 }
+        }
+
+        // Step 5: Verify every exported recursor type & reduction rules against canonical synthesis.
+        discard self.verify_inductive_recursors(
+            block,
+            lps,
+            ind_names,
+            param_fvs,
+            param_fves,
+            param_nms,
+            param_tys,
+            param_bis,
+            checked_inds,
+            checked_ctors,
+            can_elim_to_type,
+            k_allowed,
+        )?
+
+        self.checked_inds = wrapping { self.checked_inds + num_orig }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+}

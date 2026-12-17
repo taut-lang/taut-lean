@@ -1,0 +1,394 @@
+// formal_core/ndjson.taut
+// Zero-DOM single-pass byte-cursor JSON / NDJSON scanner over `Bytes`.
+// Designed for 30+ MB / 600k-line Lean Export 3.1.0 files with zero intermediate
+// `JsonValue` allocations and zero-alloc fixed-key span matching.
+
+import std.collections
+import std.text
+
+pure fn hex_digit_val(b UInt8) Int {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).as(Int)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).as(Int)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).as(Int)
+    }
+    -1
+}
+
+pure fn push_utf8_codepoint(tb text.TextBuilder, cp Int) {
+    if cp < 128 {
+        tb.push_byte(cp)
+    } else if cp < 2048 {
+        tb.push_byte(192 | (cp >> 6))
+        tb.push_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        tb.push_byte(224 | (cp >> 12))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    } else {
+        tb.push_byte(240 | (cp >> 18))
+        tb.push_byte(128 | ((cp >> 12) & 63))
+        tb.push_byte(128 | ((cp >> 6) & 63))
+        tb.push_byte(128 | (cp & 63))
+    }
+}
+
+pub record JsonCursor {
+    pub data Bytes
+    pub pos  Int
+    pub len  Int
+    pub line Int
+}
+
+impl JsonCursor {
+    pub pure fn new(data Bytes) JsonCursor {
+        JsonCursor { data, pos = 0, len = data.len(), line = 1 }
+    }
+
+    pub pure fn from_text(s Text) JsonCursor {
+        let b = Bytes.from_text(s)
+        JsonCursor { data = b, pos = 0, len = b.len(), line = 1 }
+    }
+
+    pub pure fn eof(self) Bool {
+        self.pos >= self.len
+    }
+
+    pub pure fn peek(self) UInt8 {
+        if self.pos < self.len {
+            self.data.get(self.pos)
+        } else {
+            0u8
+        }
+    }
+
+    pub pure fn skip_ws(inout self) {
+        while self.pos < self.len {
+            let b = self.data.get(self.pos)
+            if b == 32u8 || b == 9u8 || b == 13u8 {
+                self.pos = wrapping { self.pos + 1 }
+            } else if b == 10u8 {
+                self.pos = wrapping { self.pos + 1 }
+                self.line = wrapping { self.line + 1 }
+            } else {
+                break
+            }
+        }
+    }
+
+    pub pure fn expect_byte(inout self, want UInt8) Result[Bool, Text] {
+        self.skip_ws()
+        if self.pos >= self.len {
+            return Err("unexpected EOF at line " ++ text.from_int(self.line))
+        }
+        let got = self.data.get(self.pos)
+        if got != want {
+            return Err("unexpected byte " ++ text.from_int(got.as(Int)) ++ " at line " ++ text.from_int(self.line))
+        }
+        self.pos = wrapping { self.pos + 1 }
+        Ok(true)
+    }
+
+    pub pure fn read_int(inout self) Result[Int, Text] {
+        self.skip_ws()
+        if self.pos >= self.len {
+            return Err("expected integer at EOF")
+        }
+        var neg = false
+        if self.data.get(self.pos) == 45u8 {
+            neg = true
+            self.pos = wrapping { self.pos + 1 }
+        }
+        let start = self.pos
+        var acc = 0
+        while self.pos < self.len {
+            let b = self.data.get(self.pos)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            acc = wrapping { acc * 10 + (b - 48u8).as(Int) }
+            self.pos = wrapping { self.pos + 1 }
+        }
+        if self.pos == start {
+            return Err("expected digits at line " ++ text.from_int(self.line))
+        }
+        if neg {
+            Ok(wrapping { 0 - acc })
+        } else {
+            Ok(acc)
+        }
+    }
+
+    pub pure fn read_bool(inout self) Result[Bool, Text] {
+        self.skip_ws()
+        if self.pos + 4 <= self.len
+            && self.data.get(self.pos) == 116u8
+            && self.data.get(self.pos + 1) == 114u8
+            && self.data.get(self.pos + 2) == 117u8
+            && self.data.get(self.pos + 3) == 101u8
+        {
+            self.pos = wrapping { self.pos + 4 }
+            return Ok(true)
+        }
+        if self.pos + 5 <= self.len
+            && self.data.get(self.pos) == 102u8
+            && self.data.get(self.pos + 1) == 97u8
+            && self.data.get(self.pos + 2) == 108u8
+            && self.data.get(self.pos + 3) == 115u8
+            && self.data.get(self.pos + 4) == 101u8
+        {
+            self.pos = wrapping { self.pos + 5 }
+            return Ok(false)
+        }
+        Err("expected boolean at line " ++ text.from_int(self.line))
+    }
+
+    /// Reads an unescaped JSON key/string as `(start, end)` byte offsets (zero allocation).
+    pub pure fn read_key_span(inout self) Result[(Int, Int), Text] {
+        self.skip_ws()
+        if self.pos >= self.len || self.data.get(self.pos) != 34u8 {
+            return Err("expected '\"' at line " ++ text.from_int(self.line))
+        }
+        self.pos = wrapping { self.pos + 1 }
+        let start = self.pos
+        while self.pos < self.len {
+            let b = self.data.get(self.pos)
+            if b == 34u8 {
+                let end = self.pos
+                self.pos = wrapping { self.pos + 1 }
+                return Ok((start, end))
+            }
+            if b == 92u8 {
+                self.pos = wrapping { self.pos + 2 }
+            } else {
+                self.pos = wrapping { self.pos + 1 }
+            }
+        }
+        Err("unterminated string key at line " ++ text.from_int(self.line))
+    }
+
+    pub pure fn span_eq(self, start Int, end Int, lit Text) Bool {
+        let slen = wrapping { end - start }
+        if slen != lit.len() {
+            return false
+        }
+        var i = 0
+        while i < slen {
+            if self.data.get(wrapping { start + i }).as(Int) != lit.byte_at(i) {
+                return false
+            }
+            i = wrapping { i + 1 }
+        }
+        true
+    }
+
+    pub pure fn span_text(self, start Int, end Int) Text {
+        if end <= start {
+            return ""
+        }
+        let tb = text.TextBuilder.new()
+        tb.push_bytes_range(self.data, start, end)
+        tb.finish()
+    }
+
+    pure fn read_hex4(inout self) Result[Int, Text] {
+        if self.pos + 4 > self.len {
+            return Err("truncated \\uXXXX escape")
+        }
+        let d0 = hex_digit_val(self.data.get(self.pos))
+        let d1 = hex_digit_val(self.data.get(wrapping { self.pos + 1 }))
+        let d2 = hex_digit_val(self.data.get(wrapping { self.pos + 2 }))
+        let d3 = hex_digit_val(self.data.get(wrapping { self.pos + 3 }))
+        if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+            return Err("invalid hex digit in \\uXXXX escape")
+        }
+        self.pos = wrapping { self.pos + 4 }
+        Ok(wrapping { (d0 << 12) | (d1 << 8) | (d2 << 4) | d3 })
+    }
+
+    /// Reads a JSON string with full RFC 8259 unescaping (including UTF-16 surrogate pairs).
+    pub pure fn read_string(inout self) Result[Text, Text] {
+        self.skip_ws()
+        if self.pos >= self.len || self.data.get(self.pos) != 34u8 {
+            return Err("expected '\"' at line " ++ text.from_int(self.line))
+        }
+        self.pos = wrapping { self.pos + 1 }
+        let start = self.pos
+        var has_escape = false
+        while self.pos < self.len {
+            let b = self.data.get(self.pos)
+            if b == 34u8 {
+                let end = self.pos
+                self.pos = wrapping { self.pos + 1 }
+                if !has_escape {
+                    return Ok(self.span_text(start, end))
+                }
+                break
+            }
+            if b == 92u8 {
+                has_escape = true
+                break
+            }
+            self.pos = wrapping { self.pos + 1 }
+        }
+        if !has_escape {
+            return Err("unterminated JSON string at line " ++ text.from_int(self.line))
+        }
+        // Slow path: decode escape sequences starting from `start`.
+        let tb = text.TextBuilder.new()
+        if self.pos > start {
+            tb.push_bytes_range(self.data, start, self.pos)
+        }
+        while self.pos < self.len {
+            let b = self.data.get(self.pos)
+            if b == 34u8 {
+                self.pos = wrapping { self.pos + 1 }
+                return Ok(tb.finish())
+            }
+            if b != 92u8 {
+                tb.push_byte(b.as(Int))
+                self.pos = wrapping { self.pos + 1 }
+                continue
+            }
+            self.pos = wrapping { self.pos + 1 }
+            if self.pos >= self.len {
+                return Err("truncated escape at EOF")
+            }
+            let esc = self.data.get(self.pos)
+            self.pos = wrapping { self.pos + 1 }
+            if esc == 34u8 {
+                tb.push_byte(34)
+            } else if esc == 92u8 {
+                tb.push_byte(92)
+            } else if esc == 47u8 {
+                tb.push_byte(47)
+            } else if esc == 98u8 {
+                tb.push_byte(8)
+            } else if esc == 102u8 {
+                tb.push_byte(12)
+            } else if esc == 110u8 {
+                tb.push_byte(10)
+            } else if esc == 114u8 {
+                tb.push_byte(13)
+            } else if esc == 116u8 {
+                tb.push_byte(9)
+            } else if esc == 117u8 {
+                let u1 = self.read_hex4()?
+                if u1 >= 55296 && u1 <= 56319 {
+                    if self.pos + 2 <= self.len
+                        && self.data.get(self.pos) == 92u8
+                        && self.data.get(wrapping { self.pos + 1 }) == 117u8
+                    {
+                        self.pos = wrapping { self.pos + 2 }
+                        let u2 = self.read_hex4()?
+                        if u2 >= 56320 && u2 <= 57343 {
+                            let cp = wrapping { 65536 + ((u1 - 55296) << 10) + (u2 - 56320) }
+                            push_utf8_codepoint(tb, cp)
+                            continue
+                        }
+                    }
+                    return Err("invalid UTF-16 surrogate pair in JSON string")
+                }
+                push_utf8_codepoint(tb, u1)
+            } else {
+                return Err("unknown JSON escape sequence")
+            }
+        }
+        Err("unterminated escaped JSON string")
+    }
+
+    pub pure fn read_int_list(inout self) Result[List[Int], Text] {
+        discard self.expect_byte(91u8)?
+        var out List[Int] = []
+        self.skip_ws()
+        if self.peek() == 93u8 {
+            self.pos = wrapping { self.pos + 1 }
+            return Ok(out)
+        }
+        while true {
+            let v = self.read_int()?
+            out.push(v)
+            self.skip_ws()
+            let b = self.peek()
+            if b == 44u8 {
+                self.pos = wrapping { self.pos + 1 }
+            } else if b == 93u8 {
+                self.pos = wrapping { self.pos + 1 }
+                return Ok(out)
+            } else {
+                return Err("expected ',' or ']' in int array at line " ++ text.from_int(self.line))
+            }
+        }
+        Ok(out)
+    }
+
+    /// Skips any valid JSON value (object, array, string, number, bool, null).
+    pub pure fn skip_value(inout self) Result[Bool, Text] {
+        self.skip_ws()
+        if self.pos >= self.len {
+            return Err("unexpected EOF while skipping JSON value")
+        }
+        let b = self.data.get(self.pos)
+        if b == 34u8 {
+            discard self.read_key_span()?
+            return Ok(true)
+        }
+        if b == 123u8 {
+            self.pos = wrapping { self.pos + 1 }
+            self.skip_ws()
+            if self.peek() == 125u8 {
+                self.pos = wrapping { self.pos + 1 }
+                return Ok(true)
+            }
+            while true {
+                discard self.read_key_span()?
+                discard self.expect_byte(58u8)?
+                discard self.skip_value()?
+                self.skip_ws()
+                let sep = self.peek()
+                if sep == 44u8 {
+                    self.pos = wrapping { self.pos + 1 }
+                } else if sep == 125u8 {
+                    self.pos = wrapping { self.pos + 1 }
+                    return Ok(true)
+                } else {
+                    return Err("expected ',' or '}' while skipping object")
+                }
+            }
+        }
+        if b == 91u8 {
+            self.pos = wrapping { self.pos + 1 }
+            self.skip_ws()
+            if self.peek() == 93u8 {
+                self.pos = wrapping { self.pos + 1 }
+                return Ok(true)
+            }
+            while true {
+                discard self.skip_value()?
+                self.skip_ws()
+                let sep = self.peek()
+                if sep == 44u8 {
+                    self.pos = wrapping { self.pos + 1 }
+                } else if sep == 93u8 {
+                    self.pos = wrapping { self.pos + 1 }
+                    return Ok(true)
+                } else {
+                    return Err("expected ',' or ']' while skipping array")
+                }
+            }
+        }
+        // Primitive token (number, true, false, null)
+        while self.pos < self.len {
+            let c = self.data.get(self.pos)
+            if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                break
+            }
+            self.pos = wrapping { self.pos + 1 }
+        }
+        Ok(true)
+    }
+}

@@ -1,0 +1,532 @@
+// lean_kernel/inductive_rec.taut
+// Independent canonical recursor type & reduction-rule RHS synthesis and
+// `is_def_eq` verification for normal, mutual, reflexive, and nested inductives.
+
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    BinderInfo, ErrKind, KernelError,
+}
+
+impl KernelState {
+    /// Registers or finds a nested auxiliary inductive instance `(G, g_us, g_params)`.
+    pure fn intern_nested_aux(
+        inout self,
+        g_name NameId,
+        g_us List[LevelId],
+        g_params List[ExprId],
+        num_orig Int,
+        inout checked_inds List[CheckedInd],
+        inout pending List[PendingAux],
+    ) Result[Int, KernelError] {
+        var i = num_orig
+        while i < checked_inds.len() {
+            let ci = checked_inds[i]
+            if ci.head_name == g_name
+                && self.level_is_def_eq_list(ci.head_lvls, g_us)
+                && self.is_def_eq_args(ci.fixed_params, g_params)?
+            {
+                return Ok(i)
+            }
+            i = wrapping { i + 1 }
+        }
+        let gdidx = self.env.lookup_idx(g_name)
+        if gdidx < 0 {
+            return Err(self.err(InvalidInductive, "unknown nested container inductive"))
+        }
+        let gdecl = self.env.get_decl(gdidx)
+        if gdecl.kind != DeclInd {
+            return Err(self.err(InvalidInductive, "nested container is not inductive"))
+        }
+        let ginfo = self.env.ind_infos[gdecl.aux_idx]
+        if g_us.len() != gdecl.level_params.len() || g_params.len() != ginfo.num_params {
+            return Err(self.err(InvalidInductive, "nested container arity mismatch"))
+        }
+        var cur = self.expr_subst_lparams(gdecl.ty, gdecl.level_params, g_us)
+        var p = 0
+        while p < ginfo.num_params {
+            cur = self.whnf(cur)?
+            let pnd = self.exprs.node(cur)
+            if pnd.tag != ForallE {
+                return Err(self.err(InvalidInductive, "malformed nested container param telescope"))
+            }
+            cur = self.expr_inst1(ExprId.from(pnd.b.as(Int)), g_params[p])
+            p = wrapping { p + 1 }
+        }
+        var idx_fvs List[FVarId] = []
+        var idx_fves List[ExprId] = []
+        var idx_names List[NameId] = []
+        var idx_tys List[ExprId] = []
+        var idx_bis List[BinderInfo] = []
+        var ii = 0
+        while ii < ginfo.num_indices {
+            cur = self.whnf(cur)?
+            let ind_nd = self.exprs.node(cur)
+            if ind_nd.tag != ForallE {
+                return Err(self.err(InvalidInductive, "malformed nested container index telescope"))
+            }
+            let dom = ExprId.from(ind_nd.a.as(Int))
+            let fv = self.lctx_push_decl(dom)
+            let fv_e = self.expr_mk_fvar(fv)
+            idx_fvs.push(fv)
+            idx_fves.push(fv_e)
+            idx_names.push(NameId.from(ind_nd.c.as(Int)))
+            idx_tys.push(dom)
+            idx_bis.push(self.exprs.binder_info(cur))
+            cur = self.expr_inst1(ExprId.from(ind_nd.b.as(Int)), fv_e)
+            ii = wrapping { ii + 1 }
+        }
+        let res_u = self.ensure_sort(cur)?
+        let res_u_norm = self.level_normalize(res_u)
+        let aux_idx = checked_inds.len()
+        checked_inds.push(CheckedInd {
+                is_aux = true,
+                head_name = g_name,
+                head_lvls = g_us,
+                fixed_params = g_params,
+                num_indices = ginfo.num_indices,
+                res_level = res_u_norm,
+                is_prop = self.levels.is_zero(res_u_norm),
+                idx_fvs,
+                idx_fves,
+                idx_names,
+                idx_tys,
+                idx_bis,
+        })
+        pending.push(PendingAux {
+                aux_type_idx = aux_idx,
+                outer_ind = g_name,
+                outer_us = g_us,
+                outer_params = g_params,
+        })
+        Ok(aux_idx)
+    }
+
+    /// Checks whether `rec.rules` matches the constructors belonging to `checked_inds[q]`.
+    pure fn rec_matches_type(self, rec RawRec, q Int, checked_ctors List[CheckedCtor]) Bool {
+        var count_q = 0
+        var ci = 0
+        while ci < checked_ctors.len() {
+            if checked_ctors[ci].type_idx == q {
+                count_q = wrapping { count_q + 1 }
+            }
+            ci = wrapping { ci + 1 }
+        }
+        if rec.rules.len() != count_q {
+            return false
+        }
+        var ri = 0
+        while ri < rec.rules.len() {
+            let rctor = rec.rules[ri].ctor
+            var found = false
+            ci = 0
+            while ci < checked_ctors.len() {
+                if checked_ctors[ci].type_idx == q && checked_ctors[ci].ctor_name == rctor {
+                    found = true
+                    break
+                }
+                ci = wrapping { ci + 1 }
+            }
+            if !found {
+                return false
+            }
+            ri = wrapping { ri + 1 }
+        }
+        true
+    }
+
+    pure fn verify_inductive_recursors(
+        inout self,
+        block RawIndBlock,
+        lps List[NameId],
+        ind_names List[NameId],
+        param_fvs List[FVarId],
+        param_fves List[ExprId],
+        param_nms List[NameId],
+        param_tys List[ExprId],
+        param_bis List[BinderInfo],
+        checked_inds List[CheckedInd],
+        checked_ctors List[CheckedCtor],
+        can_elim_to_type Bool,
+        k_allowed Bool,
+    ) Result[Bool, KernelError] {
+        let total_types = checked_inds.len()
+        if block.recs.len() != total_types {
+            return Err(self.err(InvalidRecursor, "recursor count does not match expanded inductive type count"))
+        }
+        let np = param_fvs.len()
+
+        // Match each `q in 0..total_types` to its exported `RawRec` (handles arbitrary export order!).
+        var used_rec List[Bool] = []
+        var i = 0
+        while i < total_types {
+            used_rec.push(false)
+            i = wrapping { i + 1 }
+        }
+        var rec_for_q List[Int] = []
+        var rec_names List[NameId] = []
+        var q = 0
+        while q < total_types {
+            var matched = -1
+            var ri = 0
+            while ri < total_types {
+                if !used_rec[ri] && self.rec_matches_type(block.recs[ri], q, checked_ctors) {
+                    matched = ri
+                    break
+                }
+                ri = wrapping { ri + 1 }
+            }
+            if matched < 0 {
+                return Err(self.err(InvalidRecursor, "could not match exported recursor to inductive type"))
+            }
+            used_rec[matched] = true
+            rec_for_q.push(matched)
+            rec_names.push(block.recs[matched].name)
+            q = wrapping { q + 1 }
+        }
+
+        // Validate headers and register all recursors in `env` so recursive RHS rules resolve cleanly.
+        var rec_elim_levels List[LevelId] = []
+        q = 0
+        while q < total_types {
+            let rec = block.recs[rec_for_q[q]]
+            discard self.check_decl_common(rec.name, rec.level_params, rec.ty, rec.is_unsafe)?
+            if rec.k && !k_allowed {
+                return Err(self.err(
+                        InvalidRecursor,
+                        "unauthorized K-reduction on recursor " ++ self.names.format(rec.name),
+                ))
+            }
+            if rec.num_params != np
+                || rec.num_indices != checked_inds[q].num_indices
+                || rec.num_motives != total_types
+                || rec.num_minors != checked_ctors.len()
+            {
+                return Err(self.err(
+                        InvalidRecursor,
+                        "recursor arity metadata mismatch: " ++ self.names.format(rec.name),
+                ))
+            }
+            var elim_u = LevelId.from(0)
+            if can_elim_to_type {
+                if rec.level_params.len() != wrapping { lps.len() + 1 } {
+                    return Err(self.err(
+                            InvalidRecursor,
+                            "recursor missing elimination universe parameter: " ++ self.names.format(rec.name),
+                    ))
+                }
+                var k = 0
+                while k < lps.len() {
+                    if rec.level_params[wrapping { k + 1 }] != lps[k] {
+                        return Err(self.err(InvalidRecursor, "recursor levelParams tail mismatch"))
+                    }
+                    k = wrapping { k + 1 }
+                }
+                elim_u = self.levels.mk_param(rec.level_params[0])
+            } else {
+                if !self.name_list_eq(rec.level_params, lps) {
+                    return Err(self.err(
+                            InvalidRecursor,
+                            "non-subsingleton Prop inductive cannot eliminate into arbitrary Sort: "
+                            ++ self.names.format(rec.name),
+                    ))
+                }
+                elim_u = LevelId.from(0)
+            }
+            rec_elim_levels.push(elim_u)
+            let raux = self.env.add_rec_info(RecInfo {
+                    all = ind_names,
+                    num_params = rec.num_params,
+                    num_indices = rec.num_indices,
+                    num_motives = rec.num_motives,
+                    num_minors = rec.num_minors,
+                    k = rec.k,
+                    rules = rec.rules,
+            })
+            discard self.env.add_entry(DeclEntry {
+                    kind = DeclRec,
+                    name = rec.name,
+                    level_params = rec.level_params,
+                    ty = rec.ty,
+                    val = ExprId.from(0),
+                    has_val = false,
+                    hint_kind = HintOpaque,
+                    hint_height = 0,
+                    safety = SafetySafe,
+                    quot_kind = QuotType,
+                    is_unsafe = rec.is_unsafe,
+                    aux_idx = raux,
+            })
+            q = wrapping { q + 1 }
+        }
+
+        // Independently synthesize canonical recursor type and every rule RHS for each `q`.
+        let anon = self.names.anon()
+        q = 0
+        while q < total_types {
+            let rec = block.recs[rec_for_q[q]]
+            self.active_lparams = rec.level_params
+            let elim_u = rec_elim_levels[q]
+            let elim_sort = self.expr_mk_sort(elim_u)
+            let rec_lvls = self.make_param_levels(rec.level_params)
+
+            var motive_fvs List[FVarId] = []
+            var motive_fves List[ExprId] = []
+            var motive_nms List[NameId] = []
+            var motive_tys List[ExprId] = []
+            var motive_bis List[BinderInfo] = []
+            var t = 0
+            while t < total_types {
+                let ci = checked_inds[t]
+                let ind_c = self.expr_mk_const(ci.head_name, ci.head_lvls)
+                var ind_app = self.expr_mk_apps(ind_c, ci.fixed_params)
+                ind_app = self.expr_mk_apps(ind_app, ci.idx_fves)
+                let major_fv = self.lctx_push_decl(ind_app)
+                var m_fvs List[FVarId] = []
+                var m_nms List[NameId] = []
+                var m_tys List[ExprId] = []
+                var m_bis List[BinderInfo] = []
+                var j = 0
+                while j < ci.idx_fvs.len() {
+                    m_fvs.push(ci.idx_fvs[j])
+                    m_nms.push(ci.idx_names[j])
+                    m_tys.push(ci.idx_tys[j])
+                    m_bis.push(ci.idx_bis[j])
+                    j = wrapping { j + 1 }
+                }
+                m_fvs.push(major_fv)
+                m_nms.push(anon)
+                m_tys.push(ind_app)
+                m_bis.push(Default)
+                let mty = self.wrap_forall_fvs(m_fvs, m_nms, m_tys, m_bis, elim_sort)
+                let mfv = self.lctx_push_decl(mty)
+                motive_fvs.push(mfv)
+                motive_fves.push(self.expr_mk_fvar(mfv))
+                motive_nms.push(anon)
+                motive_tys.push(mty)
+                motive_bis.push(Default)
+                t = wrapping { t + 1 }
+            }
+
+            var minor_fvs List[FVarId] = []
+            var minor_fves List[ExprId] = []
+            var minor_nms List[NameId] = []
+            var minor_tys List[ExprId] = []
+            var minor_bis List[BinderInfo] = []
+            var c_i = 0
+            while c_i < checked_ctors.len() {
+                let cc = checked_ctors[c_i]
+                var all_fvs List[FVarId] = []
+                var all_nms List[NameId] = []
+                var all_tys List[ExprId] = []
+                var all_bis List[BinderInfo] = []
+                var fld_fves List[ExprId] = []
+                var fi = 0
+                while fi < cc.fields.len() {
+                    let fld = cc.fields[fi]
+                    all_fvs.push(fld.fv)
+                    all_nms.push(fld.name)
+                    all_tys.push(fld.ty)
+                    all_bis.push(fld.bi)
+                    fld_fves.push(fld.fv_e)
+                    fi = wrapping { fi + 1 }
+                }
+                fi = 0
+                while fi < cc.fields.len() {
+                    let fld = cc.fields[fi]
+                    if fld.rec_ind >= 0 {
+                        let rec_motive = motive_fves[fld.rec_ind]
+                        var ih_body = self.expr_mk_apps(rec_motive, fld.rec_idx)
+                        let f_applied = self.expr_mk_apps(fld.fv_e, fld.rec_args)
+                        ih_body = self.expr_mk_app(ih_body, f_applied)
+                        let ih_ty = self.wrap_forall_fvs(
+                            fld.rec_arg_fv,
+                            fld.rec_arg_nm,
+                            fld.rec_arg_ty,
+                            fld.rec_arg_bi,
+                            ih_body,
+                        )
+                        let ih_fv = self.lctx_push_decl(ih_ty)
+                        all_fvs.push(ih_fv)
+                        all_nms.push(anon)
+                        all_tys.push(ih_ty)
+                        all_bis.push(Default)
+                    }
+                    fi = wrapping { fi + 1 }
+                }
+                let ctor_c = self.expr_mk_const(cc.ctor_name, cc.ctor_lvls)
+                var ctor_app = self.expr_mk_apps(ctor_c, cc.fixed_params)
+                ctor_app = self.expr_mk_apps(ctor_app, fld_fves)
+                var target = self.expr_mk_apps(motive_fves[cc.type_idx], cc.ret_idx)
+                target = self.expr_mk_app(target, ctor_app)
+                let min_ty = self.wrap_forall_fvs(all_fvs, all_nms, all_tys, all_bis, target)
+                let min_fv = self.lctx_push_decl(min_ty)
+                minor_fvs.push(min_fv)
+                minor_fves.push(self.expr_mk_fvar(min_fv))
+                minor_nms.push(anon)
+                minor_tys.push(min_ty)
+                minor_bis.push(Default)
+                c_i = wrapping { c_i + 1 }
+            }
+
+            // Canonical recursor type for inductive `q`
+            let ci_q = checked_inds[q]
+            let ind_q_c = self.expr_mk_const(ci_q.head_name, ci_q.head_lvls)
+            var maj_ty = self.expr_mk_apps(ind_q_c, ci_q.fixed_params)
+            maj_ty = self.expr_mk_apps(maj_ty, ci_q.idx_fves)
+            let maj_fv = self.lctx_push_decl(maj_ty)
+            let maj_fve = self.expr_mk_fvar(maj_fv)
+            var rec_res = self.expr_mk_apps(motive_fves[q], ci_q.idx_fves)
+            rec_res = self.expr_mk_app(rec_res, maj_fve)
+
+            var r_fvs List[FVarId] = []
+            var r_nms List[NameId] = []
+            var r_tys List[ExprId] = []
+            var r_bis List[BinderInfo] = []
+            var k = 0
+            while k < param_fvs.len() {
+                r_fvs.push(param_fvs[k])
+                r_nms.push(param_nms[k])
+                r_tys.push(param_tys[k])
+                r_bis.push(param_bis[k])
+                k = wrapping { k + 1 }
+            }
+            k = 0
+            while k < motive_fvs.len() {
+                r_fvs.push(motive_fvs[k])
+                r_nms.push(motive_nms[k])
+                r_tys.push(motive_tys[k])
+                r_bis.push(motive_bis[k])
+                k = wrapping { k + 1 }
+            }
+            k = 0
+            while k < minor_fvs.len() {
+                r_fvs.push(minor_fvs[k])
+                r_nms.push(minor_nms[k])
+                r_tys.push(minor_tys[k])
+                r_bis.push(minor_bis[k])
+                k = wrapping { k + 1 }
+            }
+            k = 0
+            while k < ci_q.idx_fvs.len() {
+                r_fvs.push(ci_q.idx_fvs[k])
+                r_nms.push(ci_q.idx_names[k])
+                r_tys.push(ci_q.idx_tys[k])
+                r_bis.push(ci_q.idx_bis[k])
+                k = wrapping { k + 1 }
+            }
+            r_fvs.push(maj_fv)
+            r_nms.push(anon)
+            r_tys.push(maj_ty)
+            r_bis.push(Default)
+            let expected_rec_ty = self.wrap_forall_fvs(r_fvs, r_nms, r_tys, r_bis, rec_res)
+            discard self.ensure_type(rec.ty, false)?
+            if !self.is_def_eq(rec.ty, expected_rec_ty)? {
+                return Err(self.err(
+                        InvalidRecursor,
+                        "exported recursor type does not match canonical recursor for "
+                        ++ self.names.format(rec.name),
+                ))
+            }
+
+            // Verify every reduction rule RHS for recursor `q`.
+            var rule_i = 0
+            while rule_i < rec.rules.len() {
+                let rule = rec.rules[rule_i]
+                var mc_idx = -1
+                c_i = 0
+                while c_i < checked_ctors.len() {
+                    if checked_ctors[c_i].ctor_name == rule.ctor && checked_ctors[c_i].type_idx == q {
+                        mc_idx = c_i
+                        break
+                    }
+                    c_i = wrapping { c_i + 1 }
+                }
+                if mc_idx < 0 {
+                    return Err(self.err(InvalidRecursor, "recursor rule references invalid constructor"))
+                }
+                let cc = checked_ctors[mc_idx]
+                if rule.nfields != cc.fields.len() {
+                    return Err(self.err(InvalidRecursor, "recursor rule nfields mismatch"))
+                }
+                var rhs_body = minor_fves[mc_idx]
+                var fi = 0
+                while fi < cc.fields.len() {
+                    rhs_body = self.expr_mk_app(rhs_body, cc.fields[fi].fv_e)
+                    fi = wrapping { fi + 1 }
+                }
+                fi = 0
+                while fi < cc.fields.len() {
+                    let fld = cc.fields[fi]
+                    if fld.rec_ind >= 0 {
+                        let rec_s_c = self.expr_mk_const(rec_names[fld.rec_ind], rec_lvls)
+                        var call = self.expr_mk_apps(rec_s_c, param_fves)
+                        call = self.expr_mk_apps(call, motive_fves)
+                        call = self.expr_mk_apps(call, minor_fves)
+                        call = self.expr_mk_apps(call, fld.rec_idx)
+                        let f_applied = self.expr_mk_apps(fld.fv_e, fld.rec_args)
+                        call = self.expr_mk_app(call, f_applied)
+                        let rc = self.wrap_lam_fvs(
+                            fld.rec_arg_fv,
+                            fld.rec_arg_nm,
+                            fld.rec_arg_ty,
+                            fld.rec_arg_bi,
+                            call,
+                        )
+                        rhs_body = self.expr_mk_app(rhs_body, rc)
+                    }
+                    fi = wrapping { fi + 1 }
+                }
+                var lam_fvs List[FVarId] = []
+                var lam_nms List[NameId] = []
+                var lam_tys List[ExprId] = []
+                var lam_bis List[BinderInfo] = []
+                k = 0
+                while k < param_fvs.len() {
+                    lam_fvs.push(param_fvs[k])
+                    lam_nms.push(param_nms[k])
+                    lam_tys.push(param_tys[k])
+                    lam_bis.push(param_bis[k])
+                    k = wrapping { k + 1 }
+                }
+                k = 0
+                while k < motive_fvs.len() {
+                    lam_fvs.push(motive_fvs[k])
+                    lam_nms.push(motive_nms[k])
+                    lam_tys.push(motive_tys[k])
+                    lam_bis.push(motive_bis[k])
+                    k = wrapping { k + 1 }
+                }
+                k = 0
+                while k < minor_fvs.len() {
+                    lam_fvs.push(minor_fvs[k])
+                    lam_nms.push(minor_nms[k])
+                    lam_tys.push(minor_tys[k])
+                    lam_bis.push(minor_bis[k])
+                    k = wrapping { k + 1 }
+                }
+                fi = 0
+                while fi < cc.fields.len() {
+                    let fld = cc.fields[fi]
+                    lam_fvs.push(fld.fv)
+                    lam_nms.push(fld.name)
+                    lam_tys.push(fld.ty)
+                    lam_bis.push(fld.bi)
+                    fi = wrapping { fi + 1 }
+                }
+                let expected_rhs = self.wrap_lam_fvs(lam_fvs, lam_nms, lam_tys, lam_bis, rhs_body)
+                if !self.is_def_eq(rule.rhs, expected_rhs)? {
+                    return Err(self.err(
+                            InvalidRecursor,
+                            "recursor rule RHS mismatch for "
+                            ++ self.names.format(rec.name)
+                            ++ " / "
+                            ++ self.names.format(rule.ctor),
+                    ))
+                }
+                rule_i = wrapping { rule_i + 1 }
+            }
+            q = wrapping { q + 1 }
+        }
+        Ok(true)
+    }
+}

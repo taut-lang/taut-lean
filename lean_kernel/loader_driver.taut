@@ -1,0 +1,481 @@
+// lean_kernel/loader_driver.taut
+// Streaming single-pass NDJSON line dispatcher + two-phase `check_bundle_bytes` driver:
+//   Phase 1 (`L1` Proof Exchange): stream `Bytes` via `JsonCursor` into `NameArena`,
+//           `LevelArena`, `ExprArena`, and ordered `RawDecl` / `RawIndBlock` queues.
+//   Phase 2 (`L2` Independent Kernel): seal persistent Expr base, verify every declaration
+//           in exact export order with arena rollback, and run Axiom Budget Audit.
+
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId,
+    BinderInfo, ErrKind, KernelError, BigNat, JsonCursor,
+}
+
+pure fn parse_decl_body(
+    inout cur JsonCursor,
+    maps ExportMaps,
+    kind DeclKind,
+) Result[RawDecl, KernelError] {
+    discard map_parse(cur.expect_byte(123u8))?
+    var name_raw = -1
+    var lps_raw List[Int] = []
+    var ty_raw = -1
+    var val_raw = -1
+    var hint_kind = HintOpaque
+    var hint_height = 0
+    var safety = SafetySafe
+    var quot_kind = QuotType
+    var is_unsafe = false
+    cur.skip_ws()
+    if cur.peek() != 125u8 {
+        while true {
+            let (ks, ke) = map_parse(cur.read_key_span())?
+            discard map_parse(cur.expect_byte(58u8))?
+            if cur.span_eq(ks, ke, "name") {
+                name_raw = map_parse(cur.read_int())?
+            } else if cur.span_eq(ks, ke, "levelParams") {
+                lps_raw = map_parse(cur.read_int_list())?
+            } else if cur.span_eq(ks, ke, "type") {
+                ty_raw = map_parse(cur.read_int())?
+            } else if cur.span_eq(ks, ke, "value") {
+                val_raw = map_parse(cur.read_int())?
+            } else if cur.span_eq(ks, ke, "hints") {
+                let (hk, hh) = parse_hints(cur)?
+                hint_kind = hk
+                hint_height = hh
+            } else if cur.span_eq(ks, ke, "safety") {
+                safety = parse_safety(cur)?
+            } else if cur.span_eq(ks, ke, "kind") {
+                quot_kind = parse_quot_kind(cur)?
+            } else if cur.span_eq(ks, ke, "isUnsafe") {
+                is_unsafe = map_parse(cur.read_bool())?
+            } else {
+                discard map_parse(cur.skip_value())?
+            }
+            cur.skip_ws()
+            let sep = cur.peek()
+            if sep == 44u8 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125u8 {
+                break
+            } else {
+                return Err(parse_err("expected ',' or '}' in decl object"))
+            }
+        }
+    }
+    discard map_parse(cur.expect_byte(125u8))?
+    let nm = maps.get_in(name_raw)?
+    let lps = maps.get_in_list(lps_raw)?
+    let ty = maps.get_ie(ty_raw)?
+    let val = if kind == DeclDef || kind == DeclThm || kind == DeclOpaque {
+        maps.get_ie(val_raw)?
+    } else {
+        ExprId.from(0)
+    }
+    Ok(RawDecl {
+            kind,
+            name = nm,
+            level_params = lps,
+            ty,
+            val,
+            hint_kind,
+            hint_height,
+            safety,
+            quot_kind,
+            is_unsafe,
+            ind_idx = -1,
+    })
+}
+
+impl KernelState {
+    pure fn parse_line(
+        inout self,
+        inout cur JsonCursor,
+        inout maps ExportMaps,
+        inout raw_decls List[RawDecl],
+        inout raw_inds List[RawIndBlock],
+        inout fmt_ver Text,
+    ) Result[Bool, KernelError] {
+        discard map_parse(cur.expect_byte(123u8))?
+        // Temporary slots for `in`, `il`, `ie` records (keys can appear in any order!).
+        var rec_kind = 0 // 1=in_str, 2=in_num, 3=il_succ, 4=il_max, 5=il_imax, 6=il_param,
+        // 10=bvar, 11=sort, 12=const, 13=app, 14=lam, 15=forallE, 16=letE, 17=proj, 18=natVal, 19=strVal
+        var raw_id = -1
+        var a0 = -1
+        var a1 = -1
+        var a2 = -1
+        var a3 = -1
+        var bflag = false
+        var bi = Default
+        var text_val = ""
+        var int_list List[Int] = []
+
+        cur.skip_ws()
+        if cur.peek() != 125u8 {
+            while true {
+                let (ks, ke) = map_parse(cur.read_key_span())?
+                discard map_parse(cur.expect_byte(58u8))?
+                if cur.span_eq(ks, ke, "in") || cur.span_eq(ks, ke, "il") || cur.span_eq(ks, ke, "ie") {
+                    raw_id = map_parse(cur.read_int())?
+                } else if cur.span_eq(ks, ke, "app") {
+                    rec_kind = 13
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "fn") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "arg") { a1 = map_parse(cur.read_int())? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad app object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "lam") || cur.span_eq(ks, ke, "forallE") {
+                    rec_kind = if cur.span_eq(ks, ke, "lam") { 14 } else { 15 }
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "name") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "type") { a1 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "body") { a2 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "binderInfo") { bi = parse_binder_info(cur)? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad lam/forallE object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "const") {
+                    rec_kind = 12
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "name") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "us") { int_list = map_parse(cur.read_int_list())? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad const object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "str") {
+                    rec_kind = 1
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "pre") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "str") { text_val = map_parse(cur.read_string())? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad name.str object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "num") {
+                    rec_kind = 2
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "pre") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "i") { a1 = map_parse(cur.read_int())? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad name.num object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "bvar") {
+                    rec_kind = 10
+                    a0 = map_parse(cur.read_int())?
+                } else if cur.span_eq(ks, ke, "sort") {
+                    rec_kind = 11
+                    a0 = map_parse(cur.read_int())?
+                } else if cur.span_eq(ks, ke, "letE") {
+                    rec_kind = 16
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "name") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "type") { a1 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "value") { a2 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "body") { a3 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "nondep") { bflag = map_parse(cur.read_bool())? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad letE object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "proj") {
+                    rec_kind = 17
+                    discard map_parse(cur.expect_byte(123u8))?
+                    while true {
+                        let (fs, fe) = map_parse(cur.read_key_span())?
+                        discard map_parse(cur.expect_byte(58u8))?
+                        if cur.span_eq(fs, fe, "typeName") { a0 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "idx") { a1 = map_parse(cur.read_int())? }
+                        else if cur.span_eq(fs, fe, "struct") { a2 = map_parse(cur.read_int())? }
+                        else { discard map_parse(cur.skip_value())? }
+                        cur.skip_ws()
+                        let s2 = cur.peek()
+                        if s2 == 44u8 { cur.pos = wrapping { cur.pos + 1 } }
+                        else if s2 == 125u8 { break }
+                        else { return Err(parse_err("bad proj object")) }
+                    }
+                    discard map_parse(cur.expect_byte(125u8))?
+                } else if cur.span_eq(ks, ke, "natVal") {
+                    rec_kind = 18
+                    text_val = map_parse(cur.read_string())?
+                } else if cur.span_eq(ks, ke, "strVal") {
+                    rec_kind = 19
+                    text_val = map_parse(cur.read_string())?
+                } else if cur.span_eq(ks, ke, "succ") {
+                    rec_kind = 3
+                    a0 = map_parse(cur.read_int())?
+                } else if cur.span_eq(ks, ke, "max") {
+                    rec_kind = 4
+                    int_list = map_parse(cur.read_int_list())?
+                } else if cur.span_eq(ks, ke, "imax") {
+                    rec_kind = 5
+                    int_list = map_parse(cur.read_int_list())?
+                } else if cur.span_eq(ks, ke, "param") {
+                    rec_kind = 6
+                    a0 = map_parse(cur.read_int())?
+                } else if cur.span_eq(ks, ke, "axiom") {
+                    raw_decls.push(parse_decl_body(cur, maps, DeclAxiom)?)
+                } else if cur.span_eq(ks, ke, "def") {
+                    raw_decls.push(parse_decl_body(cur, maps, DeclDef)?)
+                } else if cur.span_eq(ks, ke, "thm") {
+                    raw_decls.push(parse_decl_body(cur, maps, DeclThm)?)
+                } else if cur.span_eq(ks, ke, "opaque") {
+                    raw_decls.push(parse_decl_body(cur, maps, DeclOpaque)?)
+                } else if cur.span_eq(ks, ke, "quot") {
+                    raw_decls.push(parse_decl_body(cur, maps, DeclQuot)?)
+                } else if cur.span_eq(ks, ke, "inductive") {
+                    let blk = parse_ind_block_obj(cur, maps)?
+                    let bidx = raw_inds.len()
+                    raw_inds.push(blk)
+                    let empty_lp List[NameId] = []
+                    raw_decls.push(RawDecl {
+                            kind = DeclInd,
+                            name = NameId.from(0),
+                            level_params = empty_lp,
+                            ty = ExprId.from(0),
+                            val = ExprId.from(0),
+                            hint_kind = HintOpaque,
+                            hint_height = 0,
+                            safety = SafetySafe,
+                            quot_kind = QuotType,
+                            is_unsafe = false,
+                            ind_idx = bidx,
+                    })
+                } else if cur.span_eq(ks, ke, "meta") {
+                    fmt_ver = parse_meta_obj(cur)?
+                } else {
+                    return Err(parse_err("unsupported NDJSON record key: " ++ cur.span_text(ks, ke)))
+                }
+                cur.skip_ws()
+                let sep = cur.peek()
+                if sep == 44u8 {
+                    cur.pos = wrapping { cur.pos + 1 }
+                } else if sep == 125u8 {
+                    break
+                } else {
+                    return Err(parse_err("expected ',' or '}' at line " ++ text.from_int(cur.line)))
+                }
+            }
+        }
+        discard map_parse(cur.expect_byte(125u8))?
+
+        // Materialize parsed `in` / `il` / `ie` node into arena.
+        if rec_kind == 1 {
+            let pre = maps.get_in(a0)?
+            let nm = self.names.mk_str(pre, text_val)
+            maps.set_in(raw_id, nm)
+        } else if rec_kind == 2 {
+            let pre = maps.get_in(a0)?
+            let nm = self.names.mk_num(pre, a1)
+            maps.set_in(raw_id, nm)
+        } else if rec_kind == 3 {
+            let u = maps.get_il(a0)?
+            let lv = self.levels.mk_succ(u)
+            maps.set_il(raw_id, lv)
+        } else if rec_kind == 4 {
+            if int_list.len() != 2 {
+                return Err(parse_err("level max expects 2 elements"))
+            }
+            let la = maps.get_il(int_list[0])?
+            let lb = maps.get_il(int_list[1])?
+            let lv = self.levels.mk_max(la, lb)
+            maps.set_il(raw_id, lv)
+        } else if rec_kind == 5 {
+            if int_list.len() != 2 {
+                return Err(parse_err("level imax expects 2 elements"))
+            }
+            let la = maps.get_il(int_list[0])?
+            let lb = maps.get_il(int_list[1])?
+            let lv = self.levels.mk_imax(la, lb)
+            maps.set_il(raw_id, lv)
+        } else if rec_kind == 6 {
+            let nm = maps.get_in(a0)?
+            let lv = self.levels.mk_param(nm)
+            maps.set_il(raw_id, lv)
+        } else if rec_kind == 10 {
+            if a0 < 0 {
+                return Err(parse_err("negative bvar index"))
+            }
+            let e = self.exprs.mk_bvar(a0)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 11 {
+            let lv = maps.get_il(a0)?
+            let e = self.exprs.mk_sort(lv, self.levels)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 12 {
+            let nm = maps.get_in(a0)?
+            let us = maps.get_il_list(int_list)?
+            let e = self.exprs.mk_const(nm, us, self.levels)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 13 {
+            let f = maps.get_ie(a0)?
+            let a = maps.get_ie(a1)?
+            let e = self.exprs.mk_app(f, a)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 14 {
+            let nm = maps.get_in(a0)?
+            let ty = maps.get_ie(a1)?
+            let body = maps.get_ie(a2)?
+            let e = self.exprs.mk_lam(nm, ty, body, bi)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 15 {
+            let nm = maps.get_in(a0)?
+            let ty = maps.get_ie(a1)?
+            let body = maps.get_ie(a2)?
+            let e = self.exprs.mk_forall(nm, ty, body, bi)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 16 {
+            let nm = maps.get_in(a0)?
+            let ty = maps.get_ie(a1)?
+            let val = maps.get_ie(a2)?
+            let body = maps.get_ie(a3)?
+            let e = self.exprs.mk_let(nm, ty, val, body, bflag)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 17 {
+            if a1 < 0 {
+                return Err(parse_err("negative proj idx"))
+            }
+            let tn = maps.get_in(a0)?
+            let st = maps.get_ie(a2)?
+            let e = self.exprs.mk_proj(tn, a1, st)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 18 {
+            let bn = map_parse(BigNat.from_decimal(text_val))?
+            let e = self.exprs.mk_nat_val(bn)
+            maps.set_ie(raw_id, e)
+        } else if rec_kind == 19 {
+            let e = self.exprs.mk_str_val(text_val)
+            maps.set_ie(raw_id, e)
+        }
+        Ok(true)
+    }
+
+    /// Phase 1 (`L1` Proof Exchange): streams NDJSON bytes into arenas and ordered decl queues.
+    pub pure fn parse_bundle_bytes(
+        inout self,
+        data Bytes,
+    ) Result[(Text, Int, List[RawDecl], List[RawIndBlock]), KernelError] {
+        var cur = JsonCursor.new(data)
+        var maps = ExportMaps.new()
+        var raw_decls List[RawDecl] = []
+        var raw_inds List[RawIndBlock] = []
+        var fmt_ver = ""
+        var records = 0
+
+        while true {
+            cur.skip_ws()
+            if cur.eof() {
+                break
+            }
+            discard self.parse_line(cur, maps, raw_decls, raw_inds, fmt_ver)?
+            records = wrapping { records + 1 }
+        }
+        if records == 0 {
+            return Err(parse_err("empty NDJSON bundle"))
+        }
+        if fmt_ver.len() > 0 && !fmt_ver.starts_with("3.") {
+            return Err(parse_err("unsupported Lean export format version: " ++ fmt_ver))
+        }
+        self.exprs.seal_base()
+        Ok((if fmt_ver.len() > 0 { fmt_ver } else { "3.1.0" }, records, raw_decls, raw_inds))
+    }
+
+    /// Phase 2 (`L2` Independent Kernel): verifies every parsed declaration in exact export order.
+    pub pure fn verify_parsed_decls(
+        inout self,
+        raw_decls List[RawDecl],
+        raw_inds List[RawIndBlock],
+    ) Result[Bool, KernelError] {
+        let n_decls = raw_decls.len()
+        var i = 0
+        while i < n_decls {
+            let raw = raw_decls[i]
+            match raw.kind {
+                DeclAxiom => { discard self.check_axiom(raw)? }
+                DeclDef => { discard self.check_def(raw)? }
+                DeclThm => { discard self.check_thm(raw)? }
+                DeclOpaque => { discard self.check_opaque(raw)? }
+                DeclQuot => { discard self.check_quot(raw)? }
+                DeclInd => {
+                    let blk = raw_inds[raw.ind_idx]
+                    discard self.check_inductive_block(blk)?
+                }
+                _ => {
+                    return Err(parse_err("unexpected raw decl kind"))
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+        self.reset_per_decl()
+        Ok(true)
+    }
+
+    /// Streams, checks, and audits a complete Lean Export 3.1.0 NDJSON byte buffer.
+    pub pure fn check_bundle_bytes(
+        inout self,
+        data Bytes,
+        roots List[Text],
+    ) Result[CheckSummary, KernelError] {
+        let (fmt_ver, records, raw_decls, raw_inds) = self.parse_bundle_bytes(data)?
+        discard self.verify_parsed_decls(raw_decls, raw_inds)?
+        let ax_report = self.audit_axioms(roots)?
+        Ok(CheckSummary {
+                format_version = fmt_ver,
+                records_parsed = records,
+                decls_checked = self.checked_decls,
+                thms_checked = self.checked_thms,
+                defs_checked = self.checked_defs,
+                inds_checked = self.checked_inds,
+                axioms_checked = self.checked_axioms,
+                opaques_checked = self.checked_opaques,
+                quots_checked = self.checked_quots,
+                axiom_report = ax_report,
+        })
+    }
+}

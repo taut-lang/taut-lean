@@ -1,0 +1,655 @@
+// lean_kernel/typecheck.taut
+// Lean 4.36.0 Type Inference (`infer_type_check` / `infer_type_only`) and
+// Declaration Verification (`axiom`, `def`, `thm`, `opaque`, `quot`).
+// Maintains strict separation between `check_cache` (fully verified subterms)
+// and `infer_cache` (fast type inference inside `whnf`/`is_def_eq`).
+
+import std.text
+import taut_lean.formal_core.{
+    NameId, LevelId, ExprId, FVarId,
+    BinderInfo, ErrKind, KernelError,
+}
+
+impl KernelState {
+    pub pure fn ensure_sort(inout self, ty ExprId) Result[LevelId, KernelError] {
+        let w = self.whnf(ty)?
+        let nd = self.exprs.node(w)
+        if nd.tag != Sort {
+            return Err(self.err(
+                    ExpectedSort,
+                    "expected Sort, got " ++ self.exprs.format_short(w, self.names, self.levels, 0),
+            ))
+        }
+        Ok(LevelId.from(nd.a.as(Int)))
+    }
+
+    pub pure fn ensure_type(inout self, e ExprId, infer_only Bool) Result[LevelId, KernelError] {
+        let ty = self.infer_type_inner(e, infer_only)?
+        self.ensure_sort(ty)
+    }
+
+    /// Full sound typechecking of `e` (verifies every subexpression).
+    pub pure fn infer_type_check(inout self, e ExprId) Result[ExprId, KernelError] {
+        self.infer_type_inner(e, false)
+    }
+
+    /// Fast type inference assuming `e` is already well-typed (used by `whnf` / `is_def_eq`).
+    pub pure fn infer_type_only(inout self, e ExprId) Result[ExprId, KernelError] {
+        self.infer_type_inner(e, true)
+    }
+
+    pure fn infer_type_inner(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+        if !infer_only {
+            let c = self.check_cache.get(e.raw())
+            if c >= 0 {
+                return Ok(ExprId.from(c))
+            }
+        } else {
+            let c = self.infer_cache.get(e.raw())
+            if c >= 0 {
+                return Ok(ExprId.from(c))
+            }
+        }
+        let res = self.infer_type_uncached(e, infer_only)?
+        self.infer_cache.set(e.raw(), res.raw())
+        if !infer_only {
+            self.check_cache.set(e.raw(), res.raw())
+        }
+        Ok(res)
+    }
+
+    pure fn infer_type_uncached(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+        let nd = self.exprs.node(e)
+        match nd.tag {
+            BVar => {
+                Err(self.err(LooseBVar, "loose bound variable #" ++ text.from_int(nd.a.as(Int))))
+            }
+            FVar => {
+                let fv = FVarId.from(nd.a.as(Int))
+                match self.lctx.get_type(fv) {
+                    Some(t) => Ok(t)
+                    None => Err(self.err(UnknownFVar, "unknown local fvar " ++ text.from_int(fv.raw())))
+                }
+            }
+            Sort => {
+                let u = LevelId.from(nd.a.as(Int))
+                if !infer_only && !self.levels.all_params_defined(u, self.active_lparams) {
+                    return Err(self.err(UniverseError, "undeclared universe parameter in Sort"))
+                }
+                let u1 = self.levels.mk_succ(u)
+                Ok(self.exprs.mk_sort(u1, self.levels))
+            }
+            Const => {
+                let nm = NameId.from(nd.a.as(Int))
+                let didx = self.env.lookup_idx(nm)
+                if didx < 0 {
+                    return Err(self.err(UnknownConst, "unknown constant: " ++ self.names.format(nm)))
+                }
+                let decl = self.env.get_decl(didx)
+                let us = self.exprs.const_levels(e)
+                if us.len() != decl.level_params.len() {
+                    return Err(self.err(
+                            UniverseError,
+                            "universe level arity mismatch for " ++ self.names.format(nm),
+                    ))
+                }
+                if !infer_only {
+                    var i = 0
+                    while i < us.len() {
+                        if !self.levels.all_params_defined(us[i], self.active_lparams) {
+                            return Err(self.err(
+                                    UniverseError,
+                                    "undeclared universe param in Const " ++ self.names.format(nm),
+                            ))
+                        }
+                        i = wrapping { i + 1 }
+                    }
+                }
+                Ok(self.exprs.subst_level_params(decl.ty, decl.level_params, us, self.levels))
+            }
+            App => self.infer_app(e, infer_only)
+            Lam => self.infer_lam(e, infer_only)
+            ForallE => self.infer_forall(e, infer_only)
+            LetE => self.infer_let(e, infer_only)
+            Proj => {
+                let s_expr = ExprId.from(nd.a.as(Int))
+                let tn = NameId.from(nd.b.as(Int))
+                let pidx = nd.c.as(Int)
+                self.infer_proj(tn, pidx, s_expr, infer_only)
+            }
+            NatVal => {
+                if !self.env.has_decl(self.wk.nat) {
+                    return Err(self.err(UnknownConst, "Nat not declared in environment"))
+                }
+                Ok(self.exprs.mk_const0(self.wk.nat))
+            }
+            StrVal => {
+                if !self.env.has_decl(self.wk.string_ty) {
+                    return Err(self.err(UnknownConst, "String not declared in environment"))
+                }
+                Ok(self.exprs.mk_const0(self.wk.string_ty))
+            }
+        }
+    }
+
+    pure fn infer_app(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+        let (head, args) = self.exprs.unwind_app(e)
+        var f_ty = self.infer_type_inner(head, infer_only)?
+        var subst List[ExprId] = []
+        let n = args.len()
+        var i = 0
+        while i < n {
+            if self.exprs.node(f_ty).tag != ForallE {
+                f_ty = self.expr_inst_rev(f_ty, subst)
+                subst = []
+                f_ty = self.whnf(f_ty)?
+                if self.exprs.node(f_ty).tag != ForallE {
+                    return Err(self.err(
+                            ExpectedForall,
+                            "application to non-function of type "
+                            ++ self.exprs.format_short(f_ty, self.names, self.levels, 0),
+                    ))
+                }
+            }
+            let fnd = self.exprs.node(f_ty)
+            let arg = args[i]
+            if !infer_only {
+                let dom0 = ExprId.from(fnd.a.as(Int))
+                let dom = self.expr_inst_rev(dom0, subst)
+                let arg_ty = self.infer_type_inner(arg, false)?
+                if !self.is_def_eq(arg_ty, dom)? {
+                    return Err(self.err(
+                            TypeMismatch,
+                            "application argument type mismatch: expected "
+                            ++ self.exprs.format_short(dom, self.names, self.levels, 0)
+                            ++ ", got "
+                            ++ self.exprs.format_short(arg_ty, self.names, self.levels, 0),
+                    ))
+                }
+            }
+            subst.push(arg)
+            f_ty = ExprId.from(fnd.b.as(Int))
+            i = wrapping { i + 1 }
+        }
+        Ok(self.expr_inst_rev(f_ty, subst))
+    }
+
+    pure fn infer_lam(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+        var cur = e
+        var fvars List[FVarId] = []
+        var fvar_exprs List[ExprId] = []
+        var bnames List[NameId] = []
+        var btys List[ExprId] = []
+        var bbis List[BinderInfo] = []
+        while self.exprs.node(cur).tag == Lam {
+            let nd = self.exprs.node(cur)
+            let dom0 = ExprId.from(nd.a.as(Int))
+            let dom = self.expr_inst_rev(dom0, fvar_exprs)
+            if !infer_only {
+                discard self.ensure_type(dom, false)?
+            }
+            let fv = self.lctx_push_decl(dom)
+            let fv_e = self.expr_mk_fvar(fv)
+            fvars.push(fv)
+            fvar_exprs.push(fv_e)
+            bnames.push(NameId.from(nd.c.as(Int)))
+            btys.push(dom0)
+            bbis.push(self.exprs.binder_info(cur))
+            cur = ExprId.from(nd.b.as(Int))
+        }
+        let body = self.expr_inst_rev(cur, fvar_exprs)
+        let body_ty = self.infer_type_inner(body, infer_only)?
+        var res = self.expr_abstract_fvars(body_ty, fvars)
+        var i = wrapping { bnames.len() - 1 }
+        while i >= 0 {
+            res = self.expr_mk_forall(bnames[i], btys[i], res, bbis[i])
+            i = wrapping { i - 1 }
+        }
+        Ok(res)
+    }
+
+    pure fn infer_forall(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+        var cur = e
+        var fvar_exprs List[ExprId] = []
+        var dom_levels List[LevelId] = []
+        while self.exprs.node(cur).tag == ForallE {
+            let nd = self.exprs.node(cur)
+            let dom0 = ExprId.from(nd.a.as(Int))
+            let dom = self.expr_inst_rev(dom0, fvar_exprs)
+            let u = self.ensure_type(dom, infer_only)?
+            dom_levels.push(u)
+            let fv = self.lctx_push_decl(dom)
+            let fv_e = self.expr_mk_fvar(fv)
+            fvar_exprs.push(fv_e)
+            cur = ExprId.from(nd.b.as(Int))
+        }
+        let body = self.expr_inst_rev(cur, fvar_exprs)
+        var res_u = self.ensure_type(body, infer_only)?
+        var i = wrapping { dom_levels.len() - 1 }
+        while i >= 0 {
+            res_u = self.level_mk_imax(dom_levels[i], res_u)
+            i = wrapping { i - 1 }
+        }
+        Ok(self.expr_mk_sort(res_u))
+    }
+
+    pure fn infer_let(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+        var cur = e
+        var fvars List[FVarId] = []
+        var fvar_exprs List[ExprId] = []
+        var bnames List[NameId] = []
+        var btys List[ExprId] = []
+        var bvals List[ExprId] = []
+        var bnondeps List[Bool] = []
+        while self.exprs.node(cur).tag == LetE {
+            let nd = self.exprs.node(cur)
+            let ty0 = ExprId.from(nd.a.as(Int))
+            let val0 = ExprId.from(nd.b.as(Int))
+            let ty = self.expr_inst_rev(ty0, fvar_exprs)
+            let val = self.expr_inst_rev(val0, fvar_exprs)
+            if !infer_only {
+                discard self.ensure_type(ty, false)?
+                let val_ty = self.infer_type_inner(val, false)?
+                if !self.is_def_eq(val_ty, ty)? {
+                    return Err(self.err(TypeMismatch, "let value type mismatch"))
+                }
+            }
+            let fv = self.lctx_push_let(ty, val)
+            let fv_e = self.expr_mk_fvar(fv)
+            fvars.push(fv)
+            fvar_exprs.push(fv_e)
+            bnames.push(NameId.from(nd.d.as(Int)))
+            btys.push(ty0)
+            bvals.push(val0)
+            bnondeps.push(self.exprs.is_nondep(cur))
+            cur = ExprId.from(nd.c.as(Int))
+        }
+        let body = self.expr_inst_rev(cur, fvar_exprs)
+        let body_ty = self.infer_type_inner(body, infer_only)?
+        if !self.exprs.has_fvar(body_ty) {
+            return Ok(body_ty)
+        }
+        var res = self.expr_abstract_fvars(body_ty, fvars)
+        var i = wrapping { bnames.len() - 1 }
+        while i >= 0 {
+            res = self.expr_mk_let(bnames[i], btys[i], bvals[i], res, bnondeps[i])
+            i = wrapping { i - 1 }
+        }
+        Ok(res)
+    }
+
+    pure fn infer_proj(
+        inout self,
+        tn NameId,
+        idx Int,
+        s_expr ExprId,
+        infer_only Bool,
+    ) Result[ExprId, KernelError] {
+        let ididx = self.env.lookup_idx(tn)
+        if ididx < 0 {
+            return Err(self.err(InvalidProj, "projection on unknown type " ++ self.names.format(tn)))
+        }
+        let idecl = self.env.get_decl(ididx)
+        if idecl.kind != DeclInd {
+            return Err(self.err(InvalidProj, "projection on non-inductive " ++ self.names.format(tn)))
+        }
+        let iinfo = self.env.ind_infos[idecl.aux_idx]
+        if iinfo.ctors.len() != 1 || iinfo.all.len() != 1 || iinfo.num_indices != 0 {
+            return Err(self.err(InvalidProj, "projection requires single-ctor non-indexed non-mutual inductive"))
+        }
+        let cdidx = self.env.lookup_idx(iinfo.ctors[0])
+        if cdidx < 0 {
+            return Err(self.err(InvalidProj, "missing constructor for projection"))
+        }
+        let cdecl = self.env.get_decl(cdidx)
+        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        if idx < 0 || idx >= cinfo.num_fields {
+            return Err(self.err(InvalidProj, "projection index out of range"))
+        }
+        let sty0 = self.infer_type_inner(s_expr, infer_only)?
+        let sty = self.whnf(sty0)?
+        let (sh, sargs) = self.exprs.unwind_app(sty)
+        let sh_nd = self.exprs.node(sh)
+        if sh_nd.tag != Const || NameId.from(sh_nd.a.as(Int)) != tn || sargs.len() != iinfo.num_params {
+            return Err(self.err(InvalidProj, "projected term does not match structure type " ++ self.names.format(tn)))
+        }
+        let us = self.exprs.const_levels(sh)
+        var ctor_ty = self.exprs.subst_level_params(cdecl.ty, cdecl.level_params, us, self.levels)
+        var p = 0
+        while p < iinfo.num_params {
+            ctor_ty = self.whnf(ctor_ty)?
+            let pnd = self.exprs.node(ctor_ty)
+            if pnd.tag != ForallE {
+                return Err(self.err(InvalidProj, "malformed constructor parameter telescope"))
+            }
+            ctor_ty = self.expr_inst1(ExprId.from(pnd.b.as(Int)), sargs[p])
+            p = wrapping { p + 1 }
+        }
+        let struct_is_prop = self.is_prop(sty)?
+        var f = 0
+        while f >= 0 && f < idx {
+            ctor_ty = self.whnf(ctor_ty)?
+            let fnd = self.exprs.node(ctor_ty)
+            if fnd.tag != ForallE {
+                return Err(self.err(InvalidProj, "malformed constructor field telescope"))
+            }
+            let body = ExprId.from(fnd.b.as(Int))
+            if self.exprs.has_loose_bvars(body) {
+                let dom = ExprId.from(fnd.a.as(Int))
+                if struct_is_prop && !self.is_prop(dom)? {
+                    return Err(self.err(InvalidProj, "cannot depend on non-Prop field in Prop projection"))
+                }
+                let prev_proj = self.expr_mk_proj(tn, f, s_expr)
+                ctor_ty = self.expr_inst1(body, prev_proj)
+            } else {
+                ctor_ty = body
+            }
+            f = wrapping { f + 1 }
+        }
+        ctor_ty = self.whnf(ctor_ty)?
+        let target_nd = self.exprs.node(ctor_ty)
+        if target_nd.tag != ForallE {
+            return Err(self.err(InvalidProj, "missing target field in constructor telescope"))
+        }
+        let field_ty = ExprId.from(target_nd.a.as(Int))
+        if struct_is_prop && !self.is_prop(field_ty)? {
+            return Err(self.err(InvalidProj, "invalid projection of non-Prop field from Prop structure"))
+        }
+        Ok(field_ty)
+    }
+
+    // =====================================================================
+    // Declaration Checking (`axiom`, `def`, `thm`, `opaque`, `quot`)
+    // =====================================================================
+
+    pub pure fn check_decl_common(
+        inout self,
+        name NameId,
+        level_params List[NameId],
+        ty ExprId,
+        is_unsafe Bool,
+    ) Result[Bool, KernelError] {
+        if self.env.has_decl(name) {
+            return Err(self.err(DuplicateDecl, "duplicate declaration: " ++ self.names.format(name)))
+        }
+        if self.strict_mode && is_unsafe {
+            return Err(self.err(UnsafeDecl, "unsafe declaration rejected in strict mode: " ++ self.names.format(name)))
+        }
+        if !self.no_dup_names(level_params) {
+            return Err(self.err(UniverseError, "duplicate universe parameter in " ++ self.names.format(name)))
+        }
+        if self.exprs.has_loose_bvars(ty) || self.exprs.has_fvar(ty) {
+            return Err(self.err(LooseBVar, "open variable in type of " ++ self.names.format(name)))
+        }
+        if !self.exprs.all_lparams_defined(ty, level_params, self.levels) {
+            return Err(self.err(UniverseError, "undeclared universe param in type of " ++ self.names.format(name)))
+        }
+        Ok(true)
+    }
+
+    pub pure fn check_axiom(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        if !self.is_axiom_permitted(raw.name) {
+            return Err(self.err(
+                    UnpermittedAxiom,
+                    "unpermitted axiom: " ++ self.names.format(raw.name),
+            ))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        discard self.ensure_type(raw.ty, false)?
+        discard self.env.add_entry(DeclEntry {
+                kind = DeclAxiom,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = ExprId.from(0),
+                has_val = false,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = raw.is_unsafe,
+                aux_idx = -1,
+        })
+        self.checked_axioms = wrapping { self.checked_axioms + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_def(inout self, raw RawDecl) Result[Bool, KernelError] {
+        let is_bad_safety = raw.safety != SafetySafe
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, is_bad_safety)?
+        if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) {
+            return Err(self.err(LooseBVar, "open variable in value of def " ++ self.names.format(raw.name)))
+        }
+        if !self.exprs.all_lparams_defined(raw.val, raw.level_params, self.levels) {
+            return Err(self.err(UniverseError, "undeclared universe param in value of def " ++ self.names.format(raw.name)))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        discard self.ensure_type(raw.ty, false)?
+        let val_ty = self.infer_type_check(raw.val)?
+        if !self.is_def_eq(val_ty, raw.ty)? {
+            return Err(self.err(
+                    TypeMismatch,
+                    "def type mismatch for " ++ self.names.format(raw.name),
+            ))
+        }
+        discard self.env.add_entry(DeclEntry {
+                kind = DeclDef,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = raw.hint_kind,
+                hint_height = raw.hint_height,
+                safety = raw.safety,
+                quot_kind = QuotType,
+                is_unsafe = is_bad_safety,
+                aux_idx = -1,
+        })
+        self.checked_defs = wrapping { self.checked_defs + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_thm(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, false)?
+        if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) {
+            return Err(self.err(LooseBVar, "open variable in proof of thm " ++ self.names.format(raw.name)))
+        }
+        if !self.exprs.all_lparams_defined(raw.val, raw.level_params, self.levels) {
+            return Err(self.err(UniverseError, "undeclared universe param in proof of thm " ++ self.names.format(raw.name)))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        let sort_u = self.ensure_type(raw.ty, false)?
+        let u_norm = self.levels.normalize(sort_u)
+        if !self.levels.is_zero(u_norm) {
+            return Err(self.err(
+                    NonPropTheorem,
+                    "theorem type is not in Prop: " ++ self.names.format(raw.name),
+            ))
+        }
+        let val_ty = self.infer_type_check(raw.val)?
+        if !self.is_def_eq(val_ty, raw.ty)? {
+            return Err(self.err(
+                    TypeMismatch,
+                    "theorem proof type mismatch for " ++ self.names.format(raw.name),
+            ))
+        }
+        discard self.env.add_entry(DeclEntry {
+                kind = DeclThm,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = false,
+                aux_idx = -1,
+        })
+        self.checked_thms = wrapping { self.checked_thms + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_opaque(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) {
+            return Err(self.err(LooseBVar, "open variable in opaque " ++ self.names.format(raw.name)))
+        }
+        if !self.exprs.all_lparams_defined(raw.val, raw.level_params, self.levels) {
+            return Err(self.err(UniverseError, "undeclared universe param in opaque " ++ self.names.format(raw.name)))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        discard self.ensure_type(raw.ty, false)?
+        let val_ty = self.infer_type_check(raw.val)?
+        if !self.is_def_eq(val_ty, raw.ty)? {
+            return Err(self.err(
+                    TypeMismatch,
+                    "opaque value type mismatch for " ++ self.names.format(raw.name),
+            ))
+        }
+        discard self.env.add_entry(DeclEntry {
+                kind = DeclOpaque,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = raw.is_unsafe,
+                aux_idx = -1,
+        })
+        self.checked_opaques = wrapping { self.checked_opaques + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pure fn build_expected_quot_type(inout self, qkind QuotKind, lps List[NameId]) Result[ExprId, KernelError] {
+        let anon = self.names.anon()
+        let prop = self.exprs.mk_sort(LevelId.from(0), self.levels)
+        let u = self.levels.mk_param(lps[0])
+        let sort_u = self.exprs.mk_sort(u, self.levels)
+        let bv0 = self.exprs.mk_bvar(0)
+        let bv1 = self.exprs.mk_bvar(1)
+        let bv2 = self.exprs.mk_bvar(2)
+        // `r_ty = @0 -> @1 -> Prop` (under `α : Sort u`)
+        let r_inner = self.exprs.mk_forall(anon, bv1, prop, Default)
+        let r_ty = self.exprs.mk_forall(anon, bv0, r_inner, Default)
+        if qkind == QuotType {
+            let body = self.exprs.mk_forall(anon, r_ty, sort_u, Default)
+            return Ok(self.exprs.mk_forall(anon, sort_u, body, Implicit))
+        }
+        let quot_c = self.exprs.mk_const(self.wk.quot_ty, [u], self.levels)
+        if qkind == QuotCtor {
+            // `∀ {α : Sort u} (r : α → α → Prop) (a : α), Quot.{u} α r`
+            let q_app = self.exprs.mk_apps(quot_c, [bv2, bv1])
+            let f_a = self.exprs.mk_forall(anon, bv1, q_app, Default)
+            let f_r = self.exprs.mk_forall(anon, r_ty, f_a, Default)
+            return Ok(self.exprs.mk_forall(anon, sort_u, f_r, Implicit))
+        }
+        if qkind == QuotLift {
+            // `∀ {α : Sort u} {r : α → α → Prop} {β : Sort v} (f : α → β)
+            //    (h : ∀ a b, r a b → Eq.{v} β (f a) (f b)) (q : Quot.{u} α r), β`
+            let v = self.levels.mk_param(lps[1])
+            let sort_v = self.exprs.mk_sort(v, self.levels)
+            let bv3 = self.exprs.mk_bvar(3)
+            let bv4 = self.exprs.mk_bvar(4)
+            let bv5 = self.exprs.mk_bvar(5)
+            // Under `[α(5), r(4), β(3), f(2), a(1), b(0)]`:
+            let r_ab = self.exprs.mk_apps(bv4, [bv1, bv0])
+            let fa = self.exprs.mk_app(bv2, bv1)
+            let fb = self.exprs.mk_app(bv2, bv0)
+            let eq_c = self.exprs.mk_const(self.wk.eq_ty, [v], self.levels)
+            // Under `[α(6), r(5), β(4), f(3), a(2), b(1), _ : r a b(0)]`:
+            let bv6_b = self.exprs.mk_bvar(4)
+            let f_a_sh = self.exprs.mk_app(bv3, bv2)
+            let f_b_sh = self.exprs.mk_app(bv3, bv1)
+            let eq_app = self.exprs.mk_apps(eq_c, [bv6_b, f_a_sh, f_b_sh])
+            let h_inner = self.exprs.mk_forall(anon, r_ab, eq_app, Default)
+            let h_b = self.exprs.mk_forall(anon, bv4, h_inner, Default)
+            let h_ty = self.exprs.mk_forall(anon, bv3, h_b, Default)
+            // Under `[α(4), r(3), β(2), f(1), h(0)]`:
+            let q_ty = self.exprs.mk_apps(quot_c, [bv4, bv3])
+            let out_b = self.exprs.mk_forall(anon, q_ty, bv3, Default)
+            let f_h = self.exprs.mk_forall(anon, h_ty, out_b, Default)
+            // Under `[α(2), r(1), β(0)]`: `f : α → β` = `∀ (_ : @2), @1`
+            let f_ty = self.exprs.mk_forall(anon, bv2, bv1, Default)
+            let f_f = self.exprs.mk_forall(anon, f_ty, f_h, Default)
+            let f_beta = self.exprs.mk_forall(anon, sort_v, f_f, Implicit)
+            let f_r = self.exprs.mk_forall(anon, r_ty, f_beta, Implicit)
+            return Ok(self.exprs.mk_forall(anon, sort_u, f_r, Implicit))
+        }
+        // `QuotInd`:
+        // `∀ {α : Sort u} {r : α → α → Prop} {β : Quot.{u} α r → Prop}
+        //    (h : ∀ a : α, β (Quot.mk.{u} α r a)) (q : Quot.{u} α r), β q`
+        let bv3 = self.exprs.mk_bvar(3)
+        let bv4 = self.exprs.mk_bvar(4)
+        let q_under2 = self.exprs.mk_apps(quot_c, [bv1, bv0])
+        let beta_ty = self.exprs.mk_forall(anon, q_under2, prop, Default)
+        let qmk_c = self.exprs.mk_const(self.wk.quot_mk, [u], self.levels)
+        let mk_a = self.exprs.mk_apps(qmk_c, [bv3, bv2, bv0])
+        let beta_mk_a = self.exprs.mk_app(bv1, mk_a)
+        let h_ty = self.exprs.mk_forall(anon, bv2, beta_mk_a, Default)
+        let q_under4 = self.exprs.mk_apps(quot_c, [bv3, bv2])
+        let beta_q = self.exprs.mk_app(bv2, bv0)
+        let f_q = self.exprs.mk_forall(anon, q_under4, beta_q, Default)
+        let f_h = self.exprs.mk_forall(anon, h_ty, f_q, Default)
+        let f_beta = self.exprs.mk_forall(anon, beta_ty, f_h, Implicit)
+        let f_r = self.exprs.mk_forall(anon, r_ty, f_beta, Implicit)
+        Ok(self.exprs.mk_forall(anon, sort_u, f_r, Implicit))
+    }
+
+    pub pure fn check_quot(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, false)?
+        let expected_name = match raw.quot_kind {
+            QuotType => self.wk.quot_ty
+            QuotCtor => self.wk.quot_mk
+            QuotLift => self.wk.quot_lift
+            QuotInd => self.wk.quot_ind
+        }
+        let expected_lps = if raw.quot_kind == QuotLift { 2 } else { 1 }
+        if raw.name != expected_name || raw.level_params.len() != expected_lps {
+            return Err(self.err(InvalidQuot, "invalid quot declaration name or universe arity"))
+        }
+        if raw.quot_kind == QuotLift && !self.env.has_decl(self.wk.eq_ty) {
+            return Err(self.err(InvalidQuot, "Quot.lift requires Eq to be declared"))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        discard self.ensure_type(raw.ty, false)?
+        let expected_ty = self.build_expected_quot_type(raw.quot_kind, raw.level_params)?
+        if !self.is_def_eq(raw.ty, expected_ty)? {
+            return Err(self.err(InvalidQuot, "quot type does not match canonical Lean 4 quotient axiom"))
+        }
+        discard self.env.add_entry(DeclEntry {
+                kind = DeclQuot,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = ExprId.from(0),
+                has_val = false,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = raw.quot_kind,
+                is_unsafe = false,
+                aux_idx = -1,
+        })
+        self.env.quot_inited = true
+        self.checked_quots = wrapping { self.checked_quots + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+}
