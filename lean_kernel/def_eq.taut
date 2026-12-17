@@ -1,60 +1,75 @@
 // lean_kernel/def_eq.taut
-// Lean 4.36.0 Definitional Equality (`is_def_eq`) engine:
-//   - Symmetry-normalized pair memoization (`def_eq_cache`)
-//   - Structural fast paths & binder telescopes (`Lam`, `ForallE`)
-//   - Proof irrelevance (`is_prop`) before unfolding
-//   - Lazy delta reduction ordered by `ReducibilityHints` (let-FVar > Abbrev > Regular(height) > Opaque)
-//   - `Nat` / `String` literal vs constructor unfolding
-//   - Function eta expansion & single-constructor Structure / Unit-like eta expansion.
+// Lean 4.36.0 Definitional Equality (`is_def_eq`) engine using unboxed internal `*_raw`
+// entry points (`1` = true, `0` = false, `-1` = error in `last_err`) for zero per-call
+// `Result`/`Option`/tuple heap allocations.
 
 import taut_lean.formal_core.{
     NameId, LevelId, ExprId, FVarId,
-    BinderInfo, ErrKind, KernelError,
+    BinderInfo, ErrKind, KernelError, LVL_SUCC,
 }
 
 const MAX_DELTA_STEPS Int = 2000000
+const DEFEQ_MASK_U32  Int = 4294967295
 
 impl KernelState {
-    /// Returns `true` iff `ty` has type `Sort 0` (`Prop`).
-    pub pure fn is_prop(inout self, ty ExprId) Result[Bool, KernelError] {
-        let sort_ty = self.infer_type_only(ty)?
-        let w = self.whnf(sort_ty)?
-        let nd = self.exprs.node(w)
-        if nd.tag != Sort {
-            return Ok(false)
+    /// Unboxed `is_prop`: `1` = Prop, `0` = non-Prop, `-1` = error.
+    pure fn is_prop_raw(inout self, ty ExprId) Int {
+        let sort_r = self.infer_type_raw(ty, true)
+        if sort_r < 0 {
+            return -1
         }
-        let u = LevelId.from(nd.a.as(Int))
-        let u_norm = self.levels.normalize(u)
-        Ok(self.levels.is_zero(u_norm))
+        let wr = self.whnf_raw(ExprId.from(sort_r))
+        if wr < 0 {
+            return -1
+        }
+        let w = ExprId.from(wr)
+        if self.exprs.tag_code(w) != TAG_SORT {
+            return 0
+        }
+        let u = LevelId.from(self.exprs.field_a(w))
+        if u.raw() == 0 {
+            return 1
+        }
+        if self.levels.tag_code(u) == LVL_SUCC {
+            return 0
+        }
+        let u_norm = self.level_normalize(u)
+        if self.levels.is_zero(u_norm) { 1 } else { 0 }
     }
 
-    /// Returns `(rank, height)` for lazy-delta priority:
+    pub pure fn is_prop(inout self, ty ExprId) Result[Bool, KernelError] {
+        let r = self.is_prop_raw(ty)
+        if r < 0 { Err(self.take_err()) } else { Ok(r != 0) }
+    }
+
+    /// Returns packed `(rank << 32) | height` with zero tuple allocation:
     ///   4 = let-bound FVar, 3 = Abbrev, 2 = Regular(height), 1 = Opaque def, 0 = irreducible.
-    pure fn delta_priority(self, e ExprId) (Int, Int) {
+    pure fn delta_priority_packed(self, e ExprId) Int {
         let head = self.exprs.app_head(e)
-        let hnd = self.exprs.node(head)
-        if hnd.tag == FVar {
-            let fv = FVarId.from(hnd.a.as(Int))
-            match self.lctx.get_val(fv) {
-                Some(_) => { return (4, 0) }
-                None => { return (0, 0) }
+        let htag = self.exprs.tag_code(head)
+        if htag == TAG_FVAR {
+            let fv = FVarId.from(self.exprs.field_a(head))
+            if self.lctx.has_let_val(fv) {
+                return wrapping { 4 << 32 }
             }
+            return 0
         }
-        if hnd.tag == Const {
-            let nm = NameId.from(hnd.a.as(Int))
+        if htag == TAG_CONST {
+            let nm = NameId.from(self.exprs.field_a(head))
             let didx = self.env.lookup_idx(nm)
-            if didx >= 0 {
+            if didx >= 0 && self.env.decl_kinds[didx] == DK_DEF {
                 let decl = self.env.get_decl(didx)
-                if decl.kind == DeclDef {
-                    match decl.hint_kind {
-                        HintAbbrev => { return (3, 0) }
-                        HintRegular => { return (2, decl.hint_height) }
-                        HintOpaque => { return (1, 0) }
-                    }
+                let hk = decl.hint_kind.tag()
+                if hk == 1u8 {
+                    return wrapping { 3 << 32 }
                 }
+                if hk == 2u8 {
+                    return wrapping { (2 << 32) | (decl.hint_height & DEFEQ_MASK_U32) }
+                }
+                return wrapping { 1 << 32 }
             }
         }
-        (0, 0)
+        0
     }
 
     /// Fast O(DAG) alpha-invariant structural equality (uses content hashes for O(1) rejection).
@@ -65,274 +80,359 @@ impl KernelState {
         if depth > 256 {
             return false
         }
-        let na = self.exprs.node(a)
-        let nb = self.exprs.node(b)
-        if na.tag != nb.tag || na.hash != nb.hash {
+        let ta = self.exprs.tag_code(a)
+        let tb = self.exprs.tag_code(b)
+        if ta != tb || self.exprs.hash_of(a) != self.exprs.hash_of(b) {
             return false
         }
         let d1 = wrapping { depth + 1 }
-        match na.tag {
-            BVar | FVar => na.a == nb.a
-            Sort => self.levels.is_def_eq(LevelId.from(na.a.as(Int)), LevelId.from(nb.a.as(Int)))
-            Const => {
-                if na.a != nb.a {
-                    return false
-                }
-                let us1 = self.exprs.const_levels(a)
-                let us2 = self.exprs.const_levels(b)
-                self.levels.is_def_eq_list(us1, us2)
-            }
-            App => self.is_struct_eq_rec(ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
-                && self.is_struct_eq_rec(ExprId.from(na.b.as(Int)), ExprId.from(nb.b.as(Int)), d1)
-            Lam | ForallE => self.is_struct_eq_rec(ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
-                && self.is_struct_eq_rec(ExprId.from(na.b.as(Int)), ExprId.from(nb.b.as(Int)), d1)
-            LetE => self.is_struct_eq_rec(ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
-                && self.is_struct_eq_rec(ExprId.from(na.b.as(Int)), ExprId.from(nb.b.as(Int)), d1)
-                && self.is_struct_eq_rec(ExprId.from(na.c.as(Int)), ExprId.from(nb.c.as(Int)), d1)
-            Proj => na.b == nb.b && na.c == nb.c
-                && self.is_struct_eq_rec(ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)), d1)
-            NatVal => self.exprs.nat_val(a).eq(self.exprs.nat_val(b))
-            StrVal => self.exprs.str_val(a) == self.exprs.str_val(b)
+        if ta == TAG_BVAR || ta == TAG_FVAR {
+            return self.exprs.field_a(a) == self.exprs.field_a(b)
         }
+        if ta == TAG_SORT {
+            return self.level_is_def_eq(
+                LevelId.from(self.exprs.field_a(a)),
+                LevelId.from(self.exprs.field_a(b)),
+            )
+        }
+        if ta == TAG_CONST {
+            if self.exprs.field_a(a) != self.exprs.field_a(b) {
+                return false
+            }
+            return self.level_is_def_eq_const(a, b)
+        }
+        if ta.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+            return self.is_struct_eq_rec(
+                ExprId.from(self.exprs.field_a(a)),
+                ExprId.from(self.exprs.field_a(b)),
+                d1,
+            ) && self.is_struct_eq_rec(
+                ExprId.from(self.exprs.field_b(a)),
+                ExprId.from(self.exprs.field_b(b)),
+                d1,
+            )
+        }
+        if ta == TAG_LET {
+            return self.is_struct_eq_rec(
+                ExprId.from(self.exprs.field_a(a)),
+                ExprId.from(self.exprs.field_a(b)),
+                d1,
+            ) && self.is_struct_eq_rec(
+                ExprId.from(self.exprs.field_b(a)),
+                ExprId.from(self.exprs.field_b(b)),
+                d1,
+            ) && self.is_struct_eq_rec(
+                ExprId.from(self.exprs.field_c(a)),
+                ExprId.from(self.exprs.field_c(b)),
+                d1,
+            )
+        }
+        if ta == TAG_PROJ {
+            return self.exprs.field_b(a) == self.exprs.field_b(b)
+                && self.exprs.field_c(a) == self.exprs.field_c(b)
+                && self.is_struct_eq_rec(
+                ExprId.from(self.exprs.field_a(a)),
+                ExprId.from(self.exprs.field_a(b)),
+                d1,
+            )
+        }
+        if ta == TAG_NAT_VAL {
+            return self.exprs.nat_val(a).eq(self.exprs.nat_val(b))
+        }
+        self.exprs.str_val(a) == self.exprs.str_val(b)
     }
 
-    /// Top-level cached definitional equality check.
-    pub pure fn is_def_eq(inout self, a ExprId, b ExprId) Result[Bool, KernelError] {
+    /// Unboxed cached definitional equality: `1` = true, `0` = false, `-1` = error.
+    pure fn is_def_eq_raw(inout self, a ExprId, b ExprId) Int {
         if a == b {
-            return Ok(true)
+            return 1
         }
         let k1 = if a.raw() <= b.raw() { a.raw() } else { b.raw() }
         let k2 = if a.raw() <= b.raw() { b.raw() } else { a.raw() }
         let cached = self.def_eq_cache.get(k1, k2)
         if cached >= 0 {
-            return Ok(cached != 0)
+            return if cached != 0 { 1 } else { 0 }
         }
         if self.is_struct_eq_rec(a, b, 0) {
-            self.def_eq_cache.set(k1, k2, 1)
-            return Ok(true)
+            self.def_eq_cache_set(k1, k2, 1)
+            return 1
         }
         if self.rec_depth > 4096 {
-            return Err(self.err(
-                    FuelExhausted,
-                    "recursion depth exceeded in is_def_eq("
-                    ++ self.exprs.format_short(a, self.names, self.levels, 0)
-                    ++ " == "
-                    ++ self.exprs.format_short(b, self.names, self.levels, 0)
-                    ++ ")",
-            ))
+            return self.fail_err(
+                FuelExhausted,
+                "recursion depth exceeded in is_def_eq("
+                ++ self.exprs.format_short(a, self.names, self.levels, 0)
+                ++ " == "
+                ++ self.exprs.format_short(b, self.names, self.levels, 0)
+                ++ ")",
+            )
         }
         self.rec_depth = wrapping { self.rec_depth + 1 }
-        let res = match self.is_def_eq_core(a, b) {
-            Ok(v) => {
-                self.rec_depth = wrapping { self.rec_depth - 1 }
-                v
-            }
-            Err(e) => {
-                self.rec_depth = wrapping { self.rec_depth - 1 }
-                return Err(e)
-            }
+        let res = self.is_def_eq_core_raw(a, b)
+        self.rec_depth = wrapping { self.rec_depth - 1 }
+        if res < 0 {
+            return -1
         }
-        self.def_eq_cache.set(k1, k2, if res { 1 } else { 0 })
-        Ok(res)
+        self.def_eq_cache_set(k1, k2, res)
+        res
     }
 
-    pure fn is_def_eq_args(inout self, xs List[ExprId], ys List[ExprId]) Result[Bool, KernelError] {
+    pub pure fn is_def_eq(inout self, a ExprId, b ExprId) Result[Bool, KernelError] {
+        let r = self.is_def_eq_raw(a, b)
+        if r < 0 { Err(self.take_err()) } else { Ok(r != 0) }
+    }
+
+    pure fn is_def_eq_args_raw(inout self, xs List[ExprId], ys List[ExprId]) Int {
         let n = xs.len()
         if n != ys.len() {
-            return Ok(false)
+            return 0
         }
         var i = 0
         while i < n {
-            if !self.is_def_eq(xs[i], ys[i])? {
-                return Ok(false)
+            let r = self.is_def_eq_raw(xs[i], ys[i])
+            if r <= 0 {
+                return r
             }
             i = wrapping { i + 1 }
         }
-        Ok(true)
+        1
+    }
+
+    pure fn is_def_eq_args(inout self, xs List[ExprId], ys List[ExprId]) Result[Bool, KernelError] {
+        let r = self.is_def_eq_args_raw(xs, ys)
+        if r < 0 { Err(self.take_err()) } else { Ok(r != 0) }
     }
 
     /// Checks definitional equality of two `Lam` or two `ForallE` telescopes.
-    pure fn is_def_eq_binding(inout self, a0 ExprId, b0 ExprId) Result[Bool, KernelError] {
-        let tag = self.exprs.node(a0).tag
+    pure fn is_def_eq_binding_raw(inout self, a0 ExprId, b0 ExprId) Int {
+        let tag = self.exprs.tag_code(a0)
+        let body_a0 = ExprId.from(self.exprs.field_b(a0))
+        let body_b0 = ExprId.from(self.exprs.field_b(b0))
+        if self.exprs.tag_code(body_a0) != tag || self.exprs.tag_code(body_b0) != tag {
+            let dom_a = ExprId.from(self.exprs.field_a(a0))
+            let dom_b = ExprId.from(self.exprs.field_a(b0))
+            let dr = self.is_def_eq_raw(dom_a, dom_b)
+            if dr <= 0 {
+                return dr
+            }
+            let fv = self.lctx_push_decl(dom_a)
+            let fv_e = self.expr_mk_fvar(fv)
+            let ba = self.expr_inst1(body_a0, fv_e)
+            let bb = self.expr_inst1(body_b0, fv_e)
+            return self.is_def_eq_raw(ba, bb)
+        }
         var a = a0
         var b = b0
         var subst List[ExprId] = []
-        while self.exprs.node(a).tag == tag && self.exprs.node(b).tag == tag {
-            let na = self.exprs.node(a)
-            let nb = self.exprs.node(b)
-            let dom_a0 = ExprId.from(na.a.as(Int))
-            let dom_b0 = ExprId.from(nb.a.as(Int))
+        while self.exprs.tag_code(a) == tag && self.exprs.tag_code(b) == tag {
+            let dom_a0 = ExprId.from(self.exprs.field_a(a))
+            let dom_b0 = ExprId.from(self.exprs.field_a(b))
             let dom_a = self.expr_inst_rev(dom_a0, subst)
             let dom_b = self.expr_inst_rev(dom_b0, subst)
-            if !self.is_def_eq(dom_a, dom_b)? {
-                return Ok(false)
+            let dr = self.is_def_eq_raw(dom_a, dom_b)
+            if dr <= 0 {
+                return dr
             }
             let fv = self.lctx_push_decl(dom_a)
             let fv_e = self.expr_mk_fvar(fv)
             subst.push(fv_e)
-            a = ExprId.from(na.b.as(Int))
-            b = ExprId.from(nb.b.as(Int))
+            a = ExprId.from(self.exprs.field_b(a))
+            b = ExprId.from(self.exprs.field_b(b))
         }
         let body_a = self.expr_inst_rev(a, subst)
         let body_b = self.expr_inst_rev(b, subst)
-        self.is_def_eq(body_a, body_b)
+        self.is_def_eq_raw(body_a, body_b)
     }
 
-    /// Proof irrelevance: if `a : P` and `P : Prop`, then `a == b` iff `typeof(a) == typeof(b)`.
-    pure fn is_def_eq_proof_irrel(inout self, a ExprId, b ExprId) Result[Option[Bool], KernelError] {
-        let ta = self.infer_type_only(a)?
-        if self.is_prop(ta)? {
-            let tb = self.infer_type_only(b)?
-            let eq = self.is_def_eq(ta, tb)?
-            return Ok(Some(eq))
+    /// Proof irrelevance: returns `1` (def-eq), `0` (not def-eq), `2` (not Prop), `-1` (error).
+    pure fn is_def_eq_proof_irrel_raw(inout self, a ExprId, b ExprId) Int {
+        let tar = self.infer_type_raw(a, true)
+        if tar < 0 {
+            return -1
         }
-        Ok(None)
+        let ta = ExprId.from(tar)
+        let pr = self.is_prop_raw(ta)
+        if pr < 0 {
+            return -1
+        }
+        if pr != 0 {
+            let tbr = self.infer_type_raw(b, true)
+            if tbr < 0 {
+                return -1
+            }
+            return self.is_def_eq_raw(ta, ExprId.from(tbr))
+        }
+        2
     }
 
-    /// Checks whether `e` is a `Nat` offset (`NatVal(k)` or `Nat.succ x`), returning `Some((base, 1))` or `None`.
-    pure fn peel_nat_succ_opt(inout self, e ExprId) Option[ExprId] {
-        let nd = self.exprs.node(e)
-        if nd.tag == NatVal {
+    /// Returns `>= 0` (predecessor `ExprId`) if `e` is `NatVal(k>0)` or `Nat.succ x`, else `-1`.
+    pure fn peel_nat_succ_raw(inout self, e ExprId) Int {
+        let tag = self.exprs.tag_code(e)
+        if tag == TAG_NAT_VAL {
             let v = self.exprs.nat_val(e)
             if !v.is_zero() {
-                return Some(self.exprs.mk_nat_val(v.pred()))
+                return self.exprs.mk_nat_val(v.pred()).raw()
             }
-            return None
+            return -1
         }
-        if nd.tag == App {
-            let f = ExprId.from(nd.a.as(Int))
-            let fnd = self.exprs.node(f)
-            if fnd.tag == Const && NameId.from(fnd.a.as(Int)) == self.wk.nat_succ {
-                return Some(ExprId.from(nd.b.as(Int)))
+        if tag == TAG_APP {
+            let f = ExprId.from(self.exprs.field_a(e))
+            if self.exprs.tag_code(f) == TAG_CONST && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ {
+                return self.exprs.field_b(e)
             }
         }
-        None
+        -1
     }
 
-    pure fn try_eta_fn(inout self, lam_e ExprId, other_e ExprId) Result[Bool, KernelError] {
-        let oty0 = self.infer_type_only(other_e)?
-        let oty = self.whnf(oty0)?
-        let ond = self.exprs.node(oty)
-        if ond.tag != ForallE {
-            return Ok(false)
+    pure fn try_eta_fn_raw(inout self, lam_e ExprId, other_e ExprId) Int {
+        let oty0r = self.infer_type_raw(other_e, true)
+        if oty0r < 0 {
+            return -1
         }
-        let lnd = self.exprs.node(lam_e)
-        let dom = ExprId.from(ond.a.as(Int))
-        let bnm = NameId.from(lnd.c.as(Int))
+        let otyr = self.whnf_raw(ExprId.from(oty0r))
+        if otyr < 0 {
+            return -1
+        }
+        let oty = ExprId.from(otyr)
+        if self.exprs.tag_code(oty) != TAG_FORALL {
+            return 0
+        }
+        let dom = ExprId.from(self.exprs.field_a(oty))
+        let bnm = NameId.from(self.exprs.field_c(lam_e))
         let bi = self.exprs.binder_info(lam_e)
         let bv0 = self.exprs.mk_bvar(0)
-        // `other_e` is closed (`lbr == 0`), so no shifting is needed under the binder.
-        let app_body = self.exprs.mk_app(other_e, bv0)
-        let expanded = self.exprs.mk_lam(bnm, dom, app_body, bi)
-        self.is_def_eq_binding(lam_e, expanded)
+        let app_body = self.expr_mk_app(other_e, bv0)
+        let expanded = self.expr_mk_lam(bnm, dom, app_body, bi)
+        self.is_def_eq_binding_raw(lam_e, expanded)
     }
 
-    /// Structure eta: if `ctor_e` is `C params f_0..f_{k-1}` of a structure-like inductive `I`,
-    /// check `other_e` has type `I ...`, same types, and `f_j == Proj(I, j, other_e)` for all `j`.
-    pure fn try_eta_struct(inout self, ctor_e ExprId, other_e ExprId) Result[Bool, KernelError] {
-        let (ch, cargs) = self.exprs.unwind_app(ctor_e)
-        let cnd = self.exprs.node(ch)
-        if cnd.tag != Const {
-            return Ok(false)
+    pure fn try_eta_struct_raw(inout self, ctor_e ExprId, other_e ExprId) Int {
+        let ch0 = self.exprs.app_head(ctor_e)
+        if self.exprs.tag_code(ch0) != TAG_CONST {
+            return 0
         }
-        let cnm = NameId.from(cnd.a.as(Int))
+        let cnm = NameId.from(self.exprs.field_a(ch0))
         let cdidx = self.env.lookup_idx(cnm)
-        if cdidx < 0 {
-            return Ok(false)
+        if cdidx < 0 || self.env.decl_kinds[cdidx] != DK_CTOR {
+            return 0
         }
         let cdecl = self.env.get_decl(cdidx)
-        if cdecl.kind != DeclCtor {
-            return Ok(false)
-        }
         let cinfo = self.env.ctor_infos[cdecl.aux_idx]
-        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
-            return Ok(false)
-        }
         let ididx = self.env.lookup_idx(cinfo.induct)
         if ididx < 0 {
-            return Ok(false)
+            return 0
         }
         let iinfo = self.env.ind_infos[self.env.get_decl(ididx).aux_idx]
         if !iinfo.is_structure_like {
-            return Ok(false)
+            return 0
         }
-        let oty0 = self.infer_type_only(other_e)?
-        let oty = self.whnf(oty0)?
+        let cargs = self.exprs.unwind_app_args(ctor_e)
+        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
+            return 0
+        }
+        let oty0r = self.infer_type_raw(other_e, true)
+        if oty0r < 0 {
+            return -1
+        }
+        let otyr = self.whnf_raw(ExprId.from(oty0r))
+        if otyr < 0 {
+            return -1
+        }
+        let oty = ExprId.from(otyr)
         let oh = self.exprs.app_head(oty)
-        let oh_nd = self.exprs.node(oh)
-        if oh_nd.tag != Const || NameId.from(oh_nd.a.as(Int)) != cinfo.induct {
-            return Ok(false)
+        if self.exprs.tag_code(oh) != TAG_CONST || NameId.from(self.exprs.field_a(oh)) != cinfo.induct {
+            return 0
         }
-        let cty = self.infer_type_only(ctor_e)?
-        if !self.is_def_eq(cty, oty)? {
-            return Ok(false)
+        let ctyr = self.infer_type_raw(ctor_e, true)
+        if ctyr < 0 {
+            return -1
+        }
+        let tr = self.is_def_eq_raw(ExprId.from(ctyr), oty)
+        if tr <= 0 {
+            return tr
         }
         var j = 0
         while j >= 0 && j < cinfo.num_fields {
             let field_val = cargs[wrapping { cinfo.num_params + j }]
             let proj = self.expr_mk_proj(cinfo.induct, j, other_e)
-            if !self.is_def_eq(field_val, proj)? {
-                return Ok(false)
+            let fr = self.is_def_eq_raw(field_val, proj)
+            if fr <= 0 {
+                return fr
             }
             j = wrapping { j + 1 }
         }
-        Ok(true)
+        1
     }
 
-    /// Unit-like eta: two terms of a 0-field structure-like type (e.g. `PUnit`, `Unit`) are def-eq.
-    pure fn try_unit_like_eta(inout self, a ExprId, b ExprId) Result[Bool, KernelError] {
-        let ta0 = self.infer_type_only(a)?
-        let ta = self.whnf(ta0)?
-        let ah = self.exprs.app_head(ta)
-        let ah_nd = self.exprs.node(ah)
-        if ah_nd.tag != Const {
-            return Ok(false)
+    pure fn try_unit_like_eta_raw(inout self, a ExprId, b ExprId) Int {
+        let ta0r = self.infer_type_raw(a, true)
+        if ta0r < 0 {
+            return -1
         }
-        let inm = NameId.from(ah_nd.a.as(Int))
+        let tar = self.whnf_raw(ExprId.from(ta0r))
+        if tar < 0 {
+            return -1
+        }
+        let ta = ExprId.from(tar)
+        let ah = self.exprs.app_head(ta)
+        if self.exprs.tag_code(ah) != TAG_CONST {
+            return 0
+        }
+        let inm = NameId.from(self.exprs.field_a(ah))
         let ididx = self.env.lookup_idx(inm)
-        if ididx < 0 {
-            return Ok(false)
+        if ididx < 0 || self.env.decl_kinds[ididx] != DK_IND {
+            return 0
         }
         let idecl = self.env.get_decl(ididx)
-        if idecl.kind != DeclInd {
-            return Ok(false)
-        }
         let iinfo = self.env.ind_infos[idecl.aux_idx]
         if !iinfo.is_unit_like {
-            return Ok(false)
+            return 0
         }
-        let tb0 = self.infer_type_only(b)?
-        let tb = self.whnf(tb0)?
-        self.is_def_eq(ta, tb)
+        let tb0r = self.infer_type_raw(b, true)
+        if tb0r < 0 {
+            return -1
+        }
+        let tbr = self.whnf_raw(ExprId.from(tb0r))
+        if tbr < 0 {
+            return -1
+        }
+        self.is_def_eq_raw(ta, ExprId.from(tbr))
     }
 
-    pure fn is_def_eq_core(inout self, a0 ExprId, b0 ExprId) Result[Bool, KernelError] {
+    pure fn is_def_eq_core_raw(inout self, a0 ExprId, b0 ExprId) Int {
         if a0 == b0 {
-            return Ok(true)
+            return 1
         }
         // 1. Quick structural checks before proof irrelevance / unfolding.
-        let na0 = self.exprs.node(a0)
-        let nb0 = self.exprs.node(b0)
-        if na0.tag == Sort && nb0.tag == Sort {
-            return Ok(self.level_is_def_eq(LevelId.from(na0.a.as(Int)), LevelId.from(nb0.a.as(Int))))
-        }
-        if na0.tag == Lam && nb0.tag == Lam {
-            return self.is_def_eq_binding(a0, b0)
-        }
-        if na0.tag == ForallE && nb0.tag == ForallE {
-            return self.is_def_eq_binding(a0, b0)
-        }
-        if na0.tag == NatVal && nb0.tag == NatVal {
-            return Ok(self.exprs.nat_val(a0).eq(self.exprs.nat_val(b0)))
-        }
-        if na0.tag == StrVal && nb0.tag == StrVal {
-            return Ok(self.exprs.str_val(a0) == self.exprs.str_val(b0))
+        let ta0 = self.exprs.tag_code(a0)
+        let tb0 = self.exprs.tag_code(b0)
+        if ta0 == tb0 {
+            if ta0 == TAG_SORT {
+                return if self.level_is_def_eq(
+                    LevelId.from(self.exprs.field_a(a0)),
+                    LevelId.from(self.exprs.field_a(b0)),
+                ) { 1 } else { 0 }
+            }
+            if ta0 == TAG_LAM || ta0 == TAG_FORALL {
+                return self.is_def_eq_binding_raw(a0, b0)
+            }
+            if ta0 == TAG_NAT_VAL {
+                return if self.exprs.nat_val(a0).eq(self.exprs.nat_val(b0)) { 1 } else { 0 }
+            }
+            if ta0 == TAG_STR_VAL {
+                return if self.exprs.str_val(a0) == self.exprs.str_val(b0) { 1 } else { 0 }
+            }
+            if ta0 == TAG_CONST && self.exprs.field_a(a0) == self.exprs.field_a(b0) {
+                if self.level_is_def_eq_const(a0, b0) {
+                    return 1
+                }
+            }
         }
 
         // 2. Proof irrelevance (runs before unfolding huge proof terms!).
-        match self.is_def_eq_proof_irrel(a0, b0)? {
-            Some(eq) => { return Ok(eq) }
-            None => {}
+        let pir = self.is_def_eq_proof_irrel_raw(a0, b0)
+        if pir != 2 {
+            return pir
         }
 
         // 3. Lazy delta reduction loop.
@@ -341,60 +441,93 @@ impl KernelState {
         var steps = 0
         while steps < MAX_DELTA_STEPS {
             steps = wrapping { steps + 1 }
-            a = self.whnf_core(a)?
-            b = self.whnf_core(b)?
+            let ar = self.whnf_core_raw(a)
+            if ar < 0 {
+                return -1
+            }
+            a = ExprId.from(ar)
+            let br = self.whnf_core_raw(b)
+            if br < 0 {
+                return -1
+            }
+            b = ExprId.from(br)
             if a == b {
-                return Ok(true)
+                return 1
             }
-            let na_loop = self.exprs.node(a)
-            let nb_loop = self.exprs.node(b)
-            if na_loop.tag == NatVal && nb_loop.tag == NatVal {
-                return Ok(self.exprs.nat_val(a).eq(self.exprs.nat_val(b)))
+            let ta_l = self.exprs.tag_code(a)
+            let tb_l = self.exprs.tag_code(b)
+            if ta_l == TAG_NAT_VAL && tb_l == TAG_NAT_VAL {
+                return if self.exprs.nat_val(a).eq(self.exprs.nat_val(b)) { 1 } else { 0 }
             }
-            if na_loop.tag == StrVal && nb_loop.tag == StrVal {
-                return Ok(self.exprs.str_val(a) == self.exprs.str_val(b))
+            if ta_l == TAG_STR_VAL && tb_l == TAG_STR_VAL {
+                return if self.exprs.str_val(a) == self.exprs.str_val(b) { 1 } else { 0 }
             }
-            // Fast offset comparison (`Nat.succ x == Nat.succ y` / `NatVal(n+1) == Nat.succ y`).
-            match self.peel_nat_succ_opt(a) {
-                Some(pa) => {
-                    match self.peel_nat_succ_opt(b) {
-                        Some(pb) => {
-                            a = pa
-                            b = pb
-                            continue
-                        }
-                        None => {}
+            if (ta_l == TAG_NAT_VAL || ta_l == TAG_APP) && (tb_l == TAG_NAT_VAL || tb_l == TAG_APP) {
+                let pa = self.peel_nat_succ_raw(a)
+                if pa >= 0 {
+                    let pb = self.peel_nat_succ_raw(b)
+                    if pb >= 0 {
+                        a = ExprId.from(pa)
+                        b = ExprId.from(pb)
+                        continue
                     }
                 }
-                None => {}
             }
-            let (ra, ha) = self.delta_priority(a)
-            let (rb, hb) = self.delta_priority(b)
+            let dpa = self.delta_priority_packed(a)
+            let dpb = self.delta_priority_packed(b)
+            let ra = (dpa >> 32) & DEFEQ_MASK_U32
+            let rb = (dpb >> 32) & DEFEQ_MASK_U32
             if ra == 0 && rb == 0 {
                 break
             }
             // Same-head optimization before unfolding both sides!
             if ra > 0 && rb > 0 {
-                let (h1, args1) = self.exprs.unwind_app(a)
-                let (h2, args2) = self.exprs.unwind_app(b)
-                let h1n = self.exprs.node(h1)
-                let h2n = self.exprs.node(h2)
-                if h1n.tag == Const && h2n.tag == Const
-                    && NameId.from(h1n.a.as(Int)) == NameId.from(h2n.a.as(Int))
-                    && args1.len() == args2.len()
-                {
-                    let us1 = self.exprs.const_levels(h1)
-                    let us2 = self.exprs.const_levels(h2)
-                    if self.level_is_def_eq_list(us1, us2) && self.is_def_eq_args(args1, args2)? {
-                        return Ok(true)
+                let p1 = self.exprs.app_head_and_arity_packed(a)
+                let p2 = self.exprs.app_head_and_arity_packed(b)
+                let ar1 = (p1 >> 32) & DEFEQ_MASK_U32
+                let ar2 = (p2 >> 32) & DEFEQ_MASK_U32
+                if ar1 == ar2 {
+                    let h1 = ExprId.from(p1 & DEFEQ_MASK_U32)
+                    let h2 = ExprId.from(p2 & DEFEQ_MASK_U32)
+                    let h1t = self.exprs.tag_code(h1)
+                    let h2t = self.exprs.tag_code(h2)
+                    var same_head = false
+                    if h1t == TAG_CONST && h2t == TAG_CONST
+                        && self.exprs.field_a(h1) == self.exprs.field_a(h2)
+                        && self.level_is_def_eq_const(h1, h2)
+                    {
+                        same_head = true
+                    } else if h1t == TAG_FVAR && h2t == TAG_FVAR
+                        && self.exprs.field_a(h1) == self.exprs.field_a(h2)
+                    {
+                        same_head = true
                     }
-                } else if h1n.tag == FVar && h2n.tag == FVar && h1n.a == h2n.a && args1.len() == args2.len() {
-                    if self.is_def_eq_args(args1, args2)? {
-                        return Ok(true)
+                    if same_head {
+                        if ar1 == 0 {
+                            return 1
+                        }
+                        if ar1 == 1 {
+                            let eq1 = self.is_def_eq_raw(
+                                ExprId.from(self.exprs.field_b(a)),
+                                ExprId.from(self.exprs.field_b(b)),
+                            )
+                            if eq1 != 0 {
+                                return eq1
+                            }
+                        } else {
+                            let args1 = self.exprs.unwind_app_args(a)
+                            let args2 = self.exprs.unwind_app_args(b)
+                            let eqm = self.is_def_eq_args_raw(args1, args2)
+                            if eqm != 0 {
+                                return eqm
+                            }
+                        }
                     }
                 }
             }
             // Unfold higher-priority (or higher-height) definition first.
+            let ha = dpa & DEFEQ_MASK_U32
+            let hb = dpb & DEFEQ_MASK_U32
             var unfold_a = false
             var unfold_b = false
             if ra > rb {
@@ -415,132 +548,150 @@ impl KernelState {
                 unfold_b = true
             }
             if unfold_a {
-                match self.unfold_definition_step(a) {
-                    Some(na) => { a = na }
-                    None => { unfold_a = false }
-                }
+                let na = self.unfold_definition_step_raw(a)
+                if na >= 0 { a = ExprId.from(na) } else { unfold_a = false }
             }
             if unfold_b {
-                match self.unfold_definition_step(b) {
-                    Some(nb) => { b = nb }
-                    None => { unfold_b = false }
-                }
+                let nb = self.unfold_definition_step_raw(b)
+                if nb >= 0 { b = ExprId.from(nb) } else { unfold_b = false }
             }
             if !unfold_a && !unfold_b {
                 break
             }
         }
         if steps >= MAX_DELTA_STEPS {
-            return Err(self.err(
-                    FuelExhausted,
-                    "is_def_eq lazy delta exceeded step limit: a="
-                    ++ self.exprs.format_short(a, self.names, self.levels, 0)
-                    ++ " b="
-                    ++ self.exprs.format_short(b, self.names, self.levels, 0)
-                    ++ " (orig a0="
-                    ++ self.exprs.format_short(a0, self.names, self.levels, 0)
-                    ++ " b0="
-                    ++ self.exprs.format_short(b0, self.names, self.levels, 0)
-                    ++ ")",
-            ))
+            return self.fail_err(
+                FuelExhausted,
+                "is_def_eq lazy delta exceeded step limit: a="
+                ++ self.exprs.format_short(a, self.names, self.levels, 0)
+                ++ " b="
+                ++ self.exprs.format_short(b, self.names, self.levels, 0)
+                ++ " (orig a0="
+                ++ self.exprs.format_short(a0, self.names, self.levels, 0)
+                ++ " b0="
+                ++ self.exprs.format_short(b0, self.names, self.levels, 0)
+                ++ ")",
+            )
         }
 
         // 4. Post-WHNF structural, literal, and eta comparisons.
         if a == b {
-            return Ok(true)
+            return 1
         }
-        let na = self.exprs.node(a)
-        let nb = self.exprs.node(b)
+        let ta = self.exprs.tag_code(a)
+        let tb = self.exprs.tag_code(b)
 
         // Nat literal vs constructor
-        if na.tag == NatVal && nb.tag != NatVal {
+        if ta == TAG_NAT_VAL && tb != TAG_NAT_VAL {
             let ea = self.nat_lit_to_ctor(a)
-            return self.is_def_eq(ea, b)
+            return self.is_def_eq_raw(ea, b)
         }
-        if nb.tag == NatVal && na.tag != NatVal {
+        if tb == TAG_NAT_VAL && ta != TAG_NAT_VAL {
             let eb = self.nat_lit_to_ctor(b)
-            return self.is_def_eq(a, eb)
+            return self.is_def_eq_raw(a, eb)
         }
         // String literal vs constructor
-        if na.tag == StrVal && nb.tag != StrVal {
+        if ta == TAG_STR_VAL && tb != TAG_STR_VAL {
             let ea = self.str_lit_to_ctor(a)
-            return self.is_def_eq(ea, b)
+            return self.is_def_eq_raw(ea, b)
         }
-        if nb.tag == StrVal && na.tag != StrVal {
+        if tb == TAG_STR_VAL && ta != TAG_STR_VAL {
             let eb = self.str_lit_to_ctor(b)
-            return self.is_def_eq(a, eb)
+            return self.is_def_eq_raw(a, eb)
         }
 
         // Same-tag structural checks
-        if na.tag == nb.tag {
-            match na.tag {
-                Sort => {
-                    return Ok(self.level_is_def_eq(LevelId.from(na.a.as(Int)), LevelId.from(nb.a.as(Int))))
+        if ta == tb {
+            if ta == TAG_SORT {
+                return if self.level_is_def_eq(
+                    LevelId.from(self.exprs.field_a(a)),
+                    LevelId.from(self.exprs.field_a(b)),
+                ) { 1 } else { 0 }
+            } else if ta == TAG_FVAR {
+                if self.exprs.field_a(a) == self.exprs.field_a(b) {
+                    return 1
                 }
-                FVar => {
-                    if na.a == nb.a {
-                        return Ok(true)
+            } else if ta == TAG_CONST {
+                if self.exprs.field_a(a) == self.exprs.field_a(b) && self.level_is_def_eq_const(a, b) {
+                    return 1
+                }
+            } else if ta == TAG_NAT_VAL {
+                return if self.exprs.nat_val(a).eq(self.exprs.nat_val(b)) { 1 } else { 0 }
+            } else if ta == TAG_STR_VAL {
+                return if self.exprs.str_val(a) == self.exprs.str_val(b) { 1 } else { 0 }
+            } else if ta == TAG_LAM || ta == TAG_FORALL {
+                return self.is_def_eq_binding_raw(a, b)
+            } else if ta == TAG_PROJ {
+                if self.exprs.field_b(a) == self.exprs.field_b(b)
+                    && self.exprs.field_c(a) == self.exprs.field_c(b)
+                {
+                    let pr = self.is_def_eq_raw(
+                        ExprId.from(self.exprs.field_a(a)),
+                        ExprId.from(self.exprs.field_a(b)),
+                    )
+                    if pr != 0 {
+                        return pr
                     }
                 }
-                Const => {
-                    if na.a == nb.a {
-                        let us1 = self.exprs.const_levels(a)
-                        let us2 = self.exprs.const_levels(b)
-                        if self.level_is_def_eq_list(us1, us2) {
-                            return Ok(true)
+            } else if ta == TAG_APP {
+                let p1 = self.exprs.app_head_and_arity_packed(a)
+                let p2 = self.exprs.app_head_and_arity_packed(b)
+                let ar1 = (p1 >> 32) & DEFEQ_MASK_U32
+                let ar2 = (p2 >> 32) & DEFEQ_MASK_U32
+                if ar1 == ar2 {
+                    let h1 = ExprId.from(p1 & DEFEQ_MASK_U32)
+                    let h2 = ExprId.from(p2 & DEFEQ_MASK_U32)
+                    let hr = self.is_def_eq_raw(h1, h2)
+                    if hr < 0 {
+                        return -1
+                    }
+                    if hr != 0 {
+                        if ar1 == 1 {
+                            let xr = self.is_def_eq_raw(
+                                ExprId.from(self.exprs.field_b(a)),
+                                ExprId.from(self.exprs.field_b(b)),
+                            )
+                            if xr != 0 {
+                                return xr
+                            }
+                        } else {
+                            let args1 = self.exprs.unwind_app_args(a)
+                            let args2 = self.exprs.unwind_app_args(b)
+                            let mr = self.is_def_eq_args_raw(args1, args2)
+                            if mr != 0 {
+                                return mr
+                            }
                         }
                     }
                 }
-                NatVal => {
-                    return Ok(self.exprs.nat_val(a).eq(self.exprs.nat_val(b)))
-                }
-                StrVal => {
-                    return Ok(self.exprs.str_val(a) == self.exprs.str_val(b))
-                }
-                Lam | ForallE => {
-                    return self.is_def_eq_binding(a, b)
-                }
-                Proj => {
-                    if na.b == nb.b && na.c == nb.c {
-                        if self.is_def_eq(ExprId.from(na.a.as(Int)), ExprId.from(nb.a.as(Int)))? {
-                            return Ok(true)
-                        }
-                    }
-                }
-                App => {
-                    let (h1, args1) = self.exprs.unwind_app(a)
-                    let (h2, args2) = self.exprs.unwind_app(b)
-                    if args1.len() == args2.len() {
-                        if self.is_def_eq(h1, h2)? && self.is_def_eq_args(args1, args2)? {
-                            return Ok(true)
-                        }
-                    }
-                }
-                _ => {}
             }
         }
 
         // Function eta expansion
-        if na.tag == Lam && nb.tag != Lam {
-            if self.try_eta_fn(a, b)? {
-                return Ok(true)
+        if ta == TAG_LAM && tb != TAG_LAM {
+            let er = self.try_eta_fn_raw(a, b)
+            if er != 0 {
+                return er
             }
         }
-        if nb.tag == Lam && na.tag != Lam {
-            if self.try_eta_fn(b, a)? {
-                return Ok(true)
+        if tb == TAG_LAM && ta != TAG_LAM {
+            let er = self.try_eta_fn_raw(b, a)
+            if er != 0 {
+                return er
             }
         }
 
         // Structure eta expansion (1-constructor non-recursive non-Prop structures)
-        if self.try_eta_struct(a, b)? {
-            return Ok(true)
+        let sr1 = self.try_eta_struct_raw(a, b)
+        if sr1 != 0 {
+            return sr1
         }
-        if self.try_eta_struct(b, a)? {
-            return Ok(true)
+        let sr2 = self.try_eta_struct_raw(b, a)
+        if sr2 != 0 {
+            return sr2
         }
 
         // Unit-like eta expansion (`Unit`, `PUnit`, etc.)
-        self.try_unit_like_eta(a, b)
+        self.try_unit_like_eta_raw(a, b)
     }
 }

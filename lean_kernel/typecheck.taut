@@ -1,8 +1,8 @@
 // lean_kernel/typecheck.taut
 // Lean 4.36.0 Type Inference (`infer_type_check` / `infer_type_only`) and
-// Declaration Verification (`axiom`, `def`, `thm`, `opaque`, `quot`).
-// Maintains strict separation between `check_cache` (fully verified subterms)
-// and `infer_cache` (fast type inference inside `whnf`/`is_def_eq`).
+// Declaration Verification (`axiom`, `def`, `thm`, `opaque`, `quot`),
+// backed by unboxed `infer_type_raw` (zero per-call `Result` allocations) and
+// zero-allocation slice substitution in `infer_app_raw`.
 
 import std.text
 import taut_lean.formal_core.{
@@ -11,229 +11,390 @@ import taut_lean.formal_core.{
 }
 
 impl KernelState {
-    pub pure fn ensure_sort(inout self, ty ExprId) Result[LevelId, KernelError] {
-        let w = self.whnf(ty)?
-        let nd = self.exprs.node(w)
-        if nd.tag != Sort {
-            return Err(self.err(
-                    ExpectedSort,
-                    "expected Sort, got " ++ self.exprs.format_short(w, self.names, self.levels, 0),
-            ))
+    pure fn ensure_sort_raw(inout self, ty ExprId) Int {
+        let wr = self.whnf_raw(ty)
+        if wr < 0 {
+            return -1
         }
-        Ok(LevelId.from(nd.a.as(Int)))
+        let w = ExprId.from(wr)
+        if self.exprs.tag_code(w) != TAG_SORT {
+            return self.fail_err(
+                ExpectedSort,
+                "expected Sort, got " ++ self.exprs.format_short(w, self.names, self.levels, 0),
+            )
+        }
+        self.exprs.field_a(w)
+    }
+
+    pub pure fn ensure_sort(inout self, ty ExprId) Result[LevelId, KernelError] {
+        let r = self.ensure_sort_raw(ty)
+        if r < 0 { Err(self.take_err()) } else { Ok(LevelId.from(r)) }
+    }
+
+    pure fn ensure_type_raw(inout self, e ExprId, infer_only Bool) Int {
+        let tyr = self.infer_type_raw(e, infer_only)
+        if tyr < 0 {
+            return -1
+        }
+        self.ensure_sort_raw(ExprId.from(tyr))
     }
 
     pub pure fn ensure_type(inout self, e ExprId, infer_only Bool) Result[LevelId, KernelError] {
-        let ty = self.infer_type_inner(e, infer_only)?
-        self.ensure_sort(ty)
+        let r = self.ensure_type_raw(e, infer_only)
+        if r < 0 { Err(self.take_err()) } else { Ok(LevelId.from(r)) }
     }
 
     /// Full sound typechecking of `e` (verifies every subexpression).
     pub pure fn infer_type_check(inout self, e ExprId) Result[ExprId, KernelError] {
-        self.infer_type_inner(e, false)
+        let r = self.infer_type_raw(e, false)
+        if r < 0 { Err(self.take_err()) } else { Ok(ExprId.from(r)) }
     }
 
     /// Fast type inference assuming `e` is already well-typed (used by `whnf` / `is_def_eq`).
     pub pure fn infer_type_only(inout self, e ExprId) Result[ExprId, KernelError] {
-        self.infer_type_inner(e, true)
+        let r = self.infer_type_raw(e, true)
+        if r < 0 { Err(self.take_err()) } else { Ok(ExprId.from(r)) }
     }
 
-    pure fn infer_type_inner(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+    pure fn infer_type_raw(inout self, e ExprId, infer_only Bool) Int {
         if !infer_only {
             let c = self.check_cache.get(e.raw())
             if c >= 0 {
-                return Ok(ExprId.from(c))
+                return c
             }
         } else {
             let c = self.infer_cache.get(e.raw())
             if c >= 0 {
-                return Ok(ExprId.from(c))
+                return c
             }
         }
-        let res = self.infer_type_uncached(e, infer_only)?
-        self.infer_cache.set(e.raw(), res.raw())
+        let res = self.infer_type_uncached_raw(e, infer_only)
+        if res < 0 {
+            return -1
+        }
+        self.infer_cache_set(e.raw(), res)
         if !infer_only {
-            self.check_cache.set(e.raw(), res.raw())
+            self.check_cache_set(e.raw(), res)
         }
-        Ok(res)
+        res
     }
 
-    pure fn infer_type_uncached(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
-        let nd = self.exprs.node(e)
-        match nd.tag {
-            BVar => {
-                Err(self.err(LooseBVar, "loose bound variable #" ++ text.from_int(nd.a.as(Int))))
+    pure fn infer_type_uncached_raw(inout self, e ExprId, infer_only Bool) Int {
+        let tag = self.exprs.tag_code(e)
+        if tag == TAG_APP {
+            return self.infer_app_raw(e, infer_only)
+        }
+        if tag == TAG_CONST {
+            let nm = NameId.from(self.exprs.field_a(e))
+            let didx = self.env.lookup_idx(nm)
+            if didx < 0 {
+                return self.fail_err(UnknownConst, "unknown constant: " ++ self.names.format(nm))
             }
-            FVar => {
-                let fv = FVarId.from(nd.a.as(Int))
-                match self.lctx.get_type(fv) {
-                    Some(t) => Ok(t)
-                    None => Err(self.err(UnknownFVar, "unknown local fvar " ++ text.from_int(fv.raw())))
-                }
+            let decl = self.env.get_decl(didx)
+            let lv_len = self.exprs.const_lv_len(e)
+            if lv_len != decl.level_params.len() {
+                return self.fail_err(
+                    UniverseError,
+                    "universe level arity mismatch for " ++ self.names.format(nm),
+                )
             }
-            Sort => {
-                let u = LevelId.from(nd.a.as(Int))
-                if !infer_only && !self.levels.all_params_defined(u, self.active_lparams) {
-                    return Err(self.err(UniverseError, "undeclared universe parameter in Sort"))
-                }
-                let u1 = self.levels.mk_succ(u)
-                Ok(self.exprs.mk_sort(u1, self.levels))
+            if lv_len == 0 {
+                return decl.ty.raw()
             }
-            Const => {
-                let nm = NameId.from(nd.a.as(Int))
-                let didx = self.env.lookup_idx(nm)
-                if didx < 0 {
-                    return Err(self.err(UnknownConst, "unknown constant: " ++ self.names.format(nm)))
-                }
-                let decl = self.env.get_decl(didx)
-                let us = self.exprs.const_levels(e)
-                if us.len() != decl.level_params.len() {
-                    return Err(self.err(
+            let lv_off = self.exprs.const_lv_off(e)
+            if !infer_only {
+                var i = 0
+                while i < lv_len {
+                    if !self.levels.all_params_defined(self.exprs.lv_pool[wrapping { lv_off + i }], self.active_lparams) {
+                        return self.fail_err(
                             UniverseError,
-                            "universe level arity mismatch for " ++ self.names.format(nm),
-                    ))
-                }
-                if !infer_only {
-                    var i = 0
-                    while i < us.len() {
-                        if !self.levels.all_params_defined(us[i], self.active_lparams) {
-                            return Err(self.err(
-                                    UniverseError,
-                                    "undeclared universe param in Const " ++ self.names.format(nm),
-                            ))
-                        }
-                        i = wrapping { i + 1 }
+                            "undeclared universe param in Const " ++ self.names.format(nm),
+                        )
                     }
+                    i = wrapping { i + 1 }
                 }
-                Ok(self.exprs.subst_level_params(decl.ty, decl.level_params, us, self.levels))
             }
-            App => self.infer_app(e, infer_only)
-            Lam => self.infer_lam(e, infer_only)
-            ForallE => self.infer_forall(e, infer_only)
-            LetE => self.infer_let(e, infer_only)
-            Proj => {
-                let s_expr = ExprId.from(nd.a.as(Int))
-                let tn = NameId.from(nd.b.as(Int))
-                let pidx = nd.c.as(Int)
-                self.infer_proj(tn, pidx, s_expr, infer_only)
-            }
-            NatVal => {
-                if !self.env.has_decl(self.wk.nat) {
-                    return Err(self.err(UnknownConst, "Nat not declared in environment"))
-                }
-                Ok(self.exprs.mk_const0(self.wk.nat))
-            }
-            StrVal => {
-                if !self.env.has_decl(self.wk.string_ty) {
-                    return Err(self.err(UnknownConst, "String not declared in environment"))
-                }
-                Ok(self.exprs.mk_const0(self.wk.string_ty))
-            }
+            return self.expr_subst_lparams_slice(decl.ty, decl.level_params, lv_off, lv_len).raw()
         }
+        if tag == TAG_FVAR {
+            let fv = FVarId.from(self.exprs.field_a(e))
+            let idx = fv.raw()
+            if idx >= 0 && idx < self.lctx.types.len() {
+                return self.lctx.types[idx].raw()
+            }
+            return self.fail_err(UnknownFVar, "unknown local fvar " ++ text.from_int(idx))
+        }
+        if tag == TAG_LAM {
+            return self.infer_lam_raw(e, infer_only)
+        }
+        if tag == TAG_FORALL {
+            return self.infer_forall_raw(e, infer_only)
+        }
+        if tag == TAG_LET {
+            return self.infer_let_raw(e, infer_only)
+        }
+        if tag == TAG_SORT {
+            let u = LevelId.from(self.exprs.field_a(e))
+            if !infer_only && !self.levels.all_params_defined(u, self.active_lparams) {
+                return self.fail_err(UniverseError, "undeclared universe parameter in Sort")
+            }
+            let u1 = self.levels.mk_succ(u)
+            return self.expr_mk_sort(u1).raw()
+        }
+        if tag == TAG_PROJ {
+            let s_expr = ExprId.from(self.exprs.field_a(e))
+            let tn = NameId.from(self.exprs.field_b(e))
+            let pidx = self.exprs.field_c(e)
+            return self.infer_proj_raw(tn, pidx, s_expr, infer_only)
+        }
+        if tag == TAG_NAT_VAL {
+            if !self.env.has_decl(self.wk.nat) {
+                return self.fail_err(UnknownConst, "Nat not declared in environment")
+            }
+            return self.expr_mk_const0(self.wk.nat).raw()
+        }
+        if tag == TAG_STR_VAL {
+            if !self.env.has_decl(self.wk.string_ty) {
+                return self.fail_err(UnknownConst, "String not declared in environment")
+            }
+            return self.expr_mk_const0(self.wk.string_ty).raw()
+        }
+        self.fail_err(LooseBVar, "loose bound variable #" ++ text.from_int(self.exprs.field_a(e)))
     }
 
-    pure fn infer_app(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
-        let (head, args) = self.exprs.unwind_app(e)
-        var f_ty = self.infer_type_inner(head, infer_only)?
-        var subst List[ExprId] = []
+    pure fn infer_app_raw(inout self, e ExprId, infer_only Bool) Int {
+        // Zero-allocation fast path for single-argument application `App(head, arg)`
+        let fn0 = ExprId.from(self.exprs.field_a(e))
+        if self.exprs.tag_code(fn0) != TAG_APP {
+            let arg0 = ExprId.from(self.exprs.field_b(e))
+            let ftr = self.infer_type_raw(fn0, infer_only)
+            if ftr < 0 {
+                return -1
+            }
+            var f_ty = ExprId.from(ftr)
+            if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                let wr = self.whnf_raw(f_ty)
+                if wr < 0 {
+                    return -1
+                }
+                f_ty = ExprId.from(wr)
+                if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                    return self.fail_err(
+                        ExpectedForall,
+                        "application to non-function of type "
+                        ++ self.exprs.format_short(f_ty, self.names, self.levels, 0),
+                    )
+                }
+            }
+            if !infer_only {
+                let dom = ExprId.from(self.exprs.field_a(f_ty))
+                let atr = self.infer_type_raw(arg0, false)
+                if atr < 0 {
+                    return -1
+                }
+                let eqr = self.is_def_eq_raw(ExprId.from(atr), dom)
+                if eqr < 0 {
+                    return -1
+                }
+                if eqr == 0 {
+                    return self.fail_err(
+                        TypeMismatch,
+                        "application argument type mismatch: expected "
+                        ++ self.exprs.format_short(dom, self.names, self.levels, 0)
+                        ++ ", got "
+                        ++ self.exprs.format_short(ExprId.from(atr), self.names, self.levels, 0),
+                    )
+                }
+            }
+            let body = ExprId.from(self.exprs.field_b(f_ty))
+            return self.expr_inst1(body, arg0).raw()
+        }
+        let head = self.exprs.app_head(e)
+        let args = self.exprs.unwind_app_args(e)
+        let ftr = self.infer_type_raw(head, infer_only)
+        if ftr < 0 {
+            return -1
+        }
+        var f_ty = ExprId.from(ftr)
+        // Use zero-allocation slice `[sub_start .. i]` directly inside `args` (no `subst` list!).
+        var sub_start = 0
         let n = args.len()
         var i = 0
         while i < n {
-            if self.exprs.node(f_ty).tag != ForallE {
-                f_ty = self.expr_inst_rev(f_ty, subst)
-                subst = []
-                f_ty = self.whnf(f_ty)?
-                if self.exprs.node(f_ty).tag != ForallE {
-                    return Err(self.err(
-                            ExpectedForall,
-                            "application to non-function of type "
-                            ++ self.exprs.format_short(f_ty, self.names, self.levels, 0),
-                    ))
+            if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                let slen = wrapping { i - sub_start }
+                if slen > 0 {
+                    f_ty = self.expr_inst_slice(f_ty, args, sub_start, slen)
+                    sub_start = i
+                }
+                let wr = self.whnf_raw(f_ty)
+                if wr < 0 {
+                    return -1
+                }
+                f_ty = ExprId.from(wr)
+                if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                    return self.fail_err(
+                        ExpectedForall,
+                        "application to non-function of type "
+                        ++ self.exprs.format_short(f_ty, self.names, self.levels, 0),
+                    )
                 }
             }
-            let fnd = self.exprs.node(f_ty)
             let arg = args[i]
             if !infer_only {
-                let dom0 = ExprId.from(fnd.a.as(Int))
-                let dom = self.expr_inst_rev(dom0, subst)
-                let arg_ty = self.infer_type_inner(arg, false)?
-                if !self.is_def_eq(arg_ty, dom)? {
-                    return Err(self.err(
-                            TypeMismatch,
-                            "application argument type mismatch: expected "
-                            ++ self.exprs.format_short(dom, self.names, self.levels, 0)
-                            ++ ", got "
-                            ++ self.exprs.format_short(arg_ty, self.names, self.levels, 0),
-                    ))
+                let dom0 = ExprId.from(self.exprs.field_a(f_ty))
+                let slen = wrapping { i - sub_start }
+                let dom = if slen > 0 {
+                    self.expr_inst_slice(dom0, args, sub_start, slen)
+                } else {
+                    dom0
+                }
+                let atr = self.infer_type_raw(arg, false)
+                if atr < 0 {
+                    return -1
+                }
+                let eqr = self.is_def_eq_raw(ExprId.from(atr), dom)
+                if eqr < 0 {
+                    return -1
+                }
+                if eqr == 0 {
+                    return self.fail_err(
+                        TypeMismatch,
+                        "application argument type mismatch: expected "
+                        ++ self.exprs.format_short(dom, self.names, self.levels, 0)
+                        ++ ", got "
+                        ++ self.exprs.format_short(ExprId.from(atr), self.names, self.levels, 0),
+                    )
                 }
             }
-            subst.push(arg)
-            f_ty = ExprId.from(fnd.b.as(Int))
+            f_ty = ExprId.from(self.exprs.field_b(f_ty))
             i = wrapping { i + 1 }
         }
-        Ok(self.expr_inst_rev(f_ty, subst))
+        let rem = wrapping { n - sub_start }
+        if rem > 0 {
+            self.expr_inst_slice(f_ty, args, sub_start, rem).raw()
+        } else {
+            f_ty.raw()
+        }
     }
 
-    pure fn infer_lam(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+    pure fn infer_lam_raw(inout self, e ExprId, infer_only Bool) Int {
+        // Fast single-lambda path avoids 5 list allocations when body is not another `Lam`.
+        let body0 = ExprId.from(self.exprs.field_b(e))
+        if self.exprs.tag_code(body0) != TAG_LAM {
+            let dom0 = ExprId.from(self.exprs.field_a(e))
+            if !infer_only {
+                if self.ensure_type_raw(dom0, false) < 0 {
+                    return -1
+                }
+            }
+            let fv = self.lctx_push_decl(dom0)
+            let fv_e = self.expr_mk_fvar(fv)
+            let body = self.expr_inst1(body0, fv_e)
+            let btr = self.infer_type_raw(body, infer_only)
+            if btr < 0 {
+                return -1
+            }
+            let body_ty = ExprId.from(btr)
+            let abs = if self.exprs.has_fvar(body_ty) {
+                self.expr_abstract_fvars(body_ty, [fv])
+            } else {
+                body_ty
+            }
+            return self.expr_mk_forall(
+                NameId.from(self.exprs.field_c(e)),
+                dom0,
+                abs,
+                self.exprs.binder_info(e),
+            ).raw()
+        }
         var cur = e
         var fvars List[FVarId] = []
         var fvar_exprs List[ExprId] = []
         var bnames List[NameId] = []
         var btys List[ExprId] = []
         var bbis List[BinderInfo] = []
-        while self.exprs.node(cur).tag == Lam {
-            let nd = self.exprs.node(cur)
-            let dom0 = ExprId.from(nd.a.as(Int))
+        while self.exprs.tag_code(cur) == TAG_LAM {
+            let dom0 = ExprId.from(self.exprs.field_a(cur))
             let dom = self.expr_inst_rev(dom0, fvar_exprs)
             if !infer_only {
-                discard self.ensure_type(dom, false)?
+                if self.ensure_type_raw(dom, false) < 0 {
+                    return -1
+                }
             }
             let fv = self.lctx_push_decl(dom)
             let fv_e = self.expr_mk_fvar(fv)
             fvars.push(fv)
             fvar_exprs.push(fv_e)
-            bnames.push(NameId.from(nd.c.as(Int)))
+            bnames.push(NameId.from(self.exprs.field_c(cur)))
             btys.push(dom0)
             bbis.push(self.exprs.binder_info(cur))
-            cur = ExprId.from(nd.b.as(Int))
+            cur = ExprId.from(self.exprs.field_b(cur))
         }
         let body = self.expr_inst_rev(cur, fvar_exprs)
-        let body_ty = self.infer_type_inner(body, infer_only)?
-        var res = self.expr_abstract_fvars(body_ty, fvars)
+        let btr = self.infer_type_raw(body, infer_only)
+        if btr < 0 {
+            return -1
+        }
+        var res = self.expr_abstract_fvars(ExprId.from(btr), fvars)
         var i = wrapping { bnames.len() - 1 }
         while i >= 0 {
             res = self.expr_mk_forall(bnames[i], btys[i], res, bbis[i])
             i = wrapping { i - 1 }
         }
-        Ok(res)
+        res.raw()
     }
 
-    pure fn infer_forall(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+    pure fn infer_forall_raw(inout self, e ExprId, infer_only Bool) Int {
+        // Fast single-forall path avoids 2 list allocations when body is not another `ForallE`.
+        let body0 = ExprId.from(self.exprs.field_b(e))
+        if self.exprs.tag_code(body0) != TAG_FORALL {
+            let dom0 = ExprId.from(self.exprs.field_a(e))
+            let u0 = self.ensure_type_raw(dom0, infer_only)
+            if u0 < 0 {
+                return -1
+            }
+            let fv = self.lctx_push_decl(dom0)
+            let fv_e = self.expr_mk_fvar(fv)
+            let body = self.expr_inst1(body0, fv_e)
+            let u1 = self.ensure_type_raw(body, infer_only)
+            if u1 < 0 {
+                return -1
+            }
+            let res_u = self.level_mk_imax(LevelId.from(u0), LevelId.from(u1))
+            return self.expr_mk_sort(res_u).raw()
+        }
         var cur = e
         var fvar_exprs List[ExprId] = []
         var dom_levels List[LevelId] = []
-        while self.exprs.node(cur).tag == ForallE {
-            let nd = self.exprs.node(cur)
-            let dom0 = ExprId.from(nd.a.as(Int))
+        while self.exprs.tag_code(cur) == TAG_FORALL {
+            let dom0 = ExprId.from(self.exprs.field_a(cur))
             let dom = self.expr_inst_rev(dom0, fvar_exprs)
-            let u = self.ensure_type(dom, infer_only)?
-            dom_levels.push(u)
+            let ur = self.ensure_type_raw(dom, infer_only)
+            if ur < 0 {
+                return -1
+            }
+            dom_levels.push(LevelId.from(ur))
             let fv = self.lctx_push_decl(dom)
             let fv_e = self.expr_mk_fvar(fv)
             fvar_exprs.push(fv_e)
-            cur = ExprId.from(nd.b.as(Int))
+            cur = ExprId.from(self.exprs.field_b(cur))
         }
         let body = self.expr_inst_rev(cur, fvar_exprs)
-        var res_u = self.ensure_type(body, infer_only)?
+        let bur = self.ensure_type_raw(body, infer_only)
+        if bur < 0 {
+            return -1
+        }
+        var res_u = LevelId.from(bur)
         var i = wrapping { dom_levels.len() - 1 }
         while i >= 0 {
             res_u = self.level_mk_imax(dom_levels[i], res_u)
             i = wrapping { i - 1 }
         }
-        Ok(self.expr_mk_sort(res_u))
+        self.expr_mk_sort(res_u).raw()
     }
 
-    pure fn infer_let(inout self, e ExprId, infer_only Bool) Result[ExprId, KernelError] {
+    pure fn infer_let_raw(inout self, e ExprId, infer_only Bool) Int {
         var cur = e
         var fvars List[FVarId] = []
         var fvar_exprs List[ExprId] = []
@@ -241,33 +402,45 @@ impl KernelState {
         var btys List[ExprId] = []
         var bvals List[ExprId] = []
         var bnondeps List[Bool] = []
-        while self.exprs.node(cur).tag == LetE {
-            let nd = self.exprs.node(cur)
-            let ty0 = ExprId.from(nd.a.as(Int))
-            let val0 = ExprId.from(nd.b.as(Int))
+        while self.exprs.tag_code(cur) == TAG_LET {
+            let ty0 = ExprId.from(self.exprs.field_a(cur))
+            let val0 = ExprId.from(self.exprs.field_b(cur))
             let ty = self.expr_inst_rev(ty0, fvar_exprs)
             let val = self.expr_inst_rev(val0, fvar_exprs)
             if !infer_only {
-                discard self.ensure_type(ty, false)?
-                let val_ty = self.infer_type_inner(val, false)?
-                if !self.is_def_eq(val_ty, ty)? {
-                    return Err(self.err(TypeMismatch, "let value type mismatch"))
+                if self.ensure_type_raw(ty, false) < 0 {
+                    return -1
+                }
+                let vtr = self.infer_type_raw(val, false)
+                if vtr < 0 {
+                    return -1
+                }
+                let eqr = self.is_def_eq_raw(ExprId.from(vtr), ty)
+                if eqr < 0 {
+                    return -1
+                }
+                if eqr == 0 {
+                    return self.fail_err(TypeMismatch, "let value type mismatch")
                 }
             }
             let fv = self.lctx_push_let(ty, val)
             let fv_e = self.expr_mk_fvar(fv)
             fvars.push(fv)
             fvar_exprs.push(fv_e)
-            bnames.push(NameId.from(nd.d.as(Int)))
+            bnames.push(NameId.from(self.exprs.field_d(cur)))
             btys.push(ty0)
             bvals.push(val0)
             bnondeps.push(self.exprs.is_nondep(cur))
-            cur = ExprId.from(nd.c.as(Int))
+            cur = ExprId.from(self.exprs.field_c(cur))
         }
         let body = self.expr_inst_rev(cur, fvar_exprs)
-        let body_ty = self.infer_type_inner(body, infer_only)?
+        let btr = self.infer_type_raw(body, infer_only)
+        if btr < 0 {
+            return -1
+        }
+        let body_ty = ExprId.from(btr)
         if !self.exprs.has_fvar(body_ty) {
-            return Ok(body_ty)
+            return btr
         }
         var res = self.expr_abstract_fvars(body_ty, fvars)
         var i = wrapping { bnames.len() - 1 }
@@ -275,69 +448,94 @@ impl KernelState {
             res = self.expr_mk_let(bnames[i], btys[i], bvals[i], res, bnondeps[i])
             i = wrapping { i - 1 }
         }
-        Ok(res)
+        res.raw()
     }
 
-    pure fn infer_proj(
+    pure fn infer_proj_raw(
         inout self,
         tn NameId,
         idx Int,
         s_expr ExprId,
         infer_only Bool,
-    ) Result[ExprId, KernelError] {
+    ) Int {
         let ididx = self.env.lookup_idx(tn)
         if ididx < 0 {
-            return Err(self.err(InvalidProj, "projection on unknown type " ++ self.names.format(tn)))
+            return self.fail_err(InvalidProj, "projection on unknown type " ++ self.names.format(tn))
+        }
+        if self.env.decl_kinds[ididx] != DK_IND {
+            return self.fail_err(InvalidProj, "projection on non-inductive " ++ self.names.format(tn))
         }
         let idecl = self.env.get_decl(ididx)
-        if idecl.kind != DeclInd {
-            return Err(self.err(InvalidProj, "projection on non-inductive " ++ self.names.format(tn)))
-        }
         let iinfo = self.env.ind_infos[idecl.aux_idx]
         if iinfo.ctors.len() != 1 || iinfo.all.len() != 1 || iinfo.num_indices != 0 {
-            return Err(self.err(InvalidProj, "projection requires single-ctor non-indexed non-mutual inductive"))
+            return self.fail_err(InvalidProj, "projection requires single-ctor non-indexed non-mutual inductive")
         }
         let cdidx = self.env.lookup_idx(iinfo.ctors[0])
         if cdidx < 0 {
-            return Err(self.err(InvalidProj, "missing constructor for projection"))
+            return self.fail_err(InvalidProj, "missing constructor for projection")
         }
         let cdecl = self.env.get_decl(cdidx)
         let cinfo = self.env.ctor_infos[cdecl.aux_idx]
         if idx < 0 || idx >= cinfo.num_fields {
-            return Err(self.err(InvalidProj, "projection index out of range"))
+            return self.fail_err(InvalidProj, "projection index out of range")
         }
-        let sty0 = self.infer_type_inner(s_expr, infer_only)?
-        let sty = self.whnf(sty0)?
-        let (sh, sargs) = self.exprs.unwind_app(sty)
-        let sh_nd = self.exprs.node(sh)
-        if sh_nd.tag != Const || NameId.from(sh_nd.a.as(Int)) != tn || sargs.len() != iinfo.num_params {
-            return Err(self.err(InvalidProj, "projected term does not match structure type " ++ self.names.format(tn)))
+        let sty0r = self.infer_type_raw(s_expr, infer_only)
+        if sty0r < 0 {
+            return -1
         }
-        let us = self.exprs.const_levels(sh)
-        var ctor_ty = self.exprs.subst_level_params(cdecl.ty, cdecl.level_params, us, self.levels)
+        let styr = self.whnf_raw(ExprId.from(sty0r))
+        if styr < 0 {
+            return -1
+        }
+        let sty = ExprId.from(styr)
+        let sh = self.exprs.app_head(sty)
+        let sargs = self.exprs.unwind_app_args(sty)
+        if self.exprs.tag_code(sh) != TAG_CONST || NameId.from(self.exprs.field_a(sh)) != tn
+            || sargs.len() != iinfo.num_params {
+            return self.fail_err(InvalidProj, "projected term does not match structure type " ++ self.names.format(tn))
+        }
+        let lv_off = self.exprs.const_lv_off(sh)
+        let lv_len = self.exprs.const_lv_len(sh)
+        var ctor_ty = self.expr_subst_lparams_slice(cdecl.ty, cdecl.level_params, lv_off, lv_len)
         var p = 0
         while p < iinfo.num_params {
-            ctor_ty = self.whnf(ctor_ty)?
-            let pnd = self.exprs.node(ctor_ty)
-            if pnd.tag != ForallE {
-                return Err(self.err(InvalidProj, "malformed constructor parameter telescope"))
+            let wr = self.whnf_raw(ctor_ty)
+            if wr < 0 {
+                return -1
             }
-            ctor_ty = self.expr_inst1(ExprId.from(pnd.b.as(Int)), sargs[p])
+            ctor_ty = ExprId.from(wr)
+            if self.exprs.tag_code(ctor_ty) != TAG_FORALL {
+                return self.fail_err(InvalidProj, "malformed constructor parameter telescope")
+            }
+            ctor_ty = self.expr_inst1(ExprId.from(self.exprs.field_b(ctor_ty)), sargs[p])
             p = wrapping { p + 1 }
         }
-        let struct_is_prop = self.is_prop(sty)?
+        let spr = self.is_prop_raw(sty)
+        if spr < 0 {
+            return -1
+        }
+        let struct_is_prop = spr != 0
         var f = 0
         while f >= 0 && f < idx {
-            ctor_ty = self.whnf(ctor_ty)?
-            let fnd = self.exprs.node(ctor_ty)
-            if fnd.tag != ForallE {
-                return Err(self.err(InvalidProj, "malformed constructor field telescope"))
+            let wr = self.whnf_raw(ctor_ty)
+            if wr < 0 {
+                return -1
             }
-            let body = ExprId.from(fnd.b.as(Int))
+            ctor_ty = ExprId.from(wr)
+            if self.exprs.tag_code(ctor_ty) != TAG_FORALL {
+                return self.fail_err(InvalidProj, "malformed constructor field telescope")
+            }
+            let body = ExprId.from(self.exprs.field_b(ctor_ty))
             if self.exprs.has_loose_bvars(body) {
-                let dom = ExprId.from(fnd.a.as(Int))
-                if struct_is_prop && !self.is_prop(dom)? {
-                    return Err(self.err(InvalidProj, "cannot depend on non-Prop field in Prop projection"))
+                let dom = ExprId.from(self.exprs.field_a(ctor_ty))
+                if struct_is_prop {
+                    let dpr = self.is_prop_raw(dom)
+                    if dpr < 0 {
+                        return -1
+                    }
+                    if dpr == 0 {
+                        return self.fail_err(InvalidProj, "cannot depend on non-Prop field in Prop projection")
+                    }
                 }
                 let prev_proj = self.expr_mk_proj(tn, f, s_expr)
                 ctor_ty = self.expr_inst1(body, prev_proj)
@@ -346,16 +544,25 @@ impl KernelState {
             }
             f = wrapping { f + 1 }
         }
-        ctor_ty = self.whnf(ctor_ty)?
-        let target_nd = self.exprs.node(ctor_ty)
-        if target_nd.tag != ForallE {
-            return Err(self.err(InvalidProj, "missing target field in constructor telescope"))
+        let wr = self.whnf_raw(ctor_ty)
+        if wr < 0 {
+            return -1
         }
-        let field_ty = ExprId.from(target_nd.a.as(Int))
-        if struct_is_prop && !self.is_prop(field_ty)? {
-            return Err(self.err(InvalidProj, "invalid projection of non-Prop field from Prop structure"))
+        ctor_ty = ExprId.from(wr)
+        if self.exprs.tag_code(ctor_ty) != TAG_FORALL {
+            return self.fail_err(InvalidProj, "missing target field in constructor telescope")
         }
-        Ok(field_ty)
+        let field_ty = ExprId.from(self.exprs.field_a(ctor_ty))
+        if struct_is_prop {
+            let fpr = self.is_prop_raw(field_ty)
+            if fpr < 0 {
+                return -1
+            }
+            if fpr == 0 {
+                return self.fail_err(InvalidProj, "invalid projection of non-Prop field from Prop structure")
+            }
+        }
+        field_ty.raw()
     }
 
     // =====================================================================
@@ -398,7 +605,7 @@ impl KernelState {
         self.reset_per_decl()
         self.active_lparams = raw.level_params
         discard self.ensure_type(raw.ty, false)?
-        discard self.env.add_entry(DeclEntry {
+        discard self.env_add_entry(DeclEntry {
                 kind = DeclAxiom,
                 name = raw.name,
                 level_params = raw.level_params,
@@ -418,7 +625,7 @@ impl KernelState {
     }
 
     pub pure fn check_def(inout self, raw RawDecl) Result[Bool, KernelError] {
-        let is_bad_safety = raw.safety != SafetySafe
+        let is_bad_safety = raw.safety.tag() != 0u8
         discard self.check_decl_common(raw.name, raw.level_params, raw.ty, is_bad_safety)?
         if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) {
             return Err(self.err(LooseBVar, "open variable in value of def " ++ self.names.format(raw.name)))
@@ -436,7 +643,7 @@ impl KernelState {
                     "def type mismatch for " ++ self.names.format(raw.name),
             ))
         }
-        discard self.env.add_entry(DeclEntry {
+        discard self.env_add_entry(DeclEntry {
                 kind = DeclDef,
                 name = raw.name,
                 level_params = raw.level_params,
@@ -456,7 +663,7 @@ impl KernelState {
     }
 
     pub pure fn check_thm(inout self, raw RawDecl) Result[Bool, KernelError] {
-        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, false)?
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
         if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) {
             return Err(self.err(LooseBVar, "open variable in proof of thm " ++ self.names.format(raw.name)))
         }
@@ -466,7 +673,7 @@ impl KernelState {
         self.reset_per_decl()
         self.active_lparams = raw.level_params
         let sort_u = self.ensure_type(raw.ty, false)?
-        let u_norm = self.levels.normalize(sort_u)
+        let u_norm = self.level_normalize(sort_u)
         if !self.levels.is_zero(u_norm) {
             return Err(self.err(
                     NonPropTheorem,
@@ -480,7 +687,7 @@ impl KernelState {
                     "theorem proof type mismatch for " ++ self.names.format(raw.name),
             ))
         }
-        discard self.env.add_entry(DeclEntry {
+        discard self.env_add_entry(DeclEntry {
                 kind = DeclThm,
                 name = raw.name,
                 level_params = raw.level_params,
@@ -517,7 +724,7 @@ impl KernelState {
                     "opaque value type mismatch for " ++ self.names.format(raw.name),
             ))
         }
-        discard self.env.add_entry(DeclEntry {
+        discard self.env_add_entry(DeclEntry {
                 kind = DeclOpaque,
                 name = raw.name,
                 level_params = raw.level_params,
@@ -538,93 +745,89 @@ impl KernelState {
 
     pure fn build_expected_quot_type(inout self, qkind QuotKind, lps List[NameId]) Result[ExprId, KernelError] {
         let anon = self.names.anon()
-        let prop = self.exprs.mk_sort(LevelId.from(0), self.levels)
-        let u = self.levels.mk_param(lps[0])
-        let sort_u = self.exprs.mk_sort(u, self.levels)
+        let prop = self.expr_mk_sort(LevelId.from(0))
+        let u = self.level_mk_param(lps[0])
+        let sort_u = self.expr_mk_sort(u)
         let bv0 = self.exprs.mk_bvar(0)
         let bv1 = self.exprs.mk_bvar(1)
         let bv2 = self.exprs.mk_bvar(2)
-        // `r_ty = @0 -> @1 -> Prop` (under `α : Sort u`)
-        let r_inner = self.exprs.mk_forall(anon, bv1, prop, Default)
-        let r_ty = self.exprs.mk_forall(anon, bv0, r_inner, Default)
-        if qkind == QuotType {
-            let body = self.exprs.mk_forall(anon, r_ty, sort_u, Default)
-            return Ok(self.exprs.mk_forall(anon, sort_u, body, Implicit))
+        let r_inner = self.expr_mk_forall(anon, bv1, prop, Default)
+        let r_ty = self.expr_mk_forall(anon, bv0, r_inner, Default)
+        let qt = qkind.tag()
+        if qt == 0u8 {
+            let body = self.expr_mk_forall(anon, r_ty, sort_u, Default)
+            return Ok(self.expr_mk_forall(anon, sort_u, body, Implicit))
         }
-        let quot_c = self.exprs.mk_const(self.wk.quot_ty, [u], self.levels)
-        if qkind == QuotCtor {
-            // `∀ {α : Sort u} (r : α → α → Prop) (a : α), Quot.{u} α r`
-            let q_app = self.exprs.mk_apps(quot_c, [bv2, bv1])
-            let f_a = self.exprs.mk_forall(anon, bv1, q_app, Default)
-            let f_r = self.exprs.mk_forall(anon, r_ty, f_a, Default)
-            return Ok(self.exprs.mk_forall(anon, sort_u, f_r, Implicit))
+        let quot_c = self.exprs.mk_const1(self.wk.quot_ty, u, self.levels)
+        if qt == 1u8 {
+            let q_app = self.expr_mk_apps(quot_c, [bv2, bv1])
+            let f_a = self.expr_mk_forall(anon, bv1, q_app, Default)
+            let f_r = self.expr_mk_forall(anon, r_ty, f_a, Default)
+            return Ok(self.expr_mk_forall(anon, sort_u, f_r, Implicit))
         }
-        if qkind == QuotLift {
-            // `∀ {α : Sort u} {r : α → α → Prop} {β : Sort v} (f : α → β)
-            //    (h : ∀ a b, r a b → Eq.{v} β (f a) (f b)) (q : Quot.{u} α r), β`
-            let v = self.levels.mk_param(lps[1])
-            let sort_v = self.exprs.mk_sort(v, self.levels)
+        if qt == 2u8 {
+            let v = self.level_mk_param(lps[1])
+            let sort_v = self.expr_mk_sort(v)
             let bv3 = self.exprs.mk_bvar(3)
             let bv4 = self.exprs.mk_bvar(4)
-            let bv5 = self.exprs.mk_bvar(5)
-            // Under `[α(5), r(4), β(3), f(2), a(1), b(0)]`:
-            let r_ab = self.exprs.mk_apps(bv4, [bv1, bv0])
-            let fa = self.exprs.mk_app(bv2, bv1)
-            let fb = self.exprs.mk_app(bv2, bv0)
-            let eq_c = self.exprs.mk_const(self.wk.eq_ty, [v], self.levels)
-            // Under `[α(6), r(5), β(4), f(3), a(2), b(1), _ : r a b(0)]`:
+            let r_ab = self.expr_mk_apps(bv4, [bv1, bv0])
+            let eq_c = self.exprs.mk_const1(self.wk.eq_ty, v, self.levels)
             let bv6_b = self.exprs.mk_bvar(4)
-            let f_a_sh = self.exprs.mk_app(bv3, bv2)
-            let f_b_sh = self.exprs.mk_app(bv3, bv1)
-            let eq_app = self.exprs.mk_apps(eq_c, [bv6_b, f_a_sh, f_b_sh])
-            let h_inner = self.exprs.mk_forall(anon, r_ab, eq_app, Default)
-            let h_b = self.exprs.mk_forall(anon, bv4, h_inner, Default)
-            let h_ty = self.exprs.mk_forall(anon, bv3, h_b, Default)
-            // Under `[α(4), r(3), β(2), f(1), h(0)]`:
-            let q_ty = self.exprs.mk_apps(quot_c, [bv4, bv3])
-            let out_b = self.exprs.mk_forall(anon, q_ty, bv3, Default)
-            let f_h = self.exprs.mk_forall(anon, h_ty, out_b, Default)
-            // Under `[α(2), r(1), β(0)]`: `f : α → β` = `∀ (_ : @2), @1`
-            let f_ty = self.exprs.mk_forall(anon, bv2, bv1, Default)
-            let f_f = self.exprs.mk_forall(anon, f_ty, f_h, Default)
-            let f_beta = self.exprs.mk_forall(anon, sort_v, f_f, Implicit)
-            let f_r = self.exprs.mk_forall(anon, r_ty, f_beta, Implicit)
-            return Ok(self.exprs.mk_forall(anon, sort_u, f_r, Implicit))
+            let f_a_sh = self.expr_mk_app(bv3, bv2)
+            let f_b_sh = self.expr_mk_app(bv3, bv1)
+            let eq_app = self.expr_mk_apps(eq_c, [bv6_b, f_a_sh, f_b_sh])
+            let h_inner = self.expr_mk_forall(anon, r_ab, eq_app, Default)
+            let h_b = self.expr_mk_forall(anon, bv4, h_inner, Default)
+            let h_ty = self.expr_mk_forall(anon, bv3, h_b, Default)
+            let q_ty = self.expr_mk_apps(quot_c, [bv4, bv3])
+            let out_b = self.expr_mk_forall(anon, q_ty, bv3, Default)
+            let f_h = self.expr_mk_forall(anon, h_ty, out_b, Default)
+            let f_ty = self.expr_mk_forall(anon, bv2, bv1, Default)
+            let f_f = self.expr_mk_forall(anon, f_ty, f_h, Default)
+            let f_beta = self.expr_mk_forall(anon, sort_v, f_f, Implicit)
+            let f_r = self.expr_mk_forall(anon, r_ty, f_beta, Implicit)
+            return Ok(self.expr_mk_forall(anon, sort_u, f_r, Implicit))
         }
-        // `QuotInd`:
-        // `∀ {α : Sort u} {r : α → α → Prop} {β : Quot.{u} α r → Prop}
-        //    (h : ∀ a : α, β (Quot.mk.{u} α r a)) (q : Quot.{u} α r), β q`
         let bv3 = self.exprs.mk_bvar(3)
-        let bv4 = self.exprs.mk_bvar(4)
-        let q_under2 = self.exprs.mk_apps(quot_c, [bv1, bv0])
-        let beta_ty = self.exprs.mk_forall(anon, q_under2, prop, Default)
-        let qmk_c = self.exprs.mk_const(self.wk.quot_mk, [u], self.levels)
-        let mk_a = self.exprs.mk_apps(qmk_c, [bv3, bv2, bv0])
-        let beta_mk_a = self.exprs.mk_app(bv1, mk_a)
-        let h_ty = self.exprs.mk_forall(anon, bv2, beta_mk_a, Default)
-        let q_under4 = self.exprs.mk_apps(quot_c, [bv3, bv2])
-        let beta_q = self.exprs.mk_app(bv2, bv0)
-        let f_q = self.exprs.mk_forall(anon, q_under4, beta_q, Default)
-        let f_h = self.exprs.mk_forall(anon, h_ty, f_q, Default)
-        let f_beta = self.exprs.mk_forall(anon, beta_ty, f_h, Implicit)
-        let f_r = self.exprs.mk_forall(anon, r_ty, f_beta, Implicit)
-        Ok(self.exprs.mk_forall(anon, sort_u, f_r, Implicit))
+        let q_under2 = self.expr_mk_apps(quot_c, [bv1, bv0])
+        let beta_ty = self.expr_mk_forall(anon, q_under2, prop, Default)
+        let qmk_c = self.exprs.mk_const1(self.wk.quot_mk, u, self.levels)
+        let mk_a = self.expr_mk_apps(qmk_c, [bv3, bv2, bv0])
+        let beta_mk_a = self.expr_mk_app(bv1, mk_a)
+        let h_ty = self.expr_mk_forall(anon, bv2, beta_mk_a, Default)
+        let q_under4 = self.expr_mk_apps(quot_c, [bv3, bv2])
+        let beta_q = self.expr_mk_app(bv2, bv0)
+        let f_q = self.expr_mk_forall(anon, q_under4, beta_q, Default)
+        let f_h = self.expr_mk_forall(anon, h_ty, f_q, Default)
+        let f_beta = self.expr_mk_forall(anon, beta_ty, f_h, Implicit)
+        let f_r = self.expr_mk_forall(anon, r_ty, f_beta, Implicit)
+        Ok(self.expr_mk_forall(anon, sort_u, f_r, Implicit))
     }
 
     pub pure fn check_quot(inout self, raw RawDecl) Result[Bool, KernelError] {
-        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, false)?
-        let expected_name = match raw.quot_kind {
-            QuotType => self.wk.quot_ty
-            QuotCtor => self.wk.quot_mk
-            QuotLift => self.wk.quot_lift
-            QuotInd => self.wk.quot_ind
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        let qt = raw.quot_kind.tag()
+        let expected_name = if qt == 0u8 {
+            self.wk.quot_ty
+        } else if qt == 1u8 {
+            self.wk.quot_mk
+        } else if qt == 2u8 {
+            self.wk.quot_lift
+        } else {
+            self.wk.quot_ind
         }
-        let expected_lps = if raw.quot_kind == QuotLift { 2 } else { 1 }
+        let expected_lps = if qt == 2u8 { 2 } else { 1 }
         if raw.name != expected_name || raw.level_params.len() != expected_lps {
             return Err(self.err(InvalidQuot, "invalid quot declaration name or universe arity"))
         }
-        if raw.quot_kind == QuotLift && !self.env.has_decl(self.wk.eq_ty) {
+        if qt != 0u8 && !self.env.has_decl(self.wk.quot_ty) {
+            return Err(self.err(InvalidQuot, "Quot must be declared before Quot.mk/lift/ind"))
+        }
+        if qt == 2u8 && !self.env.has_decl(self.wk.eq_ty) {
             return Err(self.err(InvalidQuot, "Quot.lift requires Eq to be declared"))
+        }
+        if qt == 3u8 && !self.env.has_decl(self.wk.quot_mk) {
+            return Err(self.err(InvalidQuot, "Quot.ind requires Quot.mk to be declared"))
         }
         self.reset_per_decl()
         self.active_lparams = raw.level_params
@@ -633,7 +836,7 @@ impl KernelState {
         if !self.is_def_eq(raw.ty, expected_ty)? {
             return Err(self.err(InvalidQuot, "quot type does not match canonical Lean 4 quotient axiom"))
         }
-        discard self.env.add_entry(DeclEntry {
+        discard self.env_add_entry(DeclEntry {
                 kind = DeclQuot,
                 name = raw.name,
                 level_params = raw.level_params,
