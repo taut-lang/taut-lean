@@ -281,6 +281,7 @@ pub enum BvConstraintKind {
     BvCAddExact = 4
     BvCSubExact = 5
     BvCAddMod   = 6
+    BvCSubMod   = 7
 }
 
 pub record BvConstraint {
@@ -313,6 +314,7 @@ pub enum BvStepKind {
     BvStepSubExact      = 10
     BvStepAddMod        = 11
     BvStepContradiction = 12
+    BvStepSubMod        = 13
 }
 
 pub record BvBoundsStep {
@@ -463,17 +465,19 @@ impl BvBoundsCert {
                         hi = dom_hi[vid].min(d_hi[st.ref_a].sub(d_lo[st.ref_b]))
                     }
                 }
-                BvStepAddMod => {
+                BvStepAddMod | BvStepSubMod => {
+                    let is_add = st.kind == BvStepAddMod
                     if st.c_idx < 0 || st.c_idx >= ncons || st.ref_a < 0 || st.ref_a >= si || st.ref_b < 0
                         || st.ref_b >= si {
-                        return Err(CertErr.new(CertBadIndex, si, "BvStepAddMod index out of bounds"))
+                        return Err(CertErr.new(CertBadIndex, si, "BvStepAdd/SubMod index out of bounds"))
                     }
                     let c = prob.constraints[st.c_idx]
-                    if c.kind != BvCAddMod || c.out != st.var_id || d_var[st.ref_a] != c.a || d_var[st.ref_b] != c.b {
-                        return Err(CertErr.new(CertBadStep, si, "BvStepAddMod constraint mismatch"))
+                    let want_k = if is_add { BvCAddMod } else { BvCSubMod }
+                    if c.kind != want_k || c.out != st.var_id || d_var[st.ref_a] != c.a || d_var[st.ref_b] != c.b {
+                        return Err(CertErr.new(CertBadStep, si, "BvStepAdd/SubMod constraint mismatch"))
                     }
-                    let s_lo = d_lo[st.ref_a].add(d_lo[st.ref_b])
-                    let s_hi = d_hi[st.ref_a].add(d_hi[st.ref_b])
+                    let s_lo = if is_add { d_lo[st.ref_a].add(d_lo[st.ref_b]) } else { d_lo[st.ref_a].sub(d_hi[st.ref_b]) }
+                    let s_hi = if is_add { d_hi[st.ref_a].add(d_hi[st.ref_b]) } else { d_hi[st.ref_a].sub(d_lo[st.ref_b]) }
                     if s_lo.gt(s_hi) {
                         lo = s_lo
                         hi = s_hi
@@ -725,5 +729,148 @@ impl LratCert {
             return Err(CertErr.new(CertMissingEmptyClause, nsteps, "LRAT proof never derived the empty clause"))
         }
         Ok(true)
+    }
+}
+
+// =========================================================================
+// 6. Compositional Case-Split, Disjunction-Split & Local-Lemma Certificate Checker
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum CompCertKind {
+    CompLeafLrat   = 0
+    CompLeafOmega  = 1
+    CompLeafBv     = 2
+    CompLeafSmt    = 3
+    CompCaseSplit  = 4
+    CompDisjSplit  = 5
+    CompLocalLemma = 6
+}
+
+pub record CompCertNode {
+    pub kind     CompCertKind
+    pub asrt_idx Int
+    pub guards   List[SmtFormId]
+    pub children List[Int]
+    pub lrat     LratCert
+    pub omega    OmegaCert
+    pub bv       BvCert
+    pub smt      SmtCert
+}
+
+pub record CaseSplitCert {
+    pub nodes List[CompCertNode]
+    pub root  Int
+}
+
+impl CaseSplitCert {
+    pub pure fn new(nodes List[CompCertNode], root Int) CaseSplitCert {
+        CaseSplitCert { nodes, root }
+    }
+
+    pure fn verify_node(self, prob SmtProblem, nid Int, depth Int) Result[Bool, CertErr] {
+        if depth > 64 {
+            return Err(CertErr.new(CertBadStep, nid, "CaseSplitCert nesting depth exceeded"))
+        }
+        if nid < 0 || nid >= self.nodes.len() {
+            return Err(CertErr.new(CertBadIndex, nid, "CaseSplitCert node index out of bounds"))
+        }
+        let nd = self.nodes[nid]
+        let d1 = wrapping { depth + 1 }
+        match nd.kind {
+            CompLeafLrat => {
+                let (cnf, _) = prob.encode_cnf()?
+                nd.lrat.verify(cnf)
+            }
+            CompLeafOmega => match prob.try_extract_conj_omega() {
+                Some(op) => nd.omega.verify(op)
+                None => Err(CertErr.new(CertBadStep, nid, "CompLeafOmega requires conjunctive LIA problem"))
+            }
+            CompLeafBv => match prob.try_extract_conj_bv() {
+                Some((bv_q, has_false)) => {
+                    if has_false {
+                        return Err(CertErr.new(CertBadStep, nid, "CompLeafBv on constant-false must use CompLeafLrat"))
+                    }
+                    nd.bv.verify(bv_q)
+                }
+                None => Err(CertErr.new(CertBadStep, nid, "CompLeafBv requires conjunctive BV problem"))
+            }
+            CompLeafSmt => nd.smt.verify(prob)
+            CompCaseSplit => {
+                if nd.guards.len() != 2 || nd.children.len() != 2 {
+                    return Err(CertErr.new(CertBadStep, nid, "CompCaseSplit requires exactly 2 complementary branches"))
+                }
+                let g0 = nd.guards[0]
+                let g1 = nd.guards[1]
+                if g0.raw() >= prob.forms.len() || g1.raw() >= prob.forms.len() {
+                    return Err(CertErr.new(CertBadIndex, nid, "CompCaseSplit guard out of bounds"))
+                }
+                if !prob.forms_are_complementary(g0, g1) {
+                    return Err(CertErr.new(CertBadStep, nid, "CompCaseSplit guards are not complementary"))
+                }
+                let c0 = nd.children[0]
+                let c1 = nd.children[1]
+                if c0 < 0 || c0 >= nid || c1 < 0 || c1 >= nid {
+                    return Err(CertErr.new(CertBadIndex, nid, "CompCaseSplit child index not strictly prior"))
+                }
+                var p0 = prob
+                p0.assert_form(g0)
+                discard self.verify_node(p0, c0, d1)?
+                var p1 = prob
+                p1.assert_form(g1)
+                self.verify_node(p1, c1, d1)
+            }
+            CompDisjSplit => {
+                if nd.asrt_idx < 0 || nd.asrt_idx >= prob.assertions.len() {
+                    return Err(CertErr.new(CertBadIndex, nid, "CompDisjSplit assertion index out of bounds"))
+                }
+                let (sub_probs, ok) = prob.expand_disj_assertion(nd.asrt_idx)
+                if !ok || sub_probs.len() == 0 || nd.children.len() != sub_probs.len() {
+                    return Err(CertErr.new(CertBadStep, nid, "CompDisjSplit branch count does not match disjuncts"))
+                }
+                for j, sub_p in sub_probs {
+                    let cj = nd.children[j]
+                    if cj < 0 || cj >= nid {
+                        return Err(CertErr.new(CertBadIndex, nid, "CompDisjSplit child index not strictly prior"))
+                    }
+                    discard self.verify_node(sub_p, cj, d1)?
+                }
+                Ok(true)
+            }
+            CompLocalLemma => {
+                if nd.guards.len() != 1 || nd.children.len() != 2 {
+                    return Err(CertErr.new(CertBadStep, nid, "CompLocalLemma requires 1 lemma guard and 2 children"))
+                }
+                let lem = nd.guards[0]
+                if lem.raw() >= prob.forms.len() {
+                    return Err(CertErr.new(CertBadIndex, nid, "CompLocalLemma guard out of bounds"))
+                }
+                let c_prf = nd.children[0]
+                let c_use = nd.children[1]
+                if c_prf < 0 || c_prf >= nid || c_use < 0 || c_use >= nid {
+                    return Err(CertErr.new(CertBadIndex, nid, "CompLocalLemma child index not strictly prior"))
+                }
+                var p_neg = prob
+                let nlem = p_neg.mk_not(lem)
+                p_neg.assert_form(nlem)
+                discard self.verify_node(p_neg, c_prf, d1)?
+                var p_pos = prob
+                p_pos.assert_form(lem)
+                self.verify_node(p_pos, c_use, d1)
+            }
+        }
+    }
+
+    /// Independently verifies every compositional split, guard complementarity,
+    /// disjunctive coverage, local-lemma cut, and leaf certificate fail-closed.
+    pub pure fn verify(self, prob SmtProblem) Result[Bool, CertErr] {
+        if self.nodes.len() == 0 {
+            return Err(CertErr.new(CertEmpty, 0, "CaseSplitCert has no nodes"))
+        }
+        if self.root < 0 || self.root >= self.nodes.len() {
+            return Err(CertErr.new(CertBadIndex, 0, "CaseSplitCert root index out of bounds"))
+        }
+        self.verify_node(prob, self.root, 0)
     }
 }

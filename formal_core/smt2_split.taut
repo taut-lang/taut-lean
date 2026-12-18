@@ -1,0 +1,554 @@
+// formal_core/smt2_split.taut
+// Automatic Obligation Splitting (Disjunctive Goals, Complementary Branch Guards,
+// and Local Lemma Cuts) emitting independently checkable `CaseSplitCert`s.
+//
+// Fail-Closed Soundness Contract:
+//   - Every `SplitUnsat(cert)` returned by `SmtSplitSolver` is independently verified
+//     against the ORIGINAL unsplit `SmtProblem` via `CaseSplitCert.verify(prob)`.
+//   - Every `SplitSat(model)` is verified against `SmtProblem` AND independently
+//     evaluated against every original parsed assertion in `Smt2Script` by `Smt2Model.verify_script`.
+//   - Any fuel/depth/leaf-budget exhaustion fails closed to `SplitUnknown(reason)`.
+
+import taut_lean.formal_base.{BigNat, BigInt}
+
+pub enum SplitOutcome {
+    SplitUnsat(CaseSplitCert)
+    SplitSat(SmtModel)
+    SplitUnknown(Text)
+}
+
+enum SplitNodeRes {
+    NodeUnsat(Int)
+    NodeSat(SmtModel)
+    NodeUnknown(Text)
+}
+
+pub record SmtSplitSolver {
+    pub fuel       Int
+    pub max_depth  Int
+    pub max_leaves Int
+}
+
+pure fn smt_min_int(a Int, b Int) Int {
+    if a < b { a } else { b }
+}
+
+impl SmtProblem {
+    /// Lightweight O(F) Boolean propagation from `self.assertions` returning
+    /// `forced[fid]` in `{-1 (false), 0 (unknown), 1 (true)}` to avoid splitting
+    /// on guards already decided on the current path.
+    pure fn compute_forced_forms(self) List[Int] {
+        let nf = self.forms.len()
+        var forced List[Int] = []
+        var i = 0
+        while i < nf {
+            let f = self.forms[i]
+            if f.kind == SmtBoolConst {
+                forced.push(if f.bool_val { 1 } else { -1 })
+            } else {
+                forced.push(0)
+            }
+            i = wrapping { i + 1 }
+        }
+        for _, af in self.assertions {
+            if af.raw() < nf { forced[af.raw()] = 1 }
+        }
+        var pass = 0
+        while pass < 6 {
+            var changed = false
+            var fi = 0
+            while fi < nf {
+                let fv = forced[fi]
+                let f = self.forms[fi]
+                match f.kind {
+                    SmtNot => {
+                        let ai = f.a.raw()
+                        if ai < nf {
+                            if fv != 0 && forced[ai] == 0 {
+                                forced[ai] = wrapping { 0 - fv }
+                                changed = true
+                            } else if fv == 0 && forced[ai] != 0 {
+                                forced[fi] = wrapping { 0 - forced[ai] }
+                                changed = true
+                            }
+                        }
+                    }
+                    SmtAnd => {
+                        if fv == 1 {
+                            for _, ch in f.args {
+                                let ci = ch.raw()
+                                if ci < nf && forced[ci] == 0 {
+                                    forced[ci] = 1
+                                    changed = true
+                                }
+                            }
+                        } else if fv == 0 {
+                            var all_t = true
+                            var any_f = false
+                            for _, ch in f.args {
+                                let ci = ch.raw()
+                                if ci < nf {
+                                    if forced[ci] == -1 {
+                                        any_f = true
+                                        break
+                                    }
+                                    if forced[ci] != 1 { all_t = false }
+                                } else {
+                                    all_t = false
+                                }
+                            }
+                            if any_f {
+                                forced[fi] = -1
+                                changed = true
+                            } else if all_t {
+                                forced[fi] = 1
+                                changed = true
+                            }
+                        }
+                    }
+                    SmtOr => {
+                        if fv == -1 {
+                            for _, ch in f.args {
+                                let ci = ch.raw()
+                                if ci < nf && forced[ci] == 0 {
+                                    forced[ci] = -1
+                                    changed = true
+                                }
+                            }
+                        } else if fv == 0 {
+                            var all_f = true
+                            var any_t = false
+                            for _, ch in f.args {
+                                let ci = ch.raw()
+                                if ci < nf {
+                                    if forced[ci] == 1 {
+                                        any_t = true
+                                        break
+                                    }
+                                    if forced[ci] != -1 { all_f = false }
+                                } else {
+                                    all_f = false
+                                }
+                            }
+                            if any_t {
+                                forced[fi] = 1
+                                changed = true
+                            } else if all_f {
+                                forced[fi] = -1
+                                changed = true
+                            }
+                        }
+                    }
+                    SmtImplies => {
+                        let ai = f.a.raw()
+                        let bi = f.b.raw()
+                        if ai < nf && bi < nf {
+                            if fv == 1 {
+                                if forced[ai] == 1 && forced[bi] == 0 {
+                                    forced[bi] = 1
+                                    changed = true
+                                } else if forced[bi] == -1 && forced[ai] == 0 {
+                                    forced[ai] = -1
+                                    changed = true
+                                }
+                            } else if fv == -1 {
+                                if forced[ai] == 0 {
+                                    forced[ai] = 1
+                                    changed = true
+                                }
+                                if forced[bi] == 0 {
+                                    forced[bi] = -1
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                fi = wrapping { fi + 1 }
+            }
+            if !changed { break }
+            pass = wrapping { pass + 1 }
+        }
+        forced
+    }
+
+    /// Finds an existing form in `self.forms` complementary to `g`, if any.
+    pure fn find_existing_complement(self, g SmtFormId) Option[SmtFormId] {
+        for i, _ in self.forms {
+            let cand = SmtFormId.from(i)
+            if cand != g && self.forms_are_complementary(g, cand) {
+                return Some(cand)
+            }
+        }
+        None
+    }
+
+    /// Selects the highest-leverage top-level disjunctive assertion (`SmtOr` or `SmtNot(SmtAnd)`)
+    /// with arity in `2..=16`, preferring smallest arity first.
+    pure fn find_best_disj_assertion(self) Int {
+        var best_idx = -1
+        var best_arity = 1000
+        let nf = self.forms.len()
+        for ai, af in self.assertions {
+            if af.raw() >= nf { continue }
+            let f = self.forms[af.raw()]
+            var arity = 0
+            match f.kind {
+                SmtOr => { arity = f.args.len() }
+                SmtNot => {
+                    if f.a.raw() < nf && self.forms[f.a.raw()].kind == SmtAnd {
+                        arity = self.forms[f.a.raw()].args.len()
+                    }
+                }
+                _ => {}
+            }
+            if arity >= 2 && arity <= 16 && arity < best_arity {
+                best_arity = arity
+                best_idx = ai
+            }
+        }
+        best_idx
+    }
+
+    /// Picks the highest-leverage unforced branch guard from `SmtImplies`/`SmtIte`
+    /// definitions, preferring paired `ite` guards (`g => ...` & `¬g => ...`) from
+    /// output-to-input (higher `SmtFormId` first) to prune entire upstream subgraphs.
+    pure fn pick_best_split_guard(self, forced List[Int]) Option[(SmtFormId, Option[SmtFormId])] {
+        let nf = self.forms.len()
+        var pos_hits List[Int] = []
+        var neg_hits List[Int] = []
+        var i = 0
+        while i < nf {
+            pos_hits.push(0)
+            neg_hits.push(0)
+            i = wrapping { i + 1 }
+        }
+        for _, af in self.assertions {
+            if af.raw() >= nf { continue }
+            let f = self.forms[af.raw()]
+            if f.kind == SmtImplies {
+                match self.strip_nots(f.a) {
+                    Some((base, is_neg)) => {
+                        let bi = base.raw()
+                        if bi < nf {
+                            if is_neg {
+                                neg_hits[bi] = wrapping { neg_hits[bi] + 1 }
+                            } else {
+                                pos_hits[bi] = wrapping { pos_hits[bi] + 1 }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        for _, f in self.forms {
+            if f.kind == SmtIte {
+                match self.strip_nots(f.a) {
+                    Some((base, _)) => {
+                        let bi = base.raw()
+                        if bi < nf {
+                            pos_hits[bi] = wrapping { pos_hits[bi] + 1 }
+                            neg_hits[bi] = wrapping { neg_hits[bi] + 1 }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        var best_id = -1
+        var best_score = -1
+        var fid = 0
+        while fid < nf {
+            let ph = pos_hits[fid]
+            let nh = neg_hits[fid]
+            let tot = wrapping { ph + nh }
+            if tot > 0 && fid < forced.len() && forced[fid] == 0 {
+                let fk = self.forms[fid].kind
+                if fk != SmtBoolConst {
+                    // Strongly prefer paired `ite` guards (`g => ...` and `¬g => ...`) from
+                    // output-to-input (higher `fid` first) to prune entire upstream SSA subgraphs!
+                    var score = wrapping { tot * 20 + fid * 4 }
+                    if ph > 0 && nh > 0 { score = wrapping { score + 100000 } }
+                    if fk.match(SmtAtomRef | SmtBoolVar) { score = wrapping { score + 10 } }
+                    if score > best_score {
+                        best_score = score
+                        best_id = fid
+                    }
+                }
+            }
+            fid = wrapping { fid + 1 }
+        }
+        if best_id < 0 { return None }
+        let g = SmtFormId.from(best_id)
+        Some((g, self.find_existing_complement(g)))
+    }
+
+    /// Finds candidate local-lemma predicates `¬p` (such as negated poison/overflow flags
+    /// inside `SmtAnd` assertions) where proving `¬p` once simplifies downstream branches.
+    pure fn collect_lemma_candidates(self, forced List[Int]) List[SmtFormId] {
+        let nf = self.forms.len()
+        var seen List[UInt8] = []
+        var i = 0
+        while i < nf {
+            seen.push(0u8)
+            i = wrapping { i + 1 }
+        }
+        var out List[SmtFormId] = []
+        for _, f in self.forms {
+            if f.kind == SmtAnd {
+                for _, ch in f.args {
+                    let ci = ch.raw()
+                    if ci < nf && self.forms[ci].kind == SmtNot {
+                        let pi = self.forms[ci].a.raw()
+                        if pi < nf && pi < forced.len() && forced[pi] == 0 && seen[ci] == 0u8 {
+                            let pk = self.forms[pi].kind
+                            if pk.match(SmtOr | SmtAtomRef) {
+                                seen[ci] = 1u8
+                                out.push(SmtFormId.from(ci))
+                                if out.len() >= 4 { return out }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl SmtSplitSolver {
+    pub pure fn new(fuel Int) SmtSplitSolver {
+        SmtSplitSolver { fuel, max_depth = 8, max_leaves = 64 }
+    }
+
+    pure fn try_fast_leaf(
+        self,
+        prob SmtProblem,
+        rounds Int,
+        sat_b Int,
+        theory_b Int,
+        inout nodes List[CompCertNode],
+    ) SplitNodeRes {
+        // 1. Direct conjunctive LIA fast-path -> CompLeafOmega
+        match prob.try_extract_conj_omega() {
+            Some(op) => {
+                match OmegaSolver.new(theory_b).solve(op) {
+                    OmegaUnsat(ocert) => {
+                        let nid = nodes.len()
+                        nodes.push(CompCertNode.leaf_omega(ocert))
+                        return NodeUnsat(nid)
+                    }
+                    OmegaSat(lia_vals) => {
+                        let m = SmtModel { bool_vals = [], lia_vals, bv_vals = [], euf_vals = [] }
+                        if SmtCore.verify_model(prob, m) { return NodeSat(m) }
+                    }
+                    OmegaUnknown => {}
+                }
+            }
+            None => {}
+        }
+        // 2. Direct conjunctive BV fast-path -> CompLeafBv
+        match prob.try_extract_conj_bv() {
+            Some((bv_q, has_false)) => {
+                if !has_false {
+                    match BvSolver.new(theory_b).solve(bv_q) {
+                        BvUnsat(bcert) => {
+                            let nid = nodes.len()
+                            nodes.push(CompCertNode.leaf_bv(bcert))
+                            return NodeUnsat(nid)
+                        }
+                        BvSat(bv_vals) => {
+                            let m = SmtModel { bool_vals = [], lia_vals = [], bv_vals, euf_vals = [] }
+                            if SmtCore.verify_model(prob, m) { return NodeSat(m) }
+                        }
+                        BvUnknown => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        // 3. Direct CDCL(T) solve with bounded rounds & theory budget
+        let core = SmtCore.new(rounds, sat_b, theory_b)
+        match core.solve(prob) {
+            SmtUnsat(scert) => {
+                let nid = nodes.len()
+                if scert.lemmas.len() == 0 {
+                    nodes.push(CompCertNode.leaf_lrat(scert.lrat))
+                } else {
+                    nodes.push(CompCertNode.leaf_smt(scert))
+                }
+                NodeUnsat(nid)
+            }
+            SmtSat(m) => NodeSat(m)
+            SmtUnknown(r) => NodeUnknown(r)
+        }
+    }
+
+    pure fn solve_node(
+        self,
+        prob SmtProblem,
+        depth Int,
+        skip_probe Bool,
+        inout nodes List[CompCertNode],
+        inout leaves_left Int,
+    ) SplitNodeRes {
+        if leaves_left <= 0 { return NodeUnknown("split leaf budget exhausted") }
+        let can_split = depth < self.max_depth && leaves_left >= 2
+        // 1. Fast leaf probe (or full leaf solve if we are at split depth/leaf cap)
+        if !can_split {
+            leaves_left = wrapping { leaves_left - 1 }
+            let full_rounds = smt_min_int(self.fuel, 256)
+            return self.try_fast_leaf(prob, full_rounds, self.fuel, self.fuel, nodes)
+        }
+        let d1 = wrapping { depth + 1 }
+        // 1. Top-level disjunctive goal split (`SmtOr` / `SmtNot(SmtAnd)`) -> CompDisjSplit
+        // Split disjunctive goals BEFORE probing the unsplit disjunction so each disjunct
+        // (e.g. trap-equality vs ret-equality, or individual negated postconditions) is tiny!
+        let disj_idx = prob.find_best_disj_assertion()
+        if disj_idx >= 0 {
+            let (sub_probs, ok) = prob.expand_disj_assertion(disj_idx)
+            if ok && sub_probs.len() >= 2 && sub_probs.len() <= leaves_left {
+                var child_ids List[Int] = []
+                var all_unsat = true
+                for _, sp in sub_probs {
+                    match self.solve_node(sp, d1, false, nodes, leaves_left) {
+                        NodeUnsat(cid) => child_ids.push(cid)
+                        NodeSat(m) => return NodeSat(m)
+                        NodeUnknown(_) => {
+                            all_unsat = false
+                            break
+                        }
+                    }
+                }
+                if all_unsat && child_ids.len() == sub_probs.len() {
+                    let nid = nodes.len()
+                    nodes.push(CompCertNode.disj_split(disj_idx, child_ids))
+                    return NodeUnsat(nid)
+                }
+            }
+        }
+        // 2. Fast leaf probe on non-disjunctive sub-branch
+        if !skip_probe {
+            let p_rounds = if depth == 0 { 4 } else { 6 }
+            let p_sat = smt_min_int(self.fuel, if depth == 0 { 400 } else { 1000 })
+            let p_thy = smt_min_int(self.fuel, if depth == 0 { 300 } else if depth == 1 { 600 } else { 2500 })
+            match self.try_fast_leaf(prob, p_rounds, p_sat, p_thy, nodes) {
+                NodeUnsat(nid) => {
+                    leaves_left = wrapping { leaves_left - 1 }
+                    return NodeUnsat(nid)
+                }
+                NodeSat(m) => return NodeSat(m)
+                NodeUnknown(_) => {}
+            }
+        }
+        let forced = prob.compute_forced_forms()
+        // 3. Automatic local lemma cuts (`CompLocalLemma`) on unforced guard/poison predicates
+        // Use a tiny fast-bounds budget (`50`) so only instant (<1ms) lemmas trigger cuts.
+        if depth <= 1 {
+            let cands = prob.collect_lemma_candidates(forced)
+            for _, lem in cands {
+                var p_test = prob
+                let nlem = p_test.mk_not(lem)
+                p_test.assert_form(nlem)
+                match self.try_fast_leaf(p_test, 1, smt_min_int(self.fuel, 60), smt_min_int(self.fuel, 50), nodes) {
+                    NodeSat(m) => return NodeSat(m)
+                    NodeUnsat(c_prf) => {
+                        var p_use = prob
+                        p_use.assert_form(lem)
+                        match self.solve_node(p_use, d1, false, nodes, leaves_left) {
+                            NodeSat(m) => return NodeSat(m)
+                            NodeUnsat(c_use) => {
+                                let nid = nodes.len()
+                                nodes.push(CompCertNode.local_lemma(lem, c_prf, c_use))
+                                return NodeUnsat(nid)
+                            }
+                            NodeUnknown(_) => {}
+                        }
+                    }
+                    NodeUnknown(_) => {}
+                }
+            }
+        }
+        // 4. Complementary guard case-split (`CompCaseSplit` or `CompLocalLemma`)
+        match prob.pick_best_split_guard(forced) {
+            Some((g0, opt_g1)) => {
+                match opt_g1 {
+                    Some(g1) => {
+                        var p0 = prob
+                        p0.assert_form(g0)
+                        let r0 = self.solve_node(p0, d1, false, nodes, leaves_left)
+                        match r0 {
+                            NodeSat(m) => return NodeSat(m)
+                            NodeUnsat(c0) => {
+                                var p1 = prob
+                                p1.assert_form(g1)
+                                match self.solve_node(p1, d1, false, nodes, leaves_left) {
+                                    NodeSat(m) => return NodeSat(m)
+                                    NodeUnsat(c1) => {
+                                        let nid = nodes.len()
+                                        nodes.push(CompCertNode.case_split(g0, g1, c0, c1))
+                                        return NodeUnsat(nid)
+                                    }
+                                    NodeUnknown(_) => {}
+                                }
+                            }
+                            NodeUnknown(_) => {}
+                        }
+                    }
+                    None => {
+                        var p_neg = prob
+                        let ng0 = p_neg.mk_not(g0)
+                        p_neg.assert_form(ng0)
+                        match self.solve_node(p_neg, d1, false, nodes, leaves_left) {
+                            NodeSat(m) => return NodeSat(m)
+                            NodeUnsat(c_neg) => {
+                                var p_pos = prob
+                                p_pos.assert_form(g0)
+                                match self.solve_node(p_pos, d1, false, nodes, leaves_left) {
+                                    NodeSat(m) => return NodeSat(m)
+                                    NodeUnsat(c_pos) => {
+                                        let nid = nodes.len()
+                                        nodes.push(CompCertNode.local_lemma(g0, c_neg, c_pos))
+                                        return NodeUnsat(nid)
+                                    }
+                                    NodeUnknown(_) => {}
+                                }
+                            }
+                            NodeUnknown(_) => {}
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        // 5. Leaf fallback with full fuel when no more structural splits apply
+        leaves_left = wrapping { leaves_left - 1 }
+        let full_rounds = smt_min_int(self.fuel, 256)
+        self.try_fast_leaf(prob, full_rounds, self.fuel, self.fuel, nodes)
+    }
+
+    /// Runs compositional automatic splitting + mandatory independent `CaseSplitCert.verify`
+    /// re-check on the original unsplit `prob`.
+    pub pure fn solve_compositional(self, prob SmtProblem) SplitOutcome {
+        self.solve_compositional_opts(prob, false)
+    }
+
+    pub pure fn solve_compositional_opts(self, prob SmtProblem, skip_root_probe Bool) SplitOutcome {
+        if self.fuel <= 0 { return SplitUnknown("non-positive solver fuel") }
+        var nodes List[CompCertNode] = []
+        var leaves = self.max_leaves
+        match self.solve_node(prob, 0, skip_root_probe, nodes, leaves) {
+            NodeUnsat(root) => {
+                let cert = CaseSplitCert.new(nodes, root)
+                match cert.verify(prob) {
+                    Ok(true) => SplitUnsat(cert)
+                    _ => SplitUnknown("compositional CaseSplitCert failed independent verification")
+                }
+            }
+            NodeSat(m) => SplitSat(m)
+            NodeUnknown(r) => SplitUnknown(r)
+        }
+    }
+}

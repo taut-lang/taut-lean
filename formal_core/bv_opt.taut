@@ -1,0 +1,424 @@
+// formal_core/bv_opt.taut
+// Self-certifying BitVec query optimizations:
+//   1. Structural hash-consing (`BvQuery.mk_term_cse`) for zero-duplication BV DAGs
+//   2. Tier-1 unsigned (`to_bounds_problem`) and signed (`to_signed_bounds_problem`)
+//      exact `BigInt` interval-bounds encodings verified by `BvBoundsCert.verify`
+//   3. Reachable-term mask (`reachable_term_mask`) so `bitblast()` encodes ONLY
+//      terms reachable from active `atoms` (deterministic for `BvCert.verify`).
+
+import taut_lean.formal_base.{VarId, BigNat, BigInt}
+
+impl BvQuery {
+    /// Interns a non-variable `BvTerm` by structural equality (canonicalizing
+    /// commutative ops `BvAdd`/`BvAnd`/`BvOr`/`BvXor`) so shared subterms are
+    /// represented and bit-blasted ONCE.
+    pure fn mk_term_cse(inout self, t0 BvTerm) BvTermId {
+        var t = t0
+        if t.op.match(BvAdd | BvAnd | BvOr | BvXor) && t.a.raw() > t.b.raw() {
+            let tmp = t.a
+            t.a = t.b
+            t.b = tmp
+        }
+        if t.op != BvVar {
+            for i, ex in self.terms {
+                if ex.op == t.op && ex.width == t.width {
+                    let same = match t.op {
+                        BvVar => false
+                        BvConst => ex.val.eq(t.val)
+                        BvNot | BvNeg => ex.a == t.a
+                        BvZext | BvSext | BvExtract => ex.a == t.a && ex.param_a == t.param_a && ex.param_b == t.param_b
+                        BvAdd | BvSub | BvAnd | BvOr | BvXor | BvShl | BvLshr | BvAshr | BvConcat => {
+                            ex.a == t.a && ex.b == t.b
+                        }
+                    }
+                    if same { return BvTermId.from(i) }
+                }
+            }
+        }
+        let id = self.terms.len()
+        self.terms.push(t)
+        BvTermId.from(id)
+    }
+
+    /// Deterministically computes a `1u8`/`0u8` reachability mask over `self.terms`
+    /// starting from all terms referenced by `self.atoms`.
+    pub pure fn reachable_term_mask(self) List[UInt8] {
+        let n = self.terms.len()
+        var used List[UInt8] = []
+        var i = 0
+        while i < n {
+            used.push(0u8)
+            i = wrapping { i + 1 }
+        }
+        var stk List[Int] = []
+        for _, at in self.atoms {
+            stk.push(at.lhs.raw())
+            stk.push(at.rhs.raw())
+        }
+        while stk.len() > 0 {
+            let tid = stk.pop() ?? -1
+            if tid < 0 || tid >= n || used[tid] != 0u8 { continue }
+            used[tid] = 1u8
+            let t = self.terms[tid]
+            match t.op {
+                BvVar | BvConst => {}
+                BvNot | BvNeg | BvZext | BvSext | BvExtract => stk.push(t.a.raw())
+                BvAdd | BvSub | BvAnd | BvOr | BvXor | BvShl | BvLshr | BvAshr | BvConcat => {
+                    stk.push(t.a.raw())
+                    stk.push(t.b.raw())
+                }
+            }
+        }
+        used
+    }
+
+    /// Deterministically lowers known-bits + unsigned interval constraints of `self`
+    /// into a `proof_cert.BvProblem` (sound for all bitvector assignments).
+    pub pure fn to_bounds_problem(self) BvProblem {
+        var must_one List[BigNat] = []
+        var may_one List[BigNat] = []
+        var vars List[BvVarSpec] = []
+        var cons List[BvConstraint] = []
+        for i, t in self.terms {
+            let m = bv_mask_nat(t.width)
+            var mu = BigNat.zero()
+            var ma = m
+            let ai = t.a.raw()
+            let bi = t.b.raw()
+            match t.op {
+                BvConst => {
+                    mu = t.val.bit_and(m)
+                    ma = mu
+                }
+                BvAnd | BvOr => {
+                    if ai < must_one.len() && bi < must_one.len() {
+                        mu = if t.op == BvAnd { must_one[ai].bit_and(must_one[bi]) } else { must_one[ai].bit_or(must_one[bi]) }
+                        ma = if t.op == BvAnd { may_one[ai].bit_and(may_one[bi]) } else { may_one[ai].bit_or(may_one[bi]) }
+                    }
+                }
+                BvNot => {
+                    if ai < must_one.len() {
+                        mu = m.bit_xor(may_one[ai])
+                        ma = m.bit_xor(must_one[ai])
+                    }
+                }
+                BvXor => {
+                    if ai < must_one.len() && bi < must_one.len() {
+                        let a0 = m.bit_xor(may_one[ai])
+                        let b0 = m.bit_xor(may_one[bi])
+                        mu = must_one[ai].bit_and(b0).bit_or(must_one[bi].bit_and(a0))
+                        ma = m.bit_xor(must_one[ai].bit_and(must_one[bi]).bit_or(a0.bit_and(b0)))
+                    }
+                }
+                BvZext => {
+                    if ai < must_one.len() {
+                        mu = must_one[ai]
+                        ma = may_one[ai]
+                    }
+                }
+                BvExtract => {
+                    if ai < must_one.len() && t.param_a >= 0 {
+                        let sh = BigNat.from_int(t.param_a)
+                        mu = must_one[ai].shift_right(sh).bit_and(m)
+                        ma = may_one[ai].shift_right(sh).bit_and(m)
+                    }
+                }
+                BvConcat => {
+                    if ai < must_one.len() && bi < must_one.len() {
+                        let lw = self.terms[bi].width
+                        if lw >= 0 {
+                            let sh = BigNat.from_int(lw)
+                            mu = (must_one[ai].shift_left(sh) ?? BigNat.zero()).bit_or(must_one[bi])
+                            ma = (may_one[ai].shift_left(sh) ?? BigNat.zero()).bit_or(may_one[bi])
+                        }
+                    }
+                }
+                BvLshr | BvShl => {
+                    if ai < must_one.len() && bi < self.terms.len() && self.terms[bi].op == BvConst {
+                        let sh = self.terms[bi].val
+                        mu = if t.op == BvLshr { must_one[ai].shift_right(sh) } else { (must_one[ai].shift_left(sh) ?? BigNat.zero()).bit_and(m) }
+                        ma = if t.op == BvLshr { may_one[ai].shift_right(sh) } else { (may_one[ai].shift_left(sh) ?? BigNat.zero()).bit_and(m) }
+                    }
+                }
+                BvAdd | BvSub => {
+                    if ai < i && bi < i && self.terms[ai].width == t.width && self.terms[bi].width == t.width {
+                        let ck = if t.op == BvAdd { BvCAddMod } else { BvCSubMod }
+                        cons.push(BvConstraint { kind = ck, out = VarId.from(i), a = VarId.from(ai), b = VarId.from(bi), lo = BigInt.zero(), hi = BigInt.zero() })
+                    }
+                }
+                _ => {}
+            }
+            must_one.push(mu)
+            may_one.push(ma)
+            vars.push(BvVarSpec { width = t.width, signed = false, init_lo = BigInt.from_bignat(mu), init_hi = BigInt.from_bignat(ma) })
+        }
+        for _, at in self.atoms {
+            let li = at.lhs.raw()
+            let ri = at.rhs.raw()
+            if li < vars.len() && ri < vars.len() && vars[li].width == vars[ri].width {
+                let vl = VarId.from(li)
+                let vr = VarId.from(ri)
+                match at.kind {
+                    BvPredEq => cons.push(BvConstraint { kind = BvCEq, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    BvPredUle => cons.push(BvConstraint { kind = BvCLe, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    BvPredUlt => cons.push(BvConstraint { kind = BvCLt, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    _ => {}
+                }
+            }
+        }
+        BvProblem { vars, constraints = cons }
+    }
+
+    /// Deterministically lowers exact two's-complement signed interval constraints
+    /// (`BvConst`, `BvSext`, `BvZext`, `BvAdd`/`BvSub` mod `2^w`, `=`/`bvsle`/`bvslt`)
+    /// into a `proof_cert.BvProblem` verified independently by `BvBoundsCert.verify`.
+    pub pure fn to_signed_bounds_problem(self) BvProblem {
+        var vars List[BvVarSpec] = []
+        var cons List[BvConstraint] = []
+        for i, t in self.terms {
+            let w = t.width
+            let half = if w >= 1 { BigInt.pow2(w - 1) } else { BigInt.one() }
+            var ilo = half.negate()
+            var ihi = half.sub(BigInt.one())
+            let ai = t.a.raw()
+            let bi = t.b.raw()
+            match t.op {
+                BvConst => {
+                    let sv = BvSolver.to_signed(t.val.bit_and(bv_mask_nat(w)), w)
+                    ilo = sv
+                    ihi = sv
+                }
+                BvZext => {
+                    if ai < i {
+                        let aw = self.terms[ai].width
+                        if aw >= 1 && aw < w {
+                            ilo = BigInt.zero()
+                            ihi = BigInt.pow2(aw).sub(BigInt.one())
+                        }
+                    }
+                }
+                BvSext => {
+                    if ai < i && self.terms[ai].width >= 1 && self.terms[ai].width <= w {
+                        let vi = VarId.from(i)
+                        let va = VarId.from(ai)
+                        cons.push(BvConstraint { kind = BvCEq, out = vi, a = vi, b = va, lo = BigInt.zero(), hi = BigInt.zero() })
+                    }
+                }
+                BvAdd | BvSub => {
+                    if ai < i && bi < i && self.terms[ai].width == w && self.terms[bi].width == w {
+                        let ck = if t.op == BvAdd { BvCAddMod } else { BvCSubMod }
+                        cons.push(BvConstraint { kind = ck, out = VarId.from(i), a = VarId.from(ai), b = VarId.from(bi), lo = BigInt.zero(), hi = BigInt.zero() })
+                    }
+                }
+                _ => {}
+            }
+            vars.push(BvVarSpec { width = w, signed = true, init_lo = ilo, init_hi = ihi })
+        }
+        for _, at in self.atoms {
+            let li = at.lhs.raw()
+            let ri = at.rhs.raw()
+            if li < vars.len() && ri < vars.len() && vars[li].width == vars[ri].width {
+                let vl = VarId.from(li)
+                let vr = VarId.from(ri)
+                match at.kind {
+                    BvPredEq => cons.push(BvConstraint { kind = BvCEq, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    BvPredSle => cons.push(BvConstraint { kind = BvCLe, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    BvPredSlt => cons.push(BvConstraint { kind = BvCLt, out = vl, a = vl, b = vr, lo = BigInt.zero(), hi = BigInt.zero() })
+                    _ => {}
+                }
+            }
+        }
+        BvProblem { vars, constraints = cons }
+    }
+
+    /// O(steps) proof-guided UNSAT core extractor for Tier-1 `BvBoundsCert`
+    /// (unsigned or signed): walks backward from `BvStepContradiction` to retain
+    /// ONLY the atoms actually cited by the interval proof, avoiding expensive
+    /// bit-blasting deletion loops in `minimize_unsat_lemma`.
+    pure fn minimize_bounds_core(
+        self,
+        bv_lits List[Int],
+        orig_cert BvCert,
+        budget Int,
+    ) Option[(List[Int], BvCert)] {
+        let is_signed = orig_cert.kind == BvCertSignedBounds
+        if !is_signed && orig_cert.kind != BvCertBounds { return None }
+        let n = self.atoms.len()
+        if n <= 1 || bv_lits.len() != n { return None }
+        let steps = orig_cert.bounds.steps
+        let ns = steps.len()
+        if ns == 0 { return None }
+        // Build exact constraint-index -> atom-index map matching `to[_signed]_bounds_problem`.
+        let prob = if is_signed { self.to_signed_bounds_problem() } else { self.to_bounds_problem() }
+        var atom_c_map List[Int] = []
+        for ai, at in self.atoms {
+            let li = at.lhs.raw()
+            let ri = at.rhs.raw()
+            if li < prob.vars.len() && ri < prob.vars.len() && prob.vars[li].width == prob.vars[ri].width {
+                let emitted = if is_signed {
+                    at.kind.match(BvPredEq | BvPredSle | BvPredSlt)
+                } else {
+                    at.kind.match(BvPredEq | BvPredUle | BvPredUlt)
+                }
+                if emitted { atom_c_map.push(ai) }
+            }
+        }
+        let ncons = prob.constraints.len()
+        let base_cons = wrapping { ncons - atom_c_map.len() }
+        if base_cons < 0 { return None }
+        // Walk live steps backward from `BvStepContradiction`.
+        var contra_idx = -1
+        var si = 0
+        while si < ns {
+            if steps[si].kind == BvStepContradiction { contra_idx = si }
+            si = wrapping { si + 1 }
+        }
+        if contra_idx < 0 { return None }
+        var live List[UInt8] = []
+        var k = 0
+        while k < ns {
+            live.push(0u8)
+            k = wrapping { k + 1 }
+        }
+        var used_atom List[UInt8] = []
+        var ui = 0
+        while ui < n {
+            used_atom.push(0u8)
+            ui = wrapping { ui + 1 }
+        }
+        var stk List[Int] = [contra_idx]
+        while stk.len() > 0 {
+            let cur = stk.pop() ?? -1
+            if cur < 0 || cur >= ns || live[cur] != 0u8 { continue }
+            live[cur] = 1u8
+            let st = steps[cur]
+            if st.ref_a >= 0 && st.ref_a < cur { stk.push(st.ref_a) }
+            if st.ref_b >= 0 && st.ref_b < cur { stk.push(st.ref_b) }
+            if st.c_idx >= base_cons && st.c_idx < ncons {
+                let am_i = wrapping { st.c_idx - base_cons }
+                if am_i < atom_c_map.len() {
+                    let ai = atom_c_map[am_i]
+                    if ai >= 0 && ai < n { used_atom[ai] = 1u8 }
+                }
+            }
+        }
+        var sub_atoms List[BvAtom] = []
+        var sub_lits List[Int] = []
+        for ai, at in self.atoms {
+            if used_atom[ai] != 0u8 {
+                sub_atoms.push(at)
+                sub_lits.push(bv_lits[ai])
+            }
+        }
+        if sub_atoms.len() == 0 {
+            sub_atoms.push(self.atoms[0])
+            sub_lits.push(bv_lits[0])
+        }
+        if sub_atoms.len() >= n { return Some((bv_lits, orig_cert)) }
+        let sub_q = BvQuery { num_vars = self.num_vars, terms = self.terms, atoms = sub_atoms }
+        let sub_prob = if is_signed { sub_q.to_signed_bounds_problem() } else { sub_q.to_bounds_problem() }
+        match bv_solve_bounds_impl(sub_prob, budget) {
+            BvBoundsUnsat(bc) => {
+                let nc = if is_signed { BvCert.from_signed_bounds(bc) } else { BvCert.from_bounds(bc) }
+                Some((sub_lits, nc))
+            }
+            BvBoundsUnknown => None
+        }
+    }
+
+    /// O(|LRAT|) proof-guided UNSAT core extractor for Tier-2 `BvCertBitBlast`:
+    /// walks `orig_cert.lrat` backward from the empty clause `[]` to find the exact
+    /// subset of `self.atoms` whose bit-blasted clauses participated in the proof,
+    /// replacing the O(N) bit-blasting deletion loop with a single fast re-certification.
+    pure fn minimize_lrat_core(
+        self,
+        bv_lits List[Int],
+        orig_cert BvCert,
+        budget Int,
+    ) Option[(List[Int], BvCert)] {
+        if orig_cert.kind != BvCertBitBlast { return None }
+        let n = self.atoms.len()
+        if n <= 1 || bv_lits.len() != n { return None }
+        let steps = orig_cert.lrat.steps
+        let ns = steps.len()
+        if ns == 0 { return None }
+        let (cnf, _, atom_ranges) = self.bitblast_tracked()?
+        let num_orig = cnf.clauses.len()
+        if atom_ranges.len() != n { return None }
+        var max_cid = num_orig
+        var empty_step = -1
+        for si, st in steps {
+            if st.kind == LratAdd {
+                let cid = st.clause_id.raw()
+                if cid > max_cid { max_cid = cid }
+                if st.lits.len() == 0 { empty_step = si }
+            }
+        }
+        if empty_step < 0 || max_cid > 250000 { return None }
+        var cid_to_step List[Int] = []
+        var ci = 0
+        while ci <= max_cid {
+            cid_to_step.push(-1)
+            ci = wrapping { ci + 1 }
+        }
+        for si, st in steps {
+            if st.kind == LratAdd {
+                let cid = st.clause_id.raw()
+                if cid < cid_to_step.len() { cid_to_step[cid] = si }
+            }
+        }
+        var vis_step List[UInt8] = []
+        var vsi = 0
+        while vsi < ns {
+            vis_step.push(0u8)
+            vsi = wrapping { vsi + 1 }
+        }
+        var used_atom List[UInt8] = []
+        var ui = 0
+        while ui < n {
+            used_atom.push(0u8)
+            ui = wrapping { ui + 1 }
+        }
+        var stk List[Int] = [empty_step]
+        while stk.len() > 0 {
+            let cur = stk.pop() ?? -1
+            if cur < 0 || cur >= ns || vis_step[cur] != 0u8 { continue }
+            vis_step[cur] = 1u8
+            let st = steps[cur]
+            for _, h in st.hints {
+                let hid = h.raw()
+                if hid <= num_orig {
+                    let c0 = wrapping { hid - 1 }
+                    for ai, rng in atom_ranges {
+                        let (rs, re) = rng
+                        if c0 >= rs && c0 < re {
+                            used_atom[ai] = 1u8
+                            break
+                        }
+                    }
+                } else if hid < cid_to_step.len() {
+                    let ps = cid_to_step[hid]
+                    if ps >= 0 && ps < cur { stk.push(ps) }
+                }
+            }
+        }
+        var sub_atoms List[BvAtom] = []
+        var sub_lits List[Int] = []
+        for ai, at in self.atoms {
+            if used_atom[ai] != 0u8 {
+                sub_atoms.push(at)
+                sub_lits.push(bv_lits[ai])
+            }
+        }
+        if sub_atoms.len() == 0 {
+            sub_atoms.push(self.atoms[0])
+            sub_lits.push(bv_lits[0])
+        }
+        if sub_atoms.len() >= n { return Some((bv_lits, orig_cert)) }
+        let sub_q = BvQuery { num_vars = self.num_vars, terms = self.terms, atoms = sub_atoms }
+        match BvSolver.new(budget).solve(sub_q) {
+            BvUnsat(sc) => Some((sub_lits, sc))
+            _ => Some((bv_lits, orig_cert))
+        }
+    }
+}
