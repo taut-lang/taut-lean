@@ -10,9 +10,11 @@ import std.text
 @ffi.repr(UInt8)
 @derive(Eq)
 enum LowerKind {
-    LvBool = 0
-    LvInt  = 1
-    LvBv   = 2
+    LvBool    = 0
+    LvInt     = 1
+    LvBv      = 2
+    LvArrInt  = 3
+    LvArrBool = 4
 }
 
 record LowerVal {
@@ -70,11 +72,21 @@ impl LowerVal {
         }
     }
 
+    pure fn mk_arr(tid TermId, is_bool Bool) LowerVal {
+        LowerVal {
+            kind = if is_bool { LvArrBool } else { LvArrInt }, form_id = SmtFormId.from(0),
+            lin_terms = [], lin_off = BigInt.zero(), has_euf = true, euf_term = tid,
+            bv_id = BvTermId.from(0), bv_w = 0, bv_is_c = false, bv_cval = BigNat.zero(),
+        }
+    }
+
     pure fn matches_sort(self, s Smt2Sort) Bool {
         match s.kind {
             SortBool => self.kind == LvBool
             SortInt => self.kind == LvInt
             SortBv => self.kind == LvBv && self.bv_w == s.width
+            SortArrInt => self.kind == LvArrInt
+            SortArrBool => self.kind == LvArrBool
         }
     }
 
@@ -142,7 +154,12 @@ record LowerCtx {
     div_cache    List[LowerDivEntry]
     next_euf_sym Int
     uf_true_t    TermId
+    uf_false_t   TermId
     uf_has_bool  Bool
+    arr_selects  List[LowerArrSelect]
+    arr_stores   List[LowerArrStore]
+    arr_consts   List[LowerArrConst]
+    arr_ites     List[LowerArrIte]
 }
 
 pure fn smt2_text_in_list(xs List[Text], target Text) Bool {
@@ -155,27 +172,22 @@ pure fn smt2_text_in_list(xs List[Text], target Text) Bool {
 impl LowerCtx {
     pure fn init(script Smt2Script) Result[LowerCtx, Text] {
         var prob = SmtProblem.new()
-        var has_uf = false
-        var has_bool_uf = false
+        let (has_uf, has_bool_uf) = smt2_script_needs_euf(script)
         for _, d in script.decls {
             if d.arg_sorts.len() > 0 {
-                has_uf = true
                 for _, ps in d.arg_sorts {
-                    if ps.kind != SortInt {
-                        return Err("UF with non-Int argument sort unsupported")
-                    }
+                    if ps.kind != SortInt { return Err("UF with non-Int argument sort unsupported") }
                 }
-                if d.ret_sort.kind == SortBool {
-                    has_bool_uf = true
-                } else if d.ret_sort.kind != SortInt {
+                if !d.ret_sort.kind.match(SortInt | SortBool) {
                     return Err("UF with non-Int/Bool return sort unsupported")
                 }
             }
         }
         var uf_true_t = TermId.from(0)
+        var uf_false_t = TermId.from(0)
         if has_bool_uf {
             uf_true_t = prob.mk_euf_const(1)
-            let uf_false_t = prob.mk_euf_const(2)
+            uf_false_t = prob.mk_euf_const(2)
             let neq_tf = prob.mk_neq(uf_true_t, uf_false_t)
             prob.assert_form(neq_tf)
         }
@@ -219,12 +231,21 @@ impl LowerCtx {
                                 lia_var = -1, euf_term = -1, bv_var = bvid, bv_tid = btid,
                         })
                     }
+                    SortArrInt | SortArrBool => {
+                        let tid = prob.mk_euf_const(next_sym)
+                        next_sym = wrapping { next_sym + 1 }
+                        vars.push(LowerVarInfo {
+                                name = d.name, sort = d.ret_sort, bool_idx = -1,
+                                lia_var = -1, euf_term = tid.raw(), bv_var = -1, bv_tid = BvTermId.from(0),
+                        })
+                    }
                 }
             }
         }
         Ok(LowerCtx {
                 prob, has_uf, vars, uf_apps = [], div_cache = [], next_euf_sym = next_sym,
-                uf_true_t, uf_has_bool = has_bool_uf,
+                uf_true_t, uf_false_t, uf_has_bool = has_bool_uf,
+                arr_selects = [], arr_stores = [], arr_consts = [], arr_ites = [],
         })
     }
 
@@ -261,6 +282,7 @@ impl LowerCtx {
                 if a.bv_w != b.bv_w { return Err("BitVec width mismatch in `=`") }
                 Ok(self.prob.mk_bv_atom(BvAtom.new(BvPredEq, a.bv_id, b.bv_id)))
             }
+            LvArrInt | LvArrBool => Err("array equality/extensionality unsupported")
         }
     }
 
@@ -324,6 +346,10 @@ impl LowerCtx {
         match t.kind {
             LvBool => Ok(LowerVal.mk_bool(self.prob.mk_ite(c.form_id, t.form_id, e.form_id)))
             LvInt => {
+                if t.lin_off.eq(e.lin_off) && lia_same_lhs(t.lin_terms, e.lin_terms)
+                    && t.has_euf == e.has_euf && (!t.has_euf || t.euf_term == e.euf_term) {
+                    return Ok(t)
+                }
                 let res = if self.has_uf {
                     let sym = self.next_euf_sym
                     self.next_euf_sym = wrapping { self.next_euf_sym + 1 }
@@ -344,6 +370,7 @@ impl LowerCtx {
             }
             LvBv => {
                 if t.bv_w != e.bv_w || t.bv_w < 1 { return Err("BitVec width mismatch in `ite`") }
+                if t.bv_id == e.bv_id { return Ok(t) }
                 let v_tid = self.prob.bv_query.mk_var(t.bv_w)
                 let eq_t = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, v_tid, t.bv_id))
                 let eq_e = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, v_tid, e.bv_id))
@@ -354,53 +381,13 @@ impl LowerCtx {
                 self.prob.assert_form(imp_e)
                 Ok(LowerVal.mk_bv(v_tid, t.bv_w))
             }
+            LvArrInt | LvArrBool => self.lower_arr_ite(c, t, e)
         }
-    }
-
-    pure fn lower_bvmul(inout self, a LowerVal, b LowerVal) Result[LowerVal, Text] {
-        if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 || a.bv_w > 256 {
-            return Err("bvmul sort/width mismatch")
-        }
-        let w = a.bv_w
-        if a.bv_is_c && b.bv_is_c {
-            let prod = a.bv_cval.mul(b.bv_cval).bit_and(smt2_bv_mask(w))
-            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, prod), w, prod))
-        }
-        let (x, c) = if a.bv_is_c {
-            (b, a.bv_cval)
-        } else if b.bv_is_c {
-            (a, b.bv_cval)
-        } else {
-            return Err("non-constant bvmul unsupported")
-        }
-        if c.is_zero() {
-            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, BigNat.zero()), w, BigNat.zero()))
-        }
-        if c.is_one() { return Ok(x) }
-        var shifts List[Int] = []
-        var k = 0
-        while k < w {
-            if !c.shift_right(BigNat.from_int(k)).bit_and(BigNat.one()).is_zero() {
-                shifts.push(k)
-                if shifts.len() > 12 { return Err("bvmul constant popcount too high") }
-            }
-            k = k + 1
-        }
-        var acc = BvTermId.from(0)
-        for i, sh in shifts {
-            let term = if sh == 0 {
-                x.bv_id
-            } else {
-                let csh = self.prob.bv_query.mk_const_int(w, sh)
-                self.prob.bv_query.mk_shl(x.bv_id, csh)
-            }
-            acc = if i == 0 { term } else { self.prob.bv_query.mk_add(acc, term) }
-        }
-        Ok(LowerVal.mk_bv(acc, w))
     }
 
     pure fn lower_bv_bin(inout self, op Text, a LowerVal, b LowerVal) Result[LowerVal, Text] {
         if op == "bvmul" { return self.lower_bvmul(a, b) }
+        if op == "bvudiv" || op == "bvurem" { return self.lower_bv_udiv_urem(op == "bvudiv", a, b) }
         if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 {
             return Err("bv op sort/width mismatch: " ++ op)
         }
@@ -480,6 +467,19 @@ impl LowerCtx {
             }
             return Ok(LowerVal.mk_bv(cur, nw))
         }
+        if op == "rotate_left" || op == "rotate_right" {
+            if pa < 0 { return Err("negative rotate amount") }
+            let r = pa % w
+            if r == 0 { return Ok(a) }
+            let (hi_t, lo_t) = if op == "rotate_left" {
+                (self.prob.bv_query.mk_extract(a.bv_id, wrapping { w - 1 - r }, 0),
+                    self.prob.bv_query.mk_extract(a.bv_id, wrapping { w - 1 }, wrapping { w - r }))
+            } else {
+                (self.prob.bv_query.mk_extract(a.bv_id, wrapping { r - 1 }, 0),
+                    self.prob.bv_query.mk_extract(a.bv_id, wrapping { w - 1 }, r))
+            }
+            return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_concat(hi_t, lo_t), w))
+        }
         Err("unsupported indexed op: " ++ op)
     }
 
@@ -531,6 +531,18 @@ impl LowerCtx {
                 i = wrapping { i + 1 }
             }
             return Ok(LowerVal.mk_bool(acc))
+        }
+        if op == "select" {
+            if n != 2 { return Err("bad `select` arity") }
+            return self.lower_arr_select(vals[0], vals[1])
+        }
+        if op == "store" {
+            if n != 3 { return Err("bad `store` arity") }
+            return self.lower_arr_store(vals[0], vals[1], vals[2])
+        }
+        if op == "__arr_const_int" || op == "__arr_const_bool" {
+            if n != 1 { return Err("bad `as const` arity") }
+            return self.lower_arr_const(op == "__arr_const_bool", vals[0])
         }
         if op == "ite" {
             if n != 3 { return Err("bad `ite` arity") }
@@ -610,6 +622,9 @@ impl LowerCtx {
         }
         if op == "abs" {
             if n != 1 || vals[0].kind != LvInt { return Err("bad `abs`") }
+            if vals[0].lin_terms.len() == 0 {
+                return Ok(LowerVal.mk_lin([], BigInt.from_bignat(vals[0].lin_off.abs_nat())))
+            }
             let ge0 = self.prob.mk_ge(vals[0].lin_terms, vals[0].lin_off.negate())
             return self.lower_ite(LowerVal.mk_bool(ge0), vals[0], vals[0].scale_int(BigInt.from_int(-1)))
         }
@@ -723,6 +738,10 @@ impl LowerCtx {
                         return Ok(LowerVal.mk_lin([LinearTerm { var_id = vid, coeff = BigInt.one() }], BigInt.zero()))
                     }
                     SortBv => return Ok(LowerVal.mk_bv(v.bv_tid, v.sort.width))
+                    SortArrInt | SortArrBool => {
+                        if v.euf_term < 0 { return Err("invalid Array var") }
+                        return Ok(LowerVal.mk_arr(TermId.from(v.euf_term), v.sort.kind == SortArrBool))
+                    }
                 }
             }
         }

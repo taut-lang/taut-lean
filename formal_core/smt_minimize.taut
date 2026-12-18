@@ -1,0 +1,892 @@
+// formal_core/smt_minimize.taut
+// Lean-independent, 100% self-certifying CDCL(T) theory-check optimizations:
+//   1. Implicant Pruning (`smt_collect_active_atoms`): O(F) top-down justification
+//      of `SmtProblem.assertions` under the SAT backbone model, eliminating don't-care
+//      theory atoms from inactive `ite`/`=>`/`or` branches before invoking EUF/LIA/BV.
+//   2. Certificate-Guided `OmegaCert` Minimization (`smt_minimize_omega_lemma`):
+//      walks an `OmegaCert` proof tree backward to drop unused inequalities and
+//      redundant `StrictToLe`/`Combine`/`GcdTighten`/`CaseSplit` nodes, remapping
+//      indices so `SmtCert.verify` independently verifies the compact conflict clause.
+//   3. Certificate-Guided `EufCert` Minimization (`smt_minimize_euf_lemma`):
+//      extracts ONLY the asserted equalities referenced by `EufAssertEq` steps plus
+//      the single contradicted disequality, remapping equality indices for `SmtCert.verify`.
+
+// =========================================================================
+// 1. O(F) Implicant Pruning (Don't-Care Theory Atom Elimination)
+// =========================================================================
+
+pure fn smt_eval_forms_under_sat(
+    prob SmtProblem,
+    atom_base Int,
+    sat_model List[Bool],
+) (List[Bool], List[Int]) {
+    var fvals List[Bool] = []
+    var weights List[Int] = []
+    for _, f in prob.forms {
+        var v = false
+        var w = 0
+        match f.kind {
+            SmtBoolConst => {
+                v = f.bool_val
+                w = 0
+            }
+            SmtBoolVar => {
+                let pv = wrapping { 2 + f.idx }
+                v = pv >= 0 && pv < sat_model.len() && sat_model[pv]
+                w = 0
+            }
+            SmtAtomRef => {
+                let pv = wrapping { atom_base + f.idx }
+                v = pv >= 0 && pv < sat_model.len() && sat_model[pv]
+                w = 1
+            }
+            SmtNot => {
+                let ai = f.a.raw()
+                if ai < fvals.len() {
+                    v = !fvals[ai]
+                    w = weights[ai]
+                }
+            }
+            SmtAnd => {
+                v = true
+                var sum_w = 0
+                var min_false_w = 1000000
+                for _, ch in f.args {
+                    let ci = ch.raw()
+                    if ci < fvals.len() {
+                        let cw = weights[ci]
+                        if !fvals[ci] {
+                            v = false
+                            if cw < min_false_w { min_false_w = cw }
+                        }
+                        if sum_w < 1000 { sum_w = wrapping { sum_w + cw } }
+                    } else {
+                        v = false
+                    }
+                }
+                w = if v { sum_w } else if min_false_w < 1000000 { min_false_w } else { 0 }
+            }
+            SmtOr => {
+                v = false
+                var sum_w = 0
+                var min_true_w = 1000000
+                for _, ch in f.args {
+                    let ci = ch.raw()
+                    if ci < fvals.len() {
+                        let cw = weights[ci]
+                        if fvals[ci] {
+                            v = true
+                            if cw < min_true_w { min_true_w = cw }
+                        }
+                        if sum_w < 1000 { sum_w = wrapping { sum_w + cw } }
+                    }
+                }
+                w = if v { if min_true_w < 1000000 { min_true_w } else { 0 } } else { sum_w }
+            }
+            SmtImplies => {
+                let ai = f.a.raw()
+                let bi = f.b.raw()
+                let av = ai < fvals.len() && fvals[ai]
+                let bv = bi < fvals.len() && fvals[bi]
+                v = !av || bv
+                let wa = if ai < weights.len() { weights[ai] } else { 0 }
+                let wb = if bi < weights.len() { weights[bi] } else { 0 }
+                if v {
+                    if !av && bv {
+                        w = if wa <= wb { wa } else { wb }
+                    } else if !av {
+                        w = wa
+                    } else {
+                        w = wb
+                    }
+                } else {
+                    let s = wrapping { wa + wb }
+                    w = if s > 1000 { 1000 } else { s }
+                }
+            }
+            SmtIte => {
+                let ci = f.a.raw()
+                let ti = f.b.raw()
+                let ei = f.c.raw()
+                let cv = ci < fvals.len() && fvals[ci]
+                let tv = ti < fvals.len() && fvals[ti]
+                let ev = ei < fvals.len() && fvals[ei]
+                v = if cv { tv } else { ev }
+                let wc = if ci < weights.len() { weights[ci] } else { 0 }
+                let wb = if cv {
+                    if ti < weights.len() { weights[ti] } else { 0 }
+                } else {
+                    if ei < weights.len() { weights[ei] } else { 0 }
+                }
+                let s = wrapping { wc + wb }
+                w = if s > 1000 { 1000 } else { s }
+            }
+        }
+        fvals.push(v)
+        weights.push(w)
+    }
+    (fvals, weights)
+}
+
+pure fn smt_all_atoms_active(n Int) List[UInt8] {
+    var out List[UInt8] = []
+    var i = 0
+    while i < n {
+        out.push(1u8)
+        i = wrapping { i + 1 }
+    }
+    out
+}
+
+/// Returns a byte mask (`1u8` = active, `0u8` = don't-care) over `prob.atoms`
+/// identifying an implicant of `prob.assertions` under `sat_model`.
+pure fn smt_collect_active_atoms(
+    prob SmtProblem,
+    atom_base Int,
+    sat_model List[Bool],
+) List[UInt8] {
+    let nf = prob.forms.len()
+    let na = prob.atoms.len()
+    if na == 0 || nf == 0 {
+        return smt_all_atoms_active(na)
+    }
+    let (fvals, weights) = smt_eval_forms_under_sat(prob, atom_base, sat_model)
+    var active List[UInt8] = []
+    var ai = 0
+    while ai < na {
+        active.push(0u8)
+        ai = wrapping { ai + 1 }
+    }
+    var vis_t List[UInt8] = []
+    var vis_f List[UInt8] = []
+    var fi = 0
+    while fi < nf {
+        vis_t.push(0u8)
+        vis_f.push(0u8)
+        fi = wrapping { fi + 1 }
+    }
+    var stk_id List[Int] = []
+    var stk_want List[Bool] = []
+    for _, af in prob.assertions {
+        let idx = af.raw()
+        if idx >= nf || !fvals[idx] {
+            return smt_all_atoms_active(na)
+        }
+        stk_id.push(idx)
+        stk_want.push(true)
+    }
+    while stk_id.len() > 0 {
+        let idx = stk_id.pop() ?? 0
+        let want = stk_want.pop() ?? true
+        if idx < 0 || idx >= nf {
+            return smt_all_atoms_active(na)
+        }
+        if fvals[idx] != want {
+            return smt_all_atoms_active(na)
+        }
+        if want {
+            if vis_t[idx] != 0u8 { continue }
+            vis_t[idx] = 1u8
+        } else {
+            if vis_f[idx] != 0u8 { continue }
+            vis_f[idx] = 1u8
+        }
+        let f = prob.forms[idx]
+        match f.kind {
+            SmtBoolConst | SmtBoolVar => {}
+            SmtAtomRef => {
+                if f.idx >= 0 && f.idx < na {
+                    active[f.idx] = 1u8
+                }
+            }
+            SmtNot => {
+                stk_id.push(f.a.raw())
+                stk_want.push(!want)
+            }
+            SmtAnd => {
+                if want {
+                    for _, ch in f.args {
+                        stk_id.push(ch.raw())
+                        stk_want.push(true)
+                    }
+                } else {
+                    var best = -1
+                    var best_cost = 1000000
+                    for _, ch in f.args {
+                        let ci = ch.raw()
+                        if ci < nf && !fvals[ci] {
+                            let cost = if vis_f[ci] != 0u8 { -1 } else { weights[ci] }
+                            if cost < best_cost {
+                                best_cost = cost
+                                best = ci
+                            }
+                        }
+                    }
+                    if best < 0 { return smt_all_atoms_active(na) }
+                    stk_id.push(best)
+                    stk_want.push(false)
+                }
+            }
+            SmtOr => {
+                if !want {
+                    for _, ch in f.args {
+                        stk_id.push(ch.raw())
+                        stk_want.push(false)
+                    }
+                } else {
+                    var best = -1
+                    var best_cost = 1000000
+                    for _, ch in f.args {
+                        let ci = ch.raw()
+                        if ci < nf && fvals[ci] {
+                            let cost = if vis_t[ci] != 0u8 { -1 } else { weights[ci] }
+                            if cost < best_cost {
+                                best_cost = cost
+                                best = ci
+                            }
+                        }
+                    }
+                    if best < 0 { return smt_all_atoms_active(na) }
+                    stk_id.push(best)
+                    stk_want.push(true)
+                }
+            }
+            SmtImplies => {
+                let ia = f.a.raw()
+                let ib = f.b.raw()
+                if !want {
+                    stk_id.push(ia)
+                    stk_want.push(true)
+                    stk_id.push(ib)
+                    stk_want.push(false)
+                } else {
+                    let av = ia < nf && fvals[ia]
+                    let bv = ib < nf && fvals[ib]
+                    if !av && bv {
+                        let ca = if vis_f[ia] != 0u8 { -1 } else { weights[ia] }
+                        let cb = if vis_t[ib] != 0u8 { -1 } else { weights[ib] }
+                        if ca <= cb {
+                            stk_id.push(ia)
+                            stk_want.push(false)
+                        } else {
+                            stk_id.push(ib)
+                            stk_want.push(true)
+                        }
+                    } else if !av {
+                        stk_id.push(ia)
+                        stk_want.push(false)
+                    } else {
+                        stk_id.push(ib)
+                        stk_want.push(true)
+                    }
+                }
+            }
+            SmtIte => {
+                let ic = f.a.raw()
+                let it = f.b.raw()
+                let ie = f.c.raw()
+                let cv = ic < nf && fvals[ic]
+                stk_id.push(ic)
+                stk_want.push(cv)
+                if cv {
+                    stk_id.push(it)
+                    stk_want.push(want)
+                } else {
+                    stk_id.push(ie)
+                    stk_want.push(want)
+                }
+            }
+        }
+    }
+    active
+}
+
+// =========================================================================
+// 2. Certificate-Guided `OmegaCert` UNSAT Core Extraction & Remapping
+// =========================================================================
+
+pure fn omega_mark_live(
+    nodes List[OmegaNode],
+    nid Int,
+    inout used_active List[UInt8],
+    inout keep List[UInt8],
+) Bool {
+    if nid < 0 || nid >= nodes.len() { return false }
+    let nd = nodes[nid]
+    match nd.kind {
+        OmegaFarkas => {
+            keep[nid] = 1u8
+            for _, w in nd.weights {
+                if w.mult.is_pos() && w.ineq_idx >= 0 && w.ineq_idx < used_active.len() {
+                    used_active[w.ineq_idx] = 1u8
+                }
+            }
+            true
+        }
+        OmegaStrictToLe | OmegaGcdTighten => {
+            used_active.push(0u8)
+            let ok = omega_mark_live(nodes, nd.child_a, used_active, keep)
+            let pushed_used = used_active.pop() ?? 0u8
+            if !ok { return false }
+            if pushed_used != 0u8 {
+                keep[nid] = 1u8
+                if nd.src_idx >= 0 && nd.src_idx < used_active.len() {
+                    used_active[nd.src_idx] = 1u8
+                }
+            }
+            true
+        }
+        OmegaCombine => {
+            used_active.push(0u8)
+            let ok = omega_mark_live(nodes, nd.child_a, used_active, keep)
+            let pushed_used = used_active.pop() ?? 0u8
+            if !ok { return false }
+            if pushed_used != 0u8 {
+                keep[nid] = 1u8
+                for _, w in nd.weights {
+                    if w.mult.is_pos() && w.ineq_idx >= 0 && w.ineq_idx < used_active.len() {
+                        used_active[w.ineq_idx] = 1u8
+                    }
+                }
+            }
+            true
+        }
+        OmegaCaseSplit => {
+            used_active.push(0u8)
+            let ok_a = omega_mark_live(nodes, nd.child_a, used_active, keep)
+            let pa = used_active.pop() ?? 0u8
+            if !ok_a { return false }
+            if pa == 0u8 {
+                keep[nid] = 2u8
+                return true
+            }
+            used_active.push(0u8)
+            let ok_b = omega_mark_live(nodes, nd.child_b, used_active, keep)
+            discard used_active.pop()
+            if !ok_b { return false }
+            keep[nid] = 1u8
+            true
+        }
+        OmegaDiseqSplit => {
+            used_active.push(0u8)
+            let ok_a = omega_mark_live(nodes, nd.child_a, used_active, keep)
+            discard used_active.pop()
+            if !ok_a { return false }
+            used_active.push(0u8)
+            let ok_b = omega_mark_live(nodes, nd.child_b, used_active, keep)
+            discard used_active.pop()
+            if !ok_b { return false }
+            keep[nid] = 1u8
+            true
+        }
+    }
+}
+
+pure fn omega_remap_weights(weights List[FarkasWeight], idx_map List[Int]) Option[List[FarkasWeight]] {
+    var out List[FarkasWeight] = []
+    for _, w in weights {
+        if w.mult.is_pos() {
+            if w.ineq_idx < 0 || w.ineq_idx >= idx_map.len() { return None }
+            let mapped = idx_map[w.ineq_idx]
+            if mapped < 0 { return None }
+            out.push(FarkasWeight { ineq_idx = mapped, mult = w.mult })
+        }
+    }
+    Some(out)
+}
+
+pure fn omega_rebuild_remapped(
+    old_nodes List[OmegaNode],
+    nid Int,
+    keep List[UInt8],
+    cur_new_len Int,
+    inout idx_map List[Int],
+    inout new_nodes List[OmegaNode],
+) Option[Int] {
+    if nid < 0 || nid >= old_nodes.len() { return None }
+    let nd = old_nodes[nid]
+    let k = keep[nid]
+    if k == 0u8 || k == 2u8 {
+        idx_map.push(-1)
+        let res = omega_rebuild_remapped(old_nodes, nd.child_a, keep, cur_new_len, idx_map, new_nodes)
+        discard idx_map.pop()
+        return res
+    }
+    match nd.kind {
+        OmegaFarkas => {
+            let nw = omega_remap_weights(nd.weights, idx_map)?
+            let out_id = new_nodes.len()
+            new_nodes.push(OmegaNode.farkas(nw))
+            Some(out_id)
+        }
+        OmegaStrictToLe => {
+            if nd.src_idx < 0 || nd.src_idx >= idx_map.len() { return None }
+            let nsrc = idx_map[nd.src_idx]
+            if nsrc < 0 { return None }
+            idx_map.push(cur_new_len)
+            let ca = omega_rebuild_remapped(
+                old_nodes,
+                nd.child_a,
+                keep,
+                wrapping { cur_new_len + 1 },
+                idx_map,
+                new_nodes
+            )
+            discard idx_map.pop()
+            let child_id = ca?
+            let out_id = new_nodes.len()
+            new_nodes.push(OmegaNode.strict_to_le(nsrc, child_id))
+            Some(out_id)
+        }
+        OmegaGcdTighten => {
+            if nd.src_idx < 0 || nd.src_idx >= idx_map.len() { return None }
+            let nsrc = idx_map[nd.src_idx]
+            if nsrc < 0 { return None }
+            idx_map.push(cur_new_len)
+            let ca = omega_rebuild_remapped(
+                old_nodes,
+                nd.child_a,
+                keep,
+                wrapping { cur_new_len + 1 },
+                idx_map,
+                new_nodes
+            )
+            discard idx_map.pop()
+            let child_id = ca?
+            let out_id = new_nodes.len()
+            new_nodes.push(OmegaNode.gcd_tighten(nsrc, nd.divisor, child_id))
+            Some(out_id)
+        }
+        OmegaCombine => {
+            let nw = omega_remap_weights(nd.weights, idx_map)?
+            idx_map.push(cur_new_len)
+            let ca = omega_rebuild_remapped(
+                old_nodes,
+                nd.child_a,
+                keep,
+                wrapping { cur_new_len + 1 },
+                idx_map,
+                new_nodes
+            )
+            discard idx_map.pop()
+            let child_id = ca?
+            let out_id = new_nodes.len()
+            new_nodes.push(OmegaNode.combine(nw, child_id))
+            Some(out_id)
+        }
+        OmegaCaseSplit | OmegaDiseqSplit => {
+            idx_map.push(cur_new_len)
+            let ca_opt = omega_rebuild_remapped(
+                old_nodes,
+                nd.child_a,
+                keep,
+                wrapping { cur_new_len + 1 },
+                idx_map,
+                new_nodes
+            )
+            discard idx_map.pop()
+            let ca = ca_opt?
+            idx_map.push(cur_new_len)
+            let cb_opt = omega_rebuild_remapped(
+                old_nodes,
+                nd.child_b,
+                keep,
+                wrapping { cur_new_len + 1 },
+                idx_map,
+                new_nodes
+            )
+            discard idx_map.pop()
+            let cb = cb_opt?
+            let out_id = new_nodes.len()
+            if nd.kind == OmegaCaseSplit {
+                new_nodes.push(OmegaNode.case_split(nd.split_terms, nd.split_k, ca, cb))
+            } else {
+                new_nodes.push(OmegaNode.diseq_split(nd.src_idx, ca, cb))
+            }
+            Some(out_id)
+        }
+    }
+}
+
+pure fn omega_prune_and_remap_one(
+    ocert OmegaCert,
+    base_idx_map List[Int],
+    new_base_len Int,
+) Option[OmegaCert] {
+    var used_active List[UInt8] = []
+    var i = 0
+    while i < base_idx_map.len() {
+        used_active.push(0u8)
+        i = wrapping { i + 1 }
+    }
+    var keep List[UInt8] = []
+    var ni = 0
+    while ni < ocert.nodes.len() {
+        keep.push(0u8)
+        ni = wrapping { ni + 1 }
+    }
+    if !omega_mark_live(ocert.nodes, ocert.root, used_active, keep) {
+        return None
+    }
+    var idx_map = base_idx_map
+    var new_nodes List[OmegaNode] = []
+    let new_root = omega_rebuild_remapped(ocert.nodes, ocert.root, keep, new_base_len, idx_map, new_nodes)?
+    Some(OmegaCert.new(new_nodes, new_root))
+}
+
+/// Extracts the exact LIA UNSAT core from `ocert` (and any `BridgeLiaToEuf` certificates)
+/// and remaps all inequality indices to the minimized subset of `lia_lits`.
+pure fn smt_minimize_omega_lemma(
+    lia_lits List[Int],
+    bridges List[SmtBridgeStep],
+    ocert OmegaCert,
+) (List[Int], List[SmtBridgeStep], OmegaCert) {
+    let n_orig = lia_lits.len()
+    if n_orig == 0 {
+        return (lia_lits, bridges, ocert)
+    }
+    var used_base List[UInt8] = []
+    var i = 0
+    while i < n_orig {
+        used_base.push(0u8)
+        i = wrapping { i + 1 }
+    }
+    // 1. Mark base LIA inequalities used by every BridgeLiaToEuf
+    var e2l_count = 0
+    for _, br in bridges {
+        match br.kind {
+            BridgeEufToLia => {
+                e2l_count = wrapping { e2l_count + 1 }
+            }
+            BridgeLiaToEuf => {
+                var ua List[UInt8] = []
+                let tot = wrapping { n_orig + e2l_count * 2 }
+                var k = 0
+                while k < tot {
+                    ua.push(0u8)
+                    k = wrapping { k + 1 }
+                }
+                var kp List[UInt8] = []
+                var nk = 0
+                while nk < br.omega.nodes.len() {
+                    kp.push(0u8)
+                    nk = wrapping { nk + 1 }
+                }
+                if !omega_mark_live(br.omega.nodes, br.omega.root, ua, kp) {
+                    return (lia_lits, bridges, ocert)
+                }
+                var bi = 0
+                while bi < n_orig {
+                    if ua[bi] != 0u8 { used_base[bi] = 1u8 }
+                    bi = wrapping { bi + 1 }
+                }
+            }
+        }
+    }
+    // 2. Mark base LIA inequalities used by final `ocert`
+    let tot_final = wrapping { n_orig + e2l_count * 2 }
+    var ua_final List[UInt8] = []
+    var fi = 0
+    while fi < tot_final {
+        ua_final.push(0u8)
+        fi = wrapping { fi + 1 }
+    }
+    var kp_final List[UInt8] = []
+    var fn_i = 0
+    while fn_i < ocert.nodes.len() {
+        kp_final.push(0u8)
+        fn_i = wrapping { fn_i + 1 }
+    }
+    if !omega_mark_live(ocert.nodes, ocert.root, ua_final, kp_final) {
+        return (lia_lits, bridges, ocert)
+    }
+    var bi2 = 0
+    while bi2 < n_orig {
+        if ua_final[bi2] != 0u8 { used_base[bi2] = 1u8 }
+        bi2 = wrapping { bi2 + 1 }
+    }
+    // 3. Build compressed `min_lits` & base index map
+    var min_lits List[Int] = []
+    var base_map List[Int] = []
+    var ui = 0
+    while ui < n_orig {
+        if used_base[ui] != 0u8 {
+            base_map.push(min_lits.len())
+            min_lits.push(lia_lits[ui])
+        } else {
+            base_map.push(-1)
+        }
+        ui = wrapping { ui + 1 }
+    }
+    if min_lits.len() == 0 && bridges.len() == 0 {
+        min_lits.push(lia_lits[0])
+        base_map[0] = 0
+    }
+    // Skip rebuild only if nothing was pruned and no strict wrappers existed
+    if min_lits.len() == n_orig && bridges.len() == 0 {
+        return (lia_lits, bridges, ocert)
+    }
+    // 4. Remap any BridgeLiaToEuf certs
+    var new_bridges List[SmtBridgeStep] = []
+    var cur_e2l = 0
+    for _, br in bridges {
+        match br.kind {
+            BridgeEufToLia => {
+                cur_e2l = wrapping { cur_e2l + 1 }
+                new_bridges.push(br)
+            }
+            BridgeLiaToEuf => {
+                var bmap = base_map
+                var ek = 0
+                let lim = wrapping { cur_e2l * 2 }
+                while ek < lim {
+                    bmap.push(wrapping { min_lits.len() + ek })
+                    ek = wrapping { ek + 1 }
+                }
+                match omega_prune_and_remap_one(br.omega, bmap, wrapping { min_lits.len() + lim }) {
+                    Some(remapped) => {
+                        new_bridges.push(SmtBridgeStep.lia_to_euf(br.lhs, br.rhs, remapped))
+                    }
+                    None => return (lia_lits, bridges, ocert)
+                }
+            }
+        }
+    }
+    // 5. Remap final `ocert`
+    var final_map = base_map
+    var ek2 = 0
+    let lim2 = wrapping { e2l_count * 2 }
+    while ek2 < lim2 {
+        final_map.push(wrapping { min_lits.len() + ek2 })
+        ek2 = wrapping { ek2 + 1 }
+    }
+    var new_nodes List[OmegaNode] = []
+    match omega_rebuild_remapped(
+        ocert.nodes,
+        ocert.root,
+        kp_final,
+        wrapping { min_lits.len() + lim2 },
+        final_map,
+        new_nodes
+    ) {
+        Some(new_root) => (min_lits, new_bridges, OmegaCert.new(new_nodes, new_root))
+        None => (lia_lits, bridges, ocert)
+    }
+}
+
+// =========================================================================
+// 3. Certificate-Guided `EufCert` UNSAT Core Extraction & Remapping
+// =========================================================================
+
+pure fn euf_mark_used_eqs(ecert EufCert, n_orig Int, inout used List[UInt8]) {
+    for _, st in ecert.steps {
+        if st.kind == EufAssertEq && st.ref_a >= 0 && st.ref_a < n_orig {
+            used[st.ref_a] = 1u8
+        }
+    }
+}
+
+pure fn euf_remap_cert(ecert EufCert, n_orig Int, new_n Int, eq_map List[Int]) Option[EufCert] {
+    var out List[EufStep] = []
+    for _, st in ecert.steps {
+        if st.kind == EufAssertEq {
+            let nref = if st.ref_a >= 0 && st.ref_a < n_orig {
+                let m = eq_map[st.ref_a]
+                if m < 0 { return None }
+                m
+            } else if st.ref_a >= n_orig {
+                wrapping { new_n + (st.ref_a - n_orig) }
+            } else {
+                return None
+            }
+            out.push(EufStep.assert_eq(st.lhs, st.rhs, nref))
+        } else {
+            out.push(st)
+        }
+    }
+    Some(EufCert.new(out))
+}
+
+pure fn euf_compact_eqs(
+    euf_eq_lits List[Int],
+    bridges List[SmtBridgeStep],
+    extra_cert Option[EufCert],
+) Option[(List[Int], List[Int], List[SmtBridgeStep])] {
+    let n_orig = euf_eq_lits.len()
+    var used List[UInt8] = []
+    var i = 0
+    while i < n_orig {
+        used.push(0u8)
+        i = wrapping { i + 1 }
+    }
+    for _, br in bridges {
+        if br.kind == BridgeEufToLia { euf_mark_used_eqs(br.euf, n_orig, used) }
+    }
+    match extra_cert {
+        Some(ec) => euf_mark_used_eqs(ec, n_orig, used)
+        None => {}
+    }
+    var min_lits List[Int] = []
+    var eq_map List[Int] = []
+    var ui = 0
+    while ui < n_orig {
+        if used[ui] != 0u8 {
+            eq_map.push(min_lits.len())
+            min_lits.push(euf_eq_lits[ui])
+        } else {
+            eq_map.push(-1)
+        }
+        ui = wrapping { ui + 1 }
+    }
+    let new_n = min_lits.len()
+    var new_bridges List[SmtBridgeStep] = []
+    for _, br in bridges {
+        if br.kind == BridgeEufToLia {
+            let rc = euf_remap_cert(br.euf, n_orig, new_n, eq_map)?
+            new_bridges.push(SmtBridgeStep.euf_to_lia(br.lhs, br.rhs, rc))
+        } else {
+            new_bridges.push(br)
+        }
+    }
+    Some((min_lits, eq_map, new_bridges))
+}
+
+/// Extracts ONLY the EUF equalities actually cited by `ecert` (and any `BridgeEufToLia`
+/// certificates) plus the single contradicted disequality literal `neq_lit`.
+pure fn smt_minimize_euf_lemma(
+    euf_eq_lits List[Int],
+    neq_lit Int,
+    bridges List[SmtBridgeStep],
+    ecert EufCert,
+) (List[Int], List[SmtBridgeStep], EufCert) {
+    match euf_compact_eqs(euf_eq_lits, bridges, Some(ecert)) {
+        Some((mut_lits, eq_map, new_bridges)) => {
+            var min_lits = mut_lits
+            match euf_remap_cert(ecert, euf_eq_lits.len(), min_lits.len(), eq_map) {
+                Some(rc) => {
+                    min_lits.push(neq_lit)
+                    return (min_lits, new_bridges, rc)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    var fallback = euf_eq_lits
+    fallback.push(neq_lit)
+    (fallback, bridges, ecert)
+}
+
+/// Also minimizes `euf_eq_lits` referenced by `BridgeEufToLia` steps in an LIA conflict lemma.
+pure fn smt_minimize_euf_bridges_for_lia(
+    euf_eq_lits List[Int],
+    bridges List[SmtBridgeStep],
+) (List[Int], List[SmtBridgeStep]) {
+    if euf_eq_lits.len() == 0 || bridges.len() == 0 {
+        return ([], bridges)
+    }
+    match euf_compact_eqs(euf_eq_lits, bridges, None) {
+        Some((min_euf, _, new_bridges)) => (min_euf, new_bridges)
+        None => (euf_eq_lits, bridges)
+    }
+}
+
+// =========================================================================
+// 4. Independent `SmtModel` Verification
+// =========================================================================
+
+pure fn smt_eval_atom(prob SmtProblem, at SmtAtom, model SmtModel) Option[Bool] {
+    match at.kind {
+        SmtAtomEq | SmtAtomNeq => {
+            let li = at.euf_lhs.raw()
+            let ri = at.euf_rhs.raw()
+            if li >= model.euf_vals.len() || ri >= model.euf_vals.len() { return None }
+            let eq = model.euf_vals[li] == model.euf_vals[ri]
+            Some(if at.kind == SmtAtomEq { eq } else { !eq })
+        }
+        SmtAtomLe | SmtAtomLt => {
+            if model.lia_vals.len() < prob.num_lia_vars { return None }
+            let s = lia_eval_terms(at.terms, model.lia_vals)
+            Some(if at.kind == SmtAtomLe { s.le(at.rhs) } else { s.lt(at.rhs) })
+        }
+        SmtAtomBv => {
+            let bq = BvQuery { num_vars = prob.bv_query.num_vars, terms = prob.bv_query.terms, atoms = [at.bv_atom] }
+            Some(BvSolver.verify_model(bq, model.bv_vals))
+        }
+    }
+}
+
+/// Independently checks that `model` satisfies every assertion, EUF congruence,
+/// LIA inequality, BV predicate, and shared EUF<->LIA consistency of `prob`.
+pure fn smt_verify_model(prob SmtProblem, model SmtModel) Bool {
+    if model.bool_vals.len() < prob.num_bool_vars || model.euf_vals.len() < prob.euf_terms.len() { return false }
+    for i, t1 in prob.euf_terms {
+        var j = wrapping { i + 1 }
+        while j < prob.euf_terms.len() {
+            let t2 = prob.euf_terms[j]
+            if t1.sym == t2.sym && t1.args.len() == t2.args.len() {
+                var eq = true
+                for k, a1 in t1.args {
+                    let a2 = t2.args[k]
+                    if a1.raw() >= model.euf_vals.len() || a2.raw() >= model.euf_vals.len()
+                        || model.euf_vals[a1.raw()] != model.euf_vals[a2.raw()] {
+                        eq = false
+                        break
+                    }
+                }
+                if eq && model.euf_vals[i] != model.euf_vals[j] { return false }
+            }
+            j = wrapping { j + 1 }
+        }
+    }
+    for i, lv1 in prob.term_lia_var {
+        if lv1 >= 0 {
+            if lv1 >= model.lia_vals.len() { return false }
+            var j = wrapping { i + 1 }
+            while j < prob.term_lia_var.len() {
+                let lv2 = prob.term_lia_var[j]
+                if lv2 >= 0 {
+                    if lv2 >= model.lia_vals.len()
+                        || (model.euf_vals[i] == model.euf_vals[j]) != model.lia_vals[lv1].eq(model.lia_vals[lv2]) {
+                        return false
+                    }
+                }
+                j = wrapping { j + 1 }
+            }
+        }
+    }
+    var atom_vals List[Bool] = []
+    for _, at in prob.atoms {
+        match smt_eval_atom(prob, at, model) { Some(b) => atom_vals.push(b) None => return false }
+    }
+    var fvals List[Bool] = []
+    for _, f in prob.forms {
+        let v = match f.kind {
+            SmtBoolConst => f.bool_val
+            SmtBoolVar => f.idx >= 0 && f.idx < model.bool_vals.len() && model.bool_vals[f.idx]
+            SmtAtomRef => f.idx >= 0 && f.idx < atom_vals.len() && atom_vals[f.idx]
+            SmtNot => f.a.raw() < fvals.len() && !fvals[f.a.raw()]
+            SmtAnd => {
+                var ok = true
+                for _, ch in f.args { if ch.raw() >= fvals.len() || !fvals[ch.raw()] { ok = false; break } }
+                ok
+            }
+            SmtOr => {
+                var ok = false
+                for _, ch in f.args { if ch.raw() < fvals.len() && fvals[ch.raw()] { ok = true; break } }
+                ok
+            }
+            SmtImplies => f.a.raw() < fvals.len() && f.b.raw() < fvals.len()
+                && (!fvals[f.a.raw()] || fvals[f.b.raw()])
+            SmtIte => {
+                if f.a.raw() >= fvals.len() || f.b.raw() >= fvals.len() || f.c.raw() >= fvals.len() { return false }
+                if fvals[f.a.raw()] { fvals[f.b.raw()] } else { fvals[f.c.raw()] }
+            }
+        }
+        fvals.push(v)
+    }
+    for _, af in prob.assertions {
+        if af.raw() >= fvals.len() || !fvals[af.raw()] { return false }
+    }
+    true
+}
