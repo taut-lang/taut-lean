@@ -1,0 +1,383 @@
+// formal_core/smt2_array.taut
+// Lean-independent, self-certifying Array Theory (`(Array Int Int)`, `(Array Int Bool)`)
+// Read-over-Write lowering, bounded fixpoint axiom instantiation, array model extraction,
+// and exact power-of-2 bitvector division/remainder lowering helpers.
+//
+// Soundness Guarantee:
+//   - Every instantiated Read-over-Write / constant-array / array-ite axiom is a valid
+//     theorem of McCarthy's Theory of Arrays; UNSAT proofs remain 100% verified by `SmtCert`.
+//   - Bare array equality (`=` / `distinct` on arrays) fails closed to `Unknown` so
+//     extensionality is never assumed unsoundly.
+//   - Every SAT model is independently re-evaluated on the original AST by `Smt2Model.verify_script`.
+
+record LowerArrSelect {
+    arr_t    TermId
+    idx_t    TermId
+    idx_lv   LowerVal
+    idx_var  Int
+    is_bool  Bool
+    ret_var  VarId
+    ret_term TermId
+    ret_form SmtFormId
+}
+
+record LowerArrStore {
+    res_t   TermId
+    base_t  TermId
+    idx_t   TermId
+    idx_lv  LowerVal
+    is_bool Bool
+    val_lv  LowerVal
+}
+
+record LowerArrConst {
+    res_t   TermId
+    is_bool Bool
+    val_lv  LowerVal
+}
+
+record LowerArrIte {
+    res_t   TermId
+    cond_f  SmtFormId
+    then_t  TermId
+    else_t  TermId
+    is_bool Bool
+}
+
+impl BigNat {
+    /// Returns `k` in `0..w-1` iff `self == 2^k` (exact power of two), else `-1`.
+    pure fn bv_log2_exact(self, w Int) Int {
+        if self.is_zero() || w < 1 || w > 4096 { return -1 }
+        var found = -1
+        var k = 0
+        while k < w {
+            if !self.shift_right(BigNat.from_int(k)).bit_and(BigNat.one()).is_zero() {
+                if found >= 0 { return -1 }
+                found = k
+            }
+            k = k + 1
+        }
+        found
+    }
+}
+
+impl Smt2Script {
+    /// Scans `self` to determine whether EUF terms (`has_uf`) or Bool EUF tags (`has_bool_uf`)
+    /// are needed for UF declarations or `(Array Int Int|Bool)` expressions.
+    pure fn needs_euf(self) (Bool, Bool) {
+        var has_uf = false
+        var has_bool_uf = false
+        for _, d in self.decls {
+            if d.arg_sorts.len() > 0 {
+                has_uf = true
+                if d.ret_sort.kind == SortBool { has_bool_uf = true }
+            }
+            if d.ret_sort.kind == SortArrInt { has_uf = true }
+            if d.ret_sort.kind == SortArrBool {
+                has_uf = true
+                has_bool_uf = true
+            }
+        }
+        for _, e in self.exprs {
+            if e.kind == E2App {
+                if e.name.match("select" | "store" | "__arr_const_int") {
+                    has_uf = true
+                } else if e.name == "__arr_const_bool" {
+                    has_uf = true
+                    has_bool_uf = true
+                }
+            }
+        }
+        (has_uf, has_bool_uf)
+    }
+}
+
+impl LowerCtx {
+    pure fn purify_bool_to_euf(inout self, v LowerVal) TermId {
+        let sym = self.next_euf_sym
+        self.next_euf_sym = wrapping { self.next_euf_sym + 1 }
+        let bt = self.prob.mk_euf_const(sym)
+        let eq_t = self.prob.mk_eq(bt, self.uf_true_t)
+        let eq_f = self.prob.mk_eq(bt, self.uf_false_t)
+        let imp_t = self.prob.mk_implies(v.form_id, eq_t)
+        let nv = self.prob.mk_not(v.form_id)
+        let imp_f = self.prob.mk_implies(nv, eq_f)
+        self.prob.assert_form(imp_t)
+        self.prob.assert_form(imp_f)
+        bt
+    }
+
+    pure fn lower_arr_select_raw(inout self, arr_t TermId, idx_lv LowerVal, is_bool Bool) LowerVal {
+        let (idx_t, idx_var) = self.purify_int_to_euf(idx_lv)
+        for _, ex in self.arr_selects {
+            if ex.arr_t == arr_t && ex.idx_t == idx_t && ex.is_bool == is_bool {
+                if is_bool { return LowerVal.mk_bool(ex.ret_form) }
+                return LowerVal.mk_shared_int(ex.ret_var, ex.ret_term)
+            }
+        }
+        let fsym = if is_bool { 51 } else { 50 }
+        let sel_t = self.prob.mk_euf_app(fsym, [arr_t, idx_t])
+        if is_bool {
+            let eq_true = self.prob.mk_eq(sel_t, self.uf_true_t)
+            self.arr_selects.push(LowerArrSelect {
+                    arr_t, idx_t, idx_lv, idx_var, is_bool = true,
+                    ret_var = VarId.from(0), ret_term = sel_t, ret_form = eq_true,
+            })
+            return LowerVal.mk_bool(eq_true)
+        }
+        let ex_v = self.prob.term_lia_var[sel_t.raw()]
+        let vid = if ex_v >= 0 {
+            VarId.from(ex_v)
+        } else {
+            let nv = self.prob.mk_lia_var()
+            self.prob.link_euf_lia(sel_t, nv)
+            nv
+        }
+        self.arr_selects.push(LowerArrSelect {
+                arr_t, idx_t, idx_lv, idx_var, is_bool = false,
+                ret_var = vid, ret_term = sel_t, ret_form = SmtFormId.from(0),
+        })
+        LowerVal.mk_shared_int(vid, sel_t)
+    }
+
+    pure fn lower_arr_select(inout self, arr LowerVal, idx LowerVal) Result[LowerVal, Text] {
+        if idx.kind != LvInt { return Err("select index must be Int") }
+        if arr.kind == LvArrInt { return Ok(self.lower_arr_select_raw(arr.euf_term, idx, false)) }
+        if arr.kind == LvArrBool { return Ok(self.lower_arr_select_raw(arr.euf_term, idx, true)) }
+        Err("select requires (Array Int Int|Bool) operand")
+    }
+
+    pure fn lower_arr_store(inout self, arr LowerVal, idx LowerVal, val LowerVal) Result[LowerVal, Text] {
+        if idx.kind != LvInt { return Err("store index must be Int") }
+        if arr.kind == LvArrInt && val.kind == LvInt {
+            let (idx_t, _) = self.purify_int_to_euf(idx)
+            let (val_t, _) = self.purify_int_to_euf(val)
+            let res_t = self.prob.mk_euf_app(52, [arr.euf_term, idx_t, val_t])
+            var dup = false
+            for _, ex in self.arr_stores { if ex.res_t == res_t { dup = true; break } }
+            if !dup {
+                self.arr_stores.push(LowerArrStore {
+                        res_t, base_t = arr.euf_term, idx_t, idx_lv = idx, is_bool = false, val_lv = val,
+                })
+            }
+            return Ok(LowerVal.mk_arr(res_t, false))
+        }
+        if arr.kind == LvArrBool && val.kind == LvBool {
+            let (idx_t, _) = self.purify_int_to_euf(idx)
+            let val_t = self.purify_bool_to_euf(val)
+            let res_t = self.prob.mk_euf_app(53, [arr.euf_term, idx_t, val_t])
+            var dup = false
+            for _, ex in self.arr_stores { if ex.res_t == res_t { dup = true; break } }
+            if !dup {
+                self.arr_stores.push(LowerArrStore {
+                        res_t, base_t = arr.euf_term, idx_t, idx_lv = idx, is_bool = true, val_lv = val,
+                })
+            }
+            return Ok(LowerVal.mk_arr(res_t, true))
+        }
+        Err("store sort mismatch")
+    }
+
+    pure fn lower_arr_const(inout self, is_bool Bool, val LowerVal) Result[LowerVal, Text] {
+        if is_bool {
+            if val.kind != LvBool { return Err("as const (Array Int Bool) expects Bool") }
+            let val_t = self.purify_bool_to_euf(val)
+            let res_t = self.prob.mk_euf_app(55, [val_t])
+            var dup = false
+            for _, ex in self.arr_consts { if ex.res_t == res_t { dup = true; break } }
+            if !dup { self.arr_consts.push(LowerArrConst { res_t, is_bool = true, val_lv = val }) }
+            return Ok(LowerVal.mk_arr(res_t, true))
+        }
+        if val.kind != LvInt { return Err("as const (Array Int Int) expects Int") }
+        let (val_t, _) = self.purify_int_to_euf(val)
+        let res_t = self.prob.mk_euf_app(54, [val_t])
+        var dup = false
+        for _, ex in self.arr_consts { if ex.res_t == res_t { dup = true; break } }
+        if !dup { self.arr_consts.push(LowerArrConst { res_t, is_bool = false, val_lv = val }) }
+        Ok(LowerVal.mk_arr(res_t, false))
+    }
+
+    pure fn lower_arr_ite(inout self, c LowerVal, t LowerVal, e LowerVal) Result[LowerVal, Text] {
+        let is_bool = t.kind == LvArrBool
+        if t.euf_term == e.euf_term { return Ok(t) }
+        let sym = self.next_euf_sym
+        self.next_euf_sym = wrapping { self.next_euf_sym + 1 }
+        let res_t = self.prob.mk_euf_const(sym)
+        let eq_t = self.prob.mk_eq(res_t, t.euf_term)
+        let eq_e = self.prob.mk_eq(res_t, e.euf_term)
+        let imp_t = self.prob.mk_implies(c.form_id, eq_t)
+        let nc = self.prob.mk_not(c.form_id)
+        let imp_e = self.prob.mk_implies(nc, eq_e)
+        self.prob.assert_form(imp_t)
+        self.prob.assert_form(imp_e)
+        self.arr_ites.push(LowerArrIte {
+                res_t, cond_f = c.form_id, then_t = t.euf_term, else_t = e.euf_term, is_bool,
+        })
+        Ok(LowerVal.mk_arr(res_t, is_bool))
+    }
+
+    /// Bounded fixpoint Read-over-Write, constant-array, and array-ite axiom instantiation.
+    pure fn instantiate_array_axioms(inout self) Result[Bool, Text] {
+        if self.arr_selects.len() == 0 { return Ok(true) }
+        var axioms = 0
+        var si = 0
+        while si < self.arr_selects.len() {
+            if self.arr_selects.len() > 256 || axioms > 256 {
+                return Err("array Read-over-Write axiom cap exceeded")
+            }
+            let sel = self.arr_selects[si]
+            let sel_lv = if sel.is_bool {
+                LowerVal.mk_bool(sel.ret_form)
+            } else {
+                LowerVal.mk_shared_int(sel.ret_var, sel.ret_term)
+            }
+            for _, ac in self.arr_consts {
+                if ac.res_t == sel.arr_t && ac.is_bool == sel.is_bool {
+                    let eq_v = self.mk_val_eq_form(sel_lv, ac.val_lv)?
+                    self.prob.assert_form(eq_v)
+                    axioms = wrapping { axioms + 1 }
+                }
+            }
+            for _, st in self.arr_stores {
+                if st.res_t == sel.arr_t && st.is_bool == sel.is_bool {
+                    let eq_i = self.mk_lin_eq_form(st.idx_lv, sel.idx_lv)
+                    let eq_v = self.mk_val_eq_form(sel_lv, st.val_lv)?
+                    let row1 = self.prob.mk_implies(eq_i, eq_v)
+                    self.prob.assert_form(row1)
+                    let base_lv = self.lower_arr_select_raw(st.base_t, sel.idx_lv, sel.is_bool)
+                    let eq_b = self.mk_val_eq_form(sel_lv, base_lv)?
+                    let neq_i = self.prob.mk_not(eq_i)
+                    let row2 = self.prob.mk_implies(neq_i, eq_b)
+                    self.prob.assert_form(row2)
+                    axioms = wrapping { axioms + 2 }
+                }
+            }
+            for _, ai in self.arr_ites {
+                if ai.res_t == sel.arr_t && ai.is_bool == sel.is_bool {
+                    let then_lv = self.lower_arr_select_raw(ai.then_t, sel.idx_lv, sel.is_bool)
+                    let else_lv = self.lower_arr_select_raw(ai.else_t, sel.idx_lv, sel.is_bool)
+                    let eq_t = self.mk_val_eq_form(sel_lv, then_lv)?
+                    let eq_e = self.mk_val_eq_form(sel_lv, else_lv)?
+                    let imp_t = self.prob.mk_implies(ai.cond_f, eq_t)
+                    let nc = self.prob.mk_not(ai.cond_f)
+                    let imp_e = self.prob.mk_implies(nc, eq_e)
+                    self.prob.assert_form(imp_t)
+                    self.prob.assert_form(imp_e)
+                    axioms = wrapping { axioms + 2 }
+                }
+            }
+            si = wrapping { si + 1 }
+        }
+        Ok(true)
+    }
+
+    pure fn build_arr_model_val(
+        self,
+        arr_euf_term Int,
+        is_bool Bool,
+        lia_vals List[BigInt],
+        euf_vals List[Int],
+        true_cls Int,
+    ) Smt2Val {
+        let a_cls = if arr_euf_term >= 0 && arr_euf_term < euf_vals.len() { euf_vals[arr_euf_term] } else { -1 }
+        var keys List[BigInt] = []
+        var ivals List[BigInt] = []
+        var bvals List[Bool] = []
+        for _, sel in self.arr_selects {
+            if sel.is_bool == is_bool && sel.arr_t.raw() < euf_vals.len() && euf_vals[sel.arr_t.raw()] == a_cls {
+                let kv = if sel.idx_var >= 0
+                    && sel.idx_var < lia_vals.len() { lia_vals[sel.idx_var] } else { BigInt.zero() }
+                keys.push(kv)
+                if is_bool {
+                    let rb = sel.ret_term.raw() < euf_vals.len() && euf_vals[sel.ret_term.raw()] == true_cls
+                    bvals.push(rb)
+                } else {
+                    let rv = if sel.ret_var.raw() < lia_vals.len() { lia_vals[sel.ret_var.raw()] } else { BigInt.zero() }
+                    ivals.push(rv)
+                }
+            }
+        }
+        if is_bool { Smt2Val.mk_arr_bool(false, keys, bvals) } else { Smt2Val.mk_arr_int(BigInt.zero(), keys, ivals) }
+    }
+
+    pure fn lower_bv_udiv_urem(inout self, is_div Bool, a LowerVal, b LowerVal) Result[LowerVal, Text] {
+        if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 || a.bv_w > 256 {
+            return Err("bvudiv/bvurem sort/width mismatch")
+        }
+        let w = a.bv_w
+        if a.bv_is_c && b.bv_is_c {
+            let res = if b.bv_cval.is_zero() {
+                if is_div { smt2_bv_mask(w) } else { a.bv_cval }
+            } else {
+                let (q, r) = a.bv_cval.div_rem(b.bv_cval)
+                if is_div { q } else { r }
+            }
+            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, res), w, res))
+        }
+        if b.bv_is_c {
+            if b.bv_cval.is_zero() {
+                if is_div {
+                    let ones = smt2_bv_mask(w)
+                    return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, ones), w, ones))
+                }
+                return Ok(a)
+            }
+            let k = b.bv_cval.bv_log2_exact(w)
+            if k == 0 {
+                if is_div { return Ok(a) }
+                return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, BigNat.zero()), w, BigNat.zero()))
+            }
+            if k > 0 {
+                if is_div {
+                    let csh = self.prob.bv_query.mk_const_int(w, k)
+                    return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_lshr(a.bv_id, csh), w))
+                }
+                let cm = self.prob.bv_query.mk_const(w, smt2_bv_mask(k))
+                return Ok(LowerVal.mk_bv(self.prob.bv_query.mk_and(a.bv_id, cm), w))
+            }
+        }
+        Err(if is_div { "non-power-of-2 bvudiv unsupported" } else { "non-power-of-2 bvurem unsupported" })
+    }
+
+    pure fn lower_bvmul(inout self, a LowerVal, b LowerVal) Result[LowerVal, Text] {
+        if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 || a.bv_w > 256 {
+            return Err("bvmul sort/width mismatch")
+        }
+        let w = a.bv_w
+        if a.bv_is_c && b.bv_is_c {
+            let prod = a.bv_cval.mul(b.bv_cval).bit_and(smt2_bv_mask(w))
+            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, prod), w, prod))
+        }
+        let (x, c) = if a.bv_is_c {
+            (b, a.bv_cval)
+        } else if b.bv_is_c {
+            (a, b.bv_cval)
+        } else {
+            return Err("non-constant bvmul unsupported")
+        }
+        if c.is_zero() {
+            return Ok(LowerVal.mk_bv_const(self.prob.bv_query.mk_const(w, BigNat.zero()), w, BigNat.zero()))
+        }
+        if c.is_one() { return Ok(x) }
+        var shifts List[Int] = []
+        var k = 0
+        while k < w {
+            if !c.shift_right(BigNat.from_int(k)).bit_and(BigNat.one()).is_zero() {
+                shifts.push(k)
+                if shifts.len() > 12 { return Err("bvmul constant popcount too high") }
+            }
+            k = k + 1
+        }
+        var acc = BvTermId.from(0)
+        for i, sh in shifts {
+            let term = if sh == 0 {
+                x.bv_id
+            } else {
+                let csh = self.prob.bv_query.mk_const_int(w, sh)
+                self.prob.bv_query.mk_shl(x.bv_id, csh)
+            }
+            acc = if i == 0 { term } else { self.prob.bv_query.mk_add(acc, term) }
+        }
+        Ok(LowerVal.mk_bv(acc, w))
+    }
+}
