@@ -4,7 +4,7 @@
 import std.text
 import taut_lean.formal_core.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag}
-import taut_lean.lean_meta.{InstanceSynth, Unifier}
+import taut_lean.lean_meta.{InstanceSynth, Unifier, MVarId}
 
 impl Elaborator {
     pure fn elab_ident(
@@ -209,8 +209,17 @@ impl Elaborator {
         let (mut_e, mut_ty) = self.elab_term(arena, cur, None)?
         var cur_e = mut_e
         var cur_ty = mut_ty
-        // Bidirectional expected-type propagation: pre-unify non-dependent return type
-        // (e.g. `Ok 0 : TautResult Int String`, `some 0 : Option Int`) before elaborating args.
+        // Bidirectional expected-type propagation: pre-peel implicit & explicit binders
+        // into placeholder metavariables and unify the return type with `expected`
+        // before elaborating arguments (handles e.g. `Ok 0`, `Nat.pow_le_pow_right (by decide) (by omega)`,
+        // `Nat.mul_le_mul_left _ small`).
+        var use_pre = false
+        var pre_impl_idx List[Int] = []
+        var pre_impl_mids List[MVarId] = []
+        var pre_impl_mvs List[ExprId] = []
+        var pre_impl_is_inst List[Bool] = []
+        var pre_arg_mids List[MVarId] = []
+        var pre_arg_mvs List[ExprId] = []
         match expected {
             Some(exp_ty) => {
                 if !is_explicit && args.len() > 0 {
@@ -218,41 +227,93 @@ impl Elaborator {
                     let (ce0, ct0) = self.insert_implicits(cur_e, cur_ty, lctx)
                     cur_e = ce0
                     cur_ty = ct0
+                    let saved_mctx = self.mctx
                     var peel = cur_ty
                     var ok_peel = true
                     var pi = 0
-                    while pi < args.len() {
+                    var guard = 0
+                    while guard < 64 {
                         peel = self.mctx.whnf_meta(self.ks, peel)
                         let pnd = self.ks.exprs.node(peel)
-                        if pnd.tag != ForallE || self.ks.exprs.binder_info(peel) != Default {
-                            ok_peel = false
+                        if pnd.tag != ForallE {
+                            if pi < args.len() { ok_peel = false }
                             break
                         }
-                        peel = ExprId.from(pnd.b.as(Int))
-                        pi = wrapping { pi + 1 }
+                        let bi = self.ks.exprs.binder_info(peel)
+                        let pdom = ExprId.from(pnd.a.as(Int))
+                        let pbody = ExprId.from(pnd.b.as(Int))
+                        let pbnm = NameId.from(pnd.c.as(Int))
+                        if bi != Default {
+                            let (mid, me) = self.mctx.mk_mvar(self.ks, pbnm, lctx, pdom)
+                            pre_impl_idx.push(pi)
+                            pre_impl_mids.push(mid)
+                            pre_impl_mvs.push(me)
+                            pre_impl_is_inst.push(bi == InstImplicit)
+                            peel = self.ks.exprs.instantiate1(pbody, me)
+                        } else {
+                            if pi >= args.len() { break }
+                            let (mid, me) = self.mctx.mk_mvar(self.ks, pbnm, lctx, pdom)
+                            pre_arg_mids.push(mid)
+                            pre_arg_mvs.push(me)
+                            peel = self.ks.exprs.instantiate1(pbody, me)
+                            pi = wrapping { pi + 1 }
+                        }
+                        guard = wrapping { guard + 1 }
                     }
-                    if ok_peel && !self.ks.exprs.has_loose_bvars(peel) {
-                        let saved_mctx = self.mctx
+                    if ok_peel && pi == args.len() && !self.ks.exprs.has_loose_bvars(peel) {
                         var u = Unifier.default()
                         match u.is_def_eq_meta(self.mctx, self.ks, peel, exp_ty) {
                             Ok(true) => {
+                                use_pre = true
                                 cur_ty = self.mctx.instantiate_mvars(self.ks, cur_ty)
                             }
                             _ => {
                                 self.mctx = saved_mctx
+                                pre_impl_idx = []
+                                pre_impl_mids = []
+                                pre_impl_mvs = []
+                                pre_impl_is_inst = []
+                                pre_arg_mids = []
+                                pre_arg_mvs = []
                             }
                         }
+                    } else {
+                        self.mctx = saved_mctx
+                        pre_impl_idx = []
+                        pre_impl_mids = []
+                        pre_impl_mvs = []
+                        pre_impl_is_inst = []
+                        pre_arg_mids = []
+                        pre_arg_mvs = []
                     }
                 }
             }
             None => {}
         }
-        for _, arg_tid in args {
+        var pre_ii = 0
+        for ai, arg_tid in args {
             if !is_explicit {
-                let lctx = self.build_lctx_named()
-                let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
-                cur_e = ce
-                cur_ty = ct
+                if use_pre {
+                    let lctx = self.build_lctx_named()
+                    while pre_ii < pre_impl_idx.len() && pre_impl_idx[pre_ii] == ai {
+                        cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+                        let ind = self.ks.exprs.node(cur_ty)
+                        if ind.tag != ForallE || self.ks.exprs.binder_info(cur_ty) == Default { break }
+                        let ibody = ExprId.from(ind.b.as(Int))
+                        let me = self.mctx.instantiate_mvars(self.ks, pre_impl_mvs[pre_ii])
+                        if pre_impl_is_inst[pre_ii] {
+                            self.pending_insts.push(PendingInst { mvar = pre_impl_mids[pre_ii], lctx })
+                        }
+                        cur_e = self.ks.exprs.mk_app(cur_e, me)
+                        cur_ty = self.ks.exprs.instantiate1(ibody, me)
+                        pre_ii = wrapping { pre_ii + 1 }
+                    }
+                } else {
+                    let lctx = self.build_lctx_named()
+                    let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
+                    cur_e = ce
+                    cur_ty = ct
+                }
             }
             cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
             let fnd = self.ks.exprs.node(cur_ty)
@@ -260,9 +321,19 @@ impl Elaborator {
                 let and = arena.term(arg_tid)
                 return Err(FrontError.new(FrontTypeMismatch, "cannot apply argument to non-function", and.line, and.col))
             }
-            let dom = ExprId.from(fnd.a.as(Int))
+            let dom = self.mctx.instantiate_mvars(self.ks, ExprId.from(fnd.a.as(Int)))
             let body = ExprId.from(fnd.b.as(Int))
-            let (ae, _) = self.elab_term(arena, arg_tid, Some(dom))?
+            var ae = ExprId.from(0)
+            if use_pre && arena.term(arg_tid).kind == TmHole && ai < pre_arg_mvs.len() {
+                ae = self.mctx.instantiate_mvars(self.ks, pre_arg_mvs[ai])
+            } else {
+                let (ae0, _) = self.elab_term(arena, arg_tid, Some(dom))?
+                ae = ae0
+                if use_pre && ai < pre_arg_mvs.len() {
+                    var u_sync = Unifier.default()
+                    discard u_sync.is_def_eq_meta(self.mctx, self.ks, pre_arg_mvs[ai], ae)
+                }
+            }
             cur_e = self.ks.exprs.mk_app(cur_e, ae)
             cur_ty = self.ks.exprs.instantiate1(body, ae)
             discard self.solve_pending_insts()?
@@ -270,6 +341,21 @@ impl Elaborator {
         }
         if !is_explicit {
             let lctx = self.build_lctx_named()
+            if use_pre {
+                while pre_ii < pre_impl_idx.len() {
+                    cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+                    let ind = self.ks.exprs.node(cur_ty)
+                    if ind.tag != ForallE || self.ks.exprs.binder_info(cur_ty) == Default { break }
+                    let ibody = ExprId.from(ind.b.as(Int))
+                    let me = self.mctx.instantiate_mvars(self.ks, pre_impl_mvs[pre_ii])
+                    if pre_impl_is_inst[pre_ii] {
+                        self.pending_insts.push(PendingInst { mvar = pre_impl_mids[pre_ii], lctx })
+                    }
+                    cur_e = self.ks.exprs.mk_app(cur_e, me)
+                    cur_ty = self.ks.exprs.instantiate1(ibody, me)
+                    pre_ii = wrapping { pre_ii + 1 }
+                }
+            }
             let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
             cur_e = ce
             cur_ty = ct
@@ -315,8 +401,8 @@ impl Elaborator {
             let app = self.ks.exprs.mk_apps(c, [le, re])
             return self.coerce_to_expected(app, bool_c, expected, nd.line, nd.col)
         }
-        // Product type `A × B`
-        if nd.bin_op == OpProd {
+        // Product / Sum types (`A × B`, `A ⊕ B`)
+        if nd.bin_op.match(OpProd | OpSum) {
             let (le, _) = self.elab_term(arena, nd.a, None)?
             let (re, _) = self.elab_term(arena, nd.b, None)?
             let lu0 = self.ensure_sort_u(le)?
@@ -325,12 +411,36 @@ impl Elaborator {
             let (bv, kv) = self.ks.levels.peel_succ(lv0)
             let u = if ku > 0 { self.ks.levels.add_offset(bu, wrapping { ku - 1 }) } else { self.ks.levels.zero() }
             let v = if kv > 0 { self.ks.levels.add_offset(bv, wrapping { kv - 1 }) } else { self.ks.levels.zero() }
-            let pc = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Prod"), [u, v], self.ks.levels)
+            let ty_nm = if nd.bin_op == OpProd { "Prod" } else { "Sum" }
+            let pc = self.ks.exprs.mk_const(self.ks.names.intern_dotted(ty_nm), [u, v], self.ks.levels)
             let res = self.ks.exprs.mk_apps(pc, [le, re])
             let mx0 = self.ks.levels.mk_max(u, v)
             let mx = self.ks.levels.mk_succ(mx0)
             let sty = self.ks.exprs.mk_sort(mx, self.ks.levels)
             return self.coerce_to_expected(res, sty, expected, nd.line, nd.col)
+        }
+        // Function composition `f ∘ g` -> `fun x => f (g x)`
+        if nd.bin_op == OpComp {
+            let (fe, fty) = self.elab_term(arena, nd.a, None)?
+            let (ge, gty) = self.elab_term(arena, nd.b, None)?
+            let gw = self.mctx.whnf_meta(self.ks, gty)
+            let gnd = self.ks.exprs.node(gw)
+            let fw = self.mctx.whnf_meta(self.ks, fty)
+            let fnd = self.ks.exprs.node(fw)
+            if gnd.tag == ForallE && fnd.tag == ForallE {
+                let dom = ExprId.from(gnd.a.as(Int))
+                let cod = ExprId.from(fnd.b.as(Int))
+                let fv = self.ks.lctx.push_decl(dom)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                let g_app = self.ks.exprs.mk_app(ge, fve)
+                let body = self.ks.exprs.mk_app(fe, g_app)
+                let abs_b = self.ks.exprs.abstract_fvars(body, [fv])
+                let x_nm = self.ks.names.intern_dotted("x")
+                let lam = self.ks.exprs.mk_lam(x_nm, dom, abs_b, Default)
+                let arr = self.ks.exprs.mk_forall(x_nm, dom, cod, Default)
+                return self.coerce_to_expected(lam, arr, expected, nd.line, nd.col)
+            }
+            return Err(FrontError.new(FrontTypeMismatch, "`∘` requires function operands", nd.line, nd.col))
         }
         // List cons `a :: xs`
         if nd.bin_op == OpCons {

@@ -160,6 +160,8 @@ record LowerCtx {
     arr_stores   List[LowerArrStore]
     arr_consts   List[LowerArrConst]
     arr_ites     List[LowerArrIte]
+    subst_defs   List[SubstDef]
+    subst_cache  List[Option[LowerVal]]
 }
 
 pure fn smt2_text_in_list(xs List[Text], target Text) Bool {
@@ -170,7 +172,7 @@ pure fn smt2_text_in_list(xs List[Text], target Text) Bool {
 }
 
 impl LowerCtx {
-    pure fn init(script Smt2Script) Result[LowerCtx, Text] {
+    pure fn init(script Smt2Script, plan Smt2PreprocessPlan) Result[LowerCtx, Text] {
         var prob = SmtProblem.new()
         let (has_uf, has_bool_uf) = script.needs_euf()
         for _, d in script.decls {
@@ -194,7 +196,7 @@ impl LowerCtx {
         var vars List[LowerVarInfo] = []
         var next_sym = 100000
         for _, d in script.decls {
-            if d.arg_sorts.len() == 0 {
+            if d.arg_sorts.len() == 0 && !plan.has_subst(d.name) {
                 match d.ret_sort.kind {
                     SortBool => {
                         let bidx = prob.num_bool_vars
@@ -242,10 +244,13 @@ impl LowerCtx {
                 }
             }
         }
+        var subst_cache List[Option[LowerVal]] = []
+        for _, _ in plan.defs { subst_cache.push(None) }
         Ok(LowerCtx {
                 prob, has_uf, vars, uf_apps = [], div_cache = [], next_euf_sym = next_sym,
                 uf_true_t, uf_false_t, uf_has_bool = has_bool_uf,
                 arr_selects = [], arr_stores = [], arr_consts = [], arr_ites = [],
+                subst_defs = plan.defs, subst_cache,
         })
     }
 
@@ -280,6 +285,10 @@ impl LowerCtx {
             LvInt => Ok(self.mk_lin_eq_form(a, b))
             LvBv => {
                 if a.bv_w != b.bv_w { return Err("BitVec width mismatch in `=`") }
+                if a.bv_is_c && b.bv_is_c {
+                    return Ok(self.prob.mk_bool_const(a.bv_cval.eq(b.bv_cval)))
+                }
+                if a.bv_id == b.bv_id { return Ok(self.prob.mk_bool_const(true)) }
                 Ok(self.prob.mk_bv_atom(BvAtom.new(BvPredEq, a.bv_id, b.bv_id)))
             }
             LvArrInt | LvArrBool => Err("array equality/extensionality unsupported")
@@ -297,42 +306,7 @@ impl LowerCtx {
         (tid, vid.raw())
     }
 
-    pure fn lower_div_mod(inout self, is_div Bool, a LowerVal, d LowerVal) Result[LowerVal, Text] {
-        if a.kind != LvInt || d.kind != LvInt { return Err("div/mod requires Int operands") }
-        if d.lin_terms.len() != 0 { return Err("non-constant div/mod divisor unsupported") }
-        if d.lin_off.is_zero() { return Err("div/mod by zero unsupported") }
-        if a.lin_terms.len() == 0 {
-            let res = if is_div { Smt2Val.euc_div(a.lin_off, d.lin_off) } else { Smt2Val.euc_mod(a.lin_off, d.lin_off) }
-            return match res {
-                Some(v) => Ok(LowerVal.mk_lin([], v))
-                None => Err("div/mod constant fold failed")
-            }
-        }
-        for _, ent in self.div_cache {
-            if ent.div.eq(d.lin_off) && ent.off.eq(a.lin_off) && lia_same_lhs(ent.terms, a.lin_terms) {
-                let cv = if is_div { ent.q_var } else { ent.r_var }
-                return Ok(LowerVal.mk_lin([LinearTerm { var_id = cv, coeff = BigInt.one() }], BigInt.zero()))
-            }
-        }
-        let q_var = self.prob.mk_lia_var()
-        let r_var = self.prob.mk_lia_var()
-        self.div_cache.push(LowerDivEntry { terms = a.lin_terms, off = a.lin_off, div = d.lin_off, q_var, r_var })
-        var eq_terms = a.lin_terms
-        eq_terms.push(LinearTerm { var_id = q_var, coeff = d.lin_off.negate() })
-        eq_terms.push(LinearTerm { var_id = r_var, coeff = BigInt.from_int(-1) })
-        let eq_rhs = a.lin_off.negate()
-        let f1 = self.prob.mk_le(eq_terms, eq_rhs)
-        let f2 = self.prob.mk_ge(eq_terms, eq_rhs)
-        let rt = [LinearTerm { var_id = r_var, coeff = BigInt.one() }]
-        let f3 = self.prob.mk_ge(rt, BigInt.zero())
-        let f4 = self.prob.mk_le(rt, BigInt.from_bignat(d.lin_off.abs_nat()).sub(BigInt.one()))
-        self.prob.assert_form(f1)
-        self.prob.assert_form(f2)
-        self.prob.assert_form(f3)
-        self.prob.assert_form(f4)
-        let out_v = if is_div { q_var } else { r_var }
-        Ok(LowerVal.mk_lin([LinearTerm { var_id = out_v, coeff = BigInt.one() }], BigInt.zero()))
-    }
+    // `lower_div_mod` lives in `smt2_array.taut` to keep every file modular (< 900 lines).
 
     pure fn lower_ite(inout self, c LowerVal, t LowerVal, e LowerVal) Result[LowerVal, Text] {
         if c.kind != LvBool || t.kind != e.kind { return Err("sort mismatch in `ite`") }
@@ -391,6 +365,10 @@ impl LowerCtx {
         if a.kind != LvBv || b.kind != LvBv || a.bv_w != b.bv_w || a.bv_w < 1 {
             return Err("bv op sort/width mismatch: " ++ op)
         }
+        match self.try_fold_bv_bin(op, a, b) {
+            Some(folded) => return Ok(folded)
+            None => {}
+        }
         let w = a.bv_w
         if op == "bvadd" {
             let id = self.prob.bv_query.mk_add(a.bv_id, b.bv_id)
@@ -437,6 +415,10 @@ impl LowerCtx {
 
     pure fn lower_idx_app(inout self, op Text, pa Int, pb Int, a LowerVal) Result[LowerVal, Text] {
         if a.kind != LvBv || a.bv_w < 1 { return Err("indexed op requires BitVec") }
+        match self.try_fold_bv_idx(op, pa, pb, a) {
+            Some(folded) => return Ok(folded)
+            None => {}
+        }
         let w = a.bv_w
         if op == "extract" {
             if pb < 0 || pa < pb || pa >= w { return Err("extract indices out of range") }
@@ -716,6 +698,21 @@ impl LowerCtx {
         while i >= 0 {
             if env[i].name == name { return Ok(env[i].val) }
             i = wrapping { i - 1 }
+        }
+        let si = pp_find_subst_idx(self.subst_defs, name)
+        if si >= 0 {
+            match self.subst_cache[si] {
+                Some(cached) => return Ok(cached)
+                None => {
+                    if smt2_text_in_list(active_defs, name) { return Err("cyclic definition unsupported") }
+                    var next_ad = active_defs
+                    next_ad.push(name)
+                    let res = self.lower_expr(script, self.subst_defs[si].rhs, [], next_ad, wrapping { depth + 1 })?
+                    if !res.matches_sort(self.subst_defs[si].sort) { return Err("definition sort mismatch") }
+                    self.subst_cache[si] = Some(res)
+                    return Ok(res)
+                }
+            }
         }
         for _, v in self.vars {
             if v.name == name {

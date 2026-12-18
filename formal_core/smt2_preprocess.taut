@@ -1,0 +1,431 @@
+// formal_core/smt2_preprocess.taut
+// Top-level acyclic definitional substitution for SMT-LIB2 scripts.
+//
+// Soundness Guarantee (1st-order logic equivalence `∃x. (x = rhs ∧ Φ(x)) ⇔ Φ[x := rhs]`):
+//   - Only eliminates a 0-arity declared constant `sym` on its FIRST top-level assertion
+//     `(assert (= sym rhs))` (or `(= rhs sym)`) when `rhs` does NOT transitively reference
+//     `sym` (strict acyclicity check across existing substitutions and `define-fun`s).
+//   - Subsequent assertions mentioning `sym` (including contradictory `(= sym 2)` or
+//     non-definitional array equalities) are NOT skipped and lower with `sym := rhs`.
+//   - Unused substituted array expressions are still lowered once so any sort/theory error
+//     inside `rhs` fails closed to `Unknown`.
+//   - For SAT, every eliminated symbol is reconstructed in topological order via
+//     `Smt2Model.eval_expr` and independently checked against EVERY original assertion
+//     by `Smt2Model.verify_script`.
+
+record SubstDef {
+    name   Text
+    sort   Smt2Sort
+    rhs    Smt2ExprId
+    is_arr Bool
+}
+
+record Smt2PreprocessPlan {
+    defs        List[SubstDef]
+    skip_assert List[Bool]
+}
+
+pure fn pp_find_subst_idx(defs List[SubstDef], name Text) Int {
+    var i = 0
+    while i < defs.len() {
+        if defs[i].name == name { return i }
+        i = wrapping { i + 1 }
+    }
+    -1
+}
+
+pure fn pp_expr_mentions(
+    script Smt2Script,
+    defs List[SubstDef],
+    eid Smt2ExprId,
+    target Text,
+    shadowed List[Text],
+    depth Int,
+) Bool {
+    if depth > 64 || eid.raw() >= script.exprs.len() { return true }
+    let e = script.exprs[eid.raw()]
+    let d1 = wrapping { depth + 1 }
+    match e.kind {
+        E2Bool | E2Int | E2BvLit => false
+        E2Sym => {
+            if smt2_text_in_list(shadowed, e.name) { return false }
+            if e.name == target { return true }
+            let si = pp_find_subst_idx(defs, e.name)
+            if si >= 0 {
+                return pp_expr_mentions(script, defs, defs[si].rhs, target, [], d1)
+            }
+            let dfi = script.find_def_idx(e.name)
+            if dfi >= 0 && script.defs[dfi].param_names.len() == 0 {
+                return pp_expr_mentions(script, defs, script.defs[dfi].body, target, [], d1)
+            }
+            false
+        }
+        E2IdxApp => {
+            for _, a in e.args {
+                if pp_expr_mentions(script, defs, a, target, shadowed, d1) { return true }
+            }
+            false
+        }
+        E2App => {
+            if e.args.len() == 0 && e.name != "and" && e.name != "or" {
+                if smt2_text_in_list(shadowed, e.name) { return false }
+                if e.name == target { return true }
+                let si = pp_find_subst_idx(defs, e.name)
+                if si >= 0 {
+                    return pp_expr_mentions(script, defs, defs[si].rhs, target, [], d1)
+                }
+            }
+            for _, a in e.args {
+                if pp_expr_mentions(script, defs, a, target, shadowed, d1) { return true }
+            }
+            let dfi = script.find_def_idx(e.name)
+            if dfi >= 0 {
+                let def = script.defs[dfi]
+                if pp_expr_mentions(script, defs, def.body, target, def.param_names, d1) { return true }
+            }
+            false
+        }
+        E2Let => {
+            for _, bv in e.bind_vals {
+                if pp_expr_mentions(script, defs, bv, target, shadowed, d1) { return true }
+            }
+            var sh2 = shadowed
+            for _, bn in e.bind_names { sh2.push(bn) }
+            for _, a in e.args {
+                if pp_expr_mentions(script, defs, a, target, sh2, d1) { return true }
+            }
+            false
+        }
+    }
+}
+
+pure fn pp_is_int_lit_node(script Smt2Script, eid Smt2ExprId) Bool {
+    if eid.raw() >= script.exprs.len() { return false }
+    let e = script.exprs[eid.raw()]
+    if e.kind == E2Int { return true }
+    if e.kind == E2App && e.name == "-" && e.args.len() == 1 {
+        let a0 = e.args[0].raw()
+        return a0 < script.exprs.len() && script.exprs[a0].kind == E2Int
+    }
+    false
+}
+
+/// Checks if `eid` is a small pure linear `Int` expression (literals, declared `Int` constants,
+/// `+`, `-`, `* const`, at most `budget` AST nodes; zero `div`/`mod`/`ite`/UF/unknown symbols).
+pure fn pp_is_small_pure_int(script Smt2Script, eid Smt2ExprId, inout budget Int) Bool {
+    if budget <= 0 || eid.raw() >= script.exprs.len() { return false }
+    budget = wrapping { budget - 1 }
+    let e = script.exprs[eid.raw()]
+    match e.kind {
+        E2Int => true
+        E2Sym => {
+            let dci = script.find_decl_idx(e.name)
+            dci >= 0 && script.decls[dci].arg_sorts.len() == 0 && script.decls[dci].ret_sort.kind == SortInt
+        }
+        E2App => {
+            if e.name == "+" || e.name == "-" {
+                if e.args.len() < 1 { return false }
+                for _, a in e.args {
+                    if !pp_is_small_pure_int(script, a, budget) { return false }
+                }
+                return true
+            }
+            if e.name == "*" && e.args.len() == 2 {
+                if pp_is_int_lit_node(script, e.args[0]) {
+                    return pp_is_small_pure_int(script, e.args[1], budget)
+                }
+                if pp_is_int_lit_node(script, e.args[1]) {
+                    return pp_is_small_pure_int(script, e.args[0], budget)
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pure fn pp_looks_like_arr(script Smt2Script, eid Smt2ExprId, want Smt2SortKind, depth Int) Bool {
+    if depth > 16 || eid.raw() >= script.exprs.len() { return false }
+    let e = script.exprs[eid.raw()]
+    let d1 = wrapping { depth + 1 }
+    match e.kind {
+        E2Sym => {
+            let dci = script.find_decl_idx(e.name)
+            if dci >= 0 && script.decls[dci].arg_sorts.len() == 0 && script.decls[dci].ret_sort.kind == want {
+                return true
+            }
+            let dfi = script.find_def_idx(e.name)
+            dfi >= 0 && script.defs[dfi].param_names.len() == 0 && script.defs[dfi].ret_sort.kind == want
+        }
+        E2App => {
+            if e.name == "store" && e.args.len() == 3 {
+                return pp_looks_like_arr(script, e.args[0], want, d1)
+            }
+            if e.name == "ite" && e.args.len() == 3 {
+                return pp_looks_like_arr(script, e.args[1], want, d1)
+                    && pp_looks_like_arr(script, e.args[2], want, d1)
+            }
+            if e.name == "__arr_const_int" && e.args.len() == 1 { return want == SortArrInt }
+            if e.name == "__arr_const_bool" && e.args.len() == 1 { return want == SortArrBool }
+            false
+        }
+        E2Let => e.args.len() == 1 && pp_looks_like_arr(script, e.args[0], want, d1)
+        _ => false
+    }
+}
+
+pure fn pp_is_eligible_rhs(script Smt2Script, sym_sort Smt2Sort, rhs Smt2ExprId) Bool {
+    if rhs.raw() >= script.exprs.len() { return false }
+    let e = script.exprs[rhs.raw()]
+    match sym_sort.kind {
+        SortBool => {
+            if e.kind == E2Bool { return true }
+            if e.kind == E2Sym {
+                let dci = script.find_decl_idx(e.name)
+                return dci >= 0 && script.decls[dci].arg_sorts.len() == 0 && script.decls[dci].ret_sort.kind == SortBool
+            }
+            false
+        }
+        SortBv => {
+            if e.kind == E2BvLit {
+                return e.param_a == sym_sort.width && e.param_a >= 1 && e.param_a <= 256
+            }
+            if e.kind == E2Sym {
+                let dci = script.find_decl_idx(e.name)
+                return dci >= 0 && script.decls[dci].arg_sorts.len() == 0 && script.decls[dci].ret_sort.eq(sym_sort)
+            }
+            false
+        }
+        SortInt => {
+            var budget = 8
+            pp_is_small_pure_int(script, rhs, budget)
+        }
+        SortArrInt | SortArrBool => pp_looks_like_arr(script, rhs, sym_sort.kind, 0)
+    }
+}
+
+impl Smt2PreprocessPlan {
+    pure fn analyze(script Smt2Script) Smt2PreprocessPlan {
+        var defs List[SubstDef] = []
+        var skip_assert List[Bool] = []
+        for _, aid in script.assertions {
+            var skipped = false
+            if aid.raw() < script.exprs.len() {
+                let e = script.exprs[aid.raw()]
+                if e.kind == E2App && e.name == "=" && e.args.len() == 2 {
+                    let a0 = e.args[0]
+                    let a1 = e.args[1]
+                    var try_side = 0
+                    while try_side < 2 && !skipped {
+                        let cand_id = if try_side == 0 { a0 } else { a1 }
+                        let rhs_id = if try_side == 0 { a1 } else { a0 }
+                        if cand_id.raw() < script.exprs.len() {
+                            let ce = script.exprs[cand_id.raw()]
+                            if ce.kind == E2Sym && script.find_def_idx(ce.name) < 0
+                                && pp_find_subst_idx(defs, ce.name) < 0 {
+                                let dci = script.find_decl_idx(ce.name)
+                                if dci >= 0 && script.decls[dci].arg_sorts.len() == 0 {
+                                    let sort = script.decls[dci].ret_sort
+                                    if pp_is_eligible_rhs(script, sort, rhs_id)
+                                        && !pp_expr_mentions(script, defs, rhs_id, ce.name, [], 0)
+                                    {
+                                        defs.push(SubstDef {
+                                                name = ce.name, sort, rhs = rhs_id,
+                                                is_arr = sort.kind.match(SortArrInt | SortArrBool),
+                                        })
+                                        skipped = true
+                                    }
+                                }
+                            }
+                        }
+                        try_side = wrapping { try_side + 1 }
+                    }
+                }
+            }
+            skip_assert.push(skipped)
+        }
+        Smt2PreprocessPlan { defs, skip_assert }
+    }
+
+    pure fn has_subst(self, name Text) Bool {
+        pp_find_subst_idx(self.defs, name) >= 0
+    }
+
+    /// Evaluates every eliminated symbol in topological order and binds it in `m`.
+    pure fn complete_model(self, script Smt2Script, inout m Smt2Model) Bool {
+        let n = self.defs.len()
+        if n == 0 { return true }
+        var done List[Bool] = []
+        var i = 0
+        while i < n {
+            done.push(false)
+            i = wrapping { i + 1 }
+        }
+        var remaining Int = n
+        var pass = 0
+        while remaining > 0 && pass < n {
+            pass = wrapping { pass + 1 }
+            var progress = false
+            var j = 0
+            while j < n {
+                if !done[j] {
+                    match m.eval_expr(script, self.defs[j].rhs, [], 0) {
+                        Ok(v) => {
+                            if v.matches_sort(self.defs[j].sort) {
+                                m.set_binding(self.defs[j].name, v)
+                                done[j] = true
+                                remaining = remaining - 1
+                                progress = true
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                j = wrapping { j + 1 }
+            }
+            if !progress { return false }
+        }
+        remaining == 0
+    }
+}
+
+impl LowerCtx {
+    pure fn lower_unused_array_defs(inout self, script Smt2Script) Result[Bool, Text] {
+        var i = 0
+        while i < self.subst_defs.len() {
+            if self.subst_defs[i].is_arr && self.subst_cache[i].is_none() {
+                let res = self.lower_expr(script, self.subst_defs[i].rhs, [], [], 0)?
+                if !res.matches_sort(self.subst_defs[i].sort) {
+                    return Err("array definition sort mismatch")
+                }
+                self.subst_cache[i] = Some(res)
+            }
+            i = wrapping { i + 1 }
+        }
+        Ok(true)
+    }
+
+    pure fn mk_bv_const_lv(inout self, w Int, val BigNat) LowerVal
+        requires w >= 1
+    {
+        let masked = val.bit_and(smt2_bv_mask(w))
+        let tid = self.prob.bv_query.mk_const(w, masked)
+        LowerVal.mk_bv_const(tid, w, masked)
+    }
+
+    /// Exact constant folding and algebraic tautology folding for binary BitVec ops.
+    pure fn try_fold_bv_bin(inout self, op Text, a LowerVal, b LowerVal) Option[LowerVal] {
+        let w = a.bv_w
+        if w < 1 { return None }
+        let mask = smt2_bv_mask(w)
+        if a.bv_is_c && b.bv_is_c {
+            let av = a.bv_cval.bit_and(mask)
+            let bv = b.bv_cval.bit_and(mask)
+            if op == "bvadd" { return Some(self.mk_bv_const_lv(w, av.add(bv))) }
+            if op == "bvsub" {
+                let p = BigNat.one().shift_left(BigNat.from_int(w)) ?? BigNat.zero()
+                let diff = if av.cmp(bv) >= 0 { av.sub(bv) } else { p.add(av).sub(bv) }
+                return Some(self.mk_bv_const_lv(w, diff))
+            }
+            if op == "bvand" { return Some(self.mk_bv_const_lv(w, av.bit_and(bv))) }
+            if op == "bvor" { return Some(self.mk_bv_const_lv(w, av.bit_or(bv))) }
+            if op == "bvxor" { return Some(self.mk_bv_const_lv(w, av.bit_xor(bv))) }
+            if op == "bvshl" {
+                let r = if bv.cmp(BigNat.from_int(w)) >= 0 { BigNat.zero() } else { av.shift_left(bv) ?? BigNat.zero() }
+                return Some(self.mk_bv_const_lv(w, r))
+            }
+            if op == "bvlshr" {
+                let r = if bv.cmp(BigNat.from_int(w)) >= 0 { BigNat.zero() } else { av.shift_right(bv) }
+                return Some(self.mk_bv_const_lv(w, r))
+            }
+            if op == "bvashr" {
+                let sign = !av.shift_right(BigNat.from_int(w - 1)).is_zero()
+                let r = if bv.cmp(BigNat.from_int(w)) >= 0 {
+                    if sign { mask } else { BigNat.zero() }
+                } else {
+                    let lo = av.shift_right(bv)
+                    let sh = bv.to_small_opt() ?? w
+                    let keep = if sh >= 0 && sh <= w { w - sh } else { 0 }
+                    if !sign || bv.is_zero() { lo } else { lo.bit_or(mask.bit_xor(smt2_bv_mask(keep))) }
+                }
+                return Some(self.mk_bv_const_lv(w, r))
+            }
+            if op == "bvult" { return Some(LowerVal.mk_bool(self.prob.mk_bool_const(av.cmp(bv) < 0))) }
+            if op == "bvule" { return Some(LowerVal.mk_bool(self.prob.mk_bool_const(av.cmp(bv) <= 0))) }
+            if op == "bvugt" { return Some(LowerVal.mk_bool(self.prob.mk_bool_const(av.cmp(bv) > 0))) }
+            if op == "bvuge" { return Some(LowerVal.mk_bool(self.prob.mk_bool_const(av.cmp(bv) >= 0))) }
+            if op == "bvslt" {
+                return Some(LowerVal.mk_bool(self.prob.mk_bool_const(Smt2Val.bv_to_signed(av, w).lt(Smt2Val.bv_to_signed(bv, w)))))
+            }
+            if op == "bvsle" {
+                return Some(LowerVal.mk_bool(self.prob.mk_bool_const(Smt2Val.bv_to_signed(av, w).le(Smt2Val.bv_to_signed(bv, w)))))
+            }
+            if op == "bvsgt" {
+                return Some(LowerVal.mk_bool(self.prob.mk_bool_const(Smt2Val.bv_to_signed(bv, w).lt(Smt2Val.bv_to_signed(av, w)))))
+            }
+            if op == "bvsge" {
+                return Some(LowerVal.mk_bool(self.prob.mk_bool_const(Smt2Val.bv_to_signed(bv, w).le(Smt2Val.bv_to_signed(av, w)))))
+            }
+            return None
+        }
+        // Single-sided exact algebraic identities and unsigned bound tautologies.
+        if op == "bvuge" && ((b.bv_is_c && b.bv_cval.is_zero()) || (a.bv_is_c && a.bv_cval.eq(mask))) {
+            return Some(LowerVal.mk_bool(self.prob.mk_bool_const(true)))
+        }
+        if op == "bvule" && ((a.bv_is_c && a.bv_cval.is_zero()) || (b.bv_is_c && b.bv_cval.eq(mask))) {
+            return Some(LowerVal.mk_bool(self.prob.mk_bool_const(true)))
+        }
+        if op == "bvult" && ((b.bv_is_c && b.bv_cval.is_zero()) || (a.bv_is_c && a.bv_cval.eq(mask))) {
+            return Some(LowerVal.mk_bool(self.prob.mk_bool_const(false)))
+        }
+        if op == "bvugt" && ((a.bv_is_c && a.bv_cval.is_zero()) || (b.bv_is_c && b.bv_cval.eq(mask))) {
+            return Some(LowerVal.mk_bool(self.prob.mk_bool_const(false)))
+        }
+        if op == "bvand" {
+            if (a.bv_is_c && a.bv_cval.is_zero()) || (b.bv_is_c && b.bv_cval.is_zero()) {
+                return Some(self.mk_bv_const_lv(w, BigNat.zero()))
+            }
+            if a.bv_is_c && a.bv_cval.eq(mask) { return Some(b) }
+            if b.bv_is_c && b.bv_cval.eq(mask) { return Some(a) }
+        }
+        if op == "bvor" {
+            if (a.bv_is_c && a.bv_cval.eq(mask)) || (b.bv_is_c && b.bv_cval.eq(mask)) {
+                return Some(self.mk_bv_const_lv(w, mask))
+            }
+            if a.bv_is_c && a.bv_cval.is_zero() { return Some(b) }
+            if b.bv_is_c && b.bv_cval.is_zero() { return Some(a) }
+        }
+        if op == "bvxor" {
+            if a.bv_is_c && a.bv_cval.is_zero() { return Some(b) }
+            if b.bv_is_c && b.bv_cval.is_zero() { return Some(a) }
+        }
+        if op == "bvadd" {
+            if a.bv_is_c && a.bv_cval.is_zero() { return Some(b) }
+            if b.bv_is_c && b.bv_cval.is_zero() { return Some(a) }
+        }
+        if op == "bvsub" && b.bv_is_c && b.bv_cval.is_zero() { return Some(a) }
+        if op.match("bvshl" | "bvlshr" | "bvashr") && b.bv_is_c && b.bv_cval.is_zero() { return Some(a) }
+        None
+    }
+
+    /// Exact constant folding for `extract`, `zero_extend`, and `sign_extend`.
+    pure fn try_fold_bv_idx(inout self, op Text, pa Int, pb Int, a LowerVal) Option[LowerVal] {
+        if !a.bv_is_c || a.bv_w < 1 { return None }
+        let w = a.bv_w
+        let av = a.bv_cval.bit_and(smt2_bv_mask(w))
+        if op == "extract" && pb >= 0 && pa >= pb && pa < w {
+            let nw = pa - pb + 1
+            return Some(self.mk_bv_const_lv(nw, av.shift_right(BigNat.from_int(pb))))
+        }
+        if op == "zero_extend" && pa > 0 && pa <= 256 && w <= 256 && w + pa <= 256 {
+            return Some(self.mk_bv_const_lv(w + pa, av))
+        }
+        if op == "sign_extend" && pa > 0 && pa <= 256 && w <= 256 && w + pa <= 256 {
+            let nw = w + pa
+            let sign = !av.shift_right(BigNat.from_int(w - 1)).is_zero()
+            let r = if sign { av.bit_or(smt2_bv_mask(nw).bit_xor(smt2_bv_mask(w))) } else { av }
+            return Some(self.mk_bv_const_lv(nw, r))
+        }
+        None
+    }
+}
