@@ -1,0 +1,422 @@
+// formal_core/smt2_cse.taut
+// Common Subexpression Elimination (CSE), DAG Sharing, Bool-in-BV Flag Lifting,
+// Boolean Formula Hash-Consing / Algebraic Simplification, and Memoized Evaluation.
+//
+// Soundness Guarantee:
+//   - Formula interning, `and`/`or` flattening + deduplication + complementary collapse
+//     (`p ∧ ¬p = false`, `p ∨ ¬p = true`), `ite(c, t, e)` caching, and nullary `define-fun`
+//     memoization are exact 1st-order logic / SMT-LIB2 equivalences.
+//   - Bool-in-BV flag lifting (`(ite P c_t c_e)` with constants `c_t != c_e`) folds
+//     equality/disequality against constants directly to `P` / `¬P` / `false`, and lazily
+//     materializes a CSE-cached `BvVar` if the value ever flows into any other BV operation.
+//   - `Smt2Model.verify_script` uses nullary `define-fun` memoization (`eval_expr_memo`)
+//     to evaluate the EXACT original parsed `Smt2Script` in linear DAG time.
+
+import taut_lean.formal_base.{VarId, TermId, BigNat, BigInt}
+
+record LowerBvIteEntry {
+    cond SmtFormId
+    t_id BvTermId
+    e_id BvTermId
+    res  LowerVal
+}
+
+record LowerIntIteEntry {
+    cond    SmtFormId
+    t_terms List[LinearTerm]
+    t_off   BigInt
+    e_terms List[LinearTerm]
+    e_off   BigInt
+    res     LowerVal
+}
+
+// =========================================================================
+// 1. `SmtProblem` Formula Hash-Consing & Boolean Simplification
+// =========================================================================
+
+impl SmtProblem {
+    pure fn intern_form(inout self, f SmtForm) SmtFormId {
+        for i, ex in self.forms {
+            if ex.kind == f.kind {
+                let same = match f.kind {
+                    SmtBoolConst => ex.bool_val == f.bool_val
+                    SmtBoolVar | SmtAtomRef => ex.idx == f.idx
+                    SmtNot => ex.a == f.a
+                    SmtImplies => ex.a == f.a && ex.b == f.b
+                    SmtIte => ex.a == f.a && ex.b == f.b && ex.c == f.c
+                    SmtAnd | SmtOr => {
+                        if ex.args.len() != f.args.len() {
+                            false
+                        } else {
+                            var ok = true
+                            for k, a in f.args {
+                                if ex.args[k] != a {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            ok
+                        }
+                    }
+                }
+                if same { return SmtFormId.from(i) }
+            }
+        }
+        let id = self.forms.len()
+        self.forms.push(f)
+        SmtFormId.from(id)
+    }
+
+    pure fn mk_not_cse(inout self, a SmtFormId) SmtFormId {
+        if a.raw() < self.forms.len() {
+            let fa = self.forms[a.raw()]
+            if fa.kind == SmtBoolConst { return self.mk_bool_const(!fa.bool_val) }
+            if fa.kind == SmtNot { return fa.a }
+        }
+        let z = SmtFormId.from(0)
+        self.intern_form(SmtForm { kind = SmtNot, bool_val = false, idx = 0, a, b = z, c = z, args = [] })
+    }
+
+    pure fn mk_assoc_cse(inout self, is_and Bool, args List[SmtFormId]) SmtFormId {
+        let want_k = if is_and { SmtAnd } else { SmtOr }
+        var flat List[SmtFormId] = []
+        for _, ch in args {
+            if ch.raw() < self.forms.len() {
+                let cf = self.forms[ch.raw()]
+                if cf.kind == SmtBoolConst {
+                    if is_and && !cf.bool_val { return self.mk_bool_const(false) }
+                    if !is_and && cf.bool_val { return self.mk_bool_const(true) }
+                    continue
+                }
+                if cf.kind == want_k {
+                    for _, gch in cf.args { flat.push(gch) }
+                    continue
+                }
+            }
+            flat.push(ch)
+        }
+        var kept List[SmtFormId] = []
+        for _, ch in flat {
+            var dup = false
+            for _, prev in kept {
+                if prev == ch {
+                    dup = true
+                    break
+                }
+                if self.forms_are_complementary(prev, ch) {
+                    return self.mk_bool_const(!is_and)
+                }
+            }
+            if !dup {
+                kept.push(ch)
+                var sj = wrapping { kept.len() - 1 }
+                while sj > 0 && kept[wrapping { sj - 1 }].raw() > kept[sj].raw() {
+                    let tmp = kept[sj]
+                    kept[sj] = kept[wrapping { sj - 1 }]
+                    kept[wrapping { sj - 1 }] = tmp
+                    sj = wrapping { sj - 1 }
+                }
+            }
+        }
+        if kept.len() == 0 { return self.mk_bool_const(is_and) }
+        if kept.len() == 1 { return kept[0] }
+        let z = SmtFormId.from(0)
+        self.intern_form(SmtForm { kind = want_k, bool_val = false, idx = 0, a = z, b = z, c = z, args = kept })
+    }
+
+    pure fn mk_implies_cse(inout self, a SmtFormId, b SmtFormId) SmtFormId {
+        if a == b { return self.mk_bool_const(true) }
+        if a.raw() < self.forms.len() && self.forms[a.raw()].kind == SmtBoolConst {
+            return if self.forms[a.raw()].bool_val { b } else { self.mk_bool_const(true) }
+        }
+        if b.raw() < self.forms.len() && self.forms[b.raw()].kind == SmtBoolConst {
+            return if self.forms[b.raw()].bool_val { self.mk_bool_const(true) } else { self.mk_not(a) }
+        }
+        if self.forms_are_complementary(a, b) { return b }
+        let z = SmtFormId.from(0)
+        self.intern_form(SmtForm { kind = SmtImplies, bool_val = false, idx = 0, a, b, c = z, args = [] })
+    }
+
+    pure fn mk_ite_cse(inout self, cond SmtFormId, then_f SmtFormId, else_f SmtFormId) SmtFormId {
+        if then_f == else_f { return then_f }
+        if cond.raw() < self.forms.len() && self.forms[cond.raw()].kind == SmtBoolConst {
+            return if self.forms[cond.raw()].bool_val { then_f } else { else_f }
+        }
+        if then_f.raw() < self.forms.len() && self.forms[then_f.raw()].kind == SmtBoolConst {
+            if self.forms[then_f.raw()].bool_val { return self.mk_or([cond, else_f]) }
+            let nc = self.mk_not(cond)
+            return self.mk_and([nc, else_f])
+        }
+        if else_f.raw() < self.forms.len() && self.forms[else_f.raw()].kind == SmtBoolConst {
+            if self.forms[else_f.raw()].bool_val { return self.mk_implies(cond, then_f) }
+            return self.mk_and([cond, then_f])
+        }
+        if cond == then_f { return self.mk_or([cond, else_f]) }
+        if cond == else_f { return self.mk_and([cond, then_f]) }
+        self.intern_form(SmtForm { kind = SmtIte, bool_val = false, idx = 0, a = cond, b = then_f, c = else_f, args = [] })
+    }
+}
+
+// =========================================================================
+// 2. `LowerCtx` BV/Int `ite` CSE & Lazy Bool-in-BV Flag Lifting
+// =========================================================================
+
+impl LowerVal {
+    pure fn mk_bv_flag(cond SmtFormId, w Int, ct BigNat, ce BigNat) LowerVal {
+        let mask = smt2_bv_mask(w)
+        LowerVal {
+            kind = LvBv, form_id = SmtFormId.from(0), lin_terms = [], lin_off = BigInt.zero(),
+            has_euf = false, euf_term = TermId.from(0), bv_id = BvTermId.from(0),
+            bv_w = w, bv_is_c = false, bv_cval = BigNat.zero(),
+            bv_is_flag = true, bv_flag_cond = cond, bv_flag_t = ct.bit_and(mask), bv_flag_e = ce.bit_and(mask),
+        }
+    }
+}
+
+impl LowerCtx {
+    /// Materializes a lazy Bool-in-BV flag `(ite P c_t c_e)` into a CSE-cached
+    /// `BvVar` with `P => v = c_t` and `¬P => v = c_e` only when needed by a BV op.
+    pure fn materialize_bv(inout self, v LowerVal) LowerVal {
+        if !v.bv_is_flag || v.bv_w < 1 { return v }
+        let tid_t = self.prob.bv_query.mk_const(v.bv_w, v.bv_flag_t)
+        let tid_e = self.prob.bv_query.mk_const(v.bv_w, v.bv_flag_e)
+        self.lower_bv_ite_materialized(v.bv_flag_cond, tid_t, tid_e, v.bv_w)
+    }
+
+    pure fn lower_bv_ite_materialized(
+        inout self,
+        cond SmtFormId,
+        t_id BvTermId,
+        e_id BvTermId,
+        w Int,
+    ) LowerVal
+        requires w >= 1
+    {
+        if t_id == e_id { return LowerVal.mk_bv(t_id, w) }
+        for _, ent in self.ite_bv_cache {
+            if ent.cond == cond && ent.t_id == t_id && ent.e_id == e_id {
+                return ent.res
+            }
+            if ent.t_id == e_id && ent.e_id == t_id && self.prob.forms_are_complementary(ent.cond, cond) {
+                return ent.res
+            }
+        }
+        let v_tid = self.prob.bv_query.mk_var(w)
+        let eq_t = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, v_tid, t_id))
+        let eq_e = self.prob.mk_bv_atom(BvAtom.new(BvPredEq, v_tid, e_id))
+        let imp_t = self.prob.mk_implies(cond, eq_t)
+        let nc = self.prob.mk_not(cond)
+        let imp_e = self.prob.mk_implies(nc, eq_e)
+        self.prob.assert_form(imp_t)
+        self.prob.assert_form(imp_e)
+        let res = LowerVal.mk_bv(v_tid, w)
+        self.ite_bv_cache.push(LowerBvIteEntry { cond, t_id, e_id, res })
+        res
+    }
+
+    pure fn lower_bv_ite_cse(inout self, cond SmtFormId, t LowerVal, e LowerVal) Result[LowerVal, Text] {
+        if t.bv_w != e.bv_w || t.bv_w < 1 { return Err("BitVec width mismatch in `ite`") }
+        if t.bv_is_c && e.bv_is_c {
+            if t.bv_cval.eq(e.bv_cval) { return Ok(t) }
+            return Ok(LowerVal.mk_bv_flag(cond, t.bv_w, t.bv_cval, e.bv_cval))
+        }
+        let tm = self.materialize_bv(t)
+        let em = self.materialize_bv(e)
+        if tm.bv_id == em.bv_id { return Ok(tm) }
+        Ok(self.lower_bv_ite_materialized(cond, tm.bv_id, em.bv_id, t.bv_w))
+    }
+
+    pure fn lower_int_ite_cse(inout self, cond SmtFormId, t LowerVal, e LowerVal) LowerVal {
+        if t.lin_off.eq(e.lin_off) && lia_same_lhs(t.lin_terms, e.lin_terms)
+            && t.has_euf == e.has_euf && (!t.has_euf || t.euf_term == e.euf_term) {
+            return t
+        }
+        for _, ent in self.ite_int_cache {
+            if ent.cond == cond && ent.t_off.eq(t.lin_off) && ent.e_off.eq(e.lin_off)
+                && lia_same_lhs(ent.t_terms, t.lin_terms) && lia_same_lhs(ent.e_terms, e.lin_terms)
+            {
+                return ent.res
+            }
+            if ent.t_off.eq(e.lin_off) && ent.e_off.eq(t.lin_off)
+                && lia_same_lhs(ent.t_terms, e.lin_terms) && lia_same_lhs(ent.e_terms, t.lin_terms)
+                && self.prob.forms_are_complementary(ent.cond, cond)
+            {
+                return ent.res
+            }
+        }
+        let res = if self.has_uf {
+            let sym = self.next_euf_sym
+            self.next_euf_sym = wrapping { self.next_euf_sym + 1 }
+            let (tid, vid) = self.prob.mk_shared_const(sym)
+            LowerVal.mk_shared_int(vid, tid)
+        } else {
+            let vid = self.prob.mk_lia_var()
+            LowerVal.mk_lin([LinearTerm { var_id = vid, coeff = BigInt.one() }], BigInt.zero())
+        }
+        let eq_t = self.mk_lin_eq_form(res, t)
+        let eq_e = self.mk_lin_eq_form(res, e)
+        let imp_t = self.prob.mk_implies(cond, eq_t)
+        let nc = self.prob.mk_not(cond)
+        let imp_e = self.prob.mk_implies(nc, eq_e)
+        self.prob.assert_form(imp_t)
+        self.prob.assert_form(imp_e)
+        self.ite_int_cache.push(LowerIntIteEntry {
+                cond, t_terms = t.lin_terms, t_off = t.lin_off, e_terms = e.lin_terms, e_off = e.lin_off, res,
+        })
+        res
+    }
+
+    pure fn mk_bv_eq_cse(inout self, a LowerVal, b LowerVal) Result[SmtFormId, Text] {
+        if a.bv_w != b.bv_w || a.bv_w < 1 { return Err("BitVec width mismatch in `=`") }
+        if a.bv_is_c && b.bv_is_c {
+            return Ok(self.prob.mk_bool_const(a.bv_cval.eq(b.bv_cval)))
+        }
+        if a.bv_is_flag && b.bv_is_c {
+            if b.bv_cval.eq(a.bv_flag_t) { return Ok(a.bv_flag_cond) }
+            if b.bv_cval.eq(a.bv_flag_e) { return Ok(self.prob.mk_not(a.bv_flag_cond)) }
+            return Ok(self.prob.mk_bool_const(false))
+        }
+        if b.bv_is_flag && a.bv_is_c {
+            if a.bv_cval.eq(b.bv_flag_t) { return Ok(b.bv_flag_cond) }
+            if a.bv_cval.eq(b.bv_flag_e) { return Ok(self.prob.mk_not(b.bv_flag_cond)) }
+            return Ok(self.prob.mk_bool_const(false))
+        }
+        if a.bv_is_flag && b.bv_is_flag {
+            if a.bv_flag_t.eq(b.bv_flag_t) && a.bv_flag_e.eq(b.bv_flag_e) {
+                let nb = self.prob.mk_not(b.bv_flag_cond)
+                return Ok(self.prob.mk_ite(a.bv_flag_cond, b.bv_flag_cond, nb))
+            }
+            if a.bv_flag_t.eq(b.bv_flag_e) && a.bv_flag_e.eq(b.bv_flag_t) {
+                let nb = self.prob.mk_not(b.bv_flag_cond)
+                return Ok(self.prob.mk_ite(a.bv_flag_cond, nb, b.bv_flag_cond))
+            }
+        }
+        let am = self.materialize_bv(a)
+        let bm = self.materialize_bv(b)
+        if am.bv_id == bm.bv_id { return Ok(self.prob.mk_bool_const(true)) }
+        Ok(self.prob.mk_bv_atom(BvAtom.new(BvPredEq, am.bv_id, bm.bv_id)))
+    }
+}
+
+// =========================================================================
+// 3. Linear-Time DAG Memoized Evaluator for `Smt2Model.verify_script`
+// =========================================================================
+
+impl Smt2Model {
+    pure fn eval_sym_memo(
+        self,
+        script Smt2Script,
+        name Text,
+        env List[Smt2ModelBinding],
+        inout def_memo List[Option[Smt2Val]],
+        depth Int,
+    ) Result[Smt2Val, Text] {
+        var i = wrapping { env.len() - 1 }
+        while i >= 0 {
+            if env[i].name == name { return Ok(env[i].val) }
+            i = wrapping { i - 1 }
+        }
+        match self.lookup_binding(name) {
+            Some(v) => return Ok(v)
+            None => {}
+        }
+        let dfi = script.find_def_idx(name)
+        if dfi >= 0 {
+            let def = script.defs[dfi]
+            if def.param_names.len() == 0 {
+                if dfi < def_memo.len() {
+                    match def_memo[dfi] {
+                        Some(cached) => return Ok(cached)
+                        None => {}
+                    }
+                }
+                let v = self.eval_expr_memo(script, def.body, [], def_memo, wrapping { depth + 1 })?
+                if !v.matches_sort(def.ret_sort) { return Err("define-fun return sort mismatch") }
+                if dfi < def_memo.len() { def_memo[dfi] = Some(v) }
+                return Ok(v)
+            }
+        }
+        Err("unbound symbol in evaluator: " ++ name)
+    }
+
+    pure fn eval_expr_memo(
+        self,
+        script Smt2Script,
+        eid Smt2ExprId,
+        env List[Smt2ModelBinding],
+        inout def_memo List[Option[Smt2Val]],
+        depth Int,
+    ) Result[Smt2Val, Text] {
+        if depth > 128 { return Err("evaluator recursion depth exceeded") }
+        let idx = eid.raw()
+        if idx >= script.exprs.len() { return Err("expr id out of bounds") }
+        let e = script.exprs[idx]
+        let d1 = wrapping { depth + 1 }
+        match e.kind {
+            E2Bool => Ok(Smt2Val.mk_bool(e.bool_val))
+            E2Int => Ok(Smt2Val.mk_int(e.int_val))
+            E2BvLit => {
+                if e.param_a < 1 || e.nat_val.cmp(smt2_bv_mask(e.param_a)) > 0 {
+                    return Err("bv literal out of range")
+                }
+                Ok(Smt2Val.mk_bv(e.param_a, e.nat_val))
+            }
+            E2Sym => self.eval_sym_memo(script, e.name, env, def_memo, depth)
+            E2Let => {
+                if smt2_has_dup_names(e.bind_names) || e.args.len() != 1 {
+                    return Err("invalid let expression")
+                }
+                var evaled List[Smt2Val] = []
+                for _, bv in e.bind_vals {
+                    evaled.push(self.eval_expr_memo(script, bv, env, def_memo, d1)?)
+                }
+                var next_env = env
+                for i, bn in e.bind_names {
+                    next_env.push(Smt2ModelBinding { name = bn, val = evaled[i] })
+                }
+                self.eval_expr_memo(script, e.args[0], next_env, def_memo, d1)
+            }
+            E2IdxApp => {
+                if e.args.len() != 1 { return Err("indexed op expects 1 arg") }
+                let av = self.eval_expr_memo(script, e.args[0], env, def_memo, d1)?
+                smt2_eval_idx_app(e.name, e.param_a, e.param_b, av)
+            }
+            E2App => {
+                if e.args.len() == 0 && e.name != "and" && e.name != "or" {
+                    return self.eval_sym_memo(script, e.name, env, def_memo, depth)
+                }
+                var vals List[Smt2Val] = []
+                for _, a in e.args {
+                    vals.push(self.eval_expr_memo(script, a, env, def_memo, d1)?)
+                }
+                let dfi = script.find_def_idx(e.name)
+                if dfi >= 0 {
+                    let def = script.defs[dfi]
+                    if def.param_names.len() != vals.len() || smt2_has_dup_names(def.param_names) {
+                        return Err("define-fun arity/param mismatch")
+                    }
+                    var call_env List[Smt2ModelBinding] = []
+                    for i, pn in def.param_names {
+                        if !vals[i].matches_sort(def.param_sorts[i]) {
+                            return Err("define-fun arg sort mismatch")
+                        }
+                        call_env.push(Smt2ModelBinding { name = pn, val = vals[i] })
+                    }
+                    let res = self.eval_expr_memo(script, def.body, call_env, def_memo, d1)?
+                    if !res.matches_sort(def.ret_sort) { return Err("define-fun return sort mismatch") }
+                    return Ok(res)
+                }
+                let dci = script.find_decl_idx(e.name)
+                if dci >= 0 {
+                    let decl = script.decls[dci]
+                    if decl.arg_sorts.len() != vals.len() { return Err("UF arity mismatch") }
+                    for i, ps in decl.arg_sorts {
+                        if !vals[i].matches_sort(ps) { return Err("UF arg sort mismatch") }
+                    }
+                    return self.lookup_uf(e.name, decl.ret_sort, vals)
+                }
+                Smt2Model.eval_builtin_app(e.name, vals)
+            }
+        }
+    }
+}
