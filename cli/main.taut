@@ -12,15 +12,16 @@ import std.os.fs
 import std.os.io
 import std.text
 import std.time
-import taut_lean.formal_base.{KernelError}
+import taut_lean.formal_base.{KernelError, ErrKind}
 import taut_lean.formal_core.{Smt2Status, Smt2Solver}
 import taut_lean.lean_kernel.{KernelState, CheckOptions, CheckSummary, CheckStats}
-import taut_lean.lean_front.{FrontOptions, Elaborator, WorkerState}
+import taut_lean.lean_front.{FrontOptions, Elaborator, WorkerState, ReleaseAuditMetrics}
 
 pub record CliConfig {
     pub subcmd          Text
     pub show_help       Bool
     pub verbose         Bool
+    pub json_out        Bool
     pub strict          Bool
     pub explicit_strict Bool
     pub allow_axioms    List[Text]
@@ -32,8 +33,8 @@ pub record CliConfig {
 pure fn usage_text() Text {
     "taut-lean — Independent Pure-Taut Proof Kernel & Native Lean 4.x Verifier (L1/L2/L4)\n"
         ++ "USAGE:\n"
-        ++ "  taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--verbose] <bundle.ndjson>\n"
-        ++ "  taut-lean verify-file [--strict] [--allow-axiom <name>]... [--verbose] <file.lean>\n"
+        ++ "  taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--json] [--verbose] <bundle.ndjson>\n"
+        ++ "  taut-lean verify-file [--strict] [--allow-axiom <name>]... [--json] [--verbose] <file.lean>\n"
         ++ "  taut-lean solve-smt2 [--fuel <n>] [--verbose] <file.smt2>\n"
         ++ "  taut-lean worker\n"
         ++ "  taut-lean --help\n"
@@ -42,7 +43,8 @@ pure fn usage_text() Text {
         ++ "  --allow-axiom <name>  Compatible mode: allow additional named axiom (repeatable)\n"
         ++ "  --roots <file>        Verify and audit transitive axioms for newline-separated root theorems\n"
         ++ "  --fuel <n>            Step fuel budget for solve-smt2 (default: 10000)\n"
-        ++ "  --verbose             Print timing, #check/#print axioms, and per-root axiom breakdown\n"
+        ++ "  --json                Emit separated 3-metric release audit JSON (source_tactic_synthesis, proof_term_replay, axiom_policy_compliance)\n"
+        ++ "  --verbose             Print timing, #check/#print axioms, per-root axioms, and 3-metric breakdown\n"
 }
 
 pure fn parse_nonneg_flag_int(s Text) Result[Int, Text] {
@@ -71,6 +73,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
                 subcmd = "",
                 show_help = true,
                 verbose = false,
+                json_out = false,
                 strict = true,
                 explicit_strict = false,
                 allow_axioms = empty_ax,
@@ -82,6 +85,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
     var subcmd = ""
     var show_help = false
     var verbose = false
+    var json_out = false
     var strict = true
     var explicit_strict = false
     var allow_axioms List[Text] = []
@@ -104,6 +108,11 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
         }
         if tok == "--verbose" || tok == "-v" {
             verbose = true
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--json" {
+            json_out = true
             i = wrapping { i + 1 }
             continue
         }
@@ -165,6 +174,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
                 subcmd,
                 show_help = true,
                 verbose,
+                json_out,
                 strict,
                 explicit_strict,
                 allow_axioms,
@@ -190,6 +200,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
             subcmd,
             show_help = false,
             verbose,
+            json_out,
             strict,
             explicit_strict,
             allow_axioms,
@@ -248,15 +259,6 @@ fn run_verify_file(cfg CliConfig) Int {
         allow_certified = !cfg.explicit_strict,
         allow_sorry = false,
     }
-    let t0 = time.Instant.now()
-    let rep = match Elaborator.verify_source(src, fopts) {
-        Ok(r) => r
-        Err(fe) => {
-            io.eprintln("REJECTED " ++ fe.format())
-            return 1
-        }
-    }
-    let total_ms = t0.elapsed_ms()
     let mode_str = if cfg.explicit_strict {
         "strict-zero-axiom"
     } else if cfg.strict {
@@ -264,6 +266,39 @@ fn run_verify_file(cfg CliConfig) Int {
     } else {
         "compatible"
     }
+    if cfg.json_out {
+        let metrics = ReleaseAuditMetrics.audit_source(src, fopts, cfg.explicit_strict)
+        io.println(metrics.to_json())
+        return if metrics.verdict == "VERIFIED" { 0 } else { 1 }
+    }
+    let t0 = time.Instant.now()
+    var elab = match Elaborator.new(fopts) {
+        Ok(e) => e
+        Err(fe) => {
+            io.eprintln("REJECTED " ++ fe.format())
+            return 1
+        }
+    }
+    let approved = elab.ks.approved_axiom_names()
+    let rep = match elab.verify_source_in_place(src) {
+        Ok(r) => r
+        Err(fe) => {
+            io.eprintln("REJECTED " ++ fe.format())
+            if cfg.verbose {
+                let metrics = ReleaseAuditMetrics.from_verify_file_err(
+                    fe,
+                    elab.user_thms.len(),
+                    mode_str,
+                    [],
+                    approved,
+                )
+                io.println(metrics.format_text_lines())
+            }
+            return 1
+        }
+    }
+    let total_ms = t0.elapsed_ms()
+    let metrics = ReleaseAuditMetrics.from_verify_file_ok(rep, mode_str, approved)
     io.println(
         "VERIFIED [lean4-native, mode=" ++ mode_str ++ "] "
         ++ "decls=" ++ text.from_int(rep.decls_checked)
@@ -276,6 +311,7 @@ fn run_verify_file(cfg CliConfig) Int {
     )
     if cfg.verbose {
         io.println("  elapsed=" ++ text.from_int(total_ms) ++ "ms")
+        io.println(metrics.format_text_lines())
         for _, co in rep.check_outputs {
             io.println("  #check (line " ++ text.from_int(co.line) ++ "): " ++ co.term_str ++ " : " ++ co.type_str)
         }
@@ -369,6 +405,11 @@ pub fn run_cli(argv List[Text]) Int {
         allow_axioms = cfg.allow_axioms,
         roots,
     }
+    if cfg.json_out {
+        let metrics = ReleaseAuditMetrics.audit_bundle(data, opts)
+        io.println(metrics.to_json())
+        return if metrics.verdict == "VERIFIED" { 0 } else { 1 }
+    }
     let t0 = time.Instant.now()
     var kernel = KernelState.new()
     var parse_ms = -1
@@ -398,6 +439,23 @@ pub fn run_cli(argv List[Text]) Int {
         let ax_report = match kernel.audit_axioms(opts.roots) {
             Err(e) => {
                 io.eprintln("REJECTED " ++ e.format())
+                let mode_err = if kernel.strict_mode { "strict" } else { "compatible" }
+                let trans_axs = if e.kind == UnpermittedAxiom { kernel.collect_axiom_union(opts.roots) } else { [] }
+                let replayed = if e.kind == UnpermittedAxiom {
+                    if opts.roots.len() > 0 { opts.roots.len() } else { kernel.checked_thms }
+                } else {
+                    0
+                }
+                let m_err = ReleaseAuditMetrics.from_check_err(
+                    e,
+                    opts.roots.len(),
+                    replayed,
+                    kernel.checked_thms,
+                    mode_err,
+                    trans_axs,
+                    kernel.approved_axiom_names(),
+                )
+                io.println(m_err.format_text_lines())
                 return 1
             }
             Ok(r) => r
@@ -431,6 +489,7 @@ pub fn run_cli(argv List[Text]) Int {
     }
     let total_ms = t0.elapsed_ms()
     let mode_str = if sum.axiom_report.strict_mode { "strict" } else { "compatible" }
+    let metrics = ReleaseAuditMetrics.from_check_ok(sum, opts.roots.len(), kernel.approved_axiom_names())
     io.println(
         "VERIFIED [leanexport " ++ sum.format_version ++ ", mode=" ++ mode_str ++ "] "
         ++ "records=" ++ text.from_int(sum.records_parsed)
@@ -452,6 +511,7 @@ pub fn run_cli(argv List[Text]) Int {
             ++ " levels=" ++ text.from_int(sum.stats.levels_count)
             ++ " exprs=" ++ text.from_int(sum.stats.exprs_count) ++ ")",
         )
+        io.println(metrics.format_text_lines())
         var ri = 0
         while ri < sum.axiom_report.per_root.len() {
             let pr = sum.axiom_report.per_root[ri]
