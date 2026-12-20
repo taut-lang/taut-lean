@@ -12,10 +12,12 @@ import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, 
 import taut_lean.lean_meta.{Unifier}
 
 pub record MatchRecCtx {
-    pub fn_name      Text
-    pub fixed_prefix Int
-    pub rec_arg_idx  Int
-    pub rec_slot     Int
+    pub fn_name           Text
+    pub fixed_prefix      Int
+    pub fixed_prefix_fvs  List[FVarId]
+    pub prefix_rest_count Int
+    pub rec_arg_idx       Int
+    pub rec_slot          Int
 }
 
 pub record PatLetBind {
@@ -27,7 +29,9 @@ pub record PatLetBind {
 
 impl MatchRecCtx {
     pub pure fn none() MatchRecCtx {
-        MatchRecCtx { fn_name = "", fixed_prefix = 0, rec_arg_idx = 0, rec_slot = 0 }
+        MatchRecCtx {
+            fn_name = "", fixed_prefix = 0, fixed_prefix_fvs = [], prefix_rest_count = 0, rec_arg_idx = 0, rec_slot = 0,
+        }
     }
 }
 
@@ -281,13 +285,15 @@ impl Elaborator {
         cur
     }
 
-    /// Elaborates equation-style `def f (fixed...) : A → B → C | p1, p2 => rhs`,
-    /// automatically picking the structural-recursion pattern slot `rec_slot`.
+    /// Elaborates equation-style `def f (prefix...) : A → B → C | p1, p2 => rhs`,
+    /// automatically selecting `rec_slot` and generalizing any varying prefix parameters into the motive.
     pub pure fn elab_equation_def(
         inout self,
         arena AstArena,
         dn DeclNode,
-        explicit_prefix Int,
+        prefix_fvs List[FVarId],
+        prefix_tys List[ExprId],
+        prefix_nms List[Text],
         mut_ty ExprId,
     ) Result[(ExprId, ExprId), FrontError] {
         let n_pats = dn.eq_alts[0].pats.len()
@@ -302,9 +308,10 @@ impl Elaborator {
             let fnd = self.ks.exprs.node(cur_ty)
             if fnd.tag != ForallE { break }
             let dom = ExprId.from(fnd.a.as(Int))
-            let fv = self.push_local("_p" ++ text.from_int(pi), dom)
+            let syn_nm = self.fresh_internal_name("p")
+            let fv = self.push_local(syn_nm, dom)
             efvs.push(fv)
-            enms.push(self.ks.names.intern_dotted("_p" ++ text.from_int(pi)))
+            enms.push(self.ks.names.intern_dotted(syn_nm))
             etys.push(dom)
             ebis.push(Default)
             let fve_p = self.ks.exprs.mk_fvar(fv)
@@ -344,8 +351,39 @@ impl Elaborator {
             }
             si = wrapping { si + 1 }
         }
+        // Determine which explicit prefix parameters stay strictly invariant across all recursive calls;
+        // any varying prefix parameter (and all subsequent prefix params) MUST be generalized into the motive!
+        let exp_prefix = prefix_fvs.len()
+        var first_vary Int = exp_prefix
+        var pvi = 0
+        while pvi < exp_prefix {
+            var varies = false
+            for _, alt in dn.eq_alts {
+                if Elaborator.term_rec_call_varies_arg(arena, alt.rhs, dn.name, pvi, prefix_nms[pvi], 0) {
+                    varies = true
+                    break
+                }
+            }
+            if varies {
+                first_vary = pvi
+                break
+            }
+            pvi = wrapping { pvi + 1 }
+        }
+        var fixed_pfvs List[FVarId] = []
         var rest_fvs List[FVarId] = []
         var rest_tys List[ExprId] = []
+        var pki = 0
+        while pki < exp_prefix {
+            if pki < first_vary {
+                fixed_pfvs.push(prefix_fvs[pki])
+            } else {
+                rest_fvs.push(prefix_fvs[pki])
+                rest_tys.push(prefix_tys[pki])
+            }
+            pki = wrapping { pki + 1 }
+        }
+        let prefix_rest_count = rest_fvs.len()
         for ri, fv in efvs {
             if ri != rec_slot {
                 rest_fvs.push(fv)
@@ -355,8 +393,10 @@ impl Elaborator {
         let scrut_e = self.ks.exprs.mk_fvar(efvs[rec_slot])
         let rctx = MatchRecCtx {
             fn_name = dn.name,
-            fixed_prefix = explicit_prefix,
-            rec_arg_idx = wrapping { explicit_prefix + rec_slot },
+            fixed_prefix = first_vary,
+            fixed_prefix_fvs = fixed_pfvs,
+            prefix_rest_count,
+            rec_arg_idx = wrapping { exp_prefix + rec_slot },
             rec_slot,
         }
         let (me, _) = self.elab_match_on(
@@ -364,6 +404,32 @@ impl Elaborator {
         )?
         let body_e = IndBuilder.wrap_lam(self.ks, efvs, enms, etys, ebis, me)
         Ok((body_e, mut_ty))
+    }
+
+    /// Looks up the pattern at combined column `pos` (`[field_0..nf-1, rest_0..nr-1]`) for arm `alt`.
+    pure fn match_col_pat(
+        arena AstArena,
+        alt MatchAlt,
+        is_wild Bool,
+        rec_slot Int,
+        nf Int,
+        pos Int,
+    ) Option[PatId] {
+        if pos < nf {
+            if !is_wild && rec_slot < alt.pats.len() {
+                let p0 = arena.pat(alt.pats[rec_slot])
+                if pos < p0.sub_pats.len() { return Some(p0.sub_pats[pos]) }
+            }
+            return None
+        }
+        let ri = wrapping { pos - nf }
+        var seen_r = 0
+        for pi, pp in alt.pats {
+            if pi == rec_slot { continue }
+            if seen_r == ri { return Some(pp) }
+            seen_r = wrapping { seen_r + 1 }
+        }
+        None
     }
 
     /// Compiles a group of arms matching constructor `ci` when nested refutable sub-patterns or
@@ -413,25 +479,7 @@ impl Elaborator {
         while pos < total {
             var needs_split = false
             for ai, alt in c_alts {
-                var pid_opt Option[PatId] = None
-                if pos < nf {
-                    if !c_is_wild[ai] && rec_slot < alt.pats.len() {
-                        let p0 = a2.pat(alt.pats[rec_slot])
-                        if pos < p0.sub_pats.len() { pid_opt = Some(p0.sub_pats[pos]) }
-                    }
-                } else {
-                    let ri = wrapping { pos - nf }
-                    var seen_r = 0
-                    for pi, pp in alt.pats {
-                        if pi == rec_slot { continue }
-                        if seen_r == ri {
-                            pid_opt = Some(pp)
-                            break
-                        }
-                        seen_r = wrapping { seen_r + 1 }
-                    }
-                }
-                match pid_opt {
+                match Elaborator.match_col_pat(a2, alt, c_is_wild[ai], rec_slot, nf, pos) {
                     Some(pid) => if !self.pat_is_irrefutable(a2, pid, all_tys[pos], 0) {
                         needs_split = true
                         break
@@ -466,8 +514,7 @@ impl Elaborator {
         var scrut_lets List[PatLetBind] = []
         let saved_lv_len = self.local_vars.len()
         if need_scrut_c {
-            scrut_c_nm = "_scrut_c_" ++ text.from_int(self.inst_counter)
-            self.inst_counter = wrapping { self.inst_counter + 1 }
+            scrut_c_nm = self.fresh_internal_name("sc")
             let ctor_c = self.ks.exprs.mk_const(cnm, ind_us, self.ks.levels)
             var cargs = params
             for _, ffv in field_fvs { cargs.push(self.ks.exprs.mk_fvar(ffv)) }
@@ -484,24 +531,7 @@ impl Elaborator {
         for ai, alt in c_alts {
             var arm_pats List[PatId] = []
             for _, sp in split_pos {
-                var got = wild_pid
-                if sp < nf {
-                    if !c_is_wild[ai] && rec_slot < alt.pats.len() {
-                        let p0 = a2.pat(alt.pats[rec_slot])
-                        if sp < p0.sub_pats.len() { got = p0.sub_pats[sp] }
-                    }
-                } else {
-                    let ri = wrapping { sp - nf }
-                    var seen_r = 0
-                    for pi, pp in alt.pats {
-                        if pi == rec_slot { continue }
-                        if seen_r == ri {
-                            got = pp
-                            break
-                        }
-                        seen_r = wrapping { seen_r + 1 }
-                    }
-                }
+                let got = Elaborator.match_col_pat(a2, alt, c_is_wild[ai], rec_slot, nf, sp) ?? wild_pid
                 arm_pats.push(got)
             }
             // Wrap non-split positional variable aliases as `let` around `alt.rhs`
@@ -524,40 +554,14 @@ impl Elaborator {
                 var is_sp = false
                 for _, sp in split_pos { if sp == np { is_sp = true; break } }
                 if !is_sp {
-                    var pid_opt Option[PatId] = None
-                    if np < nf {
-                        if !c_is_wild[ai] && rec_slot < alt.pats.len() {
-                            let p0 = a2.pat(alt.pats[rec_slot])
-                            if np < p0.sub_pats.len() { pid_opt = Some(p0.sub_pats[np]) }
-                        }
-                    } else {
-                        let ri = wrapping { np - nf }
-                        var seen_r = 0
-                        for pi, pp in alt.pats {
-                            if pi == rec_slot { continue }
-                            if seen_r == ri {
-                                pid_opt = Some(pp)
-                                break
-                            }
-                            seen_r = wrapping { seen_r + 1 }
-                        }
-                    }
-                    match pid_opt {
+                    match Elaborator.match_col_pat(a2, alt, c_is_wild[ai], rec_slot, nf, np) {
                         Some(pid) => {
-                            var pn = a2.pat(pid)
-                            if pn.kind == PatSucc && pn.sub_pats.len() == 1 {
-                                pn = a2.pat(pn.sub_pats[0])
-                            }
-                            if pn.kind == PatIdent && pn.name != "_" && pn.name != all_nms[np] {
-                                var vn = AstArena.mk_term_base(TmIdent, line, col)
-                                vn.text_val = all_nms[np]
-                                let vtid = a2.add_term(vn)
-                                var ln = AstArena.mk_term_base(TmLet, line, col)
-                                ln.text_val = pn.name
-                                ln.b = vtid
-                                ln.c = rhs_tm
-                                rhs_tm = a2.add_term(ln)
-                            }
+                            var vn = AstArena.mk_term_base(TmIdent, line, col)
+                            vn.text_val = all_nms[np]
+                            let vtid = a2.add_term(vn)
+                            rhs_tm = self.wrap_irrefutable_pat_term(
+                                a2, pid, vtid, all_nms[np], all_tys[np], rhs_tm, line, col, 0,
+                            )?
                         }
                         None => {}
                     }
@@ -579,56 +583,6 @@ impl Elaborator {
         match res {
             Ok((re, rty)) => Ok((self.wrap_pat_lets(scrut_lets, re), rty))
             Err(e) => Err(e)
-        }
-    }
-
-    /// Resolves field projection `s.field` when `s : ?m` (unannotated binder in `∀ s, s.field = ...`)
-    /// by finding the unique registered `structure` declaring `field` and unifying `?m`.
-    pub pure fn resolve_mvar_proj_struct(
-        inout self,
-        field Text,
-        base_e ExprId,
-        base_ty ExprId,
-    ) ExprId {
-        let ns_pfx = self.current_namespace()
-        match self.prelude.find_struct_by_field(self.ks, field, ns_pfx) {
-            Some(smap) => {
-                let s_nm = smap.struct_name
-                let didx = self.ks.env.lookup_idx(s_nm)
-                if didx < 0 { return base_ty }
-                let d = self.ks.env.get_decl(didx)
-                var lvls List[LevelId] = []
-                for _, _ in d.level_params {
-                    let (_, lv) = self.mctx.mk_lmvar(self.ks)
-                    lvls.push(lv)
-                }
-                var st_ty = self.ks.exprs.mk_const(s_nm, lvls, self.ks.levels)
-                var cur_dty = self.ks.expr_subst_lparams(d.ty, d.level_params, lvls)
-                let lctx = self.build_lctx_named()
-                var pi = 0
-                while pi < smap.num_params {
-                    let cw = self.mctx.whnf_meta_core(self.ks, cur_dty, 0)
-                    let fnd = self.ks.exprs.node(cw)
-                    if fnd.tag != ForallE { break }
-                    let (_, pe) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, ExprId.from(fnd.a.as(Int)))
-                    st_ty = self.ks.exprs.mk_app(st_ty, pe)
-                    cur_dty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), pe)
-                    pi = wrapping { pi + 1 }
-                }
-                if Unifier.unify(self.mctx, self.ks, base_ty, st_ty).is_ok() {
-                    let resolved = self.mctx.whnf_meta(self.ks, base_ty)
-                    let bend = self.ks.exprs.node(base_e)
-                    if bend.tag == FVar {
-                        let fv_i = bend.a.as(Int)
-                        if fv_i >= 0 && fv_i < self.ks.lctx.types.len() {
-                            self.ks.lctx.types[fv_i] = resolved
-                        }
-                    }
-                    return resolved
-                }
-                base_ty
-            }
-            None => base_ty
         }
     }
 
@@ -852,28 +806,5 @@ impl Elaborator {
             if entry.fn_nm == fn_nm { return entry.eq_nms }
         }
         []
-    }
-
-    /// Expands Lean 4 `f ..` (`TokDotDot`) by applying fresh metavariables to all remaining `ForallE` binders.
-    pub pure fn fill_dotdot_args(inout self, e0 ExprId, ty0 ExprId) (ExprId, ExprId) {
-        let lctx = self.build_lctx_named()
-        var cur_e = e0
-        var cur_ty = ty0
-        var guard = 0
-        while guard < 32 {
-            let tw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
-            let nd = self.ks.exprs.node(tw)
-            if nd.tag != ForallE { break }
-            let dom = ExprId.from(nd.a.as(Int))
-            let body = ExprId.from(nd.b.as(Int))
-            let bnm = NameId.from(nd.c.as(Int))
-            let bi = self.ks.exprs.binder_info(tw)
-            let (mid, me) = self.mctx.mk_mvar(self.ks, bnm, lctx, dom)
-            if bi == InstImplicit { self.pending_insts.push(PendingInst { mvar = mid, lctx }) }
-            cur_e = self.ks.exprs.mk_app(cur_e, me)
-            cur_ty = self.ks.exprs.instantiate1(body, me)
-            guard = wrapping { guard + 1 }
-        }
-        (cur_e, cur_ty)
     }
 }

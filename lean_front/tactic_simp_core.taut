@@ -1,0 +1,373 @@
+// lean_front/tactic_simp_core.taut
+// 0-Axiom Simplifier Core Helpers (iota/proj/zeta 1-step reduction, hypothesis conjunction
+// splitting, propositional congruence/equational lifting, closing & lambda-body simp).
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag, DeclKind}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState}
+
+impl Elaborator {
+    /// 0-axiom 1-step iota / proj / zeta reduction (`DeclRec`, `Proj` on ctor, `LetE` -> `Eq.refl`)
+    /// so `simp` reduces `match some x`, `(a, b).1`, and `let` cleanly without delta-unfolding branches.
+    pub pure fn simp_try_iota_step(inout self, inout ts TacticState, cur ExprId) Option[(ExprId, ExprId)] {
+        let cur_nd = self.ks.exprs.node(cur)
+        if cur_nd.tag == Proj {
+            let red = reduce_proj_ctor_only(self.ks, cur)
+            if red != cur {
+                let rty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => return None }
+                let ru = match ts.mctx.ensure_sort_meta(self.ks, rty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [ru], self.ks.levels)
+                return Some((red, self.ks.exprs.mk_apps(refl_c, [rty, cur])))
+            }
+            return None
+        }
+        if cur_nd.tag == LetE {
+            let val_e = ExprId.from(cur_nd.b.as(Int))
+            let bod_e = ExprId.from(cur_nd.c.as(Int))
+            if !self.ks.exprs.has_loose_bvars(val_e) {
+                let red = self.ks.exprs.instantiate1(bod_e, val_e)
+                let rty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => return None }
+                let ru = match ts.mctx.ensure_sort_meta(self.ks, rty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [ru], self.ks.levels)
+                return Some((red, self.ks.exprs.mk_apps(refl_c, [rty, cur])))
+            }
+            return None
+        }
+        let (hd, args) = self.ks.exprs.unwind_app(cur)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag != Const { return None }
+        let nm = NameId.from(hnd.a.as(Int))
+        let didx = self.ks.env.lookup_idx(nm)
+        if didx < 0 || self.ks.env.get_decl(didx).kind != DeclRec { return None }
+        let rec_decl = self.ks.env.get_decl(didx)
+        let rinfo = self.ks.env.rec_infos[rec_decl.aux_idx]
+        if rinfo.k { return None }
+        let maj_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+        if maj_idx >= args.len() { return None }
+        let major = ts.mctx.whnf_meta_core(self.ks, args[maj_idx], 0)
+        let (mh, cargs) = self.ks.exprs.unwind_app(major)
+        let mhnd = self.ks.exprs.node(mh)
+        if mhnd.tag != Const { return None }
+        let cname = NameId.from(mhnd.a.as(Int))
+        var matched_idx = -1
+        for ri, r in rinfo.rules {
+            if r.ctor == cname {
+                matched_idx = ri
+                break
+            }
+        }
+        if matched_idx < 0 { return None }
+        let rule = rinfo.rules[matched_idx]
+        var ctor_np = rinfo.num_params
+        let rc_didx = self.ks.env.lookup_idx(rule.ctor)
+        if rc_didx >= 0 && self.ks.env.get_decl(rc_didx).kind == DeclCtor {
+            ctor_np = self.ks.env.ctor_infos[self.ks.env.get_decl(rc_didx).aux_idx].num_params
+        }
+        if cargs.len() != wrapping { ctor_np + rule.nfields } { return None }
+        let us = self.ks.exprs.const_levels(hd)
+        var res = self.ks.expr_subst_lparams(rule.rhs, rec_decl.level_params, us)
+        let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+        var i = 0
+        while i < prefix_len {
+            res = self.ks.exprs.mk_app(res, args[i])
+            i = wrapping { i + 1 }
+        }
+        var fi = 0
+        while fi < rule.nfields {
+            res = self.ks.exprs.mk_app(res, cargs[wrapping { ctor_np + fi }])
+            fi = wrapping { fi + 1 }
+        }
+        var ti = wrapping { maj_idx + 1 }
+        while ti < args.len() {
+            res = self.ks.exprs.mk_app(res, args[ti])
+            ti = wrapping { ti + 1 }
+        }
+        let red = zeta_unfold_rec(ts.mctx, self.ks, res, [], 0)
+        if red == cur || front_expr_eq(self.ks, red, cur, 0) { return None }
+        let ty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => return None }
+        let u = match ts.mctx.ensure_sort_meta(self.ks, ty) { Ok(lv) => lv Err(_) => return None }
+        let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u], self.ks.levels)
+        Some((red, self.ks.exprs.mk_apps(refl_c, [ty, cur])))
+    }
+
+    pure fn simp_split_and_hyps(inout self, inout ts TacticState) Bool {
+        var added = false
+        var round = 0
+        while round < 4 {
+            let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => break }
+            var found = false
+            for _, ld in lctx.decls {
+                let ty_i = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+                let (hd, args) = self.ks.exprs.unwind_app(ty_i)
+                let hnd = self.ks.exprs.node(hd)
+                if hnd.tag == Const && self.ks.names.format(NameId.from(hnd.a.as(Int))) == "And" && args.len() == 2 {
+                    let a_ty = args[0]
+                    let b_ty = args[1]
+                    var has_a = false
+                    var has_b = false
+                    for _, ld2 in lctx.decls {
+                        let t2 = ts.mctx.instantiate_mvars(self.ks, ld2.ty)
+                        if front_expr_eq(self.ks, t2, a_ty, 0) { has_a = true }
+                        if front_expr_eq(self.ks, t2, b_ty, 0) { has_b = true }
+                    }
+                    let fve = self.ks.exprs.mk_fvar(ld.fvar_id)
+                    if !has_a {
+                        let lc_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("And.left"))
+                        let pf = self.ks.exprs.mk_apps(lc_c, [a_ty, b_ty, fve])
+                        if ts.have_stmt(self.ks, "_sa_l", a_ty).is_ok() && ts.exact(self.ks, pf).is_ok() {
+                            added = true; found = true; break
+                        }
+                    }
+                    if !has_b {
+                        let rc_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("And.right"))
+                        let pf = self.ks.exprs.mk_apps(rc_c, [a_ty, b_ty, fve])
+                        if ts.have_stmt(self.ks, "_sa_r", b_ty).is_ok() && ts.exact(self.ks, pf).is_ok() {
+                            added = true; found = true; break
+                        }
+                    }
+                }
+            }
+            if !found { break }
+            round = wrapping { round + 1 }
+        }
+        added
+    }
+
+    /// Simplifies arguments of arbitrary user-defined `Prop` predicates via 0-axiom `simp_lift_eq_to_iff`.
+    pure fn simp_prop_general_app(
+        inout self,
+        arena AstArena,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        rules List[SimpRule],
+        unfold_nms List[NameId],
+        skip_fv Int,
+        hd ExprId,
+        args0 List[ExprId],
+        cur0 ExprId,
+        allow_ground Bool,
+        disch_tac Option[TacId],
+        depth Int,
+    ) Option[(ExprId, ExprId)] {
+        var cur_args = args0
+        var cur = cur0
+        var pf_opt Option[ExprId] = None
+        var changed = false
+        var eq_nf List[Int] = []
+        var cur_fty_opt Option[ExprId] = match ts.mctx.infer_type_meta(self.ks, hd) { Ok(t) => Some(t) Err(_) => None }
+        var ai = 0
+        while ai < cur_args.len() {
+            let a0 = cur_args[ai]
+            var skip_arg = false
+            var arg_ty = ExprId.from(0)
+            var next_fty Option[ExprId] = None
+            match cur_fty_opt {
+                Some(ft) => {
+                    let fw = ts.mctx.whnf_meta(self.ks, ft)
+                    let fnd = self.ks.exprs.node(fw)
+                    if fnd.tag != ForallE { skip_arg = true }
+                    else {
+                        let bi = self.ks.exprs.binder_info(fw)
+                        let dom = ExprId.from(fnd.a.as(Int))
+                        let cod = ExprId.from(fnd.b.as(Int))
+                        arg_ty = dom
+                        next_fty = Some(self.ks.exprs.instantiate1(cod, a0))
+                        if bi == InstImplicit || self.ks.exprs.has_loose_bvars(cod) || self.simp_is_prop(ts, dom) {
+                            skip_arg = true
+                        } else {
+                            let dw = ts.mctx.whnf_meta_core(self.ks, dom, 0)
+                            if self.ks.exprs.node(dw).tag == Sort { skip_arg = true }
+                        }
+                    }
+                }
+                None => { skip_arg = true }
+            }
+            if !skip_arg && arg_ty.raw() > 0 {
+                match self.simp_eq_term(
+                    arena,
+                    ts,
+                    lctx,
+                    rules,
+                    unfold_nms,
+                    skip_fv,
+                    a0,
+                    allow_ground,
+                    disch_tac,
+                    eq_nf,
+                    wrapping { depth + 1 },
+                ) {
+                    Some((a1, pfa)) => {
+                        let u_a = match ts.mctx.ensure_sort_meta(self.ks, arg_ty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                        let fv = self.ks.lctx.push_decl(arg_ty)
+                        let fve = self.ks.exprs.mk_fvar(fv)
+                        var args_fv = cur_args
+                        args_fv[ai] = fve
+                        let prop_fv = self.ks.exprs.mk_apps(hd, args_fv)
+                        let step_pf = self.simp_lift_eq_to_iff(u_a, arg_ty, a0, a1, pfa, fv, prop_fv, cur)
+                        cur_args[ai] = a1
+                        let next_e = self.ks.exprs.mk_apps(hd, cur_args)
+                        pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(cur0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
+                        cur = next_e
+                        changed = true
+                    }
+                    None => {}
+                }
+            }
+            cur_fty_opt = next_fty
+            ai = wrapping { ai + 1 }
+        }
+        if !changed { return None }
+        match pf_opt { Some(p) => Some((cur, p)) None => None }
+    }
+
+    /// Applies 0-axiom 1-step iota reduction or `Eq Prop` equational rules to a propositional term,
+    /// lifting `Eq Prop cur next` -> `Iff cur next` via `Eq.rec`.
+    pure fn simp_try_prop_iota_or_eq_rule(
+        inout self,
+        arena AstArena,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        rules List[SimpRule],
+        skip_fv Int,
+        cur ExprId,
+        disch_tac Option[TacId],
+    ) Option[(ExprId, ExprId)] {
+        let l1 = self.ks.levels.mk_nat(1)
+        let prop = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        match self.simp_try_iota_step(ts, cur) {
+            Some((next_i, ipf)) => {
+                let fv = self.ks.lctx.push_decl(prop); let fve = self.ks.exprs.mk_fvar(fv)
+                return Some((next_i, self.simp_lift_eq_to_iff(l1, prop, cur, next_i, ipf, fv, fve, cur)))
+            }
+            None => {}
+        }
+        for _, r in rules {
+            if r.is_iff || (skip_fv >= 0 && r.src_fv == skip_fv) { continue }
+            match self.simp_try_rule_root(arena, ts, lctx, r, cur, disch_tac) {
+                Some((next_e, eq_pf)) => {
+                    if self.simp_is_prop(ts, next_e) {
+                        let fv = self.ks.lctx.push_decl(prop); let fve = self.ks.exprs.mk_fvar(fv)
+                        return Some((next_e, self.simp_lift_eq_to_iff(l1, prop, cur, next_e, eq_pf, fv, fve, cur)))
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    pure fn simp_try_close(inout self, inout ts TacticState, deep Bool, allow_ground Bool) Bool {
+        if ts.goals.len() == 0 { return true }
+        var can_rfl = true
+        if !allow_ground {
+            match ts.goal_target(self.ks) {
+                Ok(gt) => {
+                    let gtw = ts.mctx.whnf_meta_core(self.ks, gt, 0)
+                    let (gh, gargs) = self.ks.exprs.unwind_app(gtw)
+                    let ghnd = self.ks.exprs.node(gh)
+                    if ghnd.tag == Const && NameId.from(ghnd.a.as(Int)) == self.ks.wk.eq_ty && gargs.len() == 3 {
+                        let (th, _) = self.ks.exprs.unwind_app(gargs[0])
+                        let thnd = self.ks.exprs.node(th)
+                        if thnd.tag == Const && self.ks.names.format(NameId.from(thnd.a.as(Int))) == "BitVec" {
+                            can_rfl = front_expr_eq(self.ks, gargs[1], gargs[2], 0)
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if (can_rfl && ts.rfl(self.ks).is_ok()) || ts.apply_const(self.ks, "True.intro").is_ok()
+            || ts.apply_const(self.ks, "Iff.refl").is_ok()
+            || (deep && ts.assumption(self.ks).is_ok()) || ts.contradiction(self.ks).is_ok()
+            || (can_rfl && ts.decide(self.ks).is_ok())
+        {
+            return true
+        }
+        if deep {
+            let snap_s = ts.save()
+            if ts.symm(self.ks).is_ok() && ts.assumption(self.ks).is_ok() { return true }
+            ts.restore(snap_s)
+            let snap_a = ts.save()
+            let gt = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => return false }
+            let gw = ts.mctx.whnf_meta(self.ks, gt)
+            let (hd, args) = self.ks.exprs.unwind_app(gw)
+            let hnd = self.ks.exprs.node(hd)
+            if hnd.tag == Const && self.ks.names.format(NameId.from(hnd.a.as(Int))) == "And" && args.len() == 2 {
+                if ts.constructor(self.ks).is_ok() && ts.goals.len() >= 2 {
+                    let g0 = ts.goals[0]
+                    let g1 = ts.goals[1]
+                    var tail List[MVarId] = []
+                    for gi, gg in ts.goals { if gi >= 2 { tail.push(gg) } }
+                    ts.goals = [g0]
+                    if self.simp_try_close(ts, true, true) && ts.goals.len() == 0 {
+                        ts.goals = [g1]
+                        if self.simp_try_close(ts, true, true) && ts.goals.len() == 0 {
+                            ts.goals = tail
+                            return true
+                        }
+                    }
+                }
+            }
+            ts.restore(snap_a)
+        }
+        false
+    }
+
+    /// Simplifies the body of `Lam(x : dom => body)` and lifts `body = body1` to `cur = next_lam`
+    /// via 0-axiom `Eq.refl` when def-eq, or standard `funext` (`Quot.sound`) otherwise.
+    pub pure fn simp_lam_body(
+        inout self,
+        arena AstArena,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        rules List[SimpRule],
+        unfold_nms List[NameId],
+        skip_fv Int,
+        cur ExprId,
+        allow_ground Bool,
+        disch_tac Option[TacId],
+        depth Int,
+    ) Option[(ExprId, ExprId)] {
+        let nd = self.ks.exprs.node(cur)
+        if nd.tag != Lam { return None }
+        let dom = ExprId.from(nd.a.as(Int))
+        let bod0 = ExprId.from(nd.b.as(Int))
+        let bnm = NameId.from(nd.c.as(Int))
+        let bi = self.ks.exprs.binder_info(cur)
+        let fv = self.ks.lctx.push_decl(dom)
+        let fve = self.ks.exprs.mk_fvar(fv)
+        var sub_lctx = lctx
+        sub_lctx.push_decl(fv, bnm, dom, bi)
+        let open_bod = self.ks.exprs.instantiate1(bod0, fve)
+        var lam_nf List[Int] = []
+        match self.simp_eq_term(
+            arena, ts, sub_lctx, rules, unfold_nms, skip_fv, open_bod, allow_ground, disch_tac, lam_nf,
+            wrapping { depth + 1 },
+        ) {
+            Some((bod1, pf_bod)) => {
+                let abs_b1 = self.ks.exprs.abstract_fvars(bod1, [fv])
+                let next_lam = self.ks.exprs.mk_lam(bnm, dom, abs_b1, bi)
+                if next_lam == cur { return None }
+                let cur_ty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => return None }
+                let u_cur = match ts.mctx.ensure_sort_meta(self.ks, cur_ty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                if match self.ks.is_def_eq(cur, next_lam) { Ok(b) => b Err(_) => false } {
+                    let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_cur], self.ks.levels)
+                    return Some((next_lam, self.ks.exprs.mk_apps(refl_c, [cur_ty, cur])))
+                }
+                if self.ensure_quot_funext().is_err() { return None }
+                let u_dom = match ts.mctx.ensure_sort_meta(self.ks, dom) { Ok(lv) => lv Err(_) => return None }
+                let bod_ty = match ts.mctx.infer_type_meta(self.ks, open_bod) { Ok(t) => t Err(_) => return None }
+                let u_cod = match ts.mctx.ensure_sort_meta(self.ks, bod_ty) { Ok(lv) => lv Err(_) => return None }
+                let abs_bty = self.ks.exprs.abstract_fvars(bod_ty, [fv])
+                let beta_fn = self.ks.exprs.mk_lam(bnm, dom, abs_bty, Default)
+                let abs_pf = self.ks.exprs.abstract_fvars(pf_bod, [fv])
+                let h_lam = self.ks.exprs.mk_lam(bnm, dom, abs_pf, Default)
+                let fn_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("funext"), [u_dom, u_cod], self.ks.levels)
+                let eq_pf = self.ks.exprs.mk_apps(fn_c, [dom, beta_fn, cur, next_lam, h_lam])
+                Some((next_lam, eq_pf))
+            }
+            None => None
+        }
+    }
+}
