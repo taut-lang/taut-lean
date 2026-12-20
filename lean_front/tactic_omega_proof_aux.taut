@@ -1,0 +1,836 @@
+// lean_front/tactic_omega_proof.taut
+// 0-Axiom Kernel Proof-Term Synthesizer for `omega` / `linarith` (`OmegaCert` -> `lean_kernel`).
+// Reconstructs every `OmegaNodeKind` (`OmegaFarkas`, `OmegaStrictToLe`, `OmegaCombine`,
+// `OmegaGcdTighten`, `OmegaCaseSplit`, `OmegaDiseqSplit`) + Euclidean `div`/`mod` + `Subtype`
+// refinements into a genuine, kernel-checkable proof term using `TautLin.*` with ZERO axioms (`[]`).
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, VarId, BinderInfo, BigNat, BigInt}
+import taut_lean.formal_core.{
+    LinearTerm, FarkasWeight, OmegaNodeKind, OmegaNode, OmegaCert, OmegaProblem, OmegaResult, OmegaSolver,
+}
+import taut_lean.lean_kernel.{ExprTag, KernelState}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState}
+
+// =========================================================================
+// 1. Dense Coefficient Vector Arithmetic (Exact Match to `TautLin` Lengths)
+// =========================================================================
+
+pure fn dense_add(a List[BigInt], b List[BigInt]) List[BigInt] {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na > nb { na } else { nb }
+    var out List[BigInt] = []
+    var i = 0
+    while i < n {
+        let va = if i < na { a[i] } else { BigInt.zero() }
+        let vb = if i < nb { b[i] } else { BigInt.zero() }
+        out.push(va.add(vb))
+        i = wrapping { i + 1 }
+    }
+    out
+}
+
+pure fn dense_scale(k BigInt, a List[BigInt]) List[BigInt] {
+    var out List[BigInt] = []
+    for _, v in a { out.push(k.mul(v)) }
+    out
+}
+
+pure fn dense_unit(idx Int) List[BigInt] {
+    var out List[BigInt] = []
+    var i = 0
+    while i < idx {
+        out.push(BigInt.zero())
+        i = wrapping { i + 1 }
+    }
+    out.push(BigInt.one())
+    out
+}
+
+pure fn dense_from_terms(terms List[LinearTerm]) List[BigInt] {
+    var max_v = -1
+    for _, t in terms {
+        if t.var_id.raw() > max_v { max_v = t.var_id.raw() }
+    }
+    if max_v < 0 { return [] }
+    var out List[BigInt] = []
+    var i = 0
+    while i <= max_v {
+        out.push(BigInt.zero())
+        i = wrapping { i + 1 }
+    }
+    for _, t in terms {
+        let vid = t.var_id.raw()
+        if vid >= 0 && vid < out.len() { out[vid] = out[vid].add(t.coeff) }
+    }
+    out
+}
+
+pure fn terms_from_dense(cs List[BigInt]) List[LinearTerm] {
+    var out List[LinearTerm] = []
+    for i, c in cs {
+        if !c.is_zero() {
+            out.push(LinearTerm { var_id = VarId.from(i), coeff = c })
+        }
+    }
+    out
+}
+
+pure fn dense_div_exact(cs List[BigInt], d BigNat) Option[List[BigInt]] {
+    if d.is_zero() { return None }
+    var out List[BigInt] = []
+    for _, c in cs {
+        let (q, r) = c.abs_nat().div_rem(d)
+        if !r.is_zero() { return None }
+        out.push(BigInt.from_signed(c.neg, q))
+    }
+    Some(out)
+}
+
+pure fn dense_all_zero(cs List[BigInt]) Bool {
+    for _, c in cs { if !c.is_zero() { return false } }
+    true
+}
+
+// =========================================================================
+// 2. Kernel Expression Builders (Exclusivity-Safe Helpers)
+// =========================================================================
+
+pure fn ks_c0(inout ks KernelState, nm Text) ExprId {
+    let nid = ks.names.intern_dotted(nm)
+    ks.exprs.mk_const0(nid)
+}
+
+pure fn ks_capp(inout ks KernelState, nm Text, args List[ExprId]) ExprId {
+    let c = ks_c0(ks, nm)
+    ks.exprs.mk_apps(c, args)
+}
+
+pure fn ks_whnf(mctx MetavarContext, inout ks KernelState, e0 ExprId) ExprId {
+    let inst = mctx.instantiate_mvars(ks, e0)
+    mctx.whnf_meta_core(ks, inst, 0)
+}
+
+pure fn ks_lam_abs(inout ks KernelState, dom ExprId, body ExprId, fv FVarId) ExprId {
+    let anon = ks.names.anon()
+    let abs = ks.exprs.abstract_fvars(body, [fv])
+    ks.exprs.mk_lam(anon, dom, abs, Default)
+}
+
+pure fn mk_int_lit(inout ks KernelState, bi BigInt) ExprId {
+    if !bi.neg {
+        let nv = ks.exprs.mk_nat_val(bi.mag)
+        ks_capp(ks, "Int.ofNat", [nv])
+    } else {
+        let pred_m = bi.mag.sub(BigNat.one())
+        let nv = ks.exprs.mk_nat_val(pred_m)
+        ks_capp(ks, "Int.negSucc", [nv])
+    }
+}
+
+pure fn mk_int_list(inout ks KernelState, cs List[BigInt]) ExprId {
+    let z = ks.levels.zero()
+    let int_c = ks_c0(ks, "Int")
+    let nil_c = ks.exprs.mk_const(ks.wk.list_nil, [z], ks.levels)
+    let cons_c = ks.exprs.mk_const(ks.wk.list_cons, [z], ks.levels)
+    var acc = ks.exprs.mk_app(nil_c, int_c)
+    var i = wrapping { cs.len() - 1 }
+    while i >= 0 {
+        let hd = mk_int_lit(ks, cs[i])
+        acc = ks.exprs.mk_apps(cons_c, [int_c, hd, acc])
+        i = wrapping { i - 1 }
+    }
+    acc
+}
+
+pure fn mk_expr_list_int(inout ks KernelState, elems List[ExprId]) ExprId {
+    let z = ks.levels.zero()
+    let int_c = ks_c0(ks, "Int")
+    let nil_c = ks.exprs.mk_const(ks.wk.list_nil, [z], ks.levels)
+    let cons_c = ks.exprs.mk_const(ks.wk.list_cons, [z], ks.levels)
+    var acc = ks.exprs.mk_app(nil_c, int_c)
+    var i = wrapping { elems.len() - 1 }
+    while i >= 0 {
+        acc = ks.exprs.mk_apps(cons_c, [int_c, elems[i], acc])
+        i = wrapping { i - 1 }
+    }
+    acc
+}
+
+pure fn mk_refl_type0(inout ks KernelState, ty ExprId, val ExprId) ExprId {
+    let u1 = ks.levels.mk_nat(1)
+    let refl_c = ks.exprs.mk_const(ks.wk.eq_refl, [u1], ks.levels)
+    ks.exprs.mk_apps(refl_c, [ty, val])
+}
+
+pure fn mk_bool_refl(inout ks KernelState, is_true Bool) ExprId {
+    let bool_c = ks_c0(ks, "Bool")
+    let val_c = ks_c0(ks, if is_true { "Bool.true" } else { "Bool.false" })
+    mk_refl_type0(ks, bool_c, val_c)
+}
+
+pure fn mk_int_list_ty(inout ks KernelState) ExprId {
+    let z = ks.levels.zero()
+    let list_c = ks.exprs.mk_const(ks.wk.list_ty, [z], ks.levels)
+    let int_c = ks_c0(ks, "Int")
+    ks.exprs.mk_app(list_c, int_c)
+}
+
+// =========================================================================
+// 3. Proof-Carrying LIA Synthesizer (`OmegaProofSynth`)
+// =========================================================================
+
+record ProofLin {
+    coeffs  List[BigInt]
+    cval    BigInt
+    norm_pf ExprId
+}
+
+record ProofIneq {
+    coeffs List[BigInt]
+    rhs    BigInt
+    strict Bool
+    pf     ExprId
+}
+
+record ProofDiseq {
+    coeffs List[BigInt]
+    rhs    BigInt
+    pf     ExprId
+}
+
+record ProofDivMod {
+    dividend_e ExprId
+    is_nat     Bool
+    divisor    BigNat
+    q_var      VarId
+    r_var      VarId
+}
+
+record OmegaProofSynth {
+    prob       OmegaProblem
+    var_exprs  List[ExprId]
+    var_is_nat List[Bool]
+    var_nat_e  List[ExprId]
+    divmods    List[ProofDivMod]
+    env_e      ExprId
+    ineq_pfs   List[ProofIneq]
+    diseq_pfs  List[ProofDiseq]
+}
+
+impl OmegaProofSynth {
+    pure fn new() OmegaProofSynth {
+        OmegaProofSynth {
+            prob = OmegaProblem.new(),
+            var_exprs = [],
+            var_is_nat = [],
+            var_nat_e = [],
+            divmods = [],
+            env_e = ExprId.from(0),
+            ineq_pfs = [],
+            diseq_pfs = [],
+        }
+    }
+
+    pure fn intern_int_atom(inout self, inout ks KernelState, int_e ExprId, is_nat Bool, nat_e ExprId) VarId {
+        for i, ex in self.var_exprs {
+            if front_expr_eq(ks, ex, int_e, 0) { return VarId.from(i) }
+        }
+        let v = self.prob.fresh_var()
+        self.var_exprs.push(int_e)
+        self.var_is_nat.push(is_nat)
+        self.var_nat_e.push(nat_e)
+        v
+    }
+
+    pure fn intern_divmod_atom(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        dividend_e ExprId,
+        is_nat Bool,
+        k BigNat,
+        depth Int,
+    ) (VarId, VarId) {
+        for _, dm in self.divmods {
+            if dm.divisor.eq(k) && dm.is_nat == is_nat && front_expr_eq(ks, dm.dividend_e, dividend_e, 0) {
+                return (dm.q_var, dm.r_var)
+            }
+        }
+        let dk = if k.is_zero() { BigNat.one() } else { k }
+        let k_nat = ks.exprs.mk_nat_val(dk)
+        let (q_e, r_e, q_nat, r_nat) = if is_nat {
+            let qn = ks_capp(ks, "Nat.div", [dividend_e, k_nat])
+            let rn = ks_capp(ks, "Nat.mod", [dividend_e, k_nat])
+            let qe = ks_capp(ks, "Int.ofNat", [qn])
+            let re = ks_capp(ks, "Int.ofNat", [rn])
+            (qe, re, qn, rn)
+        } else {
+            let k_int = ks_capp(ks, "Int.ofNat", [k_nat])
+            let qi = ks_capp(ks, "Int.div", [dividend_e, k_int])
+            let ri = ks_capp(ks, "Int.mod", [dividend_e, k_int])
+            (qi, ri, ExprId.from(0), ExprId.from(0))
+        }
+        let qv = self.intern_int_atom(ks, q_e, is_nat, q_nat)
+        let rv = self.intern_int_atom(ks, r_e, is_nat, r_nat)
+        self.divmods.push(ProofDivMod { dividend_e, is_nat, divisor = k, q_var = qv, r_var = rv })
+        self.scan_term(mctx, ks, dividend_e, is_nat, wrapping { depth + 1 })
+        (qv, rv)
+    }
+
+    pure fn try_const_bigint(mctx MetavarContext, inout ks KernelState, e0 ExprId, depth Int) Option[BigInt] {
+        if depth > 24 { return None }
+        let e = mctx.instantiate_mvars(ks, e0)
+        let nd = ks.exprs.node(e)
+        if nd.tag == NatVal { return Some(BigInt.from_bignat(ks.exprs.nat_val(e))) }
+        if nd.tag == Const && NameId.from(nd.a.as(Int)) == ks.wk.nat_zero { return Some(BigInt.zero()) }
+        let (h, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag != Const { return None }
+        let nm = NameId.from(hnd.a.as(Int))
+        let ns = ks.names.format(nm)
+        let d1 = wrapping { depth + 1 }
+        if ns == "Int.ofNat" && args.len() == 1 { return OmegaProofSynth.try_const_bigint(mctx, ks, args[0], d1) }
+        if ns == "Int.negSucc" && args.len() == 1 {
+            return match OmegaProofSynth.try_const_bigint(mctx, ks, args[0], d1) {
+                Some(v) => Some(v.add(BigInt.one()).negate())
+                None => None
+            }
+        }
+        if ns == "OfNat.ofNat" && args.len() == 3 { return OmegaProofSynth.try_const_bigint(mctx, ks, args[1], d1) }
+        if nm == ks.wk.nat_succ && args.len() == 1 {
+            return match OmegaProofSynth.try_const_bigint(mctx, ks, args[0], d1) {
+                Some(v) => Some(v.add(BigInt.one()))
+                None => None
+            }
+        }
+        if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+            return match OmegaProofSynth.try_const_bigint(mctx, ks, args[wrapping { args.len() - 1 }], d1) {
+                Some(v) => Some(v.negate())
+                None => None
+            }
+        }
+        if ns == "Nat.sub" && args.len() == 2 {
+            match OmegaProofSynth.try_const_bigint(mctx, ks, args[0], d1) {
+                Some(la) => match OmegaProofSynth.try_const_bigint(mctx, ks, args[1], d1) {
+                    Some(lb) => if !la.neg && !lb.neg {
+                        return Some(BigInt.from_bignat(la.mag.sub(lb.mag)))
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        if (nm == ks.wk.nat_pow || ns == "HPow.hPow") && args.len() >= 2 {
+            let n = args.len()
+            match OmegaProofSynth.try_const_bigint(mctx, ks, args[wrapping { n - 2 }], d1) {
+                Some(la) => match OmegaProofSynth.try_const_bigint(mctx, ks, args[wrapping { n - 1 }], d1) {
+                    Some(lb) => if !la.neg && !lb.neg {
+                        match lb.mag.to_small_opt() {
+                            Some(ev) => if ev >= 0 && ev <= 64 {
+                                match la.mag.pow(BigNat.from_int(ev)) {
+                                    Some(pv) => return Some(BigInt.from_bignat(pv))
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    pure fn scan_term(inout self, mctx MetavarContext, inout ks KernelState, e0 ExprId, is_nat Bool, depth Int) {
+        if depth > 48 { return }
+        let e = mctx.instantiate_mvars(ks, e0)
+        let d1 = wrapping { depth + 1 }
+        if OmegaProofSynth.try_const_bigint(mctx, ks, e, 0).is_some() { return }
+        if ks.exprs.node(e).tag == Proj {
+            match ks.whnf_core(e) {
+                Ok(red) => if red != e {
+                    self.scan_term(mctx, ks, red, is_nat, d1)
+                    return
+                }
+                Err(_) => {}
+            }
+        }
+        let (h, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            let ns = ks.names.format(nm)
+            if ns == "Subtype.val" && args.len() == 3 {
+                let pr = ks.exprs.mk_proj(ks.names.intern_dotted("Subtype"), 0, args[2])
+                self.scan_term(mctx, ks, pr, is_nat, d1)
+                return
+            }
+            if ns == "Int.ofNat" && args.len() == 1 {
+                self.scan_term(mctx, ks, args[0], true, d1)
+                return
+            }
+            if nm == ks.wk.nat_succ && args.len() == 1 {
+                self.scan_term(mctx, ks, args[0], true, d1)
+                return
+            }
+            if ns == "Int.negSucc" && args.len() == 1 {
+                self.scan_term(mctx, ks, args[0], true, d1)
+                return
+            }
+            if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+                self.scan_term(mctx, ks, args[wrapping { args.len() - 1 }], false, d1)
+                return
+            }
+            let n = args.len()
+            if n >= 2 {
+                let a = args[wrapping { n - 2 }]
+                let b = args[wrapping { n - 1 }]
+                if nm == ks.wk.nat_add || ns.match("Int.add" | "HAdd.hAdd" | "Add.add") {
+                    let sub_nat = nm == ks.wk.nat_add || is_nat
+                    self.scan_term(mctx, ks, a, sub_nat, d1)
+                    self.scan_term(mctx, ks, b, sub_nat, d1)
+                    return
+                }
+                if ns.match("Int.sub" | "HSub.hSub" | "Sub.sub") && !is_nat {
+                    self.scan_term(mctx, ks, a, false, d1)
+                    self.scan_term(mctx, ks, b, false, d1)
+                    return
+                }
+                if nm == ks.wk.nat_mul || ns.match("Int.mul" | "HMul.hMul" | "Mul.mul") {
+                    let sub_nat = nm == ks.wk.nat_mul || is_nat
+                    if OmegaProofSynth.try_const_bigint(mctx, ks, a, 0).is_some() {
+                        self.scan_term(mctx, ks, b, sub_nat, d1)
+                        return
+                    }
+                    if OmegaProofSynth.try_const_bigint(mctx, ks, b, 0).is_some() {
+                        self.scan_term(mctx, ks, a, sub_nat, d1)
+                        return
+                    }
+                }
+                if ns.match("Int.div" | "Int.ediv" | "Int.mod" | "Int.emod" | "Nat.div" | "Nat.mod" | "HDiv.hDiv" |
+                    "HMod.hMod") {
+                    let sub_nat = ns.match("Nat.div" | "Nat.mod") || is_nat
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, b, 0) {
+                        Some(kv) => if !kv.neg && !kv.mag.is_zero() {
+                            discard self.intern_divmod_atom(mctx, ks, a, sub_nat, kv.mag, d1)
+                            return
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let int_e = if is_nat { ks_capp(ks, "Int.ofNat", [e]) } else { e }
+        discard self.intern_int_atom(ks, int_e, is_nat, if is_nat { e } else { ExprId.from(0) })
+    }
+
+    pure fn scan_prop(inout self, mctx MetavarContext, inout ks KernelState, prop0 ExprId, depth Int) {
+        if depth > 24 { return }
+        let p = ks_whnf(mctx, ks, prop0)
+        let (h, args) = ks.exprs.unwind_app(p)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag != Const { return }
+        let nm = NameId.from(hnd.a.as(Int))
+        let ns = ks.names.format(nm)
+        let d1 = wrapping { depth + 1 }
+        if ns == "Not" && args.len() == 1 {
+            self.scan_prop(mctx, ks, args[0], d1)
+            return
+        }
+        if ns == "And" && args.len() == 2 {
+            self.scan_prop(mctx, ks, args[0], d1)
+            self.scan_prop(mctx, ks, args[1], d1)
+            return
+        }
+        if nm == ks.wk.eq_ty && args.len() == 3 {
+            let tw = mctx.whnf_meta(ks, args[0])
+            let tnd = ks.exprs.node(tw)
+            if tnd.tag == Const {
+                let tn = NameId.from(tnd.a.as(Int))
+                let is_n = tn == ks.wk.nat
+                if is_n || ks.names.format(tn) == "Int" {
+                    self.scan_term(mctx, ks, args[1], is_n, 0)
+                    self.scan_term(mctx, ks, args[2], is_n, 0)
+                }
+            }
+            return
+        }
+        let n = args.len()
+        if n >= 2 && ns.match("Nat.le" | "Int.le" | "LE.le" | "Nat.lt" | "Int.lt" | "LT.lt" | "GE.ge" | "GT.gt") {
+            let is_n = OmegaProofSynth.rel_is_nat(mctx, ks, ns, args)
+            self.scan_term(mctx, ks, args[wrapping { n - 2 }], is_n, 0)
+            self.scan_term(mctx, ks, args[wrapping { n - 1 }], is_n, 0)
+        }
+    }
+
+    pure fn rel_is_nat(mctx MetavarContext, inout ks KernelState, ns Text, args List[ExprId]) Bool {
+        if ns.match("Nat.le" | "Nat.lt") { return true }
+        if ns.match("Int.le" | "Int.lt") { return false }
+        if args.len() >= 4 {
+            let tw = mctx.whnf_meta(ks, args[0])
+            let tnd = ks.exprs.node(tw)
+            return tnd.tag == Const && NameId.from(tnd.a.as(Int)) == ks.wk.nat
+        }
+        false
+    }
+
+    pure fn mk_norm_cast(
+        self,
+        inout ks KernelState,
+        a_e ExprId,
+        raw_cs_e ExprId,
+        flat_cs List[BigInt],
+        raw_k_e ExprId,
+        flat_k BigInt,
+        pf ExprId,
+    ) ProofLin {
+        let flat_cs_e = mk_int_list(ks, flat_cs)
+        let flat_k_e = mk_int_lit(ks, flat_k)
+        let list_ty = mk_int_list_ty(ks)
+        let int_c = ks_c0(ks, "Int")
+        let hc = mk_refl_type0(ks, list_ty, flat_cs_e)
+        let hk = mk_refl_type0(ks, int_c, flat_k_e)
+        let npf = ks_capp(
+            ks,
+            "TautLin.norm_cast",
+            [self.env_e, a_e, raw_cs_e, flat_cs_e, raw_k_e, flat_k_e, hc, hk, pf]
+        )
+        ProofLin { coeffs = flat_cs, cval = flat_k, norm_pf = npf }
+    }
+
+    pure fn mk_var_norm(self, inout ks KernelState, vid Int) ProofLin {
+        let i_nat = ks.exprs.mk_nat_val(BigNat.from_int(if vid >= 0 { vid } else { 0 }))
+        let raw_pf = ks_capp(ks, "TautLin.norm_var", [self.env_e, i_nat])
+        let u_e = ks_capp(ks, "TautLin.unitCoeff", [i_nat])
+        let z_e = mk_int_lit(ks, BigInt.zero())
+        let a_e = self.var_exprs[if vid >= 0 && vid < self.var_exprs.len() { vid } else { 0 }]
+        self.mk_norm_cast(ks, a_e, u_e, dense_unit(vid), z_e, BigInt.zero(), raw_pf)
+    }
+
+    pure fn norm_neg_lin(self, inout ks KernelState, ae ExprId, la ProofLin) ProofLin {
+        let cs_e = mk_int_list(ks, la.coeffs)
+        let k_e = mk_int_lit(ks, la.cval)
+        let raw_pf = ks_capp(ks, "TautLin.norm_neg", [self.env_e, ae, cs_e, k_e, la.norm_pf])
+        let neg1_e = mk_int_lit(ks, BigInt.from_int(-1))
+        let raw_cs = ks_capp(ks, "TautLin.scaleCoeffs", [neg1_e, cs_e])
+        let raw_k = ks_capp(ks, "Int.neg", [k_e])
+        let neg_e = ks_capp(ks, "Int.neg", [ae])
+        self.mk_norm_cast(
+            ks,
+            neg_e,
+            raw_cs,
+            dense_scale(BigInt.from_int(-1), la.coeffs),
+            raw_k,
+            la.cval.negate(),
+            raw_pf
+        )
+    }
+
+    pure fn norm_add_lin(self, inout ks KernelState, ae ExprId, la ProofLin, be ExprId, lb ProofLin) ProofLin {
+        let c1_e = mk_int_list(ks, la.coeffs)
+        let c2_e = mk_int_list(ks, lb.coeffs)
+        let k1_e = mk_int_lit(ks, la.cval)
+        let k2_e = mk_int_lit(ks, lb.cval)
+        let raw_pf = ks_capp(
+            ks,
+            "TautLin.norm_add",
+            [self.env_e, ae, be, c1_e, c2_e, k1_e, k2_e, la.norm_pf, lb.norm_pf]
+        )
+        let raw_cs = ks_capp(ks, "TautLin.addCoeffs", [c1_e, c2_e])
+        let raw_k = ks_capp(ks, "Int.add", [k1_e, k2_e])
+        let add_e = ks_capp(ks, "Int.add", [ae, be])
+        self.mk_norm_cast(ks, add_e, raw_cs, dense_add(la.coeffs, lb.coeffs), raw_k, la.cval.add(lb.cval), raw_pf)
+    }
+
+    pure fn normalize_int(
+        self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        e0 ExprId,
+        is_nat Bool,
+        depth Int,
+    ) Option[(ExprId, ProofLin)] {
+        if depth > 48 { return None }
+        let e = mctx.instantiate_mvars(ks, e0)
+        let d1 = wrapping { depth + 1 }
+        let int_e = if is_nat { ks_capp(ks, "Int.ofNat", [e]) } else { e }
+        match OmegaProofSynth.try_const_bigint(mctx, ks, e, 0) {
+            Some(kv) => {
+                let k_e = mk_int_lit(ks, kv)
+                let pf = ks_capp(ks, "TautLin.norm_const", [self.env_e, k_e])
+                return Some((int_e, ProofLin { coeffs = [], cval = kv, norm_pf = pf }))
+            }
+            None => {}
+        }
+        if ks.exprs.node(e).tag == Proj {
+            match ks.whnf_core(e) {
+                Ok(red) => if red != e { return self.normalize_int(mctx, ks, red, is_nat, d1) }
+                Err(_) => {}
+            }
+        }
+        let (h, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            let ns = ks.names.format(nm)
+            if ns == "Subtype.val" && args.len() == 3 {
+                let pr = ks.exprs.mk_proj(ks.names.intern_dotted("Subtype"), 0, args[2])
+                return self.normalize_int(mctx, ks, pr, is_nat, d1)
+            }
+            if ns == "Int.ofNat" && args.len() == 1 { return self.normalize_int(mctx, ks, args[0], true, d1) }
+            if nm == ks.wk.nat_succ && args.len() == 1 {
+                let (ae, la) = match self.normalize_int(mctx, ks, args[0], true, d1) { Some(p) => p None => return None }
+                let one_e = mk_int_lit(ks, BigInt.one())
+                let pf1 = ks_capp(ks, "TautLin.norm_const", [self.env_e, one_e])
+                let l1 = ProofLin { coeffs = [], cval = BigInt.one(), norm_pf = pf1 }
+                return Some((int_e, self.norm_add_lin(ks, ae, la, one_e, l1)))
+            }
+            if ns == "Int.negSucc" && args.len() == 1 {
+                let (ae, la) = match self.normalize_int(mctx, ks, args[0], true, d1) { Some(p) => p None => return None }
+                let one_e = mk_int_lit(ks, BigInt.one())
+                let pf1 = ks_capp(ks, "TautLin.norm_const", [self.env_e, one_e])
+                let l1 = ProofLin { coeffs = [], cval = BigInt.one(), norm_pf = pf1 }
+                let ls = self.norm_add_lin(ks, ae, la, one_e, l1)
+                let add_e = ks_capp(ks, "Int.add", [ae, one_e])
+                return Some((int_e, self.norm_neg_lin(ks, add_e, ls)))
+            }
+            if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+                let (ae, la) = match self.normalize_int(mctx, ks, args[wrapping { args.len() - 1 }], false, d1) { Some(p) => p None => return None }
+                return Some((int_e, self.norm_neg_lin(ks, ae, la)))
+            }
+            let n = args.len()
+            if n >= 2 {
+                let a = args[wrapping { n - 2 }]
+                let b = args[wrapping { n - 1 }]
+                if nm == ks.wk.nat_add || ns.match("Int.add" | "HAdd.hAdd" | "Add.add") {
+                    let sub_nat = nm == ks.wk.nat_add || is_nat
+                    let (ae, la) = match self.normalize_int(mctx, ks, a, sub_nat, d1) { Some(p) => p None => return None }
+                    let (be, lb) = match self.normalize_int(mctx, ks, b, sub_nat, d1) { Some(p) => p None => return None }
+                    return Some((int_e, self.norm_add_lin(ks, ae, la, be, lb)))
+                }
+                if ns.match("Int.sub" | "HSub.hSub" | "Sub.sub") && !is_nat {
+                    let (ae, la) = match self.normalize_int(mctx, ks, a, false, d1) { Some(p) => p None => return None }
+                    let (be, lb) = match self.normalize_int(mctx, ks, b, false, d1) { Some(p) => p None => return None }
+                    let c1_e = mk_int_list(ks, la.coeffs)
+                    let c2_e = mk_int_list(ks, lb.coeffs)
+                    let k1_e = mk_int_lit(ks, la.cval)
+                    let k2_e = mk_int_lit(ks, lb.cval)
+                    let raw_pf = ks_capp(
+                        ks,
+                        "TautLin.norm_sub",
+                        [self.env_e, ae, be, c1_e, c2_e, k1_e, k2_e, la.norm_pf, lb.norm_pf]
+                    )
+                    let neg1_e = mk_int_lit(ks, BigInt.from_int(-1))
+                    let sc2 = ks_capp(ks, "TautLin.scaleCoeffs", [neg1_e, c2_e])
+                    let raw_cs = ks_capp(ks, "TautLin.addCoeffs", [c1_e, sc2])
+                    let raw_k = ks_capp(ks, "Int.sub", [k1_e, k2_e])
+                    let sub_e = ks_capp(ks, "Int.sub", [ae, be])
+                    let fc = dense_add(la.coeffs, dense_scale(BigInt.from_int(-1), lb.coeffs))
+                    return Some((int_e, self.mk_norm_cast(ks, sub_e, raw_cs, fc, raw_k, la.cval.sub(lb.cval), raw_pf)))
+                }
+                if nm == ks.wk.nat_mul || ns.match("Int.mul" | "HMul.hMul" | "Mul.mul") {
+                    let sub_nat = nm == ks.wk.nat_mul || is_nat
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, a, 0) {
+                        Some(cv) => {
+                            let (be, lb) = match self.normalize_int(mctx, ks, b, sub_nat, d1) { Some(p) => p None => return None }
+                            let c_e = mk_int_lit(ks, cv)
+                            let cs_e = mk_int_list(ks, lb.coeffs)
+                            let k_e = mk_int_lit(ks, lb.cval)
+                            let raw_pf = ks_capp(ks, "TautLin.norm_mul_l", [self.env_e, be, cs_e, k_e, c_e, lb.norm_pf])
+                            let raw_cs = ks_capp(ks, "TautLin.scaleCoeffs", [c_e, cs_e])
+                            let raw_k = ks_capp(ks, "Int.mul", [c_e, k_e])
+                            let mul_e = ks_capp(ks, "Int.mul", [c_e, be])
+                            return Some((int_e, self.mk_norm_cast(ks, mul_e, raw_cs, dense_scale(cv, lb.coeffs), raw_k, cv.mul(lb.cval), raw_pf)))
+                        }
+                        None => {}
+                    }
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, b, 0) {
+                        Some(cv) => {
+                            let (ae, la) = match self.normalize_int(mctx, ks, a, sub_nat, d1) { Some(p) => p None => return None }
+                            let c_e = mk_int_lit(ks, cv)
+                            let cs_e = mk_int_list(ks, la.coeffs)
+                            let k_e = mk_int_lit(ks, la.cval)
+                            let raw_pf = ks_capp(ks, "TautLin.norm_mul_r", [self.env_e, ae, cs_e, k_e, c_e, la.norm_pf])
+                            let raw_cs = ks_capp(ks, "TautLin.scaleCoeffs", [c_e, cs_e])
+                            let raw_k = ks_capp(ks, "Int.mul", [c_e, k_e])
+                            let mul_e = ks_capp(ks, "Int.mul", [ae, c_e])
+                            return Some((int_e, self.mk_norm_cast(ks, mul_e, raw_cs, dense_scale(cv, la.coeffs), raw_k, cv.mul(la.cval), raw_pf)))
+                        }
+                        None => {}
+                    }
+                }
+                if ns.match("Int.div" | "Int.ediv" | "Int.mod" | "Int.emod" | "Nat.div" | "Nat.mod" | "HDiv.hDiv" |
+                    "HMod.hMod") {
+                    let sub_nat = ns.match("Nat.div" | "Nat.mod") || is_nat
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, b, 0) {
+                        Some(kv) => if !kv.neg && !kv.mag.is_zero() {
+                            for _, dm in self.divmods {
+                                if dm.divisor.eq(kv.mag) && dm.is_nat == sub_nat
+                                    && front_expr_eq(ks, dm.dividend_e, a, 0) {
+                                    let is_mod = ns.match("Int.mod" | "Int.emod" | "Nat.mod" | "HMod.hMod")
+                                    let vid = if is_mod { dm.r_var.raw() } else { dm.q_var.raw() }
+                                    return Some((int_e, self.mk_var_norm(ks, vid)))
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        for i, ex in self.var_exprs {
+            if front_expr_eq(ks, ex, int_e, 0) { return Some((int_e, self.mk_var_norm(ks, i))) }
+        }
+        None
+    }
+
+    pure fn find_natsub_args(
+        mctx MetavarContext,
+        inout ks KernelState,
+        e ExprId,
+        lctx MetaLocalCtx,
+        depth Int
+    ) Option[(ExprId, ExprId)] {
+        if depth > 48 { return None }
+        let (hd, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(hd)
+        if hnd.tag == Const && args.len() >= 2 {
+            let ns = ks.names.format(NameId.from(hnd.a.as(Int)))
+            let is_nsub = ns == "Nat.sub" || (ns.match("HSub.hSub" | "Sub.sub") && args.len() >= 5 && {
+                    let tw = mctx.whnf_meta(ks, args[0])
+                    let tnd = ks.exprs.node(tw)
+                    tnd.tag == Const && NameId.from(tnd.a.as(Int)) == ks.wk.nat
+            })
+            if is_nsub {
+                let n = args.len()
+                let a_e = args[wrapping { n - 2 }]
+                let b_e = args[wrapping { n - 1 }]
+                let both_const = OmegaProofSynth.try_const_bigint(mctx, ks, a_e, 0).is_some()
+                    && OmegaProofSynth.try_const_bigint(mctx, ks, b_e, 0).is_some()
+                if !both_const {
+                    // Check nested Nat.sub first so inner subtractions are resolved cleanly
+                    match OmegaProofSynth.find_natsub_args(mctx, ks, a_e, lctx, wrapping { depth + 1 }) {
+                        Some(p) => return Some(p)
+                        None => {}
+                    }
+                    match OmegaProofSynth.find_natsub_args(mctx, ks, b_e, lctx, wrapping { depth + 1 }) {
+                        Some(p) => return Some(p)
+                        None => {}
+                    }
+                    let sub_canon = ks_capp(ks, "Nat.sub", [a_e, b_e])
+                    let add_canon = ks_capp(ks, "Nat.add", [sub_canon, b_e])
+                    var already = false
+                    for _, ld in lctx.decls {
+                        let (lh, largs) = ks.exprs.unwind_app(ld.ty)
+                        let lhnd = ks.exprs.node(lh)
+                        if lhnd.tag == Const && NameId.from(lhnd.a.as(Int)) == ks.wk.eq_ty && largs.len() == 3 {
+                            if front_expr_eq(ks, largs[1], sub_canon, 0) || front_expr_eq(ks, largs[1], add_canon, 0) {
+                                already = true
+                                break
+                            }
+                        }
+                    }
+                    if !already { return Some((a_e, b_e)) }
+                }
+            }
+        }
+        let d1 = wrapping { depth + 1 }
+        let nd = ks.exprs.node(e)
+        match nd.tag {
+            App | Lam | ForallE => {
+                match OmegaProofSynth.find_natsub_args(mctx, ks, ExprId.from(nd.a.as(Int)), lctx, d1) {
+                    Some(v) => Some(v)
+                    None => OmegaProofSynth.find_natsub_args(mctx, ks, ExprId.from(nd.b.as(Int)), lctx, d1)
+                }
+            }
+            LetE => {
+                match OmegaProofSynth.find_natsub_args(mctx, ks, ExprId.from(nd.b.as(Int)), lctx, d1) {
+                    Some(v) => Some(v)
+                    None => OmegaProofSynth.find_natsub_args(mctx, ks, ExprId.from(nd.c.as(Int)), lctx, d1)
+                }
+            }
+            Proj => OmegaProofSynth.find_natsub_args(mctx, ks, ExprId.from(nd.a.as(Int)), lctx, d1)
+            _ => None
+        }
+    }
+
+    /// Splits a goal containing `Nat.sub a b` via 0-axiom `Nat.le_or_gt b a`, introducing
+    /// `Nat.add (Nat.sub a b) b = a` on `b ≤ a` and `Nat.sub a b = 0` on `a < b`.
+    pub pure fn split_natsub_goal(inout ks KernelState, inout ts TacticState) Bool {
+        let decl = match ts.goal_decl() { Ok(d) => d Err(_) => return false }
+        let gt = ts.mctx.instantiate_mvars(ks, decl.ty)
+        var found = OmegaProofSynth.find_natsub_args(ts.mctx, ks, gt, decl.lctx, 0)
+        if found.is_none() {
+            for _, ld in decl.lctx.decls {
+                let lty = ts.mctx.instantiate_mvars(ks, ld.ty)
+                found = OmegaProofSynth.find_natsub_args(ts.mctx, ks, lty, decl.lctx, 0)
+                if found.is_some() { break }
+            }
+        }
+        let (a_e, b_e) = match found { Some(p) => p None => return false }
+        let snap = ts.save()
+        let le_ty = ks_capp(ks, "Nat.le", [b_e, a_e])
+        let lt_ty = ks_capp(ks, "Nat.lt", [a_e, b_e])
+        let or_ty = ks_capp(ks, "Or", [le_ty, lt_ty])
+        let em_pf = ks_capp(ks, "Nat.le_or_gt", [b_e, a_e])
+        let h_or = match ts.have_stmt(ks, "_hns_or", or_ty) { Ok(f) => f Err(_) => { ts.restore(snap); return false } }
+        if ts.exact(ks, em_pf).is_err() {
+            ts.restore(snap)
+            return false
+        }
+        let n_br = match ts.cases(ks, h_or) { Ok(n) => n Err(_) => { ts.restore(snap); return false } }
+        if n_br != 2 || ts.goals.len() < 2 {
+            ts.restore(snap)
+            return false
+        }
+        let g1 = ts.goals[0]
+        let g2 = ts.goals[1]
+        var tail List[MVarId] = []
+        for gi, gg in ts.goals { if gi >= 2 { tail.push(gg) } }
+        let sub_e = ks_capp(ks, "Nat.sub", [a_e, b_e])
+        let add_e = ks_capp(ks, "Nat.add", [sub_e, b_e])
+        let zero_n = ks.exprs.mk_nat_val(BigNat.zero())
+        let nat_c = ks.exprs.mk_const0(ks.wk.nat)
+        let u1 = ks.levels.mk_nat(1)
+        let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u1], ks.levels)
+        let eq_ge_ty = ks.exprs.mk_apps(eq_c, [nat_c, add_e, a_e])
+        let eq_lt_ty = ks.exprs.mk_apps(eq_c, [nat_c, sub_e, zero_n])
+        ts.goals = [g1]
+        let d1 = match ts.goal_decl() { Ok(d) => d Err(_) => { ts.restore(snap); return false } }
+        if d1.lctx.decls.len() == 0 {
+            ts.restore(snap)
+            return false
+        }
+        let h_ge_e = ks.exprs.mk_fvar(d1.lctx.decls[wrapping { d1.lctx.decls.len() - 1 }].fvar_id)
+        let pf_ge = ks_capp(ks, "Nat.sub_add_cancel", [a_e, b_e, h_ge_e])
+        if ts.have_stmt(ks, "_hns_eq", eq_ge_ty).is_err() || ts.exact(ks, pf_ge).is_err() {
+            ts.restore(snap)
+            return false
+        }
+        let out_g1 = ts.goals
+        ts.goals = [g2]
+        let d2 = match ts.goal_decl() { Ok(d) => d Err(_) => { ts.restore(snap); return false } }
+        if d2.lctx.decls.len() == 0 {
+            ts.restore(snap)
+            return false
+        }
+        let h_lt_e = ks.exprs.mk_fvar(d2.lctx.decls[wrapping { d2.lctx.decls.len() - 1 }].fvar_id)
+        let pf_le = ks_capp(ks, "Nat.le_of_lt", [a_e, b_e, h_lt_e])
+        let pf_lt = ks_capp(ks, "Nat.sub_eq_zero_of_le", [a_e, b_e, pf_le])
+        if ts.have_stmt(ks, "_hns_eq", eq_lt_ty).is_err() || ts.exact(ks, pf_lt).is_err() {
+            ts.restore(snap)
+            return false
+        }
+        let out_g2 = ts.goals
+        var all_out = out_g1
+        for _, gg in out_g2 { all_out.push(gg) }
+        for _, tg in tail { all_out.push(tg) }
+        ts.goals = all_out
+        true
+    }
+
+}
