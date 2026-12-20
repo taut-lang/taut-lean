@@ -392,3 +392,60 @@ theorem Nat.lt_of_not_le {a b : Nat} (h : ¬ (Nat.le a b)) : Nat.lt b a := by
   cases hc with
   | inl hle => exfalso; exact h hle
   | inr hlt => exact hlt
+
+theorem TautLin.bool_em_eq (a b : Bool) : a = b ∨ ¬ (a = b) := by
+  cases a with
+  | false =>
+    cases b with
+    | false => left; rfl
+    | true => right; intro h; exact Bool.false_ne_true h
+  | true =>
+    cases b with
+    | false => right; intro h; exact Bool.false_ne_true (Eq.symm h)
+    | true => left; rfl
+
+theorem TautLin.em_not {P : Prop} (h : P ∨ ¬ P) : ¬ P ∨ ¬ (¬ P) := by
+  cases h with
+  | inl hp => right; intro hnp; exact hnp hp
+  | inr hnp => left; exact hnp
+
+theorem TautLin.em_and {P Q : Prop} (hp : P ∨ ¬ P) (hq : Q ∨ ¬ Q) : (P ∧ Q) ∨ ¬ (P ∧ Q) := by
+  cases hp with
+  | inl p =>
+    cases hq with
+    | inl q => left; exact And.intro p q
+    | inr nq => right; intro hab; exact nq (And.right hab)
+  | inr np => right; intro hab; exact np (And.left hab)
+
+theorem TautLin.em_or {P Q : Prop} (hp : P ∨ ¬ P) (hq : Q ∨ ¬ Q) : (P ∨ Q) ∨ ¬ (P ∨ Q) := by
+  cases hp with
+  | inl p => left; left; exact p
+  | inr np =>
+    cases hq with
+    | inl q => left; right; exact q
+    | inr nq =>
+      right; intro hab
+      cases hab with
+      | inl p => exact np p
+      | inr q => exact nq q
+
+theorem TautLin.not_and_to_or {P Q : Prop} (hp : P ∨ ¬ P) (h : ¬ (P ∧ Q)) : ¬ P ∨ ¬ Q := by
+  cases hp with
+  | inl p => right; intro q; exact h (And.intro p q)
+  | inr np => left; exact np
+
+theorem TautLin.of_not_not {P : Prop} (hp : P ∨ ¬ P) (h : ¬ (¬ P)) : P := by
+  cases hp with
+  | inl p => exact p
+  | inr np => exfalso; exact h np
+
+theorem TautLin.not_or_left {P Q : Prop} (h : ¬ (P ∨ Q)) : ¬ P :=
+  fun p => h (Or.inl p)
+
+theorem TautLin.not_or_right {P Q : Prop} (h : ¬ (P ∨ Q)) : ¬ Q :=
+  fun q => h (Or.inr q)
+
+theorem TautLin.or_of_not_em {P Q : Prop} (hp : P ∨ ¬ P) (hq : P → Q) : (¬ P) ∨ Q := by
+  cases hp with
+  | inl p => right; exact hq p
+  | inr np => left; exact np

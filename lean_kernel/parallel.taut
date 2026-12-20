@@ -1,0 +1,447 @@
+// lean_kernel/parallel.taut
+// Safe, deterministic multi-threaded Lean 4.36.0 declaration verifier (`--threads N`).
+// Formal soundness invariants proved in `proofs/lean4/DefEqFragmentSpec.lean`:
+//   - Phase 2a verifies `axiom`/`inductive`/`quot` declarations sequentially in exact export
+//     order, validates syntactic/uniqueness/safety/universe preconditions of every `def`,
+//     `opaque`, and `thm`, and registers their entries in `env` with monotonic `decl_idx`.
+//   - Phase 2b freezes the immutable base arenas (`std.sync.Frozen`, zero-copy across threads)
+//     and checks every queued `def`, `opaque`, and `thm` (`ty` sort/Prop check + `val` full
+//     typecheck + `is_def_eq`) in parallel with `env_visible_limit = decl_idx` (preventing
+//     circular self-references and forward references by construction), reporting the exact
+//     lowest-export-index failure deterministically.
+
+import std.sync
+import std.text
+import taut_lean.formal_base.{
+    NameId, LevelId, ExprId, ErrKind, KernelError, BigNat, NameArena, WellKnownNames, LevelArena, IntCache, IntPairCache,
+}
+
+record PendingCheck {
+    decl_idx     Int
+    kind         DeclKind
+    name         NameId
+    level_params List[NameId]
+    ty           ExprId
+    val          ExprId
+}
+
+record SharedKernelBase {
+    names          NameArena
+    wk             WellKnownNames
+    levels         LevelArena
+    base_nodes     List[Int]
+    base_n         Int
+    base_lvs       List[LevelId]
+    base_lvs_n     Int
+    base_nats      List[BigNat]
+    base_strs      List[Text]
+    env            Environment
+    strict_mode    Bool
+    allowed_axioms List[NameId]
+    items          List[PendingCheck]
+}
+
+fn atomic_min_store(target AtomicInt, candidate Int) {
+    while true {
+        let cur = target.load(sync.ORDER_ACQUIRE)
+        if candidate >= cur {
+            return
+        }
+        if target.cas(cur, candidate, sync.ORDER_ACQ_REL) {
+            return
+        }
+    }
+}
+
+impl KernelState {
+    /// Constructs a lightweight thread-local worker `KernelState` sharing frozen read-only
+    /// base arenas and `Environment` with bounded per-worker caches (~3-4 MB/worker).
+    pure fn from_shared_base(base SharedKernelBase) KernelState {
+        KernelState {
+            names = base.names,
+            wk = base.wk,
+            levels = base.levels,
+            exprs = ExprArena.from_sealed_base(
+                base.base_nodes,
+                base.base_n,
+                base.base_lvs,
+                base.base_lvs_n,
+                base.base_nats,
+                base.base_strs,
+            ),
+            env = base.env,
+            lctx = LocalCtx.new(),
+            active_lparams = [],
+            strict_mode = base.strict_mode,
+            allowed_axioms = base.allowed_axioms,
+            infer_cache = IntCache.with_cap(2048, 32768),
+            check_cache = IntCache.with_cap(2048, 32768),
+            whnf_cache = IntCache.with_cap(2048, 32768),
+            whnf_core_cache = IntCache.with_cap(2048, 32768),
+            unfold_cache = IntCache.with_cap(1024, 16384),
+            def_eq_cache = IntPairCache.with_cap(2048, 32768),
+            checked_decls = 0,
+            checked_thms = 0,
+            checked_defs = 0,
+            checked_inds = 0,
+            checked_axioms = 0,
+            checked_opaques = 0,
+            checked_quots = 0,
+            rec_depth = 0,
+            env_visible_limit = -1,
+            has_err = false,
+            last_err_kind = ParseError,
+            last_err_msg = "",
+        }
+    }
+
+    /// Phase 2a sequential syntactic/uniqueness registration for `def`/`opaque`/`thm`.
+    pure fn register_pending_check(inout self, raw RawDecl) Result[PendingCheck, KernelError] {
+        let kt = raw.kind.tag()
+        let is_bad_safety = if kt == DK_DEF { raw.safety.tag() != 0u8 } else { raw.is_unsafe }
+        discard self.check_decl_common(raw.name, raw.level_params, raw.ty, is_bad_safety)?
+        if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) {
+            let label = if kt == DK_THM { "proof of thm " } else if kt == DK_DEF { "value of def " } else { "opaque " }
+            return Err(self.err(LooseBVar, "open variable in " ++ label ++ self.names.format(raw.name)))
+        }
+        if !self.exprs.all_lparams_defined(raw.val, raw.level_params, self.levels) {
+            let label = if kt == DK_THM { "proof of thm " } else if kt == DK_DEF { "value of def " } else { "opaque " }
+            return Err(self.err(UniverseError, "undeclared universe param in " ++ label ++ self.names.format(raw.name)))
+        }
+        let decl_idx = self.env_add_entry(DeclEntry {
+                kind = raw.kind,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = if kt == DK_DEF { raw.hint_kind } else { HintOpaque },
+                hint_height = if kt == DK_DEF { raw.hint_height } else { 0 },
+                safety = if kt == DK_DEF { raw.safety } else { SafetySafe },
+                quot_kind = QuotType,
+                is_unsafe = if kt == DK_THM { false } else { is_bad_safety },
+                aux_idx = -1,
+        })
+        Ok(PendingCheck {
+                decl_idx,
+                kind = raw.kind,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+        })
+    }
+
+    /// Verifies a queued `def`/`opaque`/`thm` against declarations strictly preceding `item.decl_idx`.
+    pure fn check_pending_with_limit(inout self, item PendingCheck) Result[Bool, KernelError] {
+        self.reset_per_decl()
+        self.env_visible_limit = item.decl_idx
+        self.active_lparams = item.level_params
+        let sort_u = match self.ensure_type(item.ty, false) {
+            Ok(u) => u
+            Err(e) => {
+                self.env_visible_limit = -1
+                return Err(e)
+            }
+        }
+        let kt = item.kind.tag()
+        if kt == DK_THM {
+            let u_norm = self.level_normalize(sort_u)
+            if !self.levels.is_zero(u_norm) {
+                self.env_visible_limit = -1
+                return Err(self.err(
+                        NonPropTheorem,
+                        "theorem type is not in Prop: " ++ self.names.format(item.name),
+                ))
+            }
+        }
+        let val_ty = match self.infer_type_check(item.val) {
+            Ok(t) => t
+            Err(e) => {
+                self.env_visible_limit = -1
+                return Err(e)
+            }
+        }
+        let eq_ok = match self.is_def_eq(val_ty, item.ty) {
+            Ok(b) => b
+            Err(e) => {
+                self.env_visible_limit = -1
+                return Err(e)
+            }
+        }
+        self.env_visible_limit = -1
+        if !eq_ok {
+            let msg = if kt == DK_THM {
+                "theorem proof type mismatch for "
+            } else if kt == DK_DEF {
+                "def type mismatch for "
+            } else {
+                "opaque value type mismatch for "
+            }
+            return Err(self.err(TypeMismatch, msg ++ self.names.format(item.name)))
+        }
+        Ok(true)
+    }
+
+    /// Verifies all parsed declarations using `num_threads` worker threads (`<= 1` runs the
+    /// exact sequential path; `>= 2` parallelizes `def`/`opaque`/`thm` verification over a
+    /// frozen shared environment with prefix-capped visibility `didx < item.decl_idx`).
+    /// Transactional: on ANY failure, rolls back `env` and counters atomically and reports
+    /// the exact lowest-export-index failure matching `--threads 1`.
+    pub fn verify_parsed_decls_parallel(
+        inout self,
+        raw_decls List[RawDecl],
+        raw_inds List[RawIndBlock],
+        num_threads Int,
+    ) Result[Bool, KernelError] {
+        let txn = self.snapshot_txn()
+        if num_threads <= 1 {
+            match self.verify_parsed_decls(raw_decls, raw_inds) {
+                Ok(b) => return Ok(b)
+                Err(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
+            }
+        }
+        var pending List[PendingCheck] = []
+        var n_thms = 0
+        var n_defs = 0
+        var n_opaques = 0
+        var p2a_err Option[KernelError] = None
+        let n_decls = raw_decls.len()
+        var i = 0
+        while i < n_decls {
+            let raw = raw_decls[i]
+            let kt = raw.kind.tag()
+            if kt == DK_THM {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_thms = wrapping { n_thms + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_DEF {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_defs = wrapping { n_defs + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_OPAQUE {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_opaques = wrapping { n_opaques + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_IND {
+                let blk = raw_inds[raw.ind_idx]
+                match self.check_inductive_block(blk) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_AXIOM {
+                match self.check_axiom(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_QUOT {
+                match self.check_quot(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else {
+                p2a_err = Some(parse_err("unexpected raw decl kind"))
+                break
+            }
+            i = wrapping { i + 1 }
+        }
+        self.reset_per_decl()
+        let n_items = pending.len()
+        if n_items == 0 {
+            match p2a_err {
+                Some(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
+                None => return Ok(true)
+            }
+        }
+        // Short-circuit <= 1 item (or 1 worker) sequentially without `sync.Frozen` allocation.
+        let workers = if num_threads < n_items { num_threads } else { n_items }
+        if workers <= 1 {
+            var pi = 0
+            while pi < n_items {
+                match self.check_pending_with_limit(pending[pi]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.rollback_txn(txn)
+                        return Err(e)
+                    }
+                }
+                pi = wrapping { pi + 1 }
+            }
+            match p2a_err {
+                Some(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
+                None => {}
+            }
+            self.checked_thms = wrapping { self.checked_thms + n_thms }
+            self.checked_defs = wrapping { self.checked_defs + n_defs }
+            self.checked_opaques = wrapping { self.checked_opaques + n_opaques }
+            self.checked_decls = wrapping { self.checked_decls + n_items }
+            self.reset_per_decl()
+            return Ok(true)
+        }
+        let frozen_base = sync.Frozen.new(SharedKernelBase {
+                names = self.names,
+                wk = self.wk,
+                levels = self.levels,
+                base_nodes = self.exprs.nodes_raw,
+                base_n = self.exprs.base_nodes,
+                base_lvs = self.exprs.lv_pool,
+                base_lvs_n = self.exprs.base_lvs,
+                base_nats = self.exprs.nat_pool,
+                base_strs = self.exprs.str_pool,
+                env = self.env,
+                strict_mode = self.strict_mode,
+                allowed_axioms = self.allowed_axioms,
+                items = pending,
+        })
+        let next_idx = AtomicInt.new(0)
+        let min_fail = AtomicInt.new(n_items)
+        var scope = sync.LinearTaskScope.new()
+        var w = 0
+        while w < workers {
+            scope.spawn(|| {
+                    let base = frozen_base.get()
+                    var wks = KernelState.from_shared_base(base)
+                    let items = base.items
+                    let total = items.len()
+                    var local_fail = total
+                    while true {
+                        // LPT-friendly reverse order: largest top-level theorems start first at t=0,
+                        // leaving tiny helper lemmas to load-balance the tail cleanly.
+                        let rev = next_idx.fetch_add(1, sync.ORDER_ACQ_REL)
+                        if rev < 0 || rev >= total {
+                            break
+                        }
+                        let idx = total - 1 - rev
+                        if idx >= min_fail.load(sync.ORDER_ACQUIRE) {
+                            continue
+                        }
+                        match wks.check_pending_with_limit(items[idx]) {
+                            Ok(_) => {}
+                            Err(_) => {
+                                atomic_min_store(min_fail, idx)
+                                if idx < local_fail {
+                                    local_fail = idx
+                                }
+                            }
+                        }
+                    }
+                    if local_fail < total { local_fail } else { -1 }
+            })
+            w = wrapping { w + 1 }
+        }
+        let results = scope.join_all()
+        var first_fail = -1
+        for _, rv in results {
+            if rv >= 0 && (first_fail < 0 || rv < first_fail) {
+                first_fail = rv
+            }
+        }
+        if first_fail >= 0 {
+            let item = frozen_base.get().items[first_fail]
+            let err_out = match self.check_pending_with_limit(item) {
+                Ok(_) => self.err(TypeMismatch, "declaration verification failed")
+                Err(e) => e
+            }
+            self.rollback_txn(txn)
+            return Err(err_out)
+        }
+        match p2a_err {
+            Some(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+            None => {}
+        }
+        self.checked_thms = wrapping { self.checked_thms + n_thms }
+        self.checked_defs = wrapping { self.checked_defs + n_defs }
+        self.checked_opaques = wrapping { self.checked_opaques + n_opaques }
+        self.checked_decls = wrapping { self.checked_decls + n_items }
+        self.reset_per_decl()
+        Ok(true)
+    }
+
+    /// Parallel bundle entry point matching `check_bundle_with_options` semantics identically.
+    pub fn check_bundle_parallel(
+        inout self,
+        data Bytes,
+        opts CheckOptions,
+        num_threads Int,
+    ) Result[CheckSummary, KernelError] {
+        if num_threads <= 1 {
+            return self.check_bundle_with_options(data, opts)
+        }
+        self.configure_options(opts)
+        let txn = self.snapshot_txn()
+        let (fmt_ver, records, raw_decls, raw_inds) = self.parse_bundle_bytes(data)?
+        match self.verify_parsed_decls_parallel(raw_decls, raw_inds, num_threads) {
+            Ok(_) => {}
+            Err(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+        }
+        let ax_report = match self.audit_axioms(opts.roots) {
+            Ok(r) => r
+            Err(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+        }
+        Ok(CheckSummary {
+                format_version = fmt_ver,
+                records_parsed = records,
+                decls_checked = self.checked_decls,
+                thms_checked = self.checked_thms,
+                defs_checked = self.checked_defs,
+                inds_checked = self.checked_inds,
+                axioms_checked = self.checked_axioms,
+                opaques_checked = self.checked_opaques,
+                quots_checked = self.checked_quots,
+                axiom_report = ax_report,
+                stats = CheckStats {
+                    names_count = self.names.len(),
+                    levels_count = self.levels.len(),
+                    exprs_count = self.exprs.len(),
+                },
+        })
+    }
+}

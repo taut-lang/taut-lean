@@ -1,0 +1,203 @@
+// lean_meta/subterm.taut
+// Fast 2-pass DAG-memoized subterm matcher for `rw` (`find_matching_subterm`):
+//   - Always memoizes visited `ExprId`s in DAG traversal and saves/restores `MetavarContext`
+//     on failed unifications.
+//   - Rejects obvious cross-family type mismatches (e.g., `BitVec` vs `Nat`/`Int`/`Prop`)
+//     in O(1) without triggering expensive delta unfolding in `Unifier.is_def_eq_meta`.
+//   - For `BitVec` algebraic patterns, runs Pass 1 head-aligned before general Pass 2 fallback.
+
+import taut_lean.formal_base.{NameId, ExprId}
+import taut_lean.lean_kernel.{ExprTag, KernelState}
+
+pure fn subterm_head_const(ks KernelState, e ExprId) (Bool, NameId, Int) {
+    let (h, args) = ks.exprs.unwind_app(e)
+    let nd = ks.exprs.node(h)
+    if nd.tag == Const {
+        return (true, NameId.from(nd.a.as(Int)), args.len())
+    }
+    (false, NameId.from(0), 0)
+}
+
+pure fn visited_contains(visited List[Int], raw Int) Bool {
+    for _, v in visited {
+        if v == raw { return true }
+    }
+    false
+}
+
+/// Coarse result-type family tag (0 = unknown, 1 = Prop/Sort, 2 = Nat, 3 = Int, 4 = Bool, 5 = BitVec).
+pure fn head_result_family(ks KernelState, nm NameId, is_sort_or_pi Bool) Int {
+    if is_sort_or_pi { return 1 }
+    if nm == ks.wk.eq_ty { return 1 }
+    if nm == ks.wk.nat_add || nm == ks.wk.nat_sub || nm == ks.wk.nat_mul
+        || nm == ks.wk.nat_div || nm == ks.wk.nat_mod || nm == ks.wk.nat_pow
+        || nm == ks.wk.nat_succ || nm == ks.wk.nat_zero
+    {
+        return 2
+    }
+    if nm == ks.wk.bool_true || nm == ks.wk.bool_false { return 4 }
+    let s = ks.names.format(nm)
+    if s.match("And" | "Or" | "Not" | "Iff" | "Ne" | "True" | "False" | "Nat.le" | "Nat.lt"
+        | "Int.le" | "Int.lt" | "LE.le" | "LT.lt" | "GE.ge" | "GT.gt" | "Eq") { return 1 }
+    if s.match("Nat.land" | "Nat.lor" | "Nat.xor" | "Nat.shl" | "Nat.shr" | "Int.toNat"
+        | "BitVec.toNat" | "List.length") { return 2 }
+    if s.match("Int.ofNat" | "Int.negSucc" | "Int.add" | "Int.sub" | "Int.mul" | "Int.neg"
+        | "Int.div" | "Int.mod" | "Int.ediv" | "Int.emod" | "BitVec.toInt") { return 3 }
+    if s.match("Bool.and" | "Bool.or" | "Bool.not" | "decide" | "Nat.beq" | "Nat.ble"
+        | "BitVec.getLsbD" | "BitVec.msb") { return 4 }
+    if s.match("BitVec.ofNat" | "BitVec.ofInt" | "BitVec.and" | "BitVec.or" | "BitVec.xor"
+        | "BitVec.not" | "BitVec.add" | "BitVec.sub" | "BitVec.mul" | "BitVec.neg"
+        | "BitVec.shiftLeft" | "BitVec.ushiftRight" | "BitVec.sshiftRight" | "BitVec.zero") { return 5 }
+    0
+}
+
+pure fn type_expr_family(ks KernelState, ty ExprId) Int {
+    let nd = ks.exprs.node(ty)
+    if nd.tag.match(Sort | ForallE) { return 1 }
+    let (h, _) = ks.exprs.unwind_app(ty)
+    let hnd = ks.exprs.node(h)
+    if hnd.tag != Const { return 0 }
+    let nm = NameId.from(hnd.a.as(Int))
+    if nm == ks.wk.nat { return 2 }
+    if nm == ks.wk.bool_ty { return 4 }
+    let s = ks.names.format(nm)
+    if s == "Int" { return 3 }
+    if s == "BitVec" { return 5 }
+    0
+}
+
+pure fn is_bv_head_filterable(ks KernelState, nm NameId) Bool {
+    let s = ks.names.format(nm)
+    s.match("BitVec.ofNat" | "BitVec.ofInt" | "BitVec.and" | "BitVec.or" | "BitVec.xor"
+        | "BitVec.not" | "BitVec.shiftLeft" | "BitVec.ushiftRight" | "BitVec.sshiftRight"
+        | "HAnd.hAnd" | "HOr.hOr" | "HXor.hXor" | "HShiftLeft.hShiftLeft" | "HShiftRight.hShiftRight")
+}
+
+impl MetavarContext {
+    pure fn find_subterm_rec(
+        inout self,
+        inout ks KernelState,
+        e ExprId,
+        pat ExprId,
+        pat_fam Int,
+        filter_head Bool,
+        pat_head NameId,
+        pat_arity Int,
+        inout visited List[Int],
+        depth Int,
+    ) Option[ExprId] {
+        if depth > 128 { return None }
+        let raw = e.raw()
+        if visited_contains(visited, raw) { return None }
+        visited.push(raw)
+        let nd = ks.exprs.node(e)
+        if !ks.exprs.has_loose_bvars(e) {
+            var try_unify = true
+            let (eh_ok, eh_nm, eh_arity) = subterm_head_const(ks, e)
+            if filter_head {
+                if !eh_ok || eh_nm != pat_head || eh_arity != pat_arity {
+                    try_unify = false
+                }
+            } else if pat_fam != 0 {
+                let efam = if nd.tag == NatVal {
+                    2
+                } else if nd.tag.match(Sort | ForallE) {
+                    1
+                } else if eh_ok {
+                    head_result_family(ks, eh_nm, false)
+                } else {
+                    0
+                }
+                if efam != 0 && efam != pat_fam {
+                    try_unify = false
+                }
+            }
+            if try_unify {
+                let snap = self.save()
+                var u = Unifier.default()
+                match u.is_def_eq_meta(self, ks, e, pat) {
+                    Ok(b) => if b { return Some(e) } else { self.restore(snap) }
+                    Err(_) => self.restore(snap)
+                }
+            }
+        }
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            App | Lam | ForallE => {
+                match self.find_subterm_rec(
+                    ks,
+                    ExprId.from(nd.a.as(Int)),
+                    pat,
+                    pat_fam,
+                    filter_head,
+                    pat_head,
+                    pat_arity,
+                    visited,
+                    d1
+                ) {
+                    Some(h) => return Some(h)
+                    None => return self.find_subterm_rec(ks, ExprId.from(nd.b.as(Int)), pat, pat_fam, filter_head, pat_head, pat_arity, visited, d1)
+                }
+            }
+            LetE => {
+                match self.find_subterm_rec(
+                    ks,
+                    ExprId.from(nd.a.as(Int)),
+                    pat,
+                    pat_fam,
+                    filter_head,
+                    pat_head,
+                    pat_arity,
+                    visited,
+                    d1
+                ) {
+                    Some(h) => return Some(h)
+                    None => {}
+                }
+                match self.find_subterm_rec(
+                    ks,
+                    ExprId.from(nd.b.as(Int)),
+                    pat,
+                    pat_fam,
+                    filter_head,
+                    pat_head,
+                    pat_arity,
+                    visited,
+                    d1
+                ) {
+                    Some(h) => return Some(h)
+                    None => return self.find_subterm_rec(ks, ExprId.from(nd.c.as(Int)), pat, pat_fam, filter_head, pat_head, pat_arity, visited, d1)
+                }
+            }
+            Proj => self.find_subterm_rec(ks, ExprId.from(nd.a.as(Int)), pat, pat_fam, filter_head, pat_head, pat_arity, visited, d1)
+            _ => None
+        }
+    }
+
+    pub pure fn find_matching_subterm(
+        inout self,
+        inout ks KernelState,
+        e ExprId,
+        pat ExprId,
+        depth Int,
+    ) Option[ExprId] {
+        let pat_i = self.instantiate_mvars(ks, pat)
+        let pat_fam = match self.infer_type_meta(ks, pat_i) {
+            Ok(ty) => {
+                let tw = self.whnf_meta_core(ks, ty, 0)
+                type_expr_family(ks, tw)
+            }
+            Err(_) => 0
+        }
+        let (has_hd, pat_hd, pat_ar) = subterm_head_const(ks, pat_i)
+        if has_hd && is_bv_head_filterable(ks, pat_hd) {
+            var vis1 List[Int] = []
+            match self.find_subterm_rec(ks, e, pat_i, pat_fam, true, pat_hd, pat_ar, vis1, depth) {
+                Some(h) => return Some(h)
+                None => {}
+            }
+        }
+        var vis2 List[Int] = []
+        self.find_subterm_rec(ks, e, pat_i, pat_fam, false, NameId.from(0), 0, vis2, depth)
+    }
+}

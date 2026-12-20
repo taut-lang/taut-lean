@@ -9,13 +9,15 @@
 //     `Elaborator` snapshot — guaranteeing ZERO cross-request declaration/axiom leakage.
 //   - Flushes one NDJSON response line immediately via `io.println` (`fflush(stdout)`).
 
+import std.os.env
 import std.os.fs
 import std.os.io
 import std.text
 import std.time
-import taut_lean.formal_base.{ExprId, BinderInfo, JsonCursor}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, BinderInfo, ErrKind, JsonCursor}
 import taut_lean.formal_core.{Smt2Status, Smt2SolveResult, Smt2Solver}
-import taut_lean.lean_kernel.{DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
+import taut_lean.lean_kernel.{DeclKind, HintKind, DefSafety, QuotKind, RawDecl, LocalCtx}
+import taut_lean.lean_meta.{MetavarContext}
 
 pub record WorkerRequest {
     pub id           Int
@@ -241,10 +243,8 @@ impl WorkerState {
         Ok(WorkerRequest { id, cmd, path, has_source, source, has_smt2, smt2, fuel, strict, allow_axioms })
     }
 
-    /// Pure in-memory verification of one parsed request against a fresh isolated O(1) CoW clone
-    /// of the lazily initialized Prelude snapshot (zero cross-request leakage!).
-    pub pure fn verify_request_pure(inout self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
-        let mode_str = if req.strict && req.allow_axioms.len() == 0 {
+    pure fn prepare_worker_elab(inout self, req WorkerRequest) (Text, Result[Elaborator, FrontError]) {
+        let mode_str = if req.strict {
             "strict-zero-axiom"
         } else if req.allow_axioms.len() == 0 {
             "strict"
@@ -266,28 +266,27 @@ impl WorkerState {
                 None => return (mode_str, Err(FrontError.at0(FrontElabError, "worker default prelude not initialized")))
             }
         }
-        var has_custom_ax = false
-        for _, ax in req.allow_axioms {
-            has_custom_ax = true
-            elab.ks.allow_axiom_name(ax)
-            elab.opts.allow_axioms.push(ax)
-            if req.strict && ax.match("Taut.CertifiedOmega" | "Taut.CertifiedBv") {
-                elab.opts.allow_certified = true
-                let cnm = elab.ks.names.intern_dotted(ax)
-                if !elab.ks.env.has_decl(cnm) {
-                    let prop_e = elab.ks.exprs.mk_sort(elab.ks.levels.zero(), elab.ks.levels)
-                    let bv0_e = elab.ks.exprs.mk_bvar(0)
-                    let bridge_ty = elab.ks.exprs.mk_forall(elab.ks.names.anon(), prop_e, bv0_e, Default)
-                    discard elab.ks.check_axiom(RawDecl {
-                            kind = DeclAxiom, name = cnm, level_params = [], ty = bridge_ty, val = ExprId.from(0),
-                            hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
-                            quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
-                    })
-                }
+        if !req.strict {
+            var has_custom_ax = false
+            for _, ax in req.allow_axioms {
+                has_custom_ax = true
+                elab.ks.allow_axiom_name(ax)
+                elab.opts.allow_axioms.push(ax)
+            }
+            if has_custom_ax {
+                elab.opts.strict_mode = false
             }
         }
-        if has_custom_ax {
-            elab.opts.strict_mode = false
+        (mode_str, Ok(elab))
+    }
+
+    /// Pure in-memory verification of one parsed request against a fresh isolated O(1) CoW clone
+    /// of the lazily initialized Prelude snapshot (zero cross-request leakage!).
+    pub pure fn verify_request_pure(inout self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
+        let (mode_str, elab_res) = self.prepare_worker_elab(req)
+        var elab = match elab_res {
+            Ok(e) => e
+            Err(fe) => return (mode_str, Err(fe))
         }
         (mode_str, elab.verify_source_in_place(src))
     }
@@ -348,17 +347,24 @@ impl WorkerState {
             let res = Smt2Solver.new(req.fuel).solve_text(smt_src)
             return (false, format_smt2_response(req.id, res, t0.elapsed_ms()))
         }
-        let src = if req.has_source {
-            req.source
+        let (mode_str, res) = if req.has_source {
+            self.verify_request_pure(req, req.source)
         } else if req.path.len() > 0 {
-            match fs.read(req.path) {
+            let src = match fs.read(req.path) {
                 Ok(s) => s
                 Err(e) => return (false, format_error_response(req.id, "failed to read `" ++ req.path ++ "`: " ++ e.message(), t0.elapsed_ms()))
+            }
+            let (ms_mode, elab_res) = self.prepare_worker_elab(req)
+            match elab_res {
+                Ok(e0) => {
+                    var elab = e0
+                    (ms_mode, elab.verify_path_in_place(req.path, src))
+                }
+                Err(fe) => (ms_mode, Err(fe))
             }
         } else {
             return (false, format_error_response(req.id, "request must specify `path` or `source`", t0.elapsed_ms()))
         }
-        let (mode_str, res) = self.verify_request_pure(req, src)
         let ms = t0.elapsed_ms()
         match res {
             Ok(rep) => (false, format_ok_response(req.id, mode_str, rep, ms))
@@ -384,5 +390,386 @@ impl WorkerState {
             }
         }
         0
+    }
+}
+
+@target(os = "windows")
+pure fn is_path_sep_byte(b Int) Bool {
+    b == 47 || b == 92
+}
+
+@target(os = "macos")
+pure fn is_path_sep_byte(b Int) Bool {
+    b == 47
+}
+
+@target(os = "linux")
+pure fn is_path_sep_byte(b Int) Bool {
+    b == 47
+}
+
+pure fn parent_dir_of_path(path Text) Text {
+    let n = path.len()
+    var i = wrapping { n - 1 }
+    while i >= 0 {
+        let b = path.byte_at(i)
+        if is_path_sep_byte(b) {
+            return if i == 0 { "/" } else { path.slice(0, i) }
+        }
+        i = wrapping { i - 1 }
+    }
+    ""
+}
+
+pure fn validate_import_mod_name(mod_nm Text) Bool {
+    let n = mod_nm.len()
+    if n == 0 { return false }
+    var seg_start = 0
+    var i = 0
+    while i <= n {
+        let at_dot = i == n || mod_nm.byte_at(i) == 46
+        if at_dot {
+            if i <= seg_start || seg_start < 0 || i > n { return false }
+            let seg = mod_nm.slice(seg_start, i)
+            if seg == "." || seg == ".." { return false }
+            seg_start = i + 1
+        } else {
+            let b = mod_nm.byte_at(i)
+            if b < 32 || b == 47 || b == 92 { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+pure fn mod_name_to_lean_path(root_dir Text, mod_nm Text) Text {
+    let tb = text.TextBuilder.new()
+    if root_dir.len() > 0 {
+        tb.push(root_dir)
+        if root_dir != "/" { tb.push("/") }
+    }
+    let n = mod_nm.len()
+    var i = 0
+    while i < n {
+        let b = mod_nm.byte_at(i)
+        if b == 46 { tb.push("/") } else { tb.push_byte(b) }
+        i = wrapping { i + 1 }
+    }
+    tb.push(".lean")
+    tb.finish()
+}
+
+pure fn is_std_lean_import(mod_nm Text) Bool {
+    mod_nm.match("Init" | "Std" | "Lean")
+        || mod_nm.starts_with("Init.") || mod_nm.starts_with("Std.") || mod_nm.starts_with("Lean.")
+}
+
+pure fn text_list_contains(xs List[Text], target Text) Bool {
+    for _, x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+pure fn push_path_segments_rev(path Text, inout todo List[Text]) {
+    let n = path.len()
+    var segs List[Text] = []
+    var start = 0
+    var i = 0
+    while i <= n {
+        let at_sep = i == n || is_path_sep_byte(path.byte_at(i))
+        if at_sep {
+            if i > start && start >= 0 && i <= n {
+                segs.push(path.slice(start, i))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var k = wrapping { segs.len() - 1 }
+    while k >= 0 {
+        todo.push(segs[k])
+        k = wrapping { k - 1 }
+    }
+}
+
+pure fn join_abs_parts(parts List[Text], extra Text) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("/")
+    var first = true
+    for _, seg in parts {
+        if !first { tb.push("/") }
+        tb.push(seg)
+        first = false
+    }
+    if extra.len() > 0 {
+        if !first { tb.push("/") }
+        tb.push(extra)
+    }
+    tb.finish()
+}
+
+/// Fail-closed POSIX `realpath` resolver (max 40 symlink hops, zero lexical fallback):
+/// verifies EVERY component exists on disk, requires directories before any remaining
+/// segments/`..`/trailing slash, and expands symlinks so `missing/../x` and dangling
+/// symlinks fail closed while symlink aliases share identical canonical identities.
+fn resolve_canonical_path(path Text) Result[Text, Text] {
+    if path.len() == 0 {
+        return Err("empty file path")
+    }
+    let trailing_sep = path.len() > 1
+        && is_path_sep_byte(path.byte_at(wrapping { path.len() - 1 }))
+    let is_abs = is_path_sep_byte(path.byte_at(0))
+    let full = if is_abs {
+        path
+    } else {
+        let cwd = env.Env.cwd()
+        if cwd.len() == 0 || !is_path_sep_byte(cwd.byte_at(0)) {
+            return Err("cannot canonicalize relative path `" ++ path ++ "`: unavailable working directory")
+        }
+        if cwd == "/" { "/" ++ path } else { cwd ++ "/" ++ path }
+    }
+    var resolved List[Text] = []
+    var todo List[Text] = []
+    push_path_segments_rev(full, todo)
+    var hops = 0
+    while todo.len() > 0 {
+        let seg = match todo.pop() {
+            Some(s) => s
+            None => { break }
+        }
+        if seg.len() == 0 || seg == "." {
+            let cur = join_abs_parts(resolved, "")
+            if !fs.is_dir(cur) {
+                return Err("path component `" ++ cur ++ "` is not an existing directory")
+            }
+            continue
+        }
+        if seg == ".." {
+            let cur = join_abs_parts(resolved, "")
+            if !fs.is_dir(cur) {
+                return Err("path component `" ++ cur ++ "` is not an existing directory")
+            }
+            if resolved.len() > 0 {
+                discard resolved.pop()
+            }
+            continue
+        }
+        let cand = join_abs_parts(resolved, seg)
+        match fs.readlink(cand) {
+            Ok(target) => {
+                hops = wrapping { hops + 1 }
+                if hops > 40 {
+                    return Err("symlink loop while resolving `" ++ path ++ "`")
+                }
+                if target.len() == 0 {
+                    return Err("empty symlink target at `" ++ cand ++ "`")
+                }
+                if is_path_sep_byte(target.byte_at(0)) {
+                    resolved = []
+                }
+                let tlast = target.byte_at(wrapping { target.len() - 1 })
+                if target.len() > 1 && is_path_sep_byte(tlast) {
+                    todo.push(".")
+                }
+                push_path_segments_rev(target, todo)
+            }
+            Err(_) => {
+                if !fs.exists(cand) {
+                    return Err("path does not exist: `" ++ cand ++ "`")
+                }
+                if todo.len() > 0 && !fs.is_dir(cand) {
+                    return Err("path component `" ++ cand ++ "` is not an existing directory")
+                }
+                resolved.push(seg)
+            }
+        }
+    }
+    let out = join_abs_parts(resolved, "")
+    if !fs.exists(out) {
+        return Err("path does not exist: `" ++ out ++ "`")
+    }
+    if trailing_sep && !fs.is_dir(out) {
+        return Err("path `" ++ out ++ "` is not a directory")
+    }
+    Ok(out)
+}
+
+pure fn is_within_root(root_dir Text, canon_path Text) Bool {
+    if root_dir.len() == 0 { return false }
+    if root_dir == "/" { return canon_path.starts_with("/") }
+    canon_path.starts_with(root_dir ++ "/")
+}
+
+record SavedElabState {
+    scopes               List[ScopeFrame]
+    exports              List[ExportAlias]
+    global_univs         List[NameId]
+    mctx                 MetavarContext
+    active_lparams       List[NameId]
+    local_vars           List[LocalVarEntry]
+    pending_insts        List[PendingInst]
+    rec_rules            List[RecCallRule]
+    ks_lctx              LocalCtx
+    ks_active_lparams    List[NameId]
+    ks_rec_depth         Int
+    ks_env_visible_limit Int
+    ks_has_err           Bool
+    ks_last_err_kind     ErrKind
+    ks_last_err_msg      Text
+    has_self_ind         Bool
+    self_ind_name        NameId
+    self_ind_short       Text
+    self_ind_lvls        List[LevelId]
+    self_ind_ty          ExprId
+    self_ind_res_level   LevelId
+}
+
+impl Elaborator {
+    pure fn save_import_state(self) SavedElabState {
+        SavedElabState {
+            scopes = self.scopes,
+            exports = self.exports,
+            global_univs = self.global_univs,
+            mctx = self.mctx,
+            active_lparams = self.active_lparams,
+            local_vars = self.local_vars,
+            pending_insts = self.pending_insts,
+            rec_rules = self.rec_rules,
+            ks_lctx = self.ks.lctx,
+            ks_active_lparams = self.ks.active_lparams,
+            ks_rec_depth = self.ks.rec_depth,
+            ks_env_visible_limit = self.ks.env_visible_limit,
+            ks_has_err = self.ks.has_err,
+            ks_last_err_kind = self.ks.last_err_kind,
+            ks_last_err_msg = self.ks.last_err_msg,
+            has_self_ind = self.has_self_ind,
+            self_ind_name = self.self_ind_name,
+            self_ind_short = self.self_ind_short,
+            self_ind_lvls = self.self_ind_lvls,
+            self_ind_ty = self.self_ind_ty,
+            self_ind_res_level = self.self_ind_res_level,
+        }
+    }
+
+    pure fn restore_import_state(inout self, saved SavedElabState) {
+        self.scopes = saved.scopes
+        self.exports = saved.exports
+        self.global_univs = saved.global_univs
+        self.mctx = saved.mctx
+        self.active_lparams = saved.active_lparams
+        self.local_vars = saved.local_vars
+        self.pending_insts = saved.pending_insts
+        self.rec_rules = saved.rec_rules
+        self.ks.lctx = saved.ks_lctx
+        self.ks.active_lparams = saved.ks_active_lparams
+        self.ks.rec_depth = saved.ks_rec_depth
+        self.ks.env_visible_limit = saved.ks_env_visible_limit
+        self.ks.has_err = saved.ks_has_err
+        self.ks.last_err_kind = saved.ks_last_err_kind
+        self.ks.last_err_msg = saved.ks_last_err_msg
+        self.has_self_ind = saved.has_self_ind
+        self.self_ind_name = saved.self_ind_name
+        self.self_ind_short = saved.self_ind_short
+        self.self_ind_lvls = saved.self_ind_lvls
+        self.self_ind_ty = saved.self_ind_ty
+        self.self_ind_res_level = saved.self_ind_res_level
+        self.ks.infer_cache.clear()
+        self.ks.check_cache.clear()
+        self.ks.whnf_cache.clear()
+        self.ks.whnf_core_cache.clear()
+        self.ks.unfold_cache.clear()
+        self.ks.def_eq_cache.clear()
+    }
+
+    fn load_imports_for(
+        inout self,
+        root_dir Text,
+        arena AstArena,
+        decls List[DeclAstId],
+        inout visited List[Text],
+        inout in_stack List[Text],
+    ) Result[Bool, FrontError] {
+        for _, did in decls {
+            let dn = arena.decl(did)
+            if dn.kind != DkImport { continue }
+            if is_std_lean_import(dn.name) { continue }
+            if !validate_import_mod_name(dn.name) {
+                return Err(FrontError.new(FrontElabError, "invalid import module name `" ++ dn.name ++ "`", dn.line, dn.col))
+            }
+            let raw_imp_path = mod_name_to_lean_path(root_dir, dn.name)
+            let imp_path = match resolve_canonical_path(raw_imp_path) {
+                Ok(p) => p
+                Err(msg) => return Err(FrontError.new(FrontElabError, msg, dn.line, dn.col))
+            }
+            if !is_within_root(root_dir, imp_path) {
+                return Err(FrontError.new(
+                        FrontElabError,
+                        "import `" ++ dn.name ++ "` (`" ++ imp_path ++ "`) escapes root directory `" ++ root_dir ++ "`",
+                        dn.line,
+                        dn.col,
+                ))
+            }
+            if text_list_contains(visited, imp_path) { continue }
+            if text_list_contains(in_stack, imp_path) {
+                return Err(FrontError.new(FrontElabError, "cyclic import of `" ++ dn.name ++ "`", dn.line, dn.col))
+            }
+            let imp_src = match fs.read(imp_path) {
+                Ok(s) => s
+                Err(e) => return Err(FrontError.new(
+                        FrontElabError,
+                        "failed to resolve import `" ++ dn.name ++ "` (`" ++ imp_path ++ "`): " ++ e.message(),
+                        dn.line,
+                        dn.col,
+                ))
+            }
+            let (i_arena, i_decls) = Parser.parse_source(imp_src)?
+            in_stack.push(imp_path)
+            match self.load_imports_for(root_dir, i_arena, i_decls, visited, in_stack) {
+                Ok(_) => {}
+                Err(fe) => {
+                    discard in_stack.pop()
+                    return Err(fe)
+                }
+            }
+            let saved = self.save_import_state()
+            self.scopes = [ScopeFrame { is_namespace = false, name = "", opened = [], univs = [], vars = [] }]
+            self.exports = []
+            self.global_univs = []
+            self.reset_decl_state()
+            var imp_err Option[FrontError] = None
+            for _, idid in i_decls {
+                match self.elab_decl(i_arena, idid) {
+                    Ok(_) => {}
+                    Err(fe) => {
+                        imp_err = Some(fe)
+                        break
+                    }
+                }
+            }
+            self.restore_import_state(saved)
+            discard in_stack.pop()
+            match imp_err {
+                Some(fe) => return Err(fe)
+                None => {}
+            }
+            visited.push(imp_path)
+        }
+        Ok(true)
+    }
+
+    /// Verifies a `.lean` file on disk, resolving symlinks, cycle-checking, root-confining,
+    /// scope/state-isolating, and kernel-checking all sibling `.lean` `import` modules fail-closed.
+    pub fn verify_path_in_place(inout self, file_path Text, src Text) Result[FrontReport, FrontError] {
+        let (arena, decls) = Parser.parse_source(src)?
+        let canon_entry = match resolve_canonical_path(file_path) {
+            Ok(p) => p
+            Err(msg) => return Err(FrontError.at0(FrontElabError, msg))
+        }
+        let root_dir = parent_dir_of_path(canon_entry)
+        var visited List[Text] = []
+        var in_stack List[Text] = [canon_entry]
+        discard self.load_imports_for(root_dir, arena, decls, visited, in_stack)?
+        self.elab_file(arena, decls)
     }
 }

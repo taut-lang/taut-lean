@@ -7,6 +7,7 @@
 //   taut-lean worker
 //   taut-lean --help
 
+import std.collections
 import std.os.args
 import std.os.fs
 import std.os.io
@@ -14,7 +15,9 @@ import std.text
 import std.time
 import taut_lean.formal_base.{KernelError, ErrKind}
 import taut_lean.formal_core.{Smt2Status, Smt2Solver}
-import taut_lean.lean_kernel.{KernelState, CheckOptions, CheckSummary, CheckStats}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, CheckSummary, CheckStats, BundleStreamLoader, RawDecl, RawIndBlock,
+}
 import taut_lean.lean_front.{FrontOptions, Elaborator, WorkerState, ReleaseAuditMetrics}
 
 pub record CliConfig {
@@ -28,12 +31,13 @@ pub record CliConfig {
     pub roots_file      Text
     pub bundle_path     Text
     pub fuel            Int
+    pub threads         Int
 }
 
 pure fn usage_text() Text {
     "taut-lean — Independent Pure-Taut Proof Kernel & Native Lean 4.x Verifier (L1/L2/L4)\n"
         ++ "USAGE:\n"
-        ++ "  taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--json] [--verbose] <bundle.ndjson>\n"
+        ++ "  taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--threads <n>] [--json] [--verbose] <bundle.ndjson>\n"
         ++ "  taut-lean verify-file [--strict] [--allow-axiom <name>]... [--json] [--verbose] <file.lean>\n"
         ++ "  taut-lean solve-smt2 [--fuel <n>] [--verbose] <file.smt2>\n"
         ++ "  taut-lean worker\n"
@@ -42,6 +46,7 @@ pure fn usage_text() Text {
         ++ "  --strict              Strict axiom budget (check: propext/choice/Quot.sound; verify-file: zero axioms)\n"
         ++ "  --allow-axiom <name>  Compatible mode: allow additional named axiom (repeatable)\n"
         ++ "  --roots <file>        Verify and audit transitive axioms for newline-separated root theorems\n"
+        ++ "  --threads <n>         Parallel kernel worker threads for `check` (1..=64, default: 1)\n"
         ++ "  --fuel <n>            Step fuel budget for solve-smt2 (default: 10000)\n"
         ++ "  --json                Emit separated 3-metric release audit JSON (source_tactic_synthesis, proof_term_replay, axiom_policy_compliance)\n"
         ++ "  --verbose             Print timing, #check/#print axioms, per-root axioms, and 3-metric breakdown\n"
@@ -80,6 +85,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
                 roots_file = "",
                 bundle_path = "",
                 fuel = Smt2Solver.default_fuel(),
+                threads = 1,
         })
     }
     var subcmd = ""
@@ -92,6 +98,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
     var roots_file = ""
     var bundle_path = ""
     var fuel = Smt2Solver.default_fuel()
+    var threads = 1
     var i = 0
     while i < argv.len() {
         let tok = argv[i]
@@ -120,14 +127,18 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
             if i + 1 >= argv.len() {
                 return Err("missing value for --allow-axiom")
             }
-            strict = false
-            allow_axioms.push(argv[wrapping { i + 1 }])
+            if !explicit_strict {
+                strict = false
+                allow_axioms.push(argv[wrapping { i + 1 }])
+            }
             i = wrapping { i + 2 }
             continue
         }
         if tok.starts_with("--allow-axiom=") {
-            strict = false
-            allow_axioms.push(tok[14..])
+            if !explicit_strict {
+                strict = false
+                allow_axioms.push(tok[14..])
+            }
             i = wrapping { i + 1 }
             continue
         }
@@ -141,6 +152,27 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
         }
         if tok.starts_with("--roots=") {
             roots_file = tok[8..]
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--threads" || tok == "-j" {
+            if i + 1 >= argv.len() {
+                return Err("missing value for --threads")
+            }
+            let n_thr = parse_nonneg_flag_int(argv[wrapping { i + 1 }])?
+            if n_thr < 1 || n_thr > 64 {
+                return Err("--threads must be between 1 and 64")
+            }
+            threads = n_thr
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok.starts_with("--threads=") {
+            let n_thr = parse_nonneg_flag_int(tok[10..])?
+            if n_thr < 1 || n_thr > 64 {
+                return Err("--threads must be between 1 and 64")
+            }
+            threads = n_thr
             i = wrapping { i + 1 }
             continue
         }
@@ -181,6 +213,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
                 roots_file,
                 bundle_path,
                 fuel,
+                threads,
         })
     }
     if !subcmd.match("check" | "verify-file" | "solve-smt2" | "worker") {
@@ -207,6 +240,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
             roots_file,
             bundle_path,
             fuel,
+            threads,
     })
 }
 
@@ -254,8 +288,8 @@ fn run_verify_file(cfg CliConfig) Int {
         }
     }
     let fopts = FrontOptions {
-        strict_mode = cfg.strict,
-        allow_axioms = cfg.allow_axioms,
+        strict_mode = cfg.strict || cfg.explicit_strict,
+        allow_axioms = if cfg.explicit_strict { [] } else { cfg.allow_axioms },
         allow_certified = !cfg.explicit_strict,
         allow_sorry = false,
     }
@@ -267,7 +301,19 @@ fn run_verify_file(cfg CliConfig) Int {
         "compatible"
     }
     if cfg.json_out {
-        let metrics = ReleaseAuditMetrics.audit_source(src, fopts, cfg.explicit_strict)
+        var jelab = match Elaborator.new(fopts) {
+            Ok(e) => e
+            Err(fe) => {
+                let metrics = ReleaseAuditMetrics.from_verify_file_err(fe, 0, mode_str, [], [])
+                io.println(metrics.to_json())
+                return 1
+            }
+        }
+        let japp = jelab.ks.approved_axiom_names()
+        let metrics = match jelab.verify_path_in_place(cfg.bundle_path, src) {
+            Ok(rep) => ReleaseAuditMetrics.from_verify_file_ok(rep, mode_str, japp)
+            Err(fe) => ReleaseAuditMetrics.from_verify_file_err(fe, jelab.user_thms.len(), mode_str, [], japp)
+        }
         io.println(metrics.to_json())
         return if metrics.verdict == "VERIFIED" { 0 } else { 1 }
     }
@@ -280,7 +326,7 @@ fn run_verify_file(cfg CliConfig) Int {
         }
     }
     let approved = elab.ks.approved_axiom_names()
-    let rep = match elab.verify_source_in_place(src) {
+    let rep = match elab.verify_path_in_place(cfg.bundle_path, src) {
         Ok(r) => r
         Err(fe) => {
             io.eprintln("REJECTED " ++ fe.format())
@@ -359,6 +405,92 @@ fn run_solve_smt2(cfg CliConfig) Int {
     }
 }
 
+/// Streams an NDJSON bundle file in 256 KiB UTF-8-line-aligned chunks into `kernel`,
+/// avoiding full-file buffering (~512 KiB peak input RAM regardless of bundle size).
+fn stream_parse_bundle_file(
+    path Text,
+    inout kernel KernelState,
+) Result[(Text, Int, List[RawDecl], List[RawIndBlock]), Text] {
+    let f = match fs.File.open(path, "rb") {
+        Ok(fh) => fh
+        Err(e) => return Err("io: failed to read `" ++ path ++ "`: " ++ e.message())
+    }
+    let meta = fs.stat(path)
+    if meta.exists && meta.size > 4096 {
+        // Lean export 3.1.0 averages ~52-60 bytes/expr; pre-sizing avoids power-of-2 doubling spikes.
+        kernel.exprs.preallocate(meta.size / 48)
+    }
+    var loader = BundleStreamLoader.new()
+    var carry = Bytes.with_capacity(4096)
+    var chunk_buf = Bytes.with_capacity(262144)
+    while true {
+        let chunk = f.read(262144)
+        let clen = chunk.len()
+        if clen == 0 {
+            break
+        }
+        // Cut strictly at `\n` (0x0A, never inside a multi-byte UTF-8 sequence).
+        var last_nl = wrapping { clen - 1 }
+        while last_nl >= 0 && chunk.get(last_nl) != 10u8 {
+            last_nl = wrapping { last_nl - 1 }
+        }
+        if last_nl < 0 {
+            carry.append(chunk)
+            continue
+        }
+        var body_start = 0
+        if carry.len() > 0 {
+            var first_nl = 0
+            while first_nl <= last_nl && chunk.get(first_nl) != 10u8 {
+                first_nl = wrapping { first_nl + 1 }
+            }
+            carry.append_range(chunk, 0, wrapping { first_nl + 1 })
+            match loader.feed_text_chunk(kernel, carry.to_text()) {
+                Ok(_) => {}
+                Err(ke) => {
+                    discard f.close()
+                    return Err("reject: " ++ ke.format())
+                }
+            }
+            carry.clear()
+            body_start = wrapping { first_nl + 1 }
+        }
+        let body_len = wrapping { last_nl + 1 - body_start }
+        if body_len > 0 {
+            let chunk_text = if body_start == 0 && body_len == clen {
+                chunk.to_text()
+            } else {
+                chunk_buf.clear()
+                chunk_buf.append_range(chunk, body_start, body_len)
+                chunk_buf.to_text()
+            }
+            match loader.feed_text_chunk(kernel, chunk_text) {
+                Ok(_) => {}
+                Err(ke) => {
+                    discard f.close()
+                    return Err("reject: " ++ ke.format())
+                }
+            }
+        }
+        let rem = wrapping { clen - (last_nl + 1) }
+        if rem > 0 {
+            carry.append_range(chunk, wrapping { last_nl + 1 }, rem)
+        }
+    }
+    discard f.close()
+    if carry.len() > 0 {
+        match loader.feed_text_chunk(kernel, carry.to_text()) {
+            Ok(_) => {}
+            Err(ke) => return Err("reject: " ++ ke.format())
+        }
+        carry.clear()
+    }
+    match loader.finish(kernel) {
+        Ok(parsed) => Ok(parsed)
+        Err(ke) => Err("reject: " ++ ke.format())
+    }
+}
+
 pub fn run_cli(argv List[Text]) Int {
     let cfg = match parse_cli_args(argv) {
         Ok(c) => c
@@ -382,13 +514,6 @@ pub fn run_cli(argv List[Text]) Int {
         var ws = WorkerState.new()
         return ws.run_stdio_loop()
     }
-    let data = match fs.read_bytes(cfg.bundle_path) {
-        Ok(b) => b
-        Err(e) => {
-            io.eprintln("error: failed to read `" ++ cfg.bundle_path ++ "`: " ++ e.message())
-            return 2
-        }
-    }
     var roots List[Text] = []
     if cfg.roots_file.len() > 0 {
         let raw_roots = match fs.read(cfg.roots_file) {
@@ -401,44 +526,56 @@ pub fn run_cli(argv List[Text]) Int {
         roots = parse_roots_text(raw_roots)
     }
     let opts = CheckOptions {
-        strict_mode = cfg.strict,
-        allow_axioms = cfg.allow_axioms,
+        strict_mode = cfg.strict || cfg.explicit_strict,
+        explicit_strict = cfg.explicit_strict,
+        allow_axioms = if cfg.explicit_strict { [] } else { cfg.allow_axioms },
         roots,
     }
     if cfg.json_out {
+        let data = match fs.read_bytes(cfg.bundle_path) {
+            Ok(b) => b
+            Err(e) => {
+                io.eprintln("error: failed to read `" ++ cfg.bundle_path ++ "`: " ++ e.message())
+                return 2
+            }
+        }
         let metrics = ReleaseAuditMetrics.audit_bundle(data, opts)
         io.println(metrics.to_json())
         return if metrics.verdict == "VERIFIED" { 0 } else { 1 }
     }
     let t0 = time.Instant.now()
     var kernel = KernelState.new()
-    var parse_ms = -1
-    var check_ms = -1
-    var audit_ms = -1
-    let sum = if cfg.verbose {
-        kernel.configure_options(opts)
-        let tp = time.Instant.now()
-        let (fmt_ver, records, raw_decls, raw_inds) = match kernel.parse_bundle_bytes(data) {
-            Err(e) => {
-                io.eprintln("REJECTED " ++ e.format())
-                return 1
+    kernel.configure_options(opts)
+    let tp = time.Instant.now()
+    var (fmt_ver, records, raw_decls, raw_inds) = match stream_parse_bundle_file(cfg.bundle_path, kernel) {
+        Ok(v) => v
+        Err(msg) => {
+            if msg.starts_with("io: ") {
+                io.eprintln("error: " ++ msg[4..])
+                return 2
             }
-            Ok(v) => v
+            io.eprintln("REJECTED " ++ msg[8..])
+            return 1
         }
-        parse_ms = tp.elapsed_ms()
-        let tc = time.Instant.now()
-        match kernel.verify_parsed_decls(raw_decls, raw_inds) {
-            Err(e) => {
-                io.eprintln("REJECTED " ++ e.format())
-                return 1
-            }
-            Ok(_) => {}
+    }
+    let parse_ms = tp.elapsed_ms()
+    let tc = time.Instant.now()
+    match kernel.verify_parsed_decls_parallel(raw_decls, raw_inds, cfg.threads) {
+        Err(e) => {
+            io.eprintln("REJECTED " ++ e.format())
+            return 1
         }
-        check_ms = tc.elapsed_ms()
-        let ta = time.Instant.now()
-        let ax_report = match kernel.audit_axioms(opts.roots) {
-            Err(e) => {
-                io.eprintln("REJECTED " ++ e.format())
+        Ok(_) => {}
+    }
+    // Release parsed declaration queues immediately before axiom auditing to keep peak RSS low.
+    raw_decls = []
+    raw_inds = []
+    let check_ms = tc.elapsed_ms()
+    let ta = time.Instant.now()
+    let ax_report = match kernel.audit_axioms(opts.roots) {
+        Err(e) => {
+            io.eprintln("REJECTED " ++ e.format())
+            if cfg.verbose {
                 let mode_err = if kernel.strict_mode { "strict" } else { "compatible" }
                 let trans_axs = if e.kind == UnpermittedAxiom { kernel.collect_axiom_union(opts.roots) } else { [] }
                 let replayed = if e.kind == UnpermittedAxiom {
@@ -456,36 +593,28 @@ pub fn run_cli(argv List[Text]) Int {
                     kernel.approved_axiom_names(),
                 )
                 io.println(m_err.format_text_lines())
-                return 1
             }
-            Ok(r) => r
+            return 1
         }
-        audit_ms = ta.elapsed_ms()
-        CheckSummary {
-            format_version = fmt_ver,
-            records_parsed = records,
-            decls_checked = kernel.checked_decls,
-            thms_checked = kernel.checked_thms,
-            defs_checked = kernel.checked_defs,
-            inds_checked = kernel.checked_inds,
-            axioms_checked = kernel.checked_axioms,
-            opaques_checked = kernel.checked_opaques,
-            quots_checked = kernel.checked_quots,
-            axiom_report = ax_report,
-            stats = CheckStats {
-                names_count = kernel.names.len(),
-                levels_count = kernel.levels.len(),
-                exprs_count = kernel.exprs.len(),
-            },
-        }
-    } else {
-        match kernel.check_bundle_with_options(data, opts) {
-            Err(e) => {
-                io.eprintln("REJECTED " ++ e.format())
-                return 1
-            }
-            Ok(s) => s
-        }
+        Ok(r) => r
+    }
+    let audit_ms = ta.elapsed_ms()
+    let sum = CheckSummary {
+        format_version = fmt_ver,
+        records_parsed = records,
+        decls_checked = kernel.checked_decls,
+        thms_checked = kernel.checked_thms,
+        defs_checked = kernel.checked_defs,
+        inds_checked = kernel.checked_inds,
+        axioms_checked = kernel.checked_axioms,
+        opaques_checked = kernel.checked_opaques,
+        quots_checked = kernel.checked_quots,
+        axiom_report = ax_report,
+        stats = CheckStats {
+            names_count = kernel.names.len(),
+            levels_count = kernel.levels.len(),
+            exprs_count = kernel.exprs.len(),
+        },
     }
     let total_ms = t0.elapsed_ms()
     let mode_str = if sum.axiom_report.strict_mode { "strict" } else { "compatible" }

@@ -601,57 +601,46 @@ impl KernelState {
         inout self,
         data Bytes,
     ) Result[(Text, Int, List[RawDecl], List[RawIndBlock]), KernelError] {
-        var cur = JsonCursor.new(data)
-        var maps = ExportMaps.new()
-        var raw_decls List[RawDecl] = []
-        var raw_inds List[RawIndBlock] = []
-        var fmt_ver = ""
-        var records = 0
-
-        while true {
-            cur.skip_ws()
-            if cur.eof() {
-                break
-            }
-            discard self.parse_line(cur, maps, raw_decls, raw_inds, fmt_ver)?
-            records = wrapping { records + 1 }
-        }
-        if records == 0 {
-            return Err(parse_err("empty NDJSON bundle"))
-        }
-        if fmt_ver.len() > 0 && !fmt_ver.starts_with("3.") {
-            return Err(parse_err("unsupported Lean export format version: " ++ fmt_ver))
-        }
-        self.exprs.seal_base()
-        Ok((if fmt_ver.len() > 0 { fmt_ver } else { "3.1.0" }, records, raw_decls, raw_inds))
+        var loader = BundleStreamLoader.new()
+        discard loader.feed_text_chunk(self, data.to_text())?
+        loader.finish(self)
     }
 
-    /// Phase 2 (`L2` Independent Kernel): verifies every parsed declaration in exact export order.
+    /// Phase 2 (`L2` Independent Kernel): verifies every parsed declaration in exact export order,
+    /// rolling back `env` and counters atomically on any verification failure.
     pub pure fn verify_parsed_decls(
         inout self,
         raw_decls List[RawDecl],
         raw_inds List[RawIndBlock],
     ) Result[Bool, KernelError] {
+        let txn = self.snapshot_txn()
         let n_decls = raw_decls.len()
         var i = 0
         while i < n_decls {
             let raw = raw_decls[i]
             let kt = raw.kind.tag()
-            if kt == DK_THM {
-                discard self.check_thm(raw)?
+            let step_res = if kt == DK_THM {
+                self.check_thm(raw)
             } else if kt == DK_DEF {
-                discard self.check_def(raw)?
+                self.check_def(raw)
             } else if kt == DK_IND {
                 let blk = raw_inds[raw.ind_idx]
-                discard self.check_inductive_block(blk)?
+                self.check_inductive_block(blk)
             } else if kt == DK_AXIOM {
-                discard self.check_axiom(raw)?
+                self.check_axiom(raw)
             } else if kt == DK_OPAQUE {
-                discard self.check_opaque(raw)?
+                self.check_opaque(raw)
             } else if kt == DK_QUOT {
-                discard self.check_quot(raw)?
+                self.check_quot(raw)
             } else {
-                return Err(parse_err("unexpected raw decl kind"))
+                Err(parse_err("unexpected raw decl kind"))
+            }
+            match step_res {
+                Ok(_) => {}
+                Err(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
             }
             i = wrapping { i + 1 }
         }
@@ -659,31 +648,46 @@ impl KernelState {
         Ok(true)
     }
 
-    /// Configures strict/compatible axiom budget options on `self`.
+    /// Configures strict/compatible axiom budget options on `self` (always resetting prior overrides).
+    /// When `opts.strict_mode` or `opts.explicit_strict` is `true`, strictly ONLY the 3 standard Lean axioms are permitted.
     pub pure fn configure_options(inout self, opts CheckOptions) {
-        var ai = 0
-        while ai < opts.allow_axioms.len() {
-            self.allow_axiom_name(opts.allow_axioms[ai])
-            ai = wrapping { ai + 1 }
-        }
-        if opts.strict_mode && opts.allow_axioms.len() == 0 {
-            self.strict_mode = true
-        } else if !opts.strict_mode {
-            self.strict_mode = false
+        self.allowed_axioms = [self.wk.propext, self.wk.classical_choice, self.wk.quot_sound]
+        let is_strict = opts.strict_mode || opts.explicit_strict
+        self.strict_mode = is_strict
+        if !is_strict {
+            var ai = 0
+            while ai < opts.allow_axioms.len() {
+                self.allow_axiom_name(opts.allow_axioms[ai])
+                ai = wrapping { ai + 1 }
+            }
         }
     }
 
     /// Single authoritative pure entry point: configures axiom budget from `opts`,
-    /// streams NDJSON (`L1`), verifies all declarations (`L2`), and audits `opts.roots`.
+    /// streams NDJSON (`L1`), verifies all declarations (`L2`), and audits `opts.roots`
+    /// with fail-closed transactional rollback on any error.
     pub pure fn check_bundle_with_options(
         inout self,
         data Bytes,
         opts CheckOptions,
     ) Result[CheckSummary, KernelError] {
         self.configure_options(opts)
+        let txn = self.snapshot_txn()
         let (fmt_ver, records, raw_decls, raw_inds) = self.parse_bundle_bytes(data)?
-        discard self.verify_parsed_decls(raw_decls, raw_inds)?
-        let ax_report = self.audit_axioms(opts.roots)?
+        match self.verify_parsed_decls(raw_decls, raw_inds) {
+            Ok(_) => {}
+            Err(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+        }
+        let ax_report = match self.audit_axioms(opts.roots) {
+            Ok(r) => r
+            Err(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+        }
         Ok(CheckSummary {
                 format_version = fmt_ver,
                 records_parsed = records,
@@ -709,12 +713,85 @@ impl KernelState {
         data Bytes,
         roots List[Text],
     ) Result[CheckSummary, KernelError] {
-        let empty_ax List[Text] = []
+        var extra_ax List[Text] = []
+        if !self.strict_mode {
+            for _, ax in self.allowed_axioms {
+                if ax != self.wk.propext && ax != self.wk.classical_choice && ax != self.wk.quot_sound {
+                    extra_ax.push(self.names.format(ax))
+                }
+            }
+        }
         let opts = CheckOptions {
             strict_mode = self.strict_mode,
-            allow_axioms = empty_ax,
+            explicit_strict = self.strict_mode,
+            allow_axioms = extra_ax,
             roots,
         }
         self.check_bundle_with_options(data, opts)
+    }
+}
+
+/// Pure incremental NDJSON chunk loader: parses line-aligned UTF-8 chunks without holding
+/// the entire raw NDJSON file in memory, releasing temporary `ExportMaps` on `finish()`.
+pub record BundleStreamLoader {
+    maps      ExportMaps
+    raw_decls List[RawDecl]
+    raw_inds  List[RawIndBlock]
+    fmt_ver   Text
+    records   Int
+    line      Int
+}
+
+impl BundleStreamLoader {
+    pub pure fn new() BundleStreamLoader {
+        BundleStreamLoader {
+            maps = ExportMaps.new(),
+            raw_decls = [],
+            raw_inds = [],
+            fmt_ver = "",
+            records = 0,
+            line = 1,
+        }
+    }
+
+    /// Parses all complete NDJSON records in a line-aligned UTF-8 text chunk.
+    pub pure fn feed_text_chunk(
+        inout self,
+        inout ks KernelState,
+        chunk Text,
+    ) Result[Bool, KernelError] {
+        var cur = JsonCursor.from_text_at_line(chunk, self.line)
+        while true {
+            cur.skip_ws()
+            if cur.eof() {
+                break
+            }
+            discard ks.parse_line(cur, self.maps, self.raw_decls, self.raw_inds, self.fmt_ver)?
+            self.records = wrapping { self.records + 1 }
+        }
+        self.line = cur.line
+        Ok(true)
+    }
+
+    /// Validates format header, seals immutable base `ExprArena`, releases temporary
+    /// `ExportMaps`, and returns parsed declaration queues.
+    pub pure fn finish(
+        inout self,
+        inout ks KernelState,
+    ) Result[(Text, Int, List[RawDecl], List[RawIndBlock]), KernelError] {
+        self.maps.clear()
+        if self.records == 0 {
+            return Err(parse_err("empty NDJSON bundle"))
+        }
+        if self.fmt_ver.len() > 0 && !self.fmt_ver.starts_with("3.") {
+            return Err(parse_err("unsupported Lean export format version: " ++ self.fmt_ver))
+        }
+        ks.exprs.seal_base()
+        let ver = if self.fmt_ver.len() > 0 { self.fmt_ver } else { "3.1.0" }
+        let decls = self.raw_decls
+        let inds = self.raw_inds
+        self.raw_decls = []
+        self.raw_inds = []
+        Ok((ver, self.records, decls, inds))
     }
 }

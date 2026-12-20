@@ -1,0 +1,498 @@
+// tests/kernel_parallel_test.taut
+// FTDD regression & fail-closed soundness tests for Wave L4:
+//   - Streaming chunked `BundleStreamLoader` parity (line-aligned & sparse `ie` IDs)
+//   - Sealed base + transient overlay `ExprArena` rollback & read preservation
+//   - Multi-threaded `--threads N` parity, determinism, circular-proof rejection,
+//     forward-reference rejection, deterministic lowest-index failure, and axiom budget.
+
+import std.testing
+import std.text
+import taut_lean.formal_base.{NameId, ExprId, BinderInfo, ErrKind}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, BundleStreamLoader, RawDecl, RawIndBlock, RawIndType, RawCtor, RawRec, RecRule,
+    DeclKind, HintKind, DefSafety, QuotKind,
+}
+
+pure fn valid_parallel_bundle_lines() List[Text] {
+    [
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"idProp\"}}",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"Thm0\"}}",
+        "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"Thm1\"}}",
+        "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"Thm2\"}}",
+        "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"Thm3\"}}",
+        "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"Thm4\"}}",
+        "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"Thm5\"}}",
+        "{\"ie\":0,\"sort\":0}",
+        "{\"ie\":1,\"bvar\":0}",
+        "{\"ie\":2,\"bvar\":1}",
+        "{\"ie\":3,\"forallE\":{\"name\":2,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}",
+        "{\"ie\":4,\"forallE\":{\"name\":1,\"type\":0,\"body\":3,\"binderInfo\":\"default\"}}",
+        "{\"ie\":5,\"lam\":{\"name\":2,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}",
+        "{\"ie\":6,\"lam\":{\"name\":1,\"type\":0,\"body\":5,\"binderInfo\":\"default\"}}",
+        "{\"ie\":7,\"const\":{\"name\":3,\"us\":[]}}",
+        "{\"ie\":8,\"const\":{\"name\":4,\"us\":[]}}",
+        "{\"def\":{\"name\":3,\"levelParams\":[],\"type\":4,\"value\":6,\"hints\":{\"regular\":1},\"safety\":\"safe\"}}",
+        "{\"thm\":{\"name\":4,\"levelParams\":[],\"type\":4,\"value\":7}}",
+        "{\"thm\":{\"name\":5,\"levelParams\":[],\"type\":4,\"value\":8}}",
+        "{\"thm\":{\"name\":6,\"levelParams\":[],\"type\":4,\"value\":6}}",
+        "{\"thm\":{\"name\":7,\"levelParams\":[],\"type\":4,\"value\":7}}",
+        "{\"thm\":{\"name\":8,\"levelParams\":[],\"type\":4,\"value\":8}}",
+        "{\"thm\":{\"name\":9,\"levelParams\":[],\"type\":4,\"value\":6}}",
+    ]
+}
+
+pure fn join_lines(lines List[Text]) Text {
+    var out = ""
+    for _, ln in lines {
+        out = out ++ ln ++ "\n"
+    }
+    out
+}
+
+@test
+fn test_stream_loader_chunk_parity_and_sparse_ids() {
+    let lines = valid_parallel_bundle_lines()
+    let full_bytes = Bytes.from_text(join_lines(lines))
+
+    // 1. Single-buffer check
+    var ks1 = KernelState.new()
+    let s1 = match ks1.check_bundle_with_options(full_bytes, CheckOptions.default().with_roots(["Thm5"])) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "single-buffer check failed: " ++ e.format())
+            return
+        }
+    }
+
+    // 2. Line-by-line streaming via `BundleStreamLoader` + preallocate
+    var ks2 = KernelState.new()
+    ks2.exprs.preallocate(32)
+    var loader = BundleStreamLoader.new()
+    for _, ln in lines {
+        match loader.feed_text_chunk(ks2, ln ++ "\n") {
+            Ok(_) => {}
+            Err(e) => {
+                testing.assert_true(false, "chunk feed failed: " ++ e.format())
+                return
+            }
+        }
+    }
+    let (ver, recs, rds, ris) = match loader.finish(ks2) {
+        Ok(v) => v
+        Err(e) => {
+            testing.assert_true(false, "loader finish failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_text(ver, "3.1.0", "format version")
+    testing.assert_eq_int(recs, s1.records_parsed, "streaming record count parity")
+    testing.assert_true(ks2.verify_parsed_decls(rds, ris).is_ok(), "streaming verify ok")
+    let ax2 = match ks2.audit_axioms(["Thm5"]) {
+        Ok(a) => a
+        Err(e) => {
+            testing.assert_true(false, "streaming audit failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_int(ax2.union_axioms.len(), 0, "pure theorem has 0 axioms")
+    testing.assert_eq_int(ks2.exprs.len(), s1.stats.exprs_count, "exact expr count parity")
+
+    // 3. Sparse / non-sequential `ie` IDs exercise `ExportMaps` fallback materialization
+    let sparse_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"SparseThm\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n"
+        ++ "{\"ie\":10,\"sort\":0}\n"
+        ++ "{\"ie\":20,\"bvar\":0}\n"
+        ++ "{\"ie\":30,\"bvar\":1}\n"
+        ++ "{\"ie\":40,\"forallE\":{\"name\":3,\"type\":20,\"body\":30,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":50,\"forallE\":{\"name\":2,\"type\":10,\"body\":40,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":60,\"lam\":{\"name\":3,\"type\":20,\"body\":20,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":70,\"lam\":{\"name\":2,\"type\":10,\"body\":60,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"thm\":{\"name\":1,\"levelParams\":[],\"type\":50,\"value\":70}}\n"
+    var ks_sp = KernelState.new()
+    let sp_res = ks_sp.check_bundle_with_options(Bytes.from_text(sparse_ndjson), CheckOptions.default().with_roots(["SparseThm"]))
+    testing.assert_true(sp_res.is_ok(), "sparse non-sequential ie IDs must verify cleanly")
+}
+
+@test
+fn test_parallel_checking_parity_and_tamper_rejection() {
+    let valid_bytes = Bytes.from_text(join_lines(valid_parallel_bundle_lines()))
+    let opts = CheckOptions.default().with_roots(["Thm0", "Thm1", "Thm5"])
+
+    var ks1 = KernelState.new()
+    let r1 = match ks1.check_bundle_parallel(valid_bytes, opts, 1) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "1T parallel check failed: " ++ e.format())
+            return
+        }
+    }
+    var ks4 = KernelState.new()
+    let r4 = match ks4.check_bundle_parallel(valid_bytes, opts, 4) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "4T parallel check failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_int(r4.decls_checked, r1.decls_checked, "4T decls_checked parity")
+    testing.assert_eq_int(r4.thms_checked, r1.thms_checked, "4T thms_checked parity")
+    testing.assert_eq_int(r4.defs_checked, r1.defs_checked, "4T defs_checked parity")
+    testing.assert_eq_int(r4.axiom_report.roots_checked, 3, "4T roots_checked parity")
+    testing.assert_eq_int(r4.axiom_report.union_axioms.len(), 0, "4T zero-axiom parity")
+
+    // NEGATIVE CONTROL 1: Circular self-referential theorem `SelfLoop : ∀ P : Prop, P := SelfLoop`
+    // MUST fail closed with `UnknownConst` under BOTH 1T and 4T (`env_visible_limit = decl_idx`).
+    let circ_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"SelfLoop\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"OkThm\"}}\n"
+        ++ "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"h\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"bvar\":1}\n"
+        ++ "{\"ie\":3,\"forallE\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":4,\"const\":{\"name\":2,\"us\":[]}}\n"
+        ++ "{\"ie\":5,\"forallE\":{\"name\":4,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":6,\"forallE\":{\"name\":1,\"type\":0,\"body\":5,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":7,\"lam\":{\"name\":4,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":8,\"lam\":{\"name\":1,\"type\":0,\"body\":7,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"thm\":{\"name\":2,\"levelParams\":[],\"type\":3,\"value\":4}}\n"
+        ++ "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":6,\"value\":8}}\n"
+    var kc1 = KernelState.new()
+    match kc1.check_bundle_parallel(Bytes.from_text(circ_ndjson), CheckOptions.default(), 1) {
+        Err(e) => testing.assert_true(e.kind == UnknownConst, "1T circular proof rejected as UnknownConst")
+        Ok(_) => testing.assert_true(false, "1T unexpectedly accepted circular theorem")
+    }
+    var kc4 = KernelState.new()
+    match kc4.check_bundle_parallel(Bytes.from_text(circ_ndjson), CheckOptions.default(), 4) {
+        Err(e) => testing.assert_true(e.kind == UnknownConst, "4T circular proof MUST be rejected as UnknownConst")
+        Ok(_) => testing.assert_true(false, "4T unexpectedly accepted circular theorem")
+    }
+
+    // NEGATIVE CONTROL 2: Forward reference (earlier theorem `Early` cites later axiom/thm `Later`).
+    // MUST fail closed with `UnknownConst` under BOTH 1T and 4T!
+    let fwd_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Early\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"Later\"}}\n"
+        ++ "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"h\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"bvar\":1}\n"
+        ++ "{\"ie\":3,\"forallE\":{\"name\":4,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":4,\"forallE\":{\"name\":1,\"type\":0,\"body\":3,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":5,\"lam\":{\"name\":4,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":6,\"lam\":{\"name\":1,\"type\":0,\"body\":5,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":7,\"const\":{\"name\":3,\"us\":[]}}\n"
+        ++ "{\"thm\":{\"name\":2,\"levelParams\":[],\"type\":4,\"value\":7}}\n"
+        ++ "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":4,\"value\":6}}\n"
+    var kf4 = KernelState.new()
+    match kf4.check_bundle_parallel(Bytes.from_text(fwd_ndjson), CheckOptions.default(), 4) {
+        Err(e) => testing.assert_true(e.kind == UnknownConst, "4T forward ref MUST be rejected as UnknownConst")
+        Ok(_) => testing.assert_true(false, "4T unexpectedly accepted forward theorem reference")
+    }
+
+    // NEGATIVE CONTROL 3: Deterministic first-failure ordering when multiple theorems are tampered.
+    let multi_bad = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"BadFirst\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"BadSecond\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"forallE\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":3,\"lam\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"thm\":{\"name\":2,\"levelParams\":[],\"type\":2,\"value\":3}}\n"
+        ++ "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":2,\"value\":3}}\n"
+    var km1 = KernelState.new()
+    let e1_msg = match km1.check_bundle_parallel(Bytes.from_text(multi_bad), CheckOptions.default(), 1) {
+        Err(e) => e.format()
+        Ok(_) => {
+            testing.assert_true(false, "1T accepted tampered theorems")
+            ""
+        }
+    }
+    var km4 = KernelState.new()
+    let e4_msg = match km4.check_bundle_parallel(Bytes.from_text(multi_bad), CheckOptions.default(), 4) {
+        Err(e) => e.format()
+        Ok(_) => {
+            testing.assert_true(false, "4T accepted tampered theorems")
+            ""
+        }
+    }
+    testing.assert_eq_text(e4_msg, e1_msg, "4T MUST report exact same first failing theorem as 1T")
+}
+
+fn build_cyclic_ind2_kernel(total_axioms Int) KernelState {
+    var ks = KernelState.new()
+    let l0 = ks.levels.zero()
+    let prop = ks.exprs.mk_sort(l0, ks.levels)
+    let bv0 = ks.exprs.mk_bvar(0)
+    let bv1 = ks.exprs.mk_bvar(1)
+    let bv2 = ks.exprs.mk_bvar(2)
+    let bv3 = ks.exprs.mk_bvar(3)
+    let anon = ks.names.anon()
+    let empty_lp List[NameId] = []
+
+    // Primary axiom `A : Prop`
+    ks.allow_axiom_name("A")
+    let ax_a = ks.names.intern_dotted("A")
+    testing.assert_true(ks.check_axiom(RawDecl {
+                kind = DeclAxiom, name = ax_a, level_params = empty_lp, ty = prop, val = ExprId.from(0),
+                hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }).is_ok(), "register axiom A")
+
+    // Additional filler axioms `Filler1 .. Filler(total_axioms - 1)` to test u8 (1,7), i64 (8,62), and DFS (63)
+    var fi = 1
+    while fi < total_axioms {
+        let fname = "Filler" ++ text.from_int(fi)
+        ks.allow_axiom_name(fname)
+        let fnm = ks.names.intern_dotted(fname)
+        testing.assert_true(ks.check_axiom(RawDecl {
+                    kind = DeclAxiom, name = fnm, level_params = empty_lp, ty = prop, val = ExprId.from(0),
+                    hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+            }).is_ok(), "register filler axiom")
+        fi = wrapping { fi + 1 }
+    }
+
+    // Cyclic inductive `Ind2 : Prop` with `Ind2.ctor3 : Ind2` and `Ind2.ctor4 : A -> Ind2`
+    let ind2_nm = ks.names.intern_dotted("Ind2")
+    let ctor3_nm = ks.names.intern_dotted("Ind2.ctor3")
+    let ctor4_nm = ks.names.intern_dotted("Ind2.ctor4")
+    let rec_nm = ks.names.intern_dotted("Ind2.rec")
+    let ind2_c = ks.exprs.mk_const0(ind2_nm)
+    let ctor3_c = ks.exprs.mk_const0(ctor3_nm)
+    let ctor4_c = ks.exprs.mk_const0(ctor4_nm)
+    let ax_a_c = ks.exprs.mk_const0(ax_a)
+    let ctor4_ty = ks.exprs.mk_forall(anon, ax_a_c, ind2_c, Default)
+    // `Ind2.rec : (motive : Ind2 -> Prop) -> motive ctor3 -> ((a : A) -> motive (ctor4 a)) -> (t : Ind2) -> motive t`
+    let m_ty = ks.exprs.mk_forall(anon, ind2_c, prop, Default)
+    let min3_ty = ks.exprs.mk_app(bv0, ctor3_c)
+    let c4_bv0 = ks.exprs.mk_app(ctor4_c, bv0)
+    let min4_body = ks.exprs.mk_app(bv2, c4_bv0)
+    let min4_ty = ks.exprs.mk_forall(anon, ax_a_c, min4_body, Default)
+    let ret_ty = ks.exprs.mk_app(bv3, bv0)
+    let rec_ty3 = ks.exprs.mk_forall(anon, ind2_c, ret_ty, Default)
+    let rec_ty2 = ks.exprs.mk_forall(anon, min4_ty, rec_ty3, Default)
+    let rec_ty1 = ks.exprs.mk_forall(anon, min3_ty, rec_ty2, Default)
+    let rec_ty = ks.exprs.mk_forall(anon, m_ty, rec_ty1, Default)
+    let r0_2 = ks.exprs.mk_lam(anon, min4_ty, bv1, Default)
+    let r0_1 = ks.exprs.mk_lam(anon, min3_ty, r0_2, Default)
+    let r0 = ks.exprs.mk_lam(anon, m_ty, r0_1, Default)
+    let r1_body = ks.exprs.mk_app(bv1, bv0)
+    let r1_3 = ks.exprs.mk_lam(anon, ax_a_c, r1_body, Default)
+    let r1_2 = ks.exprs.mk_lam(anon, min4_ty, r1_3, Default)
+    let r1_1 = ks.exprs.mk_lam(anon, min3_ty, r1_2, Default)
+    let r1 = ks.exprs.mk_lam(anon, m_ty, r1_1, Default)
+    testing.assert_true(ks.check_inductive_block(RawIndBlock {
+                types = [RawIndType {
+                        name = ind2_nm, level_params = empty_lp, ty = prop,
+                        num_params = 0, num_indices = 0, num_nested = 0,
+                        is_rec = false, is_reflexive = false, is_unsafe = false,
+                        ctors = [ctor3_nm, ctor4_nm], all = [ind2_nm],
+                }],
+                ctors = [
+                    RawCtor { name = ctor3_nm, level_params = empty_lp, ty = ind2_c, induct = ind2_nm, cidx = 0, num_params = 0, num_fields = 0, is_unsafe = false },
+                    RawCtor { name = ctor4_nm, level_params = empty_lp, ty = ctor4_ty, induct = ind2_nm, cidx = 1, num_params = 0, num_fields = 1, is_unsafe = false },
+                ],
+                recs = [RawRec {
+                        name = rec_nm, level_params = empty_lp, ty = rec_ty, all = [ind2_nm],
+                        num_params = 0, num_indices = 0, num_motives = 1, num_minors = 2, k = false, is_unsafe = false,
+                        rules = [
+                            RecRule { ctor = ctor3_nm, nfields = 0, rhs = r0 },
+                            RecRule { ctor = ctor4_nm, nfields = 1, rhs = r1 },
+                        ],
+                }],
+        }).is_ok(), "register cyclic Ind2 inductive block")
+
+    // `T1 : Ind2 := Ind2.ctor3` and `T2 : Ind2 := Ind2.ctor3` (sharing identical `ExprId`s!)
+    let t1_nm = ks.names.intern_dotted("T1")
+    let t2_nm = ks.names.intern_dotted("T2")
+    testing.assert_true(ks.check_thm(RawDecl {
+                kind = DeclThm, name = t1_nm, level_params = empty_lp, ty = ind2_c, val = ctor3_c,
+                hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }).is_ok(), "register T1")
+    testing.assert_true(ks.check_thm(RawDecl {
+                kind = DeclThm, name = t2_nm, level_params = empty_lp, ty = ind2_c, val = ctor3_c,
+                hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }).is_ok(), "register T2")
+    ks
+}
+
+@test
+fn test_axiom_audit_cyclic_inductive_scc_order_invariance() {
+    // Regression for Codex P0: Tarjan SCC bitmask closure MUST report `["A"]` for BOTH
+    // `T1` and `T2` regardless of root audit order across ALL bitmask regimes (u8, i64, DFS).
+    let counts = [1, 7, 8, 62, 63]
+    for _, n_ax in counts {
+        let tag = "n_ax=" ++ text.from_int(n_ax)
+        // 1. Strict mode MUST reject `["T1", "T2"]`, `["T2", "T1"]`, `["T2"]`, `["T1"]`
+        var ks_strict = build_cyclic_ind2_kernel(n_ax)
+        ks_strict.configure_options(CheckOptions.default())
+        for _, roots in [["T1", "T2"], ["T2", "T1"], ["T2"], ["T1"]] {
+            match ks_strict.audit_axioms(roots) {
+                Err(e) => testing.assert_true(e.kind == UnpermittedAxiom, tag ++ ": strict MUST reject transitive A")
+                Ok(_) => testing.assert_true(false, tag ++ ": strict mode dropped transitive axiom A!")
+            }
+        }
+        // 2. Compatible mode allowing `A` MUST report exact `["A"]` for EVERY root in EVERY order
+        var ks_compat = build_cyclic_ind2_kernel(n_ax)
+        ks_compat.allow_axiom_name("A")
+        for _, roots in [["T1", "T2"], ["T2", "T1"], ["T2"], ["T1"]] {
+            let rep = match ks_compat.audit_axioms(roots) {
+                Ok(r) => r
+                Err(e) => {
+                    testing.assert_true(false, tag ++ ": compat audit failed: " ++ e.format())
+                    return
+                }
+            }
+            testing.assert_eq_int(rep.union_axioms.len(), 1, tag ++ ": exact union axiom count")
+            testing.assert_eq_text(rep.union_axioms[0], "A", tag ++ ": union axiom is A")
+            for _, info in rep.per_root {
+                testing.assert_eq_int(info.axioms.len(), 1, tag ++ ": root " ++ info.root ++ " MUST report A")
+                testing.assert_eq_text(info.axioms[0], "A", tag ++ ": root " ++ info.root ++ " axiom == A")
+            }
+        }
+    }
+}
+
+@test
+fn test_parallel_txn_rollback_option_reset_and_first_error_parity() {
+    let empty_meta = Bytes.from_text("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n")
+
+    // 1. Codex P0: Rejected Phase-2b self-referential bundle MUST roll back `ks.env` cleanly
+    // so `Bad` cannot pollute subsequent `audit_axioms` or `check_bundle_parallel` calls.
+    let bad_self_ref = Bytes.from_text(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Bad\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"forallE\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n"
+        ++ "{\"thm\":{\"name\":2,\"levelParams\":[],\"type\":2,\"value\":3}}\n",
+    )
+    var ks1 = KernelState.new()
+    let pre_n2d_len = ks1.env.name_to_decl.len()
+    match ks1.check_bundle_parallel(bad_self_ref, CheckOptions.default(), 4) {
+        Err(e) => testing.assert_true(e.kind == UnknownConst, "4T rejects self-ref Bad")
+        Ok(_) => testing.assert_true(false, "4T accepted self-ref Bad")
+    }
+    testing.assert_eq_int(ks1.env.decls.len(), 0, "failed parallel check MUST roll back env.decls")
+    testing.assert_eq_int(
+        ks1.env.name_to_decl.len(),
+        pre_n2d_len,
+        "failed parallel check MUST truncate env.name_to_decl"
+    )
+    testing.assert_eq_int(ks1.checked_decls, 0, "failed parallel check MUST roll back checked_decls")
+    match ks1.audit_axioms(["Bad"]) {
+        Err(e) => testing.assert_true(e.kind == MissingRoot, "rolled-back Bad MUST NOT exist for audit_axioms")
+        Ok(_) => testing.assert_true(false, "polluted Bad survived rollback into audit_axioms!")
+    }
+    match ks1.check_bundle_parallel(empty_meta, CheckOptions.default().with_roots(["Bad"]), 4) {
+        Err(e) => testing.assert_true(e.kind == MissingRoot, "rolled-back Bad MUST fail subsequent bundle check")
+        Ok(_) => testing.assert_true(false, "polluted Bad survived rollback into subsequent check_bundle_parallel!")
+    }
+
+    // 2. Codex P0: `allow_axioms` from an earlier call MUST NOT leak into a later strict call.
+    let ax_bundle = Bytes.from_text(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BadAx\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"BadPf\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"UseBad\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n"
+        ++ "{\"ie\":2,\"const\":{\"name\":2,\"us\":[]}}\n"
+        ++ "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n"
+        ++ "{\"axiom\":{\"name\":2,\"levelParams\":[],\"type\":1,\"isUnsafe\":false}}\n"
+        ++ "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":2}}\n",
+    )
+    var ks2 = KernelState.new()
+    let compat_opts = CheckOptions.default().with_allow_axioms(["BadAx", "BadPf"]).with_roots(["UseBad"])
+    testing.assert_true(ks2.check_bundle_parallel(ax_bundle, compat_opts, 4).is_ok(), "compat allows BadAx/BadPf")
+    match ks2.check_bundle_parallel(empty_meta, CheckOptions.default().with_roots(["UseBad"]), 4) {
+        Err(e) => testing.assert_true(e.kind == UnpermittedAxiom, "subsequent strict call MUST reject BadAx/BadPf")
+        Ok(_) => testing.assert_true(false, "allowed_axioms/strict_mode leaked across check_bundle_parallel calls!")
+    }
+    testing.assert_true(ks2.strict_mode, "strict_mode restored to true by strict opts")
+
+    // 2b. Codex R2/R3 Part A-1: Explicit `.with_strict(true)` MUST be sticky and order-independent
+    // (rejecting custom `BadAx`/`BadPf` regardless of builder call order!).
+    var ks_strict_override = KernelState.new()
+    let pre_n2d_so = ks_strict_override.env.name_to_decl.len()
+    let strict_after_allow = CheckOptions.default()
+    .with_allow_axioms(["BadAx", "BadPf"])
+    .with_strict(true)
+    .with_roots(["UseBad"])
+    match ks_strict_override.check_bundle_parallel(ax_bundle, strict_after_allow, 4) {
+        Err(e) => testing.assert_true(e.kind == UnpermittedAxiom, "allow then strict=true MUST reject BadAx")
+        Ok(_) => testing.assert_true(false, "allow then strict=true unexpectedly allowed custom axiom!")
+    }
+    testing.assert_true(ks_strict_override.strict_mode, "strict_mode remains true (allow then strict)")
+    testing.assert_eq_int(ks_strict_override.env.name_to_decl.len(), pre_n2d_so, "name_to_decl rolled back cleanly")
+
+    var ks_strict_first = KernelState.new()
+    let strict_before_allow = CheckOptions.default()
+    .with_strict(true)
+    .with_allow_axioms(["BadAx", "BadPf"])
+    .with_roots(["UseBad"])
+    match ks_strict_first.check_bundle_parallel(ax_bundle, strict_before_allow, 4) {
+        Err(e) => testing.assert_true(e.kind == UnpermittedAxiom, "strict=true then allow MUST reject BadAx")
+        Ok(_) => testing.assert_true(false, "strict=true then allow unexpectedly allowed custom axiom!")
+    }
+    testing.assert_true(ks_strict_first.strict_mode, "strict_mode remains true (strict then allow)")
+    testing.assert_eq_int(ks_strict_first.env.name_to_decl.len(), 0, "name_to_decl rolled back cleanly")
+
+    // 3. Codex P1: Earlier Phase-2b failure (`EarlyBad`, decl 1 after `GoodThm0`, exercising multi-worker
+    // pool!) MUST beat later Phase-2a failure (`LaterUndeclUniv`, decl 2) identically under `--threads 1` & `4`!
+    let p2b_before_p2a = Bytes.from_text(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"EarlyBad\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"LaterUndeclUniv\"}}\n"
+        ++ "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"u\"}}\n"
+        ++ "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"GoodThm0\"}}\n"
+        ++ "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"h\"}}\n"
+        ++ "{\"il\":1,\"param\":4}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"forallE\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":3,\"lam\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":4,\"sort\":1}\n"
+        ++ "{\"ie\":5,\"bvar\":1}\n"
+        ++ "{\"ie\":6,\"forallE\":{\"name\":6,\"type\":1,\"body\":5,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":7,\"forallE\":{\"name\":1,\"type\":0,\"body\":6,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":8,\"lam\":{\"name\":6,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":9,\"lam\":{\"name\":1,\"type\":0,\"body\":8,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"thm\":{\"name\":5,\"levelParams\":[],\"type\":7,\"value\":9}}\n"
+        ++ "{\"thm\":{\"name\":2,\"levelParams\":[],\"type\":2,\"value\":3}}\n"
+        ++ "{\"axiom\":{\"name\":3,\"levelParams\":[],\"type\":4,\"isUnsafe\":false}}\n",
+    )
+    var kp1 = KernelState.new()
+    let err1 = match kp1.check_bundle_parallel(p2b_before_p2a, CheckOptions.default(), 1) {
+        Err(e) => e
+        Ok(_) => {
+            testing.assert_true(false, "1T accepted p2b_before_p2a")
+            return
+        }
+    }
+    var kp4 = KernelState.new()
+    let err4 = match kp4.check_bundle_parallel(p2b_before_p2a, CheckOptions.default(), 4) {
+        Err(e) => e
+        Ok(_) => {
+            testing.assert_true(false, "4T accepted p2b_before_p2a")
+            return
+        }
+    }
+    testing.assert_true(err1.kind == TypeMismatch, "1T fails on EarlyBad TypeMismatch")
+    testing.assert_true(err4.kind == TypeMismatch, "4T MUST fail on EarlyBad TypeMismatch, not LaterUndeclUniv")
+    testing.assert_eq_text(err4.format(), err1.format(), "4T exact first-error parity with 1T across Phase 2b/2a")
+    testing.assert_eq_int(kp1.env.decls.len(), 0, "1T rolled back env cleanly")
+    testing.assert_eq_int(kp4.env.decls.len(), 0, "4T rolled back env cleanly")
+    testing.assert_eq_int(kp1.env.name_to_decl.len(), 0, "1T truncated name_to_decl cleanly")
+    testing.assert_eq_int(kp4.env.name_to_decl.len(), 0, "4T truncated name_to_decl cleanly")
+}
