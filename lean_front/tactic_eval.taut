@@ -127,7 +127,7 @@ impl Elaborator {
     }
 
     pure fn tac_split_ite(inout self, inout ts TacticState) Result[Bool, FrontError] {
-        self.tac_split_ite_core(ts, false)
+        self.tac_split_ite_core(ts, false, None)
     }
 
     pure fn tac_by_cases(
@@ -149,7 +149,13 @@ impl Elaborator {
         var synth = InstanceSynth.default()
         let dec_inst = match synth.synth(self.tc_env, ts.mctx, self.ks, decl.lctx, dec_ty) {
             Ok(ie) => ie
-            Err(me) => return Err(FrontError.new(FrontTacticError, "by_cases: condition not decidable: " ++ me.format(), line, col))
+            Err(me) => {
+                let dec_unfolded = self.unfold_abbrevs(dec_ty, 0)
+                match synth.synth(self.tc_env, ts.mctx, self.ks, decl.lctx, dec_unfolded) {
+                    Ok(ie2) => ie2
+                    Err(_) => return Err(FrontError.new(FrontTacticError, "by_cases: condition not decidable: " ++ me.format(), line, col))
+                }
+            }
         }
         let not_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
         let not_cond = self.ks.exprs.mk_app(not_c, cond)
@@ -187,18 +193,25 @@ impl Elaborator {
         // 1. Zeta-reduce any `let` in the goal and intro leading implications/foralls
         match ts.goal_target(self.ks) {
             Ok(gt0) => {
-                let gtz = zeta_unfold_rec(ts.mctx, self.ks, gt0, [], 0)
+                let imax_nm = self.ks.names.intern_dotted("Int.max")
+                let imin_nm = self.ks.names.intern_dotted("Int.min")
+                let gtz = zeta_unfold_rec(ts.mctx, self.ks, gt0, [imax_nm, imin_nm], 0)
                 if gtz != gt0 { discard ts.change(self.ks, gtz) }
             }
             Err(me) => return Err(FrontError.from_meta(me))
         }
         discard ts.intro_all(self.ks)
-        // 2. Fast-reject goals containing `ite`/`dite` before symbolic reduction; run `rfl`/`decide` only on ground goals!
-        let gt = match ts.goal_target(self.ks) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
-        if find_ite_subterm(self.ks, gt, 0).is_some() {
-            return Err(FrontError.new(FrontTacticError, "omega: goal contains unsplit `ite`", line, col))
+        // 2. Reduce ground `ite`/`dite`s (0-axiom `change`) before LIA solving & `ite` check!
+        match ts.goal_target(self.ks) {
+            Ok(gt_g0) => {
+                let gt_g1 = reduce_ground_ites_rec(ts.mctx, self.ks, gt_g0, 0)
+                if gt_g1 != gt_g0 { discard ts.change(self.ks, gt_g1) }
+            }
+            Err(_) => {}
         }
-        if !self.ks.exprs.has_fvar(gt) && (ts.rfl(self.ks).is_ok() || ts.decide(self.ks).is_ok()) {
+        let gt = match ts.goal_target(self.ks) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
+        let gt_has_ite = find_ite_subterm(self.ks, gt, 0).is_some()
+        if !gt_has_ite && !self.ks.exprs.has_fvar(gt) && (ts.rfl(self.ks).is_ok() || ts.decide(self.ks).is_ok()) {
             return Ok(true)
         }
         // O(1) syntactic 0-axiom fast-closers (avoids expensive symbolic `Int.ble` reduction in `whnf`!)
@@ -215,11 +228,86 @@ impl Elaborator {
             }
         }
         if OmegaProofSynth.try_close_by_and_proj(self.ks, ts, lctx_fast, gt) { return Ok(true) }
-        // 3. Split goal conjunctions `A ∧ B`
+        // Try direct 0-axiom LIA proof BEFORE any `And`/`Or`/`ite` branching!
+        discard self.ensure_lin_prelude()?
+        match OmegaProofSynth.try_prove_goal(ts.mctx, self.ks, lctx_fast, gt) {
+            Some(pf) => {
+                let snap_pf = ts.save()
+                if ts.exact(self.ks, pf).is_ok() { return Ok(true) }
+                ts.restore(snap_pf)
+            }
+            None => {}
+        }
+        if gt_has_ite {
+            if depth < 2 {
+                let snap_gi = ts.save()
+                if self.tac_split_ite_core(ts, false, None).is_ok() {
+                    if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
+                        && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
+                        return Ok(true)
+                    }
+                }
+                ts.restore(snap_gi)
+            }
+            // Before failing on unsplit goal `ite`, split negated conjunction/disjunction hyps (`¬(A ∧ B)` / `¬(A ∨ B)`)
+            // so dead branches like `h0 : 0 ≤ b`, `h1 : b < 128`, `h : ¬(b ≥ 0 ∧ b < 128)` close by `False.rec`!
+            for _, ld in lctx_fast.decls {
+                let w = ts.mctx.whnf_meta_core(self.ks, ld.ty, 0)
+                let (lh, _) = self.ks.exprs.unwind_app(w)
+                let lnd = self.ks.exprs.node(lh)
+                if lnd.tag == Const && self.ks.names.format(NameId.from(lnd.a.as(Int))) == "Not" {
+                    let snap_no = ts.save()
+                    if OmegaProofSynth.split_not_or_hyp(self.ks, ts, lctx_fast, ld.fvar_id, ld.ty) {
+                        if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() { return Ok(true) }
+                        ts.restore(snap_no)
+                    }
+                    let snap_dm = ts.save()
+                    match OmegaProofSynth.split_not_and_hyp(self.ks, ts, lctx_fast, ld.fvar_id, ld.ty) {
+                        Some(n_br) => {
+                            var ok_all = true
+                            var bi = 0
+                            while bi < n_br {
+                                if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_err() {
+                                    ok_all = false
+                                    break
+                                }
+                                bi = wrapping { bi + 1 }
+                            }
+                            if ok_all { return Ok(true) }
+                            ts.restore(snap_dm)
+                        }
+                        None => {}
+                    }
+                }
+            }
+            return Err(FrontError.new(FrontTacticError, "omega: goal contains unsplit `ite`", line, col))
+        }
+        // If a hypothesis has an unsplit `ite`, split it BEFORE `And`/`Or` branching so dead linear spines prune immediately!
+        if depth < 12 {
+            var hyp_has_ite = false
+            for _, ld in lctx_fast.decls {
+                let lty_i = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+                if find_ite_subterm(self.ks, lty_i, 0).is_some() {
+                    hyp_has_ite = true
+                    break
+                }
+            }
+            if hyp_has_ite {
+                let snap_hi = ts.save()
+                if self.tac_split_ite_core(ts, true, None).is_ok() {
+                    if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
+                        && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
+                        return Ok(true)
+                    }
+                }
+                ts.restore(snap_hi)
+            }
+        }
+        // 3. Split goal conjunctions `A ∧ B` and biconditionals `A ↔ B`
         let gtw = ts.mctx.whnf_meta_core(self.ks, gt, 0)
         let (gh, _) = self.ks.exprs.unwind_app(gtw)
         let ghnd = self.ks.exprs.node(gh)
-        if ghnd.tag == Const && self.ks.names.format(NameId.from(ghnd.a.as(Int))) == "And" {
+        if ghnd.tag == Const && self.ks.names.format(NameId.from(ghnd.a.as(Int))).match("And" | "Iff") {
             let snap = ts.save()
             if ts.constructor(self.ks).is_ok() {
                 if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
@@ -329,19 +417,10 @@ impl Elaborator {
                 }
             }
         }
-        // 5. Ensure 0-axiom reflective LIA prelude is loaded; try direct proof first, then split `Int.toNat` / `Nat.sub`
-        discard self.ensure_lin_prelude()?
+        // 5. Split `Int.toNat` / `Nat.sub` before certified/Euclidean fallback
         let g = match ts.current_goal() { Ok(v) => v Err(me) => return Err(FrontError.from_meta(me)) }
         let decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
         let goal_ty = ts.mctx.instantiate_mvars(self.ks, decl.ty)
-        match OmegaProofSynth.try_prove_goal(ts.mctx, self.ks, decl.lctx, goal_ty) {
-            Some(pf) => {
-                let snap_pf = ts.save()
-                if ts.exact(self.ks, pf).is_ok() { return Ok(true) }
-                ts.restore(snap_pf)
-            }
-            None => {}
-        }
         if depth < 6 {
             let snap_tn = ts.save()
             if OmegaProofSynth.split_tonat_goal(self.ks, ts) {
@@ -358,14 +437,6 @@ impl Elaborator {
                     return Ok(true)
                 }
                 ts.restore(snap_ns)
-            }
-            let snap_hi = ts.save()
-            if self.tac_split_ite_core(ts, true).is_ok() {
-                if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
-                    && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
-                    return Ok(true)
-                }
-                ts.restore(snap_hi)
             }
         }
         match ts.omega_certify(self.ks) {
@@ -462,6 +533,7 @@ impl Elaborator {
                 let nid = self.ks.names.intern_dotted(nm)
                 var ld = d.lctx.decls[wrapping { start + i }]
                 ld.user_name = nid
+                ld.inaccessible = false
                 d.lctx.decls[wrapping { start + i }] = ld
             }
             i = wrapping { i + 1 }
@@ -596,7 +668,7 @@ impl Elaborator {
                 }
                 var done List[MVarId] = []
                 var steps = 0
-                while pending.len() > 0 && steps < 96 {
+                while pending.len() > 0 && steps < 4096 {
                     let g = pending[0]
                     var rest List[MVarId] = []
                     for pi, pg in pending { if pi > 0 { rest.push(pg) } }
@@ -729,41 +801,8 @@ impl Elaborator {
             TcRight => match ts.right(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcSplit => self.tac_split_ite_at(nd.at_target, ts)
             TcByCases => self.tac_by_cases(arena, nd.name, nd.term, ts, nd.line, nd.col)
-            TcCases | TcInduction => {
-                let is_ind = nd.kind == TcInduction
-                let (tgt_e, tgt_ty) = self.elab_term_in_goal(arena, nd.term, ts, None)?
-                let tnd = self.ks.exprs.node(tgt_e)
-                let fv = if tnd.tag == FVar {
-                    FVarId.from(tnd.a.as(Int))
-                } else if !is_ind {
-                    self.tac_generalize_for_cases(tgt_e, tgt_ty, ts)?
-                } else {
-                    return Err(FrontError.new(FrontTacticError, "induction target must be a local variable", nd.line, nd.col))
-                }
-                let n_br = match if is_ind { ts.induction(self.ks, fv) } else { ts.cases(self.ks, fv) } {
-                    Ok(n) => n
-                    Err(me) => return Err(FrontError.from_meta(me))
-                }
-                if nd.case_alts.len() > 0 {
-                    let all_g = ts.goals
-                    var tail List[MVarId] = []
-                    var br_g List[MVarId] = []
-                    for gi, gg in all_g { if gi < n_br { br_g.push(gg) } else { tail.push(gg) } }
-                    var rem List[MVarId] = []
-                    for bi, bg in br_g {
-                        ts.goals = [bg]
-                        if bi < nd.case_alts.len() {
-                            let alt = nd.case_alts[bi]
-                            self.rename_goal_tail_hyps_opts(ts, alt.binders, !is_ind)
-                            discard self.exec_tactic(arena, alt.body, ts)?
-                        }
-                        for _, ng in ts.goals { rem.push(ng) }
-                    }
-                    for _, tg in tail { rem.push(tg) }
-                    ts.goals = rem
-                }
-                Ok(true)
-            }
+            TcCases => self.tac_cases_or_induction(arena, nd, false, ts)
+            TcInduction => self.tac_cases_or_induction(arena, nd, true, ts)
             TcRcases => self.tac_rcases_dispatch(arena, nd, ts)
             TcSubst => {
                 if nd.names.len() > 0 {
@@ -779,6 +818,9 @@ impl Elaborator {
                 let (ve, vty) = self.elab_term_in_goal(arena, nd.term, ts, None)?
                 var cur_fv = match ts.have_stmt(self.ks, "_obt_h", vty) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
                 match ts.exact(self.ks, ve) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
+                if nd.has_rpat {
+                    return self.tac_rcases_pat("_obt_h", arena, nd.rpat, ts, 0)
+                }
                 if nd.names.len() <= 1 {
                     if nd.names.len() == 1 { self.rename_goal_tail_hyps(ts, nd.names) }
                     Ok(true)
@@ -806,10 +848,7 @@ impl Elaborator {
             }
             TcExfalso => match ts.exfalso(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcContradiction => match ts.contradiction(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
-            TcChange => {
-                let (ne, _) = self.elab_term_in_goal(arena, nd.term, ts, None)?
-                match ts.change(self.ks, ne) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
-            }
+            TcChange => self.tac_change_at(arena, nd, ts)
             TcRevert => {
                 for _, nm in nd.names {
                     let fv = match ts.hyp_fvar(self.ks, nm) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
@@ -818,7 +857,7 @@ impl Elaborator {
                 Ok(true)
             }
             TcRenameI => {
-                self.rename_goal_tail_hyps(ts, nd.names)
+                self.tac_rename_i(ts, nd.names, nd.line, nd.col)?
                 Ok(true)
             }
             TcNext => {
@@ -843,6 +882,12 @@ impl Elaborator {
             TcExactModCast => self.tac_exact_mod_cast(arena, nd.term, ts)
             TcSuffices => self.tac_suffices(arena, nd, ts)
             TcInjection => self.tac_injection(arena, nd, ts)
+            TcSimpa => self.tac_simpa(arena, nd, ts)
+            TcFunext => self.tac_funext(nd.names, ts, nd.line, nd.col)
+            TcGeneralize => self.tac_generalize(arena, nd, ts)
+            TcExt => self.tac_ext(nd.names, ts, nd.line, nd.col)
+            TcBvOmega => self.tac_bv_omega(ts, nd.line, nd.col)
+            TcMatch => self.tac_match(arena, nd, ts)
             TcCalc => self.tac_calc(arena, nd.term, nd.calc_steps, ts, nd.line, nd.col)
         }
     }

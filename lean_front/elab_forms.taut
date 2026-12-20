@@ -48,6 +48,23 @@ impl Elaborator {
                         return Ok((self.ks.exprs.mk_apps(eqc, [bc, e, bt]), exp))
                     }
                 }
+                // Automatic Lean 4 `Prop -> Bool` coercion (`p => decide p` when `[Decidable p]` synthesizes)
+                if tnd.tag == Sort && end_nd.tag == Const && NameId.from(end_nd.a.as(Int)) == self.ks.wk.bool_ty {
+                    let tl_norm = self.ks.levels.normalize(LevelId.from(tnd.a.as(Int)))
+                    if self.ks.levels.is_zero(tl_norm) {
+                        let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
+                        let dec_g = self.ks.exprs.mk_app(dec_c, e)
+                        let lctx_d = self.build_lctx_named()
+                        var synth = InstanceSynth.default()
+                        match synth.synth(self.tc_env, self.mctx, self.ks, lctx_d, dec_g) {
+                            Ok(inst) => {
+                                let decide_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("decide"))
+                                return Ok((self.ks.exprs.mk_apps(decide_c, [e, inst]), exp))
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 discard self.unify_types(ty_i, exp, line, col)?
                 Ok((e, exp))
             }
@@ -86,11 +103,12 @@ impl Elaborator {
         var res = mut_body
         var i = wrapping { fvs.len() - 1 }
         while i >= 0 {
-            let u = self.ensure_sort_u(tys[i])?
+            let ti = self.mctx.instantiate_mvars(self.ks, tys[i])
+            let u = self.ensure_sort_u(ti)?
             let abs = self.ks.exprs.abstract_fvars(res, [fvs[i]])
-            let pred = self.ks.exprs.mk_lam(nms[i], tys[i], abs, Default)
+            let pred = self.ks.exprs.mk_lam(nms[i], ti, abs, Default)
             let exc = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Exists"), [u], self.ks.levels)
-            res = self.ks.exprs.mk_apps(exc, [tys[i], pred])
+            res = self.ks.exprs.mk_apps(exc, [ti, pred])
             i = wrapping { i - 1 }
         }
         self.pop_locals(saved_len)
@@ -131,6 +149,24 @@ impl Elaborator {
         self.coerce_to_expected(res, res_ty, expected, nd.line, nd.col)
     }
 
+    pure fn propagate_rec_rule_alias(inout self, val_e ExprId, new_fv FVarId) {
+        let vnd_l = self.ks.exprs.node(val_e)
+        if vnd_l.tag != FVar || self.rec_rules.len() == 0 { return }
+        let vfv = FVarId.from(vnd_l.a.as(Int))
+        let nr_cur = self.rec_rules.len()
+        var ri = 0
+        while ri < nr_cur {
+            let rr = self.rec_rules[ri]
+            if rr.scrut_fv == vfv {
+                self.rec_rules.push(RecCallRule {
+                        fn_name = rr.fn_name, scrut_fv = new_fv, match_expr = ExprId.from(0), ih_expr = rr.ih_expr,
+                        fixed_prefix = rr.fixed_prefix, fixed_prefix_fvs = rr.fixed_prefix_fvs, rec_arg_idx = rr.rec_arg_idx,
+                })
+            }
+            ri = wrapping { ri + 1 }
+        }
+    }
+
     pure fn elab_let(
         inout self,
         arena AstArena,
@@ -146,11 +182,14 @@ impl Elaborator {
         }
         let (val_e, val_ty) = self.elab_term(arena, nd.b, ann_ty)?
         let saved_len = self.local_vars.len()
+        let saved_recs = self.rec_rules.len()
         let fv = self.push_local_let(nd.text_val, val_ty, val_e)
+        self.propagate_rec_rule_alias(val_e, fv)
         let (body_e0, body_ty0) = self.elab_term(arena, nd.c, expected)?
         discard self.solve_pending_insts()?
         let body_e = self.mctx.instantiate_mvars(self.ks, body_e0)
         let body_ty = self.mctx.instantiate_mvars(self.ks, body_ty0)
+        while self.rec_rules.len() > saved_recs { discard self.rec_rules.pop() }
         self.pop_locals(saved_len)
         let nm = self.ks.names.intern_dotted(nd.text_val)
         let abs_body = self.ks.exprs.abstract_fvars(body_e, [fv])
@@ -175,8 +214,11 @@ impl Elaborator {
         }
         let (val_e, val_ty) = self.elab_term(arena, nd.b, ann_ty)?
         let saved_len = self.local_vars.len()
+        let saved_recs = self.rec_rules.len()
         let fv = self.push_local(nd.text_val, val_ty)
+        self.propagate_rec_rule_alias(val_e, fv)
         let (body_e, body_ty) = self.elab_term(arena, nd.c, expected)?
+        while self.rec_rules.len() > saved_recs { discard self.rec_rules.pop() }
         self.pop_locals(saved_len)
         let nm = self.ks.names.intern_dotted(nd.text_val)
         let abs_body = self.ks.exprs.abstract_fvars(body_e, [fv])
@@ -210,9 +252,15 @@ impl Elaborator {
         var synth = InstanceSynth.default()
         let dec_inst = match synth.synth(self.tc_env, self.mctx, self.ks, lctx, dec_goal) {
             Ok(ie) => ie
-            Err(me) => match self.try_local_dec_eq(lctx, dec_goal) {
-                Some(de) => de
-                None => return Err(FrontError.new(FrontElabError, "if condition not decidable: " ++ me.format(), nd.line, nd.col))
+            Err(me) => {
+                let dec_unfolded = self.unfold_abbrevs(dec_goal, 0)
+                match synth.synth(self.tc_env, self.mctx, self.ks, lctx, dec_unfolded) {
+                    Ok(ie2) => ie2
+                    Err(_) => match self.try_local_dec_eq(lctx, dec_unfolded) {
+                        Some(de) => de
+                        None => return Err(FrontError.new(FrontElabError, "if condition not decidable: " ++ me.format(), nd.line, nd.col))
+                    }
+                }
             }
         }
         if nd.flag {
@@ -534,13 +582,41 @@ impl Elaborator {
         if nd.args.len() < 2 {
             return Err(FrontError.new(FrontElabError, "tuple requires at least 2 elements", nd.line, nd.col))
         }
+        // Propagate right-nested `Prod A B` expected types into each tuple component (e.g. `(0, 0) : Int × Int`).
+        var elem_exps List[Option[ExprId]] = []
+        var cur_exp = expected
+        var ei = 0
+        while ei < nd.args.len() {
+            if ei == wrapping { nd.args.len() - 1 } {
+                elem_exps.push(cur_exp)
+            } else {
+                match cur_exp {
+                    Some(exp0) => {
+                        let ew = self.mctx.whnf_meta(self.ks, exp0)
+                        let (eh, eargs) = self.ks.exprs.unwind_app(ew)
+                        let ehnd = self.ks.exprs.node(eh)
+                        if ehnd.tag == Const && eargs.len() == 2
+                            && self.ks.names.format(NameId.from(ehnd.a.as(Int))) == "Prod"
+                        {
+                            elem_exps.push(Some(eargs[0]))
+                            cur_exp = Some(eargs[1])
+                        } else {
+                            elem_exps.push(None)
+                            cur_exp = None
+                        }
+                    }
+                    None => elem_exps.push(None)
+                }
+            }
+            ei = wrapping { ei + 1 }
+        }
         var cur = nd.args[wrapping { nd.args.len() - 1 }]
-        let (mut_e, mut_ty) = self.elab_term(arena, cur, None)?
+        let (mut_e, mut_ty) = self.elab_term(arena, cur, elem_exps[wrapping { nd.args.len() - 1 }])?
         var acc_e = mut_e
         var acc_ty = mut_ty
         var i = wrapping { nd.args.len() - 2 }
         while i >= 0 {
-            let (le, lty) = self.elab_term(arena, nd.args[i], None)?
+            let (le, lty) = self.elab_term(arena, nd.args[i], elem_exps[i])?
             let lu0 = self.ensure_sort_u(lty)?
             let lv0 = self.ensure_sort_u(acc_ty)?
             let (bu, ku) = self.ks.levels.peel_succ(lu0)
@@ -658,9 +734,14 @@ impl Elaborator {
                 cur_exp = None
             }
         }
-        let (body, body_ty) = self.elab_term(arena, nd.a, cur_exp)?
-        let lam = IndBuilder.wrap_lam(self.ks, fvs, nms, tys, bis, body)
-        let lam_ty = IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, body_ty)
+        let (body0, body_ty0) = self.elab_term(arena, nd.a, cur_exp)?
+        discard self.solve_pending_insts()?
+        let body = self.mctx.instantiate_mvars(self.ks, body0)
+        let body_ty = self.mctx.instantiate_mvars(self.ks, body_ty0)
+        var inst_tys List[ExprId] = []
+        for _, ty_i in tys { inst_tys.push(self.mctx.instantiate_mvars(self.ks, ty_i)) }
+        let lam = IndBuilder.wrap_lam(self.ks, fvs, nms, inst_tys, bis, body)
+        let lam_ty = IndBuilder.wrap_forall(self.ks, fvs, nms, inst_tys, bis, body_ty)
         self.pop_locals(saved_len)
         self.coerce_to_expected(lam, lam_ty, expected, nd.line, nd.col)
     }

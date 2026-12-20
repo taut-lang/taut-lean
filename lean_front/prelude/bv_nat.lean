@@ -74,6 +74,34 @@ theorem Nat.add_mul_mod_self_left (x y z : Nat) : Nat.mod (Nat.add x (Nat.mul z 
       rw [← Nat.add_assoc, Nat.sub_add_cancel hle]
     rw [← h1, Nat.add_sub_cancel]
 
+theorem Nat.mul_mod_right (m n : Nat) : Nat.mod (Nat.mul m n) m = 0 := by
+  rw [← Nat.zero_add (Nat.mul m n), Nat.add_mul_mod_self_left]
+  try (cases m with | zero => rfl | succ k => rfl)
+
+theorem Nat.mul_mod_left (m n : Nat) : Nat.mod (Nat.mul m n) n = 0 := by
+  rw [Nat.mul_comm]; exact Nat.mul_mod_right n m
+
+theorem Nat.add_mod (a b n : Nat) : Nat.mod (Nat.add a b) n = Nat.mod (Nat.add (Nat.mod a n) (Nat.mod b n)) n := by
+  have ha := Nat.div_add_mod a n
+  have hb := Nat.div_add_mod b n
+  have h : Nat.add a b = Nat.add (Nat.add (Nat.mod a n) (Nat.mod b n)) (Nat.mul n (Nat.add (Nat.div a n) (Nat.div b n))) := by
+    have h1 : Nat.add a b = Nat.add (Nat.add (Nat.mul n (Nat.div a n)) (Nat.mod a n)) (Nat.add (Nat.mul n (Nat.div b n)) (Nat.mod b n)) := by
+      rw [ha, hb]
+    rw [h1, Nat.mul_add]; omega
+  rw [h, Nat.add_mul_mod_self_left]
+
+theorem Nat.mul_mod (a b n : Nat) : Nat.mod (Nat.mul a b) n = Nat.mod (Nat.mul (Nat.mod a n) (Nat.mod b n)) n := by
+  have h1 : Nat.mul a b = Nat.add (Nat.mul (Nat.mod a n) b) (Nat.mul n (Nat.mul (Nat.div a n) b)) := by
+    have ha := Nat.div_add_mod a n
+    have h2 : Nat.mul a b = Nat.mul (Nat.add (Nat.mul n (Nat.div a n)) (Nat.mod a n)) b := by rw [ha]
+    rw [h2, Nat.add_mul, Nat.mul_assoc, Nat.add_comm]
+  rw [h1, Nat.add_mul_mod_self_left]
+  have h3 : Nat.mul (Nat.mod a n) b = Nat.add (Nat.mul (Nat.mod a n) (Nat.mod b n)) (Nat.mul n (Nat.mul (Nat.mod a n) (Nat.div b n))) := by
+    have hb := Nat.div_add_mod b n
+    have h4 : Nat.mul (Nat.mod a n) b = Nat.mul (Nat.mod a n) (Nat.add (Nat.mul n (Nat.div b n)) (Nat.mod b n)) := by rw [hb]
+    rw [h4, Nat.mul_add, Nat.add_comm, ← Nat.mul_assoc, Nat.mul_comm (Nat.mod a n) n, Nat.mul_assoc]
+  rw [h3, Nat.add_mul_mod_self_left]
+
 theorem Nat.div_div_eq_div_mul (a b c : Nat) : Nat.div (Nat.div a b) c = Nat.div a (Nat.mul b c) := by
   cases b with
   | zero =>
@@ -284,7 +312,7 @@ theorem Nat.testBit_zero_eq_beq (n : Nat) : Nat.testBit n 0 = Nat.beq (Nat.mod n
   rw [Nat.testBit_eq_decide_div_mod_eq]
   have h1 : Nat.div n 1 = n := by omega
   rw [h1]
-  have hm : Nat.lt (Nat.mod n 2) 2 := Nat.mod_lt n 2 (by omega)
+  have hm : Nat.lt (Nat.mod n 2) 2 := Nat.mod_lt n (by omega)
   revert hm
   cases Nat.mod n 2 with
   | zero => intro _; rfl
@@ -434,8 +462,8 @@ theorem Nat.eq_of_testBit_eq_lt (w a b : Nat) (ha : Nat.lt a (Nat.pow 2 w)) (hb 
     have h0 : Nat.testBit a 0 = Nat.testBit b 0 := h 0 (by omega)
     rw [Nat.testBit_zero_eq_beq, Nat.testBit_zero_eq_beq] at h0
     have hmod : Nat.mod a 2 = Nat.mod b 2 := by
-      have hma : Nat.lt (Nat.mod a 2) 2 := Nat.mod_lt a 2 (by omega)
-      have hmb : Nat.lt (Nat.mod b 2) 2 := Nat.mod_lt b 2 (by omega)
+      have hma : Nat.lt (Nat.mod a 2) 2 := Nat.mod_lt a (by omega)
+      have hmb : Nat.lt (Nat.mod b 2) 2 := Nat.mod_lt b (by omega)
       revert h0; revert hmb; revert hma
       cases Nat.mod a 2 with
       | zero =>
@@ -469,7 +497,7 @@ theorem Int.ediv_lt_of_lt_mul {a b c : Int} (hb : Int.lt (Int.ofNat 0) b) (h : I
     intro hge
     have hm : Int.le (Int.mul (Int.ofNat bn) c) (Int.mul (Int.ofNat bn) (Int.div a (Int.ofNat bn))) := Int.mul_le_mul_ofNat_left bn hge
     have heq : Int.add (Int.mul (Int.ofNat bn) (Int.div a (Int.ofNat bn))) (Int.mod a (Int.ofNat bn)) = a := Int.ediv_add_emod a (Int.ofNat bn)
-    have hr : Int.le (Int.ofNat 0) (Int.mod a (Int.ofNat bn)) := Int.emod_nonneg a hb
+    have hr : Int.le (Int.ofNat 0) (Int.mod a (Int.ofNat bn)) := Int.emod_nonneg_nat a hb
     rw [Int.mul_comm c (Int.ofNat bn)] at h
     omega
   | negSucc bn => intro hb _; exfalso; exact Bool.false_ne_true hb
@@ -477,9 +505,6 @@ theorem Int.ediv_lt_of_lt_mul {a b c : Int} (hb : Int.lt (Int.ofNat 0) b) (h : I
 theorem Int.ofNat_mul (a b : Nat) : Int.ofNat (Nat.mul a b) = Int.mul (Int.ofNat a) (Int.ofNat b) := rfl
 
 theorem Int.ofNat_add (a b : Nat) : Int.ofNat (Nat.add a b) = Int.add (Int.ofNat a) (Int.ofNat b) := rfl
-
-theorem Int.mul_sub (a b c : Int) : Int.mul a (Int.sub b c) = Int.sub (Int.mul a b) (Int.mul a c) := by
-  dsimp only [Int.sub]; rw [Int.mul_add, Int.mul_neg]
 
 theorem Int.le_ediv_of_mul_le {a b c : Int} (hb : Int.lt (Int.ofNat 0) b) (h : Int.le (Int.mul c b) a) : Int.le c (Int.div a b) := by
   revert h; revert hb

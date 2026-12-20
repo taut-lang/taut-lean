@@ -196,38 +196,18 @@ impl Elaborator {
 
     pub pure fn tac_split_ite_at(inout self, at_target Text, inout ts TacticState) Result[Bool, FrontError] {
         if at_target.len() == 0 { return self.tac_split_ite(ts) }
+        // Verify `at_target` exists and actually contains a splittable `ite`/`dite` before splitting!
         let fv = match ts.hyp_fvar(self.ks, at_target) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
-        let snap = ts.save()
-        if ts.revert(self.ks, fv).is_err() {
-            ts.restore(snap)
-            return Err(FrontError.at0(FrontTacticError, "split at: revert failed"))
+        let d = match ts.goal_decl() { Ok(v) => v Err(me) => return Err(FrontError.from_meta(me)) }
+        let ld = match d.lctx.find_by_fvar(fv) {
+            Some(v) => v
+            None => return Err(FrontError.at0(FrontTacticError, "split at `" ++ at_target ++ "`: unknown hypothesis"))
         }
-        let prev_n = ts.goals.len()
-        match self.tac_split_ite(ts) {
-            Ok(_) => {}
-            Err(fe) => {
-                ts.restore(snap)
-                return Err(fe)
-            }
+        let lty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+        if find_ite_subterm(self.ks, lty, 0).is_none() {
+            return Err(FrontError.at0(FrontTacticError, "split at `" ++ at_target ++ "`: no `if`/`match` to split in hypothesis"))
         }
-        let cur_n = ts.goals.len()
-        let tail_n = if prev_n > 0 { wrapping { prev_n - 1 } } else { 0 }
-        let prod_n = if cur_n >= tail_n { wrapping { cur_n - tail_n } } else { 0 }
-        let all_g = ts.goals
-        var out List[MVarId] = []
-        var gi = 0
-        while gi < prod_n {
-            ts.goals = [all_g[gi]]
-            discard ts.intro(self.ks, at_target)
-            for _, ng in ts.goals { out.push(ng) }
-            gi = wrapping { gi + 1 }
-        }
-        while gi < all_g.len() {
-            out.push(all_g[gi])
-            gi = wrapping { gi + 1 }
-        }
-        ts.goals = out
-        Ok(true)
+        self.tac_split_ite_core(ts, true, Some(fv))
     }
 
     /// 0-axiom `rcases h_eq : expr with ⟨a, b⟩` (generalizes `expr` into `p` + `h_eq : expr = p`, then `cases p`).
@@ -459,7 +439,7 @@ impl Elaborator {
             }
             return Ok(true)
         }
-        Err(FrontError.new(FrontTacticError, "injection: non-structure constructor requires noConfusion", nd.line, nd.col))
+        self.tac_injection_general(he, hargs[0], hargs[1], hargs[2], cnm, largs, rargs, nd.names, ts, nd.line, nd.col)
     }
 
     /// Elaborates a `rw` rule term while deferring any `(by ...)` tactic arguments into
@@ -580,15 +560,8 @@ impl Elaborator {
             }
         }
         var step_ok Result[Bool, FrontError] = Ok(true)
-        if at_target.len() == 0 {
-            match ts.rw(self.ks, le, r.reverse) {
-                Ok(_) => {}
-                Err(me) => {
-                    let tn = arena.term(r.term)
-                    step_ok = Err(FrontError.new(FrontTacticError, me.format(), tn.line, tn.col))
-                }
-            }
-        } else if at_target == "*" {
+        let (at_hyps, at_inc_goal, at_star) = split_at_targets(at_target)
+        if at_star {
             var did_any = ts.rw(self.ks, le, r.reverse).is_ok()
             let decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
             var hnames List[Text] = []
@@ -598,8 +571,39 @@ impl Elaborator {
                 if self.tac_rw_at_hyp(hnm, le2, r.reverse, ts).is_ok() { did_any = true }
             }
             if !did_any { step_ok = Err(FrontError.at0(FrontTacticError, "rw at *: pattern did not match")) }
+        } else if at_hyps.len() == 0 {
+            match ts.rw(self.ks, le, r.reverse) {
+                Ok(_) => {}
+                Err(me) => {
+                    let tn = arena.term(r.term)
+                    step_ok = Err(FrontError.new(FrontTacticError, me.format(), tn.line, tn.col))
+                }
+            }
         } else {
-            step_ok = self.tac_rw_at_hyp(at_target, le, r.reverse, ts)
+            for hi, hnm in at_hyps {
+                let rule_e = if hi == 0 {
+                    le
+                } else {
+                    match self.elab_term_in_goal(arena, r.term, ts, None) { Ok((e2, _)) => e2 Err(fe) => { step_ok = Err(fe); break } }
+                }
+                match self.tac_rw_at_hyp(hnm, rule_e, r.reverse, ts) {
+                    Ok(_) => {}
+                    Err(fe) => {
+                        step_ok = Err(fe)
+                        break
+                    }
+                }
+            }
+            if step_ok.is_ok() && at_inc_goal {
+                let rule_g = match self.elab_term_in_goal(arena, r.term, ts, None) { Ok((eg, _)) => eg Err(_) => le }
+                match ts.rw(self.ks, rule_g, r.reverse) {
+                    Ok(_) => {}
+                    Err(me) => {
+                        let tn = arena.term(r.term)
+                        step_ok = Err(FrontError.new(FrontTacticError, me.format(), tn.line, tn.col))
+                    }
+                }
+            }
         }
         let final_res = match step_ok {
             Ok(_) => self.run_deferred_rw_bys(arena, deferred, ts)
@@ -700,11 +704,33 @@ impl Elaborator {
                     let (gh, gargs) = self.ks.exprs.unwind_app(gtw)
                     let ghnd = self.ks.exprs.node(gh)
                     if ghnd.tag == Const && NameId.from(ghnd.a.as(Int)) == self.ks.wk.eq_ty && gargs.len() == 3 {
-                        let (th, _) = self.ks.exprs.unwind_app(gargs[0])
-                        let thnd = self.ks.exprs.node(th)
-                        if thnd.tag == Const && self.ks.names.format(NameId.from(thnd.a.as(Int))) == "BitVec" {
-                            can_rfl = front_expr_eq(self.ks, gargs[1], gargs[2], 0)
+                        if !front_expr_eq(self.ks, gargs[1], gargs[2], 0) {
+                            let (th, _) = self.ks.exprs.unwind_app(gargs[0])
+                            let thnd = self.ks.exprs.node(th)
+                            if thnd.tag == Const && self.ks.names.format(NameId.from(thnd.a.as(Int))) == "BitVec" {
+                                can_rfl = false
+                            } else {
+                                // Do not eagerly unfold user `HintRegular` defs in `rw`'s auto-`rfl`
+                                let (lh, _) = self.ks.exprs.unwind_app(gargs[1])
+                                let (rh, _) = self.ks.exprs.unwind_app(gargs[2])
+                                let lhnd = self.ks.exprs.node(lh)
+                                let rhnd = self.ks.exprs.node(rh)
+                                if lhnd.tag == Const {
+                                    let lstr = self.ks.names.format(NameId.from(lhnd.a.as(Int)))
+                                    for _, ud in self.user_decls { if ud == lstr { can_rfl = false; break } }
+                                }
+                                if can_rfl && rhnd.tag == Const {
+                                    let rstr = self.ks.names.format(NameId.from(rhnd.a.as(Int)))
+                                    for _, ud in self.user_decls { if ud == rstr { can_rfl = false; break } }
+                                }
+                            }
                         }
+                    } else if ghnd.tag == Const && self.ks.names.format(NameId.from(ghnd.a.as(Int))) == "Iff"
+                        && gargs.len() == 2 {
+                        if front_expr_eq(self.ks, gargs[0], gargs[1], 0) {
+                            discard ts.apply_const(self.ks, "Iff.refl")
+                        }
+                        can_rfl = false
                     }
                 }
                 Err(_) => {}

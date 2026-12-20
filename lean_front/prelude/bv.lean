@@ -9,7 +9,7 @@ theorem dif_pos.{u} {α : Sort u} {c : Prop} [inst : Decidable c] {t : c → α}
 
 theorem BitVec.toNat_ofNat {w n : Nat} : (BitVec.ofNat w n).toNat = Nat.mod n (Nat.pow 2 w) := by
   dsimp only [BitVec.ofNat, BitVec.toNat]
-  have hlt : Nat.lt (Nat.mod n (Nat.pow 2 w)) (Nat.pow 2 w) := Nat.mod_lt n (Nat.pow 2 w) (Nat.two_pow_pos w)
+  have hlt : Nat.lt (Nat.mod n (Nat.pow 2 w)) (Nat.pow 2 w) := Nat.mod_lt n (Nat.two_pow_pos w)
   have hd : dite (Nat.lt (Nat.mod n (Nat.pow 2 w)) (Nat.pow 2 w)) (fun h => BitVec.mk (Nat.mod n (Nat.pow 2 w)) h) (fun _ => BitVec.mk 0 (Nat.two_pow_pos w)) = BitVec.mk (Nat.mod n (Nat.pow 2 w)) hlt := dif_pos hlt
   rw [hd]
 
@@ -33,7 +33,7 @@ theorem BitVec.toNat_ofInt {w : Nat} {i : Int} : (BitVec.ofInt w i).toNat = Int.
   dsimp only [BitVec.ofInt]
   rw [BitVec.toNat_ofNat]
   have hp : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 w)) := Nat.two_pow_pos w
-  have hnn : Int.le (Int.ofNat 0) (Int.mod i (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg i hp
+  have hnn : Int.le (Int.ofNat 0) (Int.mod i (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat i hp
   have hlt : Int.lt (Int.mod i (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 w)) := Int.emod_lt i hp
   have hnat : Nat.lt (Int.toNat (Int.mod i (Int.ofNat (Nat.pow 2 w)))) (Nat.pow 2 w) := by omega
   exact Nat.mod_eq_of_lt hnat
@@ -99,6 +99,127 @@ theorem Int.emod_add_eq_of_neg {a : Int} {b : Nat} (hlo : Int.le (Int.neg (Int.o
   have heq : Int.add (Int.mul (Int.ofNat b) (Int.div a (Int.ofNat b))) (Int.mod a (Int.ofNat b)) = a := Int.ediv_add_emod a (Int.ofNat b)
   rw [hq, Int.mul_neg, Int.mul_one] at heq
   omega
+
+theorem Int.emod_eq_of_lt {a b : Int} (h0 : Int.le (Int.ofNat 0) a) (hlt : Int.lt a b) : Int.mod a b = a := by
+  revert hlt; revert h0
+  cases b with
+  | ofNat bn => intro h0 hlt; exact Int.emod_eq_self_of_bounds h0 hlt
+  | negSucc bn => intro h0 hlt; omega
+
+theorem Int.div_negSucc (a : Int) (k : Nat) :
+    Int.div a (Int.negSucc k) = Int.neg (Int.div a (Int.ofNat (Nat.succ k))) := by
+  cases a with
+  | ofNat an => rfl
+  | negSucc an => rfl
+
+theorem Int.mod_negSucc (a : Int) (k : Nat) :
+    Int.mod a (Int.negSucc k) = Int.mod a (Int.ofNat (Nat.succ k)) := by
+  dsimp only [Int.mod]
+  rw [Int.div_negSucc]
+  have hn : Int.negSucc k = Int.neg (Int.ofNat (Nat.succ k)) := rfl
+  rw [hn, Int.neg_mul, Int.mul_neg, Int.neg_neg]
+
+theorem Int.add_emod_right_pos (a : Int) (k : Nat) :
+    Int.mod (Int.add a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k)) = Int.mod a (Int.ofNat (Nat.succ k)) := by
+  have hb : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.succ k)) := by omega
+  have hk : Nat.lt 0 (Nat.succ k) := by omega
+  have heq1 := Int.ediv_add_emod a (Int.ofNat (Nat.succ k))
+  have hr0 := Int.emod_nonneg_nat a hk
+  have hr1 := Int.emod_lt a hk
+  have hdiv_ge : Int.le (Int.add (Int.div a (Int.ofNat (Nat.succ k))) (Int.ofNat 1))
+      (Int.div (Int.add a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))) := by
+    apply Int.le_ediv_of_mul_le hb
+    rw [Int.add_mul, Int.one_mul, Int.mul_comm (Int.div a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))]
+    omega
+  have hdiv_lt : Int.lt (Int.div (Int.add a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k)))
+      (Int.add (Int.add (Int.div a (Int.ofNat (Nat.succ k))) (Int.ofNat 1)) (Int.ofNat 1)) := by
+    apply Int.ediv_lt_of_lt_mul hb
+    rw [Int.add_mul, Int.add_mul, Int.one_mul, Int.mul_comm (Int.div a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))]
+    omega
+  have hdiv : Int.div (Int.add a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k)) =
+      Int.add (Int.div a (Int.ofNat (Nat.succ k))) (Int.ofNat 1) := by omega
+  have heq2 := Int.ediv_add_emod (Int.add a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))
+  rw [hdiv, Int.mul_add, Int.mul_one] at heq2
+  omega
+
+theorem Int.add_emod_right (a b : Int) : Int.mod (Int.add a b) b = Int.mod a b := by
+  cases b with
+  | ofNat bn =>
+    cases bn with
+    | zero =>
+      change Int.mod (Int.add a (Int.ofNat 0)) (Int.ofNat 0) = Int.mod a (Int.ofNat 0)
+      rw [Int.add_zero]
+    | succ k => exact Int.add_emod_right_pos a k
+  | negSucc k =>
+    rw [Int.mod_negSucc, Int.mod_negSucc]
+    have hback : Int.add (Int.add a (Int.negSucc k)) (Int.ofNat (Nat.succ k)) = a := by
+      have hn : Int.negSucc k = Int.neg (Int.ofNat (Nat.succ k)) := rfl
+      rw [hn]; omega
+    have hs := Int.add_emod_right_pos (Int.add a (Int.negSucc k)) k
+    rw [hback] at hs
+    exact Eq.symm hs
+
+theorem Int.ediv_mul_add_emod (a b : Int) : Int.add (Int.mul (Int.div a b) b) (Int.mod a b) = a := by
+  rw [Int.mul_comm]; exact Int.ediv_add_emod a b
+
+theorem Int.emod_nonneg (a : Int) {b : Int} (hb : b ≠ 0) : Int.le (Int.ofNat 0) (Int.mod a b) := by
+  cases b with
+  | ofNat n =>
+    cases n with
+    | zero => exfalso; exact hb rfl
+    | succ k => exact Int.emod_nonneg_nat a (Nat.succ_le_succ (Nat.zero_le k))
+  | negSucc k =>
+    rw [Int.mod_negSucc]
+    exact Int.emod_nonneg_nat a (Nat.succ_le_succ (Nat.zero_le k))
+
+theorem Int.emod_lt_of_pos (a : Int) {b : Int} (hb : Int.lt (Int.ofNat 0) b) : Int.lt (Int.mod a b) b := by
+  cases b with
+  | ofNat n => exact Int.emod_lt a hb
+  | negSucc k => exfalso; omega
+
+theorem Int.ediv_nonneg {a b : Int} (ha : Int.le (Int.ofNat 0) a) (hb : Int.le (Int.ofNat 0) b) :
+    Int.le (Int.ofNat 0) (Int.div a b) := by
+  cases a with
+  | ofNat m =>
+    cases b with
+    | ofNat n => dsimp only [Int.div]; exact Nat.zero_le _
+    | negSucc n => exfalso; omega
+  | negSucc m => exfalso; omega
+
+theorem Int.emod_self {a : Int} : Int.mod a a = Int.ofNat 0 := by
+  cases a with
+  | ofNat n =>
+    cases n with
+    | zero => rfl
+    | succ k =>
+      have hpos : Nat.lt 0 (Nat.succ k) := Nat.succ_le_succ (Nat.zero_le k)
+      have hd1 : Nat.div (Nat.add 0 (Nat.mul (Nat.succ k) 1)) (Nat.succ k) = Nat.add (Nat.div 0 (Nat.succ k)) 1 :=
+        Nat.add_mul_div_left 0 1 hpos
+      rw [Nat.zero_add, Nat.mul_one] at hd1
+      have hd0 : Nat.div 0 (Nat.succ k) = 0 := Nat.div_eq_of_lt hpos
+      rw [hd0, Nat.zero_add] at hd1
+      dsimp only [Int.mod, Int.div, Int.sub]
+      rw [hd1]; omega
+  | negSucc k =>
+    rw [Int.mod_negSucc]
+    have hlt : Nat.lt k (Nat.succ k) := Nat.le_refl (Nat.succ k)
+    have hd0 : Nat.div k (Nat.succ k) = 0 := Nat.div_eq_of_lt hlt
+    dsimp only [Int.mod, Int.div, Int.sub]
+    rw [hd0]
+    have hm : Int.mul (Int.ofNat (Nat.succ k)) (Int.negSucc 0) = Int.neg (Int.ofNat (Nat.succ k)) := by
+      have h1 : Int.negSucc 0 = Int.neg (Int.ofNat 1) := rfl
+      rw [h1, Int.mul_neg, Int.mul_one]
+    rw [hm, Int.neg_neg]
+    have hn : Int.negSucc k = Int.neg (Int.ofNat (Nat.succ k)) := rfl
+    rw [hn]; omega
+
+theorem Int.mul_le_mul_of_nonneg_right {a b c : Int} (h : Int.le a b) (hc : Int.le (Int.ofNat 0) c) :
+    Int.le (Int.mul a c) (Int.mul b c) := by
+  cases c with
+  | ofNat w =>
+    rw [Int.mul_comm a (Int.ofNat w), Int.mul_comm b (Int.ofNat w)]
+    exact Int.mul_le_mul_ofNat_left w h
+  | negSucc k => exfalso; omega
 
 theorem BitVec.ofInt_toInt {w : Nat} {x : BitVec w} : BitVec.ofInt w x.toInt = x := by
   apply BitVec.eq_of_toNat_eq
@@ -236,7 +357,7 @@ theorem Nat.testBit_mod_two_pow (n w i : Nat) : Nat.testBit (Nat.mod n (Nat.pow 
     rw [hmod_eq]
   · simp only [h, decide_false, Bool.false_and]
     have hp : Nat.le (Nat.pow 2 w) (Nat.pow 2 i) := @Nat.pow_le_pow_right 2 rfl _ _ (Nat.le_of_not_lt h)
-    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (Nat.mod_lt n (Nat.pow 2 w) (Nat.two_pow_pos w)) hp)
+    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (Nat.mod_lt n (Nat.two_pow_pos w)) hp)
 
 theorem Nat.testBit_mul_two_pow (n s i : Nat) : Nat.testBit (Nat.mul n (Nat.pow 2 s)) i = Bool.and (Bool.not (decide (Nat.lt i s))) (Nat.testBit n (Nat.sub i s)) := by
   by_cases h : Nat.lt i s
@@ -358,7 +479,7 @@ theorem BitVec.getLsbD_sshiftRight {w : Nat} {x : BitVec w} {s i : Nat} :
               have hdm_i : Int.add (Int.mul (Int.ofNat (Nat.pow 2 s)) (Int.ofNat (Nat.div x.toNat (Nat.pow 2 s)))) (Int.ofNat (Nat.mod x.toNat (Nat.pow 2 s))) = Int.ofNat x.toNat := congrArg Int.ofNat hdm
               have hpw_i : Int.ofNat (Nat.pow 2 w) = Int.mul (Int.ofNat (Nat.pow 2 s)) (Int.ofNat (Nat.pow 2 (Nat.sub w s))) := congrArg Int.ofNat hpow_ws
               rw [Int.mul_sub, ← hpw_i]; omega
-            have hrm : Nat.lt (Nat.mod x.toNat (Nat.pow 2 s)) (Nat.pow 2 s) := Nat.mod_lt x.toNat (Nat.pow 2 s) h2s_n
+            have hrm : Nat.lt (Nat.mod x.toNat (Nat.pow 2 s)) (Nat.pow 2 s) := Nat.mod_lt x.toNat h2s_n
             have h1 : Int.le (Int.sub (Int.ofNat (Nat.div x.toNat (Nat.pow 2 s))) (Int.ofNat (Nat.pow 2 (Nat.sub w s)))) (Int.div (Int.sub (Int.ofNat x.toNat) (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 s))) := by
               apply Int.le_ediv_of_mul_le_nat h2s_n; omega
             have h2 : Int.lt (Int.div (Int.sub (Int.ofNat x.toNat) (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 s))) (Int.add (Int.sub (Int.ofNat (Nat.div x.toNat (Nat.pow 2 s))) (Int.ofNat (Nat.pow 2 (Nat.sub w s)))) (Int.ofNat 1)) := by

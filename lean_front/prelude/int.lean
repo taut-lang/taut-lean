@@ -65,6 +65,12 @@ theorem Nat.not_le_of_gt {a b : Nat} (h : Nat.lt b a) : ¬ (Nat.le a b) := by
   have hf : Nat.ble a b = false := Nat.ble_eq_false_of_lt h
   exact Bool.false_ne_true (Eq.trans (Eq.symm hf) hle)
 
+theorem Nat.not_lt_of_ge {n m : Nat} (h : Nat.le m n) : ¬ (Nat.lt n m) :=
+  fun hlt => @Nat.not_le_of_gt m n hlt h
+
+theorem Nat.not_lt {n m : Nat} : ¬ (Nat.lt n m) ↔ Nat.le m n :=
+  Iff.intro (fun h => @Nat.le_of_not_lt m n h) (fun h => @Nat.not_lt_of_ge n m h)
+
 theorem Nat.le_antisymm {a b : Nat} (h1 : Nat.le a b) (h2 : Nat.le b a) : a = b := by
   revert h2; revert h1; revert b
   induction a with
@@ -225,7 +231,7 @@ theorem Nat.div_lt_of_lt_mul {a b c : Nat} (hb : Nat.lt 0 b) (h : Nat.lt a (Nat.
 theorem Nat.div_add_mod (a b : Nat) : Nat.add (Nat.mul b (Nat.div a b)) (Nat.mod a b) = a :=
   Nat.add_sub_of_le (Nat.div_mul_le a b)
 
-theorem Nat.mod_lt (a b : Nat) (hb : Nat.lt 0 b) : Nat.lt (Nat.mod a b) b := by
+theorem Nat.mod_lt (a : Nat) {b : Nat} (hb : Nat.lt 0 b) : Nat.lt (Nat.mod a b) b := by
   apply @Nat.le_of_add_le_add_right (Nat.succ (Nat.mod a b)) b (Nat.mul b (Nat.div a b))
   rw [Nat.succ_add, Nat.add_comm (Nat.mod a b), Nat.div_add_mod]
   rw [Nat.add_comm b]
