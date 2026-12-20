@@ -9,13 +9,15 @@
 //     `Elaborator` snapshot — guaranteeing ZERO cross-request declaration/axiom leakage.
 //   - Flushes one NDJSON response line immediately via `io.println` (`fflush(stdout)`).
 
+import std.os.env
 import std.os.fs
 import std.os.io
 import std.text
 import std.time
-import taut_lean.formal_base.{ExprId, BinderInfo, JsonCursor}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, BinderInfo, JsonCursor}
 import taut_lean.formal_core.{Smt2Status, Smt2SolveResult, Smt2Solver}
-import taut_lean.lean_kernel.{DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
+import taut_lean.lean_kernel.{DeclKind, HintKind, DefSafety, QuotKind, RawDecl, LocalCtx}
+import taut_lean.lean_meta.{MetavarContext}
 
 pub record WorkerRequest {
     pub id           Int
@@ -502,7 +504,173 @@ pure fn text_list_contains(xs List[Text], target Text) Bool {
     false
 }
 
+pure fn push_path_segments_rev(path Text, inout todo List[Text]) {
+    let n = path.len()
+    var segs List[Text] = []
+    var start = 0
+    var i = 0
+    while i <= n {
+        let at_sep = i == n || path.byte_at(i) == 47 || path.byte_at(i) == 92
+        if at_sep {
+            if i > start && start >= 0 && i <= n {
+                segs.push(path.slice(start, i))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var k = wrapping { segs.len() - 1 }
+    while k >= 0 {
+        todo.push(segs[k])
+        k = wrapping { k - 1 }
+    }
+}
+
+pure fn join_abs_parts(parts List[Text], extra Text) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("/")
+    var first = true
+    for _, seg in parts {
+        if !first { tb.push("/") }
+        tb.push(seg)
+        first = false
+    }
+    if extra.len() > 0 {
+        if !first { tb.push("/") }
+        tb.push(extra)
+    }
+    tb.finish()
+}
+
+/// Resolves real filesystem symlinks (POSIX `realpath` semantics, max 40 hops) so
+/// `symlink/..` resolves against the real target directory and symlink aliases share
+/// identical canonical paths for root confinement and import cycle detection.
+fn resolve_canonical_path(path Text) Result[Text, Text] {
+    let is_abs = path.len() > 0 && (path.byte_at(0) == 47 || path.byte_at(0) == 92)
+    let full = if is_abs {
+        path
+    } else {
+        let cwd = env.Env.cwd()
+        if cwd.len() == 0 {
+            path
+        } else if path.len() == 0 {
+            cwd
+        } else if cwd == "/" {
+            "/" ++ path
+        } else {
+            cwd ++ "/" ++ path
+        }
+    }
+    let full_abs = full.len() > 0 && (full.byte_at(0) == 47 || full.byte_at(0) == 92)
+    if !full_abs {
+        return Ok(normalize_lean_path(full))
+    }
+    var resolved List[Text] = []
+    var todo List[Text] = []
+    push_path_segments_rev(full, todo)
+    var hops = 0
+    while todo.len() > 0 {
+        let seg = match todo.pop() {
+            Some(s) => s
+            None => { break }
+        }
+        if seg.len() == 0 || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if resolved.len() > 0 {
+                discard resolved.pop()
+            }
+            continue
+        }
+        let cand = join_abs_parts(resolved, seg)
+        match fs.readlink(cand) {
+            Ok(target) => {
+                hops = wrapping { hops + 1 }
+                if hops > 40 {
+                    return Err("symlink loop while resolving `" ++ path ++ "`")
+                }
+                if target.len() > 0 && (target.byte_at(0) == 47 || target.byte_at(0) == 92) {
+                    resolved = []
+                }
+                push_path_segments_rev(target, todo)
+            }
+            Err(_) => {
+                resolved.push(seg)
+            }
+        }
+    }
+    Ok(join_abs_parts(resolved, ""))
+}
+
+pure fn is_within_root(root_dir Text, canon_path Text) Bool {
+    if root_dir.len() == 0 { return true }
+    if root_dir == "/" { return canon_path.starts_with("/") }
+    canon_path.starts_with(root_dir ++ "/")
+}
+
+record SavedElabState {
+    scopes             List[ScopeFrame]
+    exports            List[ExportAlias]
+    global_univs       List[NameId]
+    mctx               MetavarContext
+    active_lparams     List[NameId]
+    local_vars         List[LocalVarEntry]
+    pending_insts      List[PendingInst]
+    rec_rules          List[RecCallRule]
+    ks_lctx            LocalCtx
+    has_self_ind       Bool
+    self_ind_name      NameId
+    self_ind_short     Text
+    self_ind_lvls      List[LevelId]
+    self_ind_ty        ExprId
+    self_ind_res_level LevelId
+}
+
 impl Elaborator {
+    pure fn save_import_state(self) SavedElabState {
+        SavedElabState {
+            scopes = self.scopes,
+            exports = self.exports,
+            global_univs = self.global_univs,
+            mctx = self.mctx,
+            active_lparams = self.active_lparams,
+            local_vars = self.local_vars,
+            pending_insts = self.pending_insts,
+            rec_rules = self.rec_rules,
+            ks_lctx = self.ks.lctx,
+            has_self_ind = self.has_self_ind,
+            self_ind_name = self.self_ind_name,
+            self_ind_short = self.self_ind_short,
+            self_ind_lvls = self.self_ind_lvls,
+            self_ind_ty = self.self_ind_ty,
+            self_ind_res_level = self.self_ind_res_level,
+        }
+    }
+
+    pure fn restore_import_state(inout self, saved SavedElabState) {
+        self.scopes = saved.scopes
+        self.exports = saved.exports
+        self.global_univs = saved.global_univs
+        self.mctx = saved.mctx
+        self.active_lparams = saved.active_lparams
+        self.local_vars = saved.local_vars
+        self.pending_insts = saved.pending_insts
+        self.rec_rules = saved.rec_rules
+        self.ks.lctx = saved.ks_lctx
+        self.has_self_ind = saved.has_self_ind
+        self.self_ind_name = saved.self_ind_name
+        self.self_ind_short = saved.self_ind_short
+        self.self_ind_lvls = saved.self_ind_lvls
+        self.self_ind_ty = saved.self_ind_ty
+        self.self_ind_res_level = saved.self_ind_res_level
+        self.ks.infer_cache.clear()
+        self.ks.check_cache.clear()
+        self.ks.whnf_cache.clear()
+        self.ks.whnf_core_cache.clear()
+        self.ks.def_eq_cache.clear()
+    }
+
     fn load_imports_for(
         inout self,
         root_dir Text,
@@ -518,7 +686,19 @@ impl Elaborator {
             if !validate_import_mod_name(dn.name) {
                 return Err(FrontError.new(FrontElabError, "invalid import module name `" ++ dn.name ++ "`", dn.line, dn.col))
             }
-            let imp_path = mod_name_to_lean_path(root_dir, dn.name)
+            let raw_imp_path = mod_name_to_lean_path(root_dir, dn.name)
+            let imp_path = match resolve_canonical_path(raw_imp_path) {
+                Ok(p) => p
+                Err(msg) => return Err(FrontError.new(FrontElabError, msg, dn.line, dn.col))
+            }
+            if !is_within_root(root_dir, imp_path) {
+                return Err(FrontError.new(
+                        FrontElabError,
+                        "import `" ++ dn.name ++ "` (`" ++ imp_path ++ "`) escapes root directory `" ++ root_dir ++ "`",
+                        dn.line,
+                        dn.col,
+                ))
+            }
             if text_list_contains(visited, imp_path) { continue }
             if text_list_contains(in_stack, imp_path) {
                 return Err(FrontError.new(FrontElabError, "cyclic import of `" ++ dn.name ++ "`", dn.line, dn.col))
@@ -541,13 +721,7 @@ impl Elaborator {
                     return Err(fe)
                 }
             }
-            let saved_scopes = self.scopes
-            let saved_exports = self.exports
-            let saved_gunivs = self.global_univs
-            let saved_mctx = self.mctx
-            let saved_lparams = self.active_lparams
-            let saved_locals = self.local_vars
-            let saved_rec = self.rec_rules
+            let saved = self.save_import_state()
             self.scopes = [ScopeFrame { is_namespace = false, name = "", opened = [], univs = [], vars = [] }]
             self.exports = []
             self.global_univs = []
@@ -562,13 +736,7 @@ impl Elaborator {
                     }
                 }
             }
-            self.scopes = saved_scopes
-            self.exports = saved_exports
-            self.global_univs = saved_gunivs
-            self.mctx = saved_mctx
-            self.active_lparams = saved_lparams
-            self.local_vars = saved_locals
-            self.rec_rules = saved_rec
+            self.restore_import_state(saved)
             discard in_stack.pop()
             match imp_err {
                 Some(fe) => return Err(fe)
@@ -579,11 +747,14 @@ impl Elaborator {
         Ok(true)
     }
 
-    /// Verifies a `.lean` file on disk, resolving, cycle-checking, scope-isolating, and
-    /// kernel-checking all sibling `.lean` `import` modules fail-closed against a fixed root dir.
+    /// Verifies a `.lean` file on disk, resolving symlinks, cycle-checking, root-confining,
+    /// scope/state-isolating, and kernel-checking all sibling `.lean` `import` modules fail-closed.
     pub fn verify_path_in_place(inout self, file_path Text, src Text) Result[FrontReport, FrontError] {
         let (arena, decls) = Parser.parse_source(src)?
-        let canon_entry = normalize_lean_path(file_path)
+        let canon_entry = match resolve_canonical_path(file_path) {
+            Ok(p) => p
+            Err(msg) => return Err(FrontError.at0(FrontElabError, msg))
+        }
         let root_dir = parent_dir_of_path(canon_entry)
         var visited List[Text] = []
         var in_stack List[Text] = [canon_entry]
