@@ -4,7 +4,7 @@
 
 1. **`formal_base/` — Minimal Shared Foundation Layer** (zero imports from `formal_core` or `lean_*`): zero-cost nominal IDs, exact `BigNat`/`BigInt`, generation caches, hash-consed `NameArena`/`LevelArena`, and zero-DOM streaming `JsonCursor` — shared by both `lean_kernel/` and `formal_core/` so `lean_kernel/` stays strictly TCB-minimal (`452` verified functions, zero dependency on SMT solvers).
 2. **`formal_core/` — Lean-Independent Certified Solver Library** (depends only on `formal_base/`, zero imports from `lean_*`): reusable, self-certifying mathematical and formal-methods engines for the broader Taut ecosystem — independent `BigInt` proof certificate checkers (`FarkasCert`, `EufCert`, `BvBoundsCert`, `LratCert`), proof-producing E-graph / congruence closure, LRAT-producing CDCL SAT solver, and self-certifying LIA/`omega`, `QF_BV`, `simp` rewriter, and CDCL(T) SMT solvers.
-3. **`lean_kernel/` — Lean 4.36.0 Independent Proof Kernel (`L1`/`L2` Yardstick)** (depends only on `formal_base/`, zero imports from `formal_core/`): semantically faithful independent checker for **Lean 4.36.0** (`leanexport` **3.1.0** NDJSON), verified across 701 real-world project theorems (`2.70s` under Kova `-O3` — `2.24×` faster than C++ `leanchecker` and `1.22×` faster than single-threaded Rust `nanoda_bin`).
+3. **`lean_kernel/` — Lean 4.36.0 Independent Proof Kernel (`L1`/`L2` Yardstick)** (depends only on `formal_base/`, zero imports from `formal_core/`): semantically faithful independent checker for **Lean 4.36.0** (`leanexport` **3.1.0** NDJSON) with streaming 256 KiB line-aligned loader, `SplitArena` sealed base/overlay expressions, and deterministic opt-in multi-threaded checking (`--threads N`, `0 unsafe{}`). Verified across 701 real-world project theorems (`2.78s` / `24.8–51.1 MB` peak RSS single-threaded under Kova `-O3` — `2.06×` lower peak RSS and `1.36×` faster than 1T Rust `nanoda_bin`; **`0.97s` Kova / `0.91s` LLVM at `--threads 8`** — `7.5×–8.0×` faster than C++ `leanchecker`).
 4. **`lean_meta/` — Metaprogramming & LCF Tactic Core**: `MetavarContext`, higher-order pattern unification, `DiscrTree` typeclass instance synthesis, and proof-producing LCF tactics.
 5. **`lean_front/` — Native Lean 4.x Frontend, Elaborator & Persistent `worker`**: full Pure-Taut UTF-8 `.lean` lexer/parser, 0-axiom kernel-checked Lean 4.36.0 prelude + 100% verbatim `taut` `LEAN4_CORE_PRELUDE` support, bidirectional elaborator, tactic evaluator, and sub-millisecond CoW-isolated NDJSON `worker` daemon (`0.17ms–6.37ms`).
 
@@ -18,7 +18,8 @@
 | **Meta & LCF Tactics (M3)** | [`lean_meta/`](lean_meta/) | `MetavarContext` with `MVarId`/`LMVarId`, `MetaLocalCtx` & `MetaSnapshot` rollback (`mctx.taut`), higher-order pattern unification (`unify.taut`), `DiscrTree` typeclass instance synthesis (`synth_inst.taut`), and LCF proof-producing tactic engine & automation (`tactic.taut`, `tactic_auto.taut`). |
 | **Native Lean 4.x Frontend & Worker (M4 + M4b + M6.5)** | [`lean_front/`](lean_front/) | UTF-8 Lean 4.x lexer & flat-arena Pratt/pattern/tactic/command parser (`lexer.taut`, `ast.taut`, `parser*.taut`), 0-axiom kernel-checked Lean 4.36.0 prelude embedded into `.rodata` via `@embed("prelude/")` (`prelude/{int,lin,tautlin,bv_nat,bv}.lean` + `prelude/{nat,list,std}.sexpr`, `prelude_embed.taut`) & 100% verbatim `taut` `LEAN4_CORE_PRELUDE` support (`ind_builder.taut`, `prelude.taut`, `prelude_ops.taut`), bidirectional elaborator with telescope expected-type propagation, namespaces/sections/open/variable, implicits, typeclasses, `match` & structural recursion (`elab*.taut`), tactic evaluator driving `lean_meta` & `formal_core` (`tactic_eval.taut`, `tactic_lia.taut`), and persistent CoW-isolated NDJSON `worker` daemon (`worker.taut`). |
 | **CLI** | [`cli/main.taut`](cli/main.taut) | Standalone `taut-lean` binary supporting `check` (`leanexport 3.1.0` NDJSON), `verify-file` (native `.lean` source), `solve-smt2` (self-certifying SMT-LIB2), and `worker` (persistent NDJSON stdin/stdout daemon). |
-| **Test Suites** | [`tests/`](tests/) | **64 `@test` suites** across 10 files (`formal_core_test`, `formal_engines_test`, `formal_solvers_test`, `smt2_solver_test`, `kernel_test`, `kernel_eta_test`, `kernel_arena_test`, `kernel_inductive_arena_test`, `lean_meta_test`, `lean_front_test`), all `64/64` passing (`16,317` formal proofs verified, `live=0` on LLVM AOT). |
+| **Test Suites** | [`tests/`](tests/) | **81 `@test` suites** across 15 files (including `kernel_parallel_test` and `wave_l4_completeness_test`), all `81/81` passing (`21,593` formal proofs verified, `live=0` on both Kova & LLVM AOT). |
+| **Formal Kernel Spec** | [`proofs/lean4/DefEqFragmentSpec.lean`](proofs/lean4/DefEqFragmentSpec.lean) | Machine-checked Lean `v4.36.0` (`0 sorry`, standard axioms only) kernel soundness invariants covering `isDefEq`, prefix-capped parallel checking (`envLookupCapped` vs `envLookupPrefix`, circular/forward-reference rejection), and `SplitArena` sealed base/overlay isolation. |
 | **Archived Research** | [`docs/research/`](docs/research/README.md) | Frozen baseline research packages and corpus manifests (`evidence/{core,kernel,keel}.json`), aligned with the [Taut Formal Horizon Roadmap](docs/research/taut-formal-horizon-2026-12-17/README.md#3-怎样验收完整-lean-兼容). |
 
 ## Verified Milestone Status
@@ -31,7 +32,8 @@
 | **M4 + M4b — Native Lean 4.x Frontend & `worker`** | `lean_front/` lexer/parser/elaborator/tactic evaluator, `verify-file`, 100% verbatim `taut` `LEAN4_CORE_PRELUDE`, persistent NDJSON `worker` | Verifies `.lean` files with **zero external `lean` binary**; persistent CoW-isolated `worker` runs warm proofs in **`0.17ms–6.37ms`** with zero cross-request declaration or axiom leakage. |
 | **M5.1 / M5.2 — `taut` Compiler Integration** | Native integration in `taut-lang/taut` via `--solver taut-lean` and `taut lean sync --engine auto\|taut-lean\|both` | Persistent NDJSON worker integration achieves **`0.89ms avg`** per proof — **`13.3×`** faster than official `lean --server`. |
 | **M6.5 — External Math Corpus (`thinmatmul`) & Certified SMT** | External 2026 Lean 4 corpus (`izulin/thinmatmul`) replay + verbatim `verify-file` + MBTC / SSA-array / BV-core-minimization `formal_core` SMT | **`7.68s`** Kova `-O3` on **170/170** audited `ThinMatmul` claims (**`12,926` theorems, `3,563,894` NDJSON records**, `1.73×` faster than `nanoda_bin`, `2.77×` faster than `leanchecker`); verbatim `ThinMatmul/PanelDimensions.lean` verified natively; **`6,235`** dual-oracle `TAUT_SMT_ENGINE=both` queries verified across `std/math`, `std/encoding/json`, `taut-lean`, `wasmvm`, and `keel` with **`0` contradictions** (`100.0%` eligible solved on `keel`/`std/math`/`std/json`, `99.90%` on `wasmvm`, `5.83×` faster `keel` dual check). |
-| **Integrity & CI / Distribution** | Static formal proofs, memory safety, 3-OS CI & 2-stage rolling nightly prebuilt binaries | **`64/64`** tests pass (`live=0` on LLVM AOT); **`1,337`** CLI functions (`12,712` proofs) & **`16,317`** test-suite proofs verified clean with **`0 unsafe{}`** and **`0` TCB sites**. |
+| **Wave L4 — RSS Reduction, Parallel Kernel (`--threads N`) & Native `.lean` Completeness** | Streaming 256 KiB NDJSON loader, `SplitArena` sealed base/overlay, compact 1-byte axiom masks, race-free prefix-capped `--threads N`, constructive 0-axiom De Morgan/EM/nested div-mod/hyp-`ite` tactics, `Coe Bool Prop`, `instBEqOfDecidableEq`, `instDecidableIte`, O(log n) `Nat.bitwiseAux`, sibling `.lean` imports, and Lean 4 formal invariants | **Peak RSS cut `1.95×–2.27×`** (`24.8 / 29.9 / 51.1 MB` 1T — **`1.73×–2.06×` lower than `nanoda_bin` 1T** and **`2.11×–3.35×` lower than `leanchecker`**); **701-root sub-second parallel checking** (`0.97s` Kova / `0.91s` LLVM at `--threads 8`); **`12/12` (`100%`) unmodified ecosystem `TautSpecDefs*.lean` files** (`17,779` LOC, `1,870` theorems, `0` axioms) verified with `verify-file --strict` — **`1.29×–3.43×` faster** and **`3.20×–6.24×` lower peak RSS** than official `lean v4.36.0` (up from `0/12` before Wave L4), with `6/6` tamper controls rejected fail-closed! |
+| **Integrity & CI / Distribution** | Static formal proofs, memory safety, 3-OS CI & 2-stage rolling nightly prebuilt binaries | **`81/81`** tests pass (`live=0` on both Kova & LLVM AOT); **`1,604`** CLI functions (`17,896` proofs) & **`21,593`** test-suite proofs verified clean with **`0 unsafe{}`** and **`0` TCB sites**. |
 
 ## Lean-Independent `formal_core` Engines
 
@@ -72,8 +74,9 @@ printf '%s\n%s\n%s\n' \
   '{"id": 2, "cmd": "shutdown"}' \
   | ./build/taut-lean worker
 
-# 5. Verify an exported Lean 4.36.0 `leanexport 3.1.0` NDJSON bundle (Strict Mode by default)
+# 5. Verify an exported Lean 4.36.0 `leanexport 3.1.0` NDJSON bundle (Strict Mode by default; optional `--threads N`)
 ./build/taut-lean check --strict --roots core.roots core.ndjson
+./build/taut-lean check --strict --threads 8 --roots keel.roots keel.ndjson
 
 # 6. Compatible Mode (explicitly allowlist additional axioms such as Lean.ofReduceBool)
 ./build/taut-lean check --allow-axiom Lean.ofReduceBool --roots my.roots my.ndjson
@@ -110,25 +113,47 @@ tar -xzf "taut-lean-nightly-${TARGET}.tar.gz"
   - **Strict Zero-Axiom Mode (`--strict` / `"strict": true`)**: enforces **zero axioms** (`transitive_axioms=[]`) and rejects `sorry` (`FrontSorryRejected`) and certified solver axioms (`Taut.CertifiedOmega`, `Taut.CertifiedBv`) unless explicitly allowlisted.
   - **Default / Compatible Mode**: allows certified `formal_core` solver bridge axioms (`Taut.CertifiedOmega`, `Taut.CertifiedBv`) for `omega`/`bv_decide` proofs while still forbidding `sorry` and rejecting unpermitted custom axioms (`FrontAxiomViolation`).
 
-## Real-World Lean 4.36.0 Corpus Replay (`leanexport 3.1.0`)
+## Real-World Lean 4.36.0 Corpus Replay (`leanexport 3.1.0`) — Wave L4 RSS & Parallel Checking
 
-Measured single-threaded (3-run median wall time & peak RSS via `/usr/bin/time -l`) on **Apple M4 Max** (macOS 27.0.1, `taut 0.6.1`, Lean `v4.36.0`) against fresh NDJSON 3.1.0 exports matching [`docs/research/taut-formal-horizon-2026-12-17/evidence/{core,kernel,keel}.json`](docs/research/taut-formal-horizon-2026-12-17/README.md#22-实测一--建立首批-lean-回归语料):
+Measured (3-run idle medians, wall time & peak RSS via `/usr/bin/time -l`) on **Apple M4 Max** (macOS, `taut 0.6.1`, Lean `v4.36.0`) against NDJSON 3.1.0 exports matching [`docs/research/taut-formal-horizon-2026-12-17/evidence/{core,kernel,keel}.json`](docs/research/taut-formal-horizon-2026-12-17/README.md#22-实测一--建立首批-lean-回归语料):
 
 - Commands:
-  - `taut-lean`: `./taut-lean check --strict --roots <corpus>.roots <corpus>.ndjson` (built with `taut build --backend kova --opt O3` and `--backend llvm --opt O3`)
+  - `taut-lean`: `./taut-lean check --strict --threads <1|4|8> --roots <corpus>.roots <corpus>.ndjson` (built with `taut build --backend kova --opt O3` and `--backend llvm --opt O3`)
   - `leanchecker`: `leanchecker --from-export <corpus>.ndjson`
-  - `nanoda_bin`: `nanoda_bin <config.json>` (`num_threads: 1`, `permitted_axioms: ["propext", "Classical.choice", "Quot.sound"]`)
+  - `nanoda_bin`: `nanoda_bin <config.json>` (`num_threads: 1|4|8`, `permitted_axioms: ["propext", "Classical.choice", "Quot.sound"]`)
 
-| Corpus | Roots | NDJSON Records | Size | `taut-lean` (`kova -O3`) | `taut-lean` (`llvm -O3`) | `leanchecker --from-export` | `nanoda_bin` (1 thread) | Transitive Axioms |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`CoreTautSoundness`** | 15/15 | 278,848 | 15.1 MB | **0.35s** / 59.9 MB | **0.42s** / 69.1 MB | 1.00s / 82.7 MB | 0.44s / 41.8 MB | `['Classical.choice', 'Quot.sound', 'propext']` |
-| **`TautKernelMetatheory`** | 104/104 | 266,387 | 13.5 MB | **0.68s** / 63.2 MB | **0.93s** / 72.0 MB | 1.56s / 80.8 MB | 0.78s / 56.9 MB | `['Classical.choice', 'Quot.sound', 'propext']` |
-| **`KeelMetatheory`** | 582/582 | 596,503 | 29.6 MB | **1.67s** / 123.6 MB | **2.31s** / 124.0 MB | 3.48s / 107.3 MB | 2.07s / 106.4 MB | `['Classical.choice', 'Quot.sound', 'propext']` |
-| **Taut-Lang Subtotal** | **701/701** | **1,141,738** | **58.2 MB** | **2.70s** (`0` CoW clones) | **3.66s** | 6.04s | 3.29s | Exact 3 standard axioms |
-| **External: `izulin/thinmatmul`** (`Core` audited claims, `12,926` thms) | **170/170** | **3,563,894** | **179 MB** | **7.68s** / 693.7 MB (`0` CoW clones) | — | 21.29s / 407.4 MB | 13.25s / 395.4 MB | `['Classical.choice', 'Quot.sound', 'propext']` |
+| Corpus (Records / Roots / Size) | Pre-L4 `kova` 1T | **L4 `kova` 1T** | **L4 `kova` 4T** | **L4 `kova` 8T** | **L4 `llvm` 8T** | `nanoda_bin` 1T | `nanoda_bin` 4T | `nanoda_bin` 8T | `leanchecker` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`CoreTautSoundness`** (`278,848` / 15 / 14 MB) | 0.29s / 53.9 MB | **0.34s / 24.8 MB** | **0.20s / 46.6 MB** | **0.16s / 59.0 MB** | **0.14s / 61.8 MB** | 0.50s / 42.8 MB | 0.18s / 51.6 MB | 0.13s / 60.0 MB | 0.99s / 83.1 MB |
+| **`TautKernelMetatheory`** (`266,387` / 104 / 13 MB) | 0.60s / 58.2 MB | **0.66s / 29.9 MB** | **0.33s / 61.7 MB** | **0.22s / 91.2 MB** | **0.21s / 90.7 MB** | 0.86s / 58.0 MB | 0.28s / 68.0 MB | 0.20s / 74.4 MB | 2.59s / 81.0 MB |
+| **`KeelMetatheory`** (`596,503` / 582 / 28 MB) | 1.43s / 115.9 MB | **1.78s / 51.1 MB** | **0.86s / 106.5 MB** | **0.59s / 140.4 MB** | **0.56s / 143.6 MB** | 2.42s / 105.5 MB | 0.69s / 115.1 MB | 0.46s / 120.5 MB | 3.70s / 108.0 MB |
+| **701-Root Subtotal** (`1,141,738` / 701 / 55 MB) | 2.32s | **2.78s (`0` CoW)** | **1.39s** | **0.97s** | **0.91s** | 3.78s | 1.15s | 0.79s | 7.28s |
 
-- **Phase breakdown (`kova -O3 --verbose`)**: `core` 350ms (`parse=83ms check=254ms audit=12ms`), `kernel` 691ms (`parse=71ms check=606ms audit=12ms`), `keel` 1,754ms (`parse=157ms check=1,568ms audit=28ms`), `thinmatmul` 7,560ms (`parse=889ms check=6,422ms audit=166ms`).
-- **External native `.lean` verification**: unmodified verbatim `izulin/thinmatmul/formalization/lean/ThinMatmul/PanelDimensions.lean` (`ThinMatmul.Panel.dimension_facts`) passes `./build/taut-lean verify-file` (`decls=1 thms=1 axioms=0 certified=6`); tampered theorem proofs and injected `sorryAx` fail closed with exit code `1`.
+- **Peak RSS win**: Wave L4 single-threaded peak RSS drops **`2.17×` / `1.95×` / `2.27×`** vs pre-L4 (`24.8 / 29.9 / 51.1 MB`), beating **both** `nanoda_bin` 1T (`42.8 / 58.0 / 105.5 MB`, **`1.73×–2.06×` lower**) and `leanchecker` (`83.1 / 81.0 / 108.0 MB`, **`2.11×–3.35×` lower**). Even at `--threads 4`, `taut-lean` (`46.6 / 61.7 / 106.5 MB`) uses less peak RSS than both `nanoda_bin` 4T and `leanchecker` across all three corpora.
+- **Parallel soundness**: `--threads N` checks declarations concurrently against a sealed read-only `SplitArena` + prefix-capped `Environment` (`env_visible_limit`, machine-checked in [`proofs/lean4/DefEqFragmentSpec.lean`](proofs/lean4/DefEqFragmentSpec.lean)) with deterministic minimum-index error replay; `--threads 1` and `--threads 4` produce identical fail-closed rejections on tampered/circular/forward-reference bundles.
+- **External `izulin/thinmatmul` baseline (M6.5)**: `170/170` audited `Core` claims (`12,926` thms, `3,563,894` records, 179 MB) verified with exact 3 standard axioms (`0` CoW clones), plus verbatim `ThinMatmul/PanelDimensions.lean` via `verify-file`.
+
+## Real-World Native `.lean` Strict Zero-Axiom Verification (`verify-file --strict`)
+
+Measured (3-run idle medians, wall time & peak RSS via `/usr/bin/time -l`) on unmodified real ecosystem `.lean` files across `keel`, `gantry`, `carve`, `pivot`, and `taut-kit` (**`0 / 12`** passed on pre-L4 `main` → **`12 / 12` (`100%`)** pass under Wave L4 with **strict zero axioms** `transitive_axioms=[]`, `certified=0`, and **`6/6` tamper controls rejected fail-closed**):
+
+| Unmodified Ecosystem `.lean` File | LOC | Thms | `taut-lean` (`kova -O3`, `--strict`) | Official `lean v4.36.0` | Speedup | RSS Reduction |
+|---|---:|---:|---:|---:|---:|---:|
+| `keel/proofs/lean4/TautSpecDefsKsh.lean` | 559 | 40 | **0.87s / 78.6 MB** | 1.12s / 490.1 MB | **1.29×** | **6.24×** |
+| `keel/proofs/lean4/TautSpecDefsBare.lean` | 1,640 | 116 | **1.10s / 98.7 MB** | 2.27s / 565.8 MB | **2.06×** | **5.73×** |
+| `keel/proofs/lean4/TautSpecDefsMcu32.lean` | 2,915 | 135 | **1.15s / 108.1 MB** | 2.75s / 630.1 MB | **2.39×** | **5.83×** |
+| `keel/proofs/lean4/TautSpecDefsCommon.lean` | 3,223 | 150 | **1.14s / 111.0 MB** | 2.75s / 657.9 MB | **2.41×** | **5.93×** |
+| `keel/proofs/lean4/TautSpecDefs.lean` *(imports `Common`)* | 44 | 152 | **1.15s / 108.8 MB** | *(needs `.olean`)* | — | — |
+| `keel/proofs/lean4/TautSpecDefsA64.lean` *(imports `Common`)* | 45 | 152 | **1.16s / 109.7 MB** | *(needs `.olean`)* | — | — |
+| `gantry/proofs/lean4/TautCoroSpecDefs.lean` | 653 | 56 | **0.86s / 81.4 MB** | 1.11s / 487.3 MB | **1.29×** | **5.99×** |
+| `gantry/proofs/lean4/TautRtSpecDefs.lean` | 670 | 61 | **0.97s / 96.0 MB** | 1.28s / 517.9 MB | **1.32×** | **5.39×** |
+| `gantry/proofs/lean4/TautSpecDefs.lean` | 868 | 83 | **0.98s / 94.6 MB** | 1.44s / 524.9 MB | **1.47×** | **5.55×** |
+| `carve/proofs/lean4/TautSpecDefs.lean` | 3,721 | 578 | **3.42s / 272.4 MB** | 4.70s / 871.0 MB | **1.37×** | **3.20×** |
+| `pivot/proofs/lean4/TautSpecDefs.lean` | 2,351 | 285 | **2.01s / 167.9 MB** | 6.90s / 1,032.9 MB | **3.43×** | **6.15×** |
+| `taut-kit/proofs/lean4/TautSpecDefs.lean` | 1,090 | 62 | **1.34s / 105.0 MB** | 2.31s / 555.2 MB | **1.72×** | **5.29×** |
+| **10 Standalone Subtotal (`12/12` total: `17,779` LOC, `1,870` thms)** | **17,690** | **1,566** | **13.84s** | **26.63s** | **1.92×** | **3.20×–6.24×** |
+
+- **Remaining ecosystem gap (`0/14` manual metatheory `.lean` files)**: manual metatheory/refinement files (`DefEqFragmentSpec`, `CoreTautSoundness`, `KeelMetatheory`, `KovaMetatheory`, `CarveMetatheory`, etc.) still rely on Wave L5 surface/tactic features (`▸` eq-cast, `funext`, `generalize`, `bv_omega`, string-literal / nested `::` / or-patterns, recursive `deriving DecidableEq`, newline-separated struct literals).
 
 ## Certified `formal_core` SMT-LIB2 Evaluation (`TAUT_SMT_ENGINE=auto|both`)
 

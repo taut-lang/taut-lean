@@ -530,4 +530,238 @@ theorem thm_demo_depth_4097_fuel_exhausted :
     (isDefEqRaw demoEnv demoArena 8 4097 [] 0 1).1 = .fuelExhausted := by
   decide
 
+/-!
+## Wave L4 Extensions: Prefix-Capped Parallel Checking & Sealed Base/Overlay Arena
+
+Machine-checked formalization of the two core Wave L4 kernel architectural invariants:
+1. **Prefix-capped frozen environment lookup (`envLookupCapped`)** matches exact sequential
+   export-order environment prefixes (`envLookupPrefix`), rejecting both self-references
+   (`j = k`, circular proofs) and forward references (`j > k`) by construction.
+2. **Sealed base + transient overlay arena (`SplitArena`)** isolates per-declaration
+   transient allocations in `ext` without mutating the shared frozen `base`, preserving
+   exact read semantics across push and O(1) rollback.
+-/
+
+/-- Indexed lookup returning `(decl_idx, body)` for the first entry matching `nm`. -/
+def listFindIdxEntry (decls : List (String × Option FExpr)) (nm : String) :
+    Option (Nat × Option FExpr) :=
+  match decls with
+  | [] => none
+  | (n, b) :: rest =>
+    if n == nm then
+      some (0, b)
+    else
+      match listFindIdxEntry rest nm with
+      | some (i, rb) => some (i + 1, rb)
+      | none         => none
+
+/-- Uniqueness invariant enforced by Phase 2a (`check_decl_common` duplicate-decl check). -/
+def NoDupDeclNames : List (String × Option FExpr) → Prop
+  | [] => True
+  | (n, _) :: rest => (∀ p ∈ rest, p.1 ≠ n) ∧ NoDupDeclNames rest
+
+/-- Sequential environment lookup at export step `k` (only declarations `0 .. k-1` exist). -/
+def envLookupPrefix (decls : List (String × Option FExpr)) (k : Nat) : FEnv :=
+  fun nm =>
+    match listFindIdxEntry (decls.take k) nm with
+    | some (_, b) => b
+    | none        => none
+
+/-- Parallel worker lookup on the full frozen environment capped at `env_visible_limit = k`
+    (mirrors `KernelState.env_lookup_idx` returning `-1` whenever `didx >= env_visible_limit`). -/
+def envLookupCapped (decls : List (String × Option FExpr)) (k : Nat) : FEnv :=
+  fun nm =>
+    match listFindIdxEntry decls nm with
+    | some (idx, b) => if idx < k then b else none
+    | none          => none
+
+theorem thm_listFindIdxEntry_take_eq
+    (decls : List (String × Option FExpr)) (k : Nat) (nm : String) :
+    (match listFindIdxEntry (decls.take k) nm with
+     | some (_, b) => b
+     | none        => none) =
+    (match listFindIdxEntry decls nm with
+     | some (idx, b) => if idx < k then b else none
+     | none          => none) := by
+  induction decls generalizing k with
+  | nil =>
+    simp [listFindIdxEntry]
+  | cons hd rest ih =>
+    cases hd with
+    | mk n b =>
+      cases k with
+      | zero =>
+        simp only [List.take_zero, listFindIdxEntry]
+        split <;> simp
+      | succ k' =>
+        simp only [List.take_succ_cons, listFindIdxEntry]
+        by_cases hnm : (n == nm) = true
+        · simp [hnm]
+        · have hnmf : (n == nm) = false := Bool.eq_false_iff.mpr hnm
+          simp only [hnmf, Bool.false_eq_true, ↓reduceIte]
+          have hsub := ih k'
+          cases h1 : listFindIdxEntry (rest.take k') nm <;>
+          cases h2 : listFindIdxEntry rest nm
+          · simp
+          · rename_i p2
+            cases p2 with
+            | mk i2 b2 =>
+              simp only [h1, h2] at hsub
+              simp only [Nat.succ_lt_succ_iff]
+              exact hsub
+          · rename_i p1
+            cases p1 with
+            | mk i1 b1 =>
+              simp only [h1, h2] at hsub
+              exact hsub
+          · rename_i p1 p2
+            cases p1 with
+            | mk i1 b1 =>
+              cases p2 with
+              | mk i2 b2 =>
+                simp only [h1, h2] at hsub
+                simp only [Nat.succ_lt_succ_iff]
+                exact hsub
+
+/-- Prefix-Capped Lookup Equivalence (`thm_capped_env_equiv_prefix`):
+    looking up in the full frozen `Environment` with `env_visible_limit = k` is
+    extensionally identical to looking up in the sequential prefix `decls.take k`. -/
+theorem thm_capped_env_equiv_prefix
+    (decls : List (String × Option FExpr)) (k : Nat) :
+    envLookupCapped decls k = envLookupPrefix decls k := by
+  funext nm
+  unfold envLookupCapped envLookupPrefix
+  exact (thm_listFindIdxEntry_take_eq decls k nm).symm
+
+theorem thm_listFindIdxEntry_none_of_forall_ne
+    (decls : List (String × Option FExpr)) (nm : String)
+    (h : ∀ p ∈ decls, p.1 ≠ nm) :
+    listFindIdxEntry decls nm = none := by
+  induction decls with
+  | nil => rfl
+  | cons hd rest ih =>
+    cases hd with
+    | mk n b =>
+      have hne : n ≠ nm := h (n, b) (List.mem_cons_self ..)
+      have hbeq : (n == nm) = false := beq_eq_false_iff_ne.mpr hne
+      simp only [listFindIdxEntry, hbeq, Bool.false_eq_true, ↓reduceIte]
+      have hrest : ∀ p ∈ rest, p.1 ≠ nm := fun p hp => h p (List.mem_cons_of_mem _ hp)
+      rw [ih hrest]
+
+theorem thm_listFindIdxEntry_at_index
+    (decls : List (String × Option FExpr)) (j : Nat)
+    (hj : j < decls.length)
+    (hnodup : NoDupDeclNames decls) :
+    listFindIdxEntry decls (decls[j]'hj).1 = some (j, (decls[j]'hj).2) := by
+  induction decls generalizing j with
+  | nil => cases hj
+  | cons hd rest ih =>
+    cases hd with
+    | mk n b =>
+      cases j with
+      | zero =>
+        simp [listFindIdxEntry]
+      | succ j' =>
+        have hj' : j' < rest.length := Nat.lt_of_succ_lt_succ hj
+        have hmem : rest[j']'hj' ∈ rest := List.getElem_mem hj'
+        have hne : (rest[j']'hj').1 ≠ n := hnodup.1 _ hmem
+        have hbeq : (n == (rest[j']'hj').1) = false := beq_eq_false_iff_ne.mpr (Ne.symm hne)
+        simp only [List.getElem_cons_succ, listFindIdxEntry, hbeq, Bool.false_eq_true, ↓reduceIte]
+        rw [ih j' hj' hnodup.2]
+
+/-- Circular-Proof & Forward-Reference Rejection (`thm_capped_env_rejects_self_and_forward`):
+    under unique declaration names (`NoDupDeclNames`), any declaration at index `j ≥ k`
+    (both self `j = k` and forward `j > k`) is strictly invisible (`none`) when checking
+    declaration `k` in parallel! -/
+theorem thm_capped_env_rejects_self_and_forward
+    (decls : List (String × Option FExpr)) (k j : Nat)
+    (hj : j < decls.length) (hjk : k ≤ j)
+    (hnodup : NoDupDeclNames decls) :
+    envLookupCapped decls k (decls[j]'hj).1 = none := by
+  unfold envLookupCapped
+  rw [thm_listFindIdxEntry_at_index decls j hj hnodup]
+  have hnotlt : ¬ (j < k) := Nat.not_lt.mpr hjk
+  simp [hnotlt]
+
+/-- Parallel Definitional Equality Soundness (`thm_parallel_def_eq_equiv_seq`):
+    a parallel worker verifying theorem `k` against the frozen full environment with
+    `env_visible_limit = k` produces the exact same `isDefEqCore` outcome as sequential
+    checking at step `k`, and any `.eqTrue` witnesses `DefEqSpec` in the prefix env. -/
+theorem thm_parallel_def_eq_equiv_seq
+    (decls : List (String × Option FExpr)) (k fuel : Nat) (a b : FExpr) :
+    isDefEqCore (envLookupCapped decls k) fuel a b =
+      isDefEqCore (envLookupPrefix decls k) fuel a b := by
+  rw [thm_capped_env_equiv_prefix decls k]
+
+theorem thm_parallel_def_eq_sound
+    (decls : List (String × Option FExpr)) (k fuel : Nat) (a b : FExpr)
+    (h : isDefEqCore (envLookupCapped decls k) fuel a b = .eqTrue) :
+    DefEqSpec (envLookupPrefix decls k) a b := by
+  rw [thm_capped_env_equiv_prefix decls k] at h
+  exact thm_isDefEqCore_sound (envLookupPrefix decls k) fuel a b h
+
+/-- Sealed Base + Transient Overlay Arena (`SplitArena`) modeling `ExprArena`
+    (`nodes_raw` immutable base + `ext_raw` thread-local transient overlay). -/
+structure SplitArena (α : Type) where
+  base : List α
+  ext  : List α
+
+def SplitArena.len {α : Type} (a : SplitArena α) : Nat :=
+  a.base.length + a.ext.length
+
+def SplitArena.read {α : Type} (a : SplitArena α) (i : Nat) : Option α :=
+  if i < a.base.length then a.base[i]? else a.ext[i - a.base.length]?
+
+def SplitArena.push {α : Type} (a : SplitArena α) (v : α) : SplitArena α :=
+  { base := a.base, ext := a.ext ++ [v] }
+
+def SplitArena.rollback {α : Type} (a : SplitArena α) : SplitArena α :=
+  { base := a.base, ext := [] }
+
+/-- Pushing a transient node NEVER mutates the frozen `base` list. -/
+theorem thm_split_arena_push_base_unchanged {α : Type} (a : SplitArena α) (v : α) :
+    (a.push v).base = a.base :=
+  rfl
+
+/-- Pushing a transient node preserves every existing read at `i < a.len`. -/
+theorem thm_split_arena_push_preserves_old {α : Type} (a : SplitArena α) (v : α)
+    (i : Nat) (hi : i < a.len) :
+    (a.push v).read i = a.read i := by
+  unfold SplitArena.read SplitArena.push
+  dsimp only
+  by_cases hbase : i < a.base.length
+  · simp [hbase]
+  · simp only [hbase, ↓reduceIte]
+    have hge : a.base.length ≤ i := Nat.le_of_not_lt hbase
+    have hlt : i - a.base.length < a.ext.length := by
+      unfold SplitArena.len at hi
+      omega
+    rw [List.getElem?_append_left hlt]
+
+/-- Reading the newly pushed slot `a.len` returns `some v`. -/
+theorem thm_split_arena_push_read_new {α : Type} (a : SplitArena α) (v : α) :
+    (a.push v).read a.len = some v := by
+  unfold SplitArena.read SplitArena.push SplitArena.len
+  dsimp only
+  have hnotlt : ¬ (a.base.length + a.ext.length < a.base.length) := by omega
+  simp only [hnotlt, ↓reduceIte]
+  have hsub : a.base.length + a.ext.length - a.base.length = a.ext.length := by omega
+  rw [hsub]
+  simp
+
+/-- O(1) Rollback preserves every base read (`i < a.base.length`) and drops every
+    transient read (`i ≥ a.base.length`). -/
+theorem thm_split_arena_rollback_preserves_base {α : Type} (a : SplitArena α) (i : Nat)
+    (hi : i < a.base.length) :
+    a.rollback.read i = a.read i := by
+  unfold SplitArena.read SplitArena.rollback
+  simp [hi]
+
+theorem thm_split_arena_rollback_drops_ext {α : Type} (a : SplitArena α) (i : Nat)
+    (hi : a.base.length ≤ i) :
+    a.rollback.read i = none := by
+  unfold SplitArena.read SplitArena.rollback
+  have hnotlt : ¬ (i < a.base.length) := Nat.not_lt.mpr hi
+  simp [hnotlt]
+
 end DefEqFragmentSpec

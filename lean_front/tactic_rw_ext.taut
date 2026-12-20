@@ -57,6 +57,12 @@ pure fn replace_same_cond_ites(
             }
         }
     }
+    if front_expr_eq(ks, e, dec_inst, 0) {
+        if mode == 0 { return arg_e }
+        let ctor_nm = if mode == 1 { "Decidable.isTrue" } else { "Decidable.isFalse" }
+        let ctor_c = ks.exprs.mk_const0(ks.names.intern_dotted(ctor_nm))
+        return ks.exprs.mk_apps(ctor_c, [cond, arg_e])
+    }
     let nd = ks.exprs.node(e)
     match nd.tag {
         App => {
@@ -266,6 +272,51 @@ impl Elaborator {
         Ok(true)
     }
 
+    pub pure fn tac_rcases_rec(
+        inout self,
+        hyp_name Text,
+        names List[Text],
+        inout ts TacticState,
+        depth Int
+    ) Result[Bool, FrontError] {
+        if depth > 16 || ts.goals.len() == 0 { return Ok(true) }
+        let fv = match ts.hyp_fvar(self.ks, hyp_name) { Ok(f) => f Err(_) => return Ok(true) }
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+        let ld = match lctx.find_by_fvar(fv) { Some(d) => d None => return Ok(true) }
+        let w = ts.mctx.whnf_meta(self.ks, ld.ty)
+        let (h, _) = self.ks.exprs.unwind_app(w)
+        let hnd = self.ks.exprs.node(h)
+        if hnd.tag == Const && self.ks.names.format(NameId.from(hnd.a.as(Int))) == "Or" {
+            let n_br = match ts.cases(self.ks, fv) { Ok(n) => n Err(me) => return Err(FrontError.from_meta(me)) }
+            let all_goals = ts.goals
+            var tail List[MVarId] = []
+            var br_goals List[MVarId] = []
+            for gi, gg in all_goals {
+                if gi < n_br { br_goals.push(gg) } else { tail.push(gg) }
+            }
+            var out_goals List[MVarId] = []
+            for bi, bg in br_goals {
+                ts.goals = [bg]
+                let leaf_nm = if bi < names.len() {
+                    names[bi]
+                } else if names.len() > 0 {
+                    names[0]
+                } else {
+                    "_heq"
+                }
+                self.rename_goal_tail_hyps(ts, [leaf_nm])
+                if names.len() <= 1 || bi >= names.len() {
+                    discard self.tac_rcases_rec(leaf_nm, names, ts, wrapping { depth + 1 })?
+                }
+                for _, rg in ts.goals { out_goals.push(rg) }
+            }
+            for _, tg in tail { out_goals.push(tg) }
+            ts.goals = out_goals
+            return Ok(true)
+        }
+        Ok(true)
+    }
+
     pub pure fn tac_rcases_dispatch(
         inout self,
         arena AstArena,
@@ -276,10 +327,19 @@ impl Elaborator {
             return self.tac_rcases_generalize(arena, nd.name, nd.term, nd.names, ts)
         }
         let tgt_nd = arena.term(nd.term)
-        if tgt_nd.kind != TmIdent {
-            return Err(FrontError.new(FrontTacticError, "rcases expects hypothesis name", nd.line, nd.col))
+        var hyp_nm = ""
+        if tgt_nd.kind == TmIdent && ts.hyp_fvar(self.ks, tgt_nd.text_val).is_ok() {
+            hyp_nm = tgt_nd.text_val
+        } else {
+            let (ve, vty) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+            hyp_nm = "_rc_val"
+            discard match ts.have_stmt(self.ks, hyp_nm, vty) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
+            match ts.exact(self.ks, ve) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
         }
-        let fv = match ts.hyp_fvar(self.ks, tgt_nd.text_val) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
+        if nd.has_rpat {
+            return self.tac_rcases_pat(hyp_nm, arena, nd.rpat, ts, 0)
+        }
+        let fv = match ts.hyp_fvar(self.ks, hyp_nm) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
         let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
         match lctx.find_by_fvar(fv) {
             Some(ld) => {
@@ -297,7 +357,109 @@ impl Elaborator {
             }
             None => {}
         }
-        self.tac_rcases_rec(tgt_nd.text_val, nd.names, ts, 0)
+        self.tac_rcases_rec(hyp_nm, nd.names, ts, 0)
+    }
+
+    /// 0-axiom `suffices h : P by t`: proves the current goal from `h : P` using `t`, leaving `⊢ P`.
+    pub pure fn tac_suffices(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        let prop = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        let (p_ty, _) = self.elab_term_in_goal(arena, nd.term, ts, Some(prop))?
+        let prev_tail_len = if ts.goals.len() > 0 { wrapping { ts.goals.len() - 1 } } else { 0 }
+        discard match ts.have_stmt(self.ks, nd.name, p_ty) {
+            Ok(f) => f
+            Err(me) => return Err(FrontError.from_meta(me))
+        }
+        // `have_stmt` places `[g_P, g_G, ...tail]`; run `by` block on `g_G`, then return `[g_P, ...tail]`.
+        if ts.goals.len() < 2 {
+            return Err(FrontError.new(FrontTacticError, "suffices: missing subgoals", nd.line, nd.col))
+        }
+        let g_p = ts.goals[0]
+        let g_g = ts.goals[1]
+        var tail List[MVarId] = []
+        var gi = 2
+        while gi < ts.goals.len() {
+            tail.push(ts.goals[gi])
+            gi = wrapping { gi + 1 }
+        }
+        discard prev_tail_len
+        ts.goals = [g_g]
+        if nd.sub_tacs.len() > 0 {
+            discard self.exec_tactic(arena, nd.sub_tacs[0], ts)?
+        }
+        if ts.goals.len() > 0 {
+            return Err(FrontError.new(FrontTacticError, "suffices: proof of goal from hypothesis did not close goal", nd.line, nd.col))
+        }
+        var out List[MVarId] = [g_p]
+        for _, tg in tail { out.push(tg) }
+        ts.goals = out
+        Ok(true)
+    }
+
+    /// 0-axiom `injection h [with h1 ...]`: extracts constructor field equalities via `cases h` / `noConfusion`.
+    pub pure fn tac_injection(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        let (he, hty) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+        let hw = ts.mctx.whnf_meta(self.ks, hty)
+        let (hh, hargs) = self.ks.exprs.unwind_app(hw)
+        let hnd = self.ks.exprs.node(hh)
+        if hnd.tag != Const || NameId.from(hnd.a.as(Int)) != self.ks.wk.eq_ty || hargs.len() != 3 {
+            return Err(FrontError.new(FrontTacticError, "injection: hypothesis is not an equality", nd.line, nd.col))
+        }
+        let lhs = ts.mctx.whnf_meta(self.ks, hargs[1])
+        let rhs = ts.mctx.whnf_meta(self.ks, hargs[2])
+        let (lh, largs) = self.ks.exprs.unwind_app(lhs)
+        let (rh, rargs) = self.ks.exprs.unwind_app(rhs)
+        let lnd = self.ks.exprs.node(lh)
+        let rnd = self.ks.exprs.node(rh)
+        if lnd.tag != Const || rnd.tag != Const || NameId.from(lnd.a.as(Int)) != NameId.from(rnd.a.as(Int)) {
+            return Err(FrontError.new(FrontTacticError, "injection: mismatched constructors", nd.line, nd.col))
+        }
+        let cnm = NameId.from(lnd.a.as(Int))
+        let cdidx = self.ks.env.lookup_idx(cnm)
+        if cdidx < 0 || self.ks.env.decl_kinds[cdidx] != 6u8 {
+            return Err(FrontError.new(FrontTacticError, "injection: head is not a constructor", nd.line, nd.col))
+        }
+        let cinfo = self.ks.env.ctor_infos[self.ks.env.get_decl(cdidx).aux_idx]
+        if largs.len() != rargs.len() || largs.len() < wrapping { cinfo.num_params + cinfo.num_fields } {
+            return Err(FrontError.new(FrontTacticError, "injection: constructor arity mismatch", nd.line, nd.col))
+        }
+        // For single-constructor structures (e.g. `Prod`, `Subtype`), project each field with `congrArg`!
+        let ind_didx = self.ks.env.lookup_idx(cinfo.induct)
+        let iinfo = self.ks.env.ind_infos[self.ks.env.get_decl(ind_didx).aux_idx]
+        if iinfo.is_structure_like && iinfo.ctors.len() == 1 {
+            let u_ty = match ts.mctx.ensure_sort_meta(self.ks, hargs[0]) { Ok(u) => u Err(me) => return Err(FrontError.from_meta(me)) }
+            var fi = 0
+            while fi < cinfo.num_fields {
+                let a_i = largs[wrapping { cinfo.num_params + fi }]
+                let b_i = rargs[wrapping { cinfo.num_params + fi }]
+                let f_ty = match ts.mctx.infer_type_meta(self.ks, a_i) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
+                let u_f = match ts.mctx.ensure_sort_meta(self.ks, f_ty) { Ok(u) => u Err(me) => return Err(FrontError.from_meta(me)) }
+                let pf_fv = self.ks.lctx.push_decl(hargs[0])
+                let pf_e = self.ks.exprs.mk_fvar(pf_fv)
+                let proj_e = self.ks.exprs.mk_proj(cinfo.induct, fi, pf_e)
+                let abs_proj = self.ks.exprs.abstract_fvars(proj_e, [pf_fv])
+                let proj_fn = self.ks.exprs.mk_lam(self.ks.names.anon(), hargs[0], abs_proj, Default)
+                let ca_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("congrArg"), [u_ty, u_f], self.ks.levels)
+                let eq_pf = self.ks.exprs.mk_apps(ca_c, [hargs[0], f_ty, hargs[1], hargs[2], proj_fn, he])
+                let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_f], self.ks.levels)
+                let eq_ty = self.ks.exprs.mk_apps(eq_c, [f_ty, a_i, b_i])
+                let h_nm = if fi < nd.names.len() { nd.names[fi] } else { "_inj_" ++ text.from_int(fi) }
+                discard match ts.have_stmt(self.ks, h_nm, eq_ty) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
+                match ts.exact(self.ks, eq_pf) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
+                fi = fi + 1
+            }
+            return Ok(true)
+        }
+        Err(FrontError.new(FrontTacticError, "injection: non-structure constructor requires noConfusion", nd.line, nd.col))
     }
 
     /// Elaborates a `rw` rule term while deferring any `(by ...)` tactic arguments into
@@ -466,6 +628,44 @@ impl Elaborator {
     ) Result[Bool, FrontError] {
         let snap = ts.save()
         let (le, deferred) = self.elab_rw_rule_deferred(arena, tid, ts)?
+        // Do not let `Bool` equality lemmas (`Bool.eq_iff_iff.mpr`) unfold arithmetic comparisons (`≤`/`<`) into `Eq Bool`
+        match ts.goal_target(self.ks) {
+            Ok(gt0) => {
+                let gtw = ts.mctx.whnf_meta_core(self.ks, gt0, 0)
+                let (gh, _) = self.ks.exprs.unwind_app(gtw)
+                let ghnd = self.ks.exprs.node(gh)
+                if ghnd.tag == Const && self.ks.names.format(NameId.from(ghnd.a.as(Int))).match(
+                    "Nat.le" | "Nat.lt" | "Int.le" | "Int.lt" | "LE.le" | "LT.lt" | "GE.ge" | "GT.gt"
+                ) {
+                    match ts.mctx.infer_type_meta(self.ks, le) {
+                        Ok(mut_lty) => {
+                            var cur_lty = mut_lty
+                            var g = 0
+                            while g < 24 {
+                                cur_lty = ts.mctx.whnf_meta_core(self.ks, cur_lty, 0)
+                                let nd = self.ks.exprs.node(cur_lty)
+                                if nd.tag != ForallE { break }
+                                cur_lty = ExprId.from(nd.b.as(Int))
+                                g = wrapping { g + 1 }
+                            }
+                            let (lh, largs) = self.ks.exprs.unwind_app(cur_lty)
+                            let lhnd = self.ks.exprs.node(lh)
+                            if lhnd.tag == Const && NameId.from(lhnd.a.as(Int)) == self.ks.wk.eq_ty
+                                && largs.len() == 3 {
+                                let aty = ts.mctx.whnf_meta_core(self.ks, largs[0], 0)
+                                let and0 = self.ks.exprs.node(aty)
+                                if and0.tag == Const && NameId.from(and0.a.as(Int)) == self.ks.wk.bool_ty {
+                                    ts.restore(snap)
+                                    return Err(FrontError.at0(FrontTacticError, "apply: Bool equality lemma does not match comparison goal"))
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
         match ts.apply(self.ks, le) {
             Ok(_) => {}
             Err(me) => {
@@ -493,7 +693,23 @@ impl Elaborator {
             discard self.tac_rw_one_rule(arena, r, at_target, ts)?
         }
         if at_target.len() == 0 && ts.goals.len() > 0 {
-            discard ts.rfl(self.ks)
+            var can_rfl = true
+            match ts.goal_target(self.ks) {
+                Ok(gt) => {
+                    let gtw = ts.mctx.whnf_meta_core(self.ks, gt, 0)
+                    let (gh, gargs) = self.ks.exprs.unwind_app(gtw)
+                    let ghnd = self.ks.exprs.node(gh)
+                    if ghnd.tag == Const && NameId.from(ghnd.a.as(Int)) == self.ks.wk.eq_ty && gargs.len() == 3 {
+                        let (th, _) = self.ks.exprs.unwind_app(gargs[0])
+                        let thnd = self.ks.exprs.node(th)
+                        if thnd.tag == Const && self.ks.names.format(NameId.from(thnd.a.as(Int))) == "BitVec" {
+                            can_rfl = front_expr_eq(self.ks, gargs[1], gargs[2], 0)
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            if can_rfl { discard ts.rfl(self.ks) }
         }
         Ok(true)
     }

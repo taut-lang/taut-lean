@@ -2,11 +2,57 @@
 // Lean 4.x `exists`, `let`, `have`, `if`/`dite`, `⟨...⟩`, `{ ... }`, `[...]` & Tuple Elaboration.
 
 import std.text
-import taut_lean.formal_base.{NameId, ExprId, FVarId, BinderInfo}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{InstanceSynth}
+import taut_lean.lean_meta.{InstanceSynth, Unifier}
 
 impl Elaborator {
+    /// Standard Lean 4 expected-type coercions (`Nat -> Int`, `Bool -> Prop` via `b = true`).
+    pure fn coerce_to_expected_impl(
+        inout self,
+        e ExprId,
+        ty ExprId,
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        match expected {
+            None => Ok((e, ty))
+            Some(exp0) => {
+                let exp = self.mctx.instantiate_mvars(self.ks, exp0)
+                let ty_i = self.mctx.instantiate_mvars(self.ks, ty)
+                var u = Unifier.default()
+                match u.is_def_eq_meta(self.mctx, self.ks, ty_i, exp) {
+                    Ok(true) => return Ok((e, exp))
+                    _ => {}
+                }
+                let tw = self.mctx.whnf_meta(self.ks, ty_i)
+                let ew = self.mctx.whnf_meta(self.ks, exp)
+                let tnd = self.ks.exprs.node(tw)
+                let end_nd = self.ks.exprs.node(ew)
+                // Automatic Lean 4 `Nat -> Int` coercion (`Int.ofNat`)
+                if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.nat
+                    && end_nd.tag == Const && self.ks.names.format(NameId.from(end_nd.a.as(Int))) == "Int"
+                {
+                    let ofnat = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.ofNat"))
+                    return Ok((self.ks.exprs.mk_app(ofnat, e), exp))
+                }
+                // Automatic Lean 4 `Coe Bool Prop` coercion (`b => Eq.{1} Bool b Bool.true`)
+                if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.bool_ty && end_nd.tag == Sort {
+                    let lv_norm = self.ks.levels.normalize(LevelId.from(end_nd.a.as(Int)))
+                    if self.ks.levels.is_zero(lv_norm) {
+                        let l1 = self.ks.levels.mk_nat(1)
+                        let eqc = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [l1], self.ks.levels)
+                        let bc = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+                        let bt = self.ks.exprs.mk_const0(self.ks.wk.bool_true)
+                        return Ok((self.ks.exprs.mk_apps(eqc, [bc, e, bt]), exp))
+                    }
+                }
+                discard self.unify_types(ty_i, exp, line, col)?
+                Ok((e, exp))
+            }
+        }
+    }
     pure fn elab_exists(
         inout self,
         arena AstArena,
@@ -101,7 +147,10 @@ impl Elaborator {
         let (val_e, val_ty) = self.elab_term(arena, nd.b, ann_ty)?
         let saved_len = self.local_vars.len()
         let fv = self.push_local_let(nd.text_val, val_ty, val_e)
-        let (body_e, body_ty) = self.elab_term(arena, nd.c, expected)?
+        let (body_e0, body_ty0) = self.elab_term(arena, nd.c, expected)?
+        discard self.solve_pending_insts()?
+        let body_e = self.mctx.instantiate_mvars(self.ks, body_e0)
+        let body_ty = self.mctx.instantiate_mvars(self.ks, body_ty0)
         self.pop_locals(saved_len)
         let nm = self.ks.names.intern_dotted(nd.text_val)
         let abs_body = self.ks.exprs.abstract_fvars(body_e, [fv])
@@ -187,12 +236,36 @@ impl Elaborator {
             let res = self.ks.exprs.mk_apps(dc, [tty, cond_prop, dec_inst, t_lam, e_lam])
             return self.coerce_to_expected(res, tty, expected, nd.line, nd.col)
         }
-        let (te, tty) = self.elab_term(arena, nd.b, expected)?
-        let (ee, _) = self.elab_term(arena, nd.c, Some(tty))?
+        let (te, tty, ee) = if expected.is_none()
+            && arena.term(nd.b).kind == TmNatLit
+            && arena.term(nd.c).kind != TmNatLit
+        {
+            let (e1, ety) = self.elab_term(arena, nd.c, None)?
+            let (t1, _) = self.elab_term(arena, nd.b, Some(ety))?
+            (t1, ety, e1)
+        } else {
+            let (t1, t1ty) = self.elab_term(arena, nd.b, expected)?
+            let (e1, _) = self.elab_term(arena, nd.c, Some(t1ty))?
+            (t1, t1ty, e1)
+        }
         let u = self.ensure_sort_u(tty)?
         let ic = self.ks.exprs.mk_const(self.ks.names.intern_dotted("ite"), [u], self.ks.levels)
         let res = self.ks.exprs.mk_apps(ic, [tty, cond_prop, dec_inst, te, ee])
         self.coerce_to_expected(res, tty, expected, nd.line, nd.col)
+    }
+
+    /// Lean 4 `Coe Bool Prop` coercion for type/binder positions (`(h : b)`, `b → P`, `∀ (h : b), P`).
+    pure fn coerce_bool_to_prop_if_bool(inout self, e ExprId, ty ExprId) ExprId {
+        let tw = self.mctx.whnf_meta(self.ks, ty)
+        let tnd = self.ks.exprs.node(tw)
+        if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.bool_ty {
+            let u1 = self.ks.levels.mk_nat(1)
+            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u1], self.ks.levels)
+            let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+            let btrue = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Bool.true"))
+            return self.ks.exprs.mk_apps(eq_c, [bool_c, e, btrue])
+        }
+        e
     }
 
     pure fn elab_anon_ctor(
