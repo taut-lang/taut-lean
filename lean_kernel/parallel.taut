@@ -186,59 +186,129 @@ impl KernelState {
     /// Verifies all parsed declarations using `num_threads` worker threads (`<= 1` runs the
     /// exact sequential path; `>= 2` parallelizes `def`/`opaque`/`thm` verification over a
     /// frozen shared environment with prefix-capped visibility `didx < item.decl_idx`).
+    /// Transactional: on ANY failure, rolls back `env` and counters atomically and reports
+    /// the exact lowest-export-index failure matching `--threads 1`.
     pub fn verify_parsed_decls_parallel(
         inout self,
         raw_decls List[RawDecl],
         raw_inds List[RawIndBlock],
         num_threads Int,
     ) Result[Bool, KernelError] {
+        let txn = self.snapshot_txn()
         if num_threads <= 1 {
-            return self.verify_parsed_decls(raw_decls, raw_inds)
+            match self.verify_parsed_decls(raw_decls, raw_inds) {
+                Ok(b) => return Ok(b)
+                Err(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
+            }
         }
         var pending List[PendingCheck] = []
         var n_thms = 0
         var n_defs = 0
         var n_opaques = 0
+        var p2a_err Option[KernelError] = None
         let n_decls = raw_decls.len()
         var i = 0
         while i < n_decls {
             let raw = raw_decls[i]
             let kt = raw.kind.tag()
             if kt == DK_THM {
-                let pc = self.register_pending_check(raw)?
-                pending.push(pc)
-                n_thms = wrapping { n_thms + 1 }
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_thms = wrapping { n_thms + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
             } else if kt == DK_DEF {
-                let pc = self.register_pending_check(raw)?
-                pending.push(pc)
-                n_defs = wrapping { n_defs + 1 }
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_defs = wrapping { n_defs + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
             } else if kt == DK_OPAQUE {
-                let pc = self.register_pending_check(raw)?
-                pending.push(pc)
-                n_opaques = wrapping { n_opaques + 1 }
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_opaques = wrapping { n_opaques + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
             } else if kt == DK_IND {
                 let blk = raw_inds[raw.ind_idx]
-                discard self.check_inductive_block(blk)?
+                match self.check_inductive_block(blk) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
             } else if kt == DK_AXIOM {
-                discard self.check_axiom(raw)?
+                match self.check_axiom(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
             } else if kt == DK_QUOT {
-                discard self.check_quot(raw)?
+                match self.check_quot(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
             } else {
-                return Err(parse_err("unexpected raw decl kind"))
+                p2a_err = Some(parse_err("unexpected raw decl kind"))
+                break
             }
             i = wrapping { i + 1 }
         }
         self.reset_per_decl()
         let n_items = pending.len()
         if n_items == 0 {
-            return Ok(true)
+            match p2a_err {
+                Some(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
+                None => return Ok(true)
+            }
         }
+        // Short-circuit <= 1 item (or 1 worker) sequentially without `sync.Frozen` allocation.
         let workers = if num_threads < n_items { num_threads } else { n_items }
         if workers <= 1 {
             var pi = 0
             while pi < n_items {
-                discard self.check_pending_with_limit(pending[pi])?
+                match self.check_pending_with_limit(pending[pi]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.rollback_txn(txn)
+                        return Err(e)
+                    }
+                }
                 pi = wrapping { pi + 1 }
+            }
+            match p2a_err {
+                Some(e) => {
+                    self.rollback_txn(txn)
+                    return Err(e)
+                }
+                None => {}
             }
             self.checked_thms = wrapping { self.checked_thms + n_thms }
             self.checked_defs = wrapping { self.checked_defs + n_defs }
@@ -307,8 +377,19 @@ impl KernelState {
         }
         if first_fail >= 0 {
             let item = frozen_base.get().items[first_fail]
-            discard self.check_pending_with_limit(item)?
-            return Err(self.err(TypeMismatch, "declaration verification failed"))
+            let err_out = match self.check_pending_with_limit(item) {
+                Ok(_) => self.err(TypeMismatch, "declaration verification failed")
+                Err(e) => e
+            }
+            self.rollback_txn(txn)
+            return Err(err_out)
+        }
+        match p2a_err {
+            Some(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+            None => {}
         }
         self.checked_thms = wrapping { self.checked_thms + n_thms }
         self.checked_defs = wrapping { self.checked_defs + n_defs }
@@ -325,10 +406,26 @@ impl KernelState {
         opts CheckOptions,
         num_threads Int,
     ) Result[CheckSummary, KernelError] {
+        if num_threads <= 1 {
+            return self.check_bundle_with_options(data, opts)
+        }
         self.configure_options(opts)
+        let txn = self.snapshot_txn()
         let (fmt_ver, records, raw_decls, raw_inds) = self.parse_bundle_bytes(data)?
-        discard self.verify_parsed_decls_parallel(raw_decls, raw_inds, num_threads)?
-        let ax_report = self.audit_axioms(opts.roots)?
+        match self.verify_parsed_decls_parallel(raw_decls, raw_inds, num_threads) {
+            Ok(_) => {}
+            Err(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+        }
+        let ax_report = match self.audit_axioms(opts.roots) {
+            Ok(r) => r
+            Err(e) => {
+                self.rollback_txn(txn)
+                return Err(e)
+            }
+        }
         Ok(CheckSummary {
                 format_version = fmt_ver,
                 records_parsed = records,

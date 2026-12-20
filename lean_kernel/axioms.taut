@@ -1,10 +1,20 @@
 // lean_kernel/axioms.taut
-// O(V + E) Memoized Transitive Axiom Budget Auditor (Strict Mode vs Compatible Mode).
-// Computes exact transitive axiom sets for all root theorems in a single linear pass
-// over the declaration & expression DAG (using 63-bit axiom bitmasks with overflow fallback).
+// O(V + E) Tarjan-SCC Memoized Transitive Axiom Budget Auditor (Strict vs Compatible Mode).
+// Computes exact transitive axiom sets for all root theorems in a single linear pass over the
+// declaration graph & expression DAG (using 1-byte masks for <= 7 axioms, 62-bit masks for
+// 8..=62 axioms, and exact DFS fallback for > 62 axioms).
+//
+// Soundness invariant for cyclic graphs (e.g., mutual inductives / Ind <-> Ctor <-> Rec):
+//   - Declaration masks are ONLY finalized and cached when a Tarjan SCC root closes, at which
+//     point the union mask of the entire SCC is broadcast to every member of the SCC.
+//   - Expression nodes that transitively reach any active on-stack declaration (`low < INF`)
+//     are memoized ONLY in a call-local DAG table and NEVER written into the persistent
+//     expression mask cache, guaranteeing root-order-independent exactness matching DFS.
 
 import std.text
 import taut_lean.formal_base.{NameId, ExprId, ErrKind, KernelError, IntCache}
+
+const AUDIT_INF_LOW Int = 1073741823
 
 pub record RootAxiomInfo {
     pub root   Text
@@ -16,6 +26,152 @@ pub record AxiomAuditReport {
     pub roots_checked Int
     pub union_axioms  List[Text]
     pub per_root      List[RootAxiomInfo]
+}
+
+record AxiomAuditMemo {
+    ax_bit_by_decl List[Int]
+    use_u8         Bool
+    expr_u8        List[UInt8]
+    expr_i64       List[Int]
+    decl_mask      List[Int]
+    decl_index     List[Int]
+    decl_acc       List[Int]
+    on_stack       List[UInt8]
+    scc_stack      List[Int]
+    next_index     Int
+}
+
+impl AxiomAuditMemo {
+    pure fn new(n_decls Int, n_exprs Int, n_axs Int, ax_bit_by_decl List[Int]) AxiomAuditMemo {
+        let use_u8 = n_axs <= 7
+        AxiomAuditMemo {
+            ax_bit_by_decl,
+            use_u8,
+            expr_u8 = if use_u8 { List.filled(n_exprs, 255u8) } else { [] },
+            expr_i64 = if use_u8 { [] } else { List.filled(n_exprs, -1) },
+            decl_mask = List.filled(n_decls, -1),
+            decl_index = List.filled(n_decls, -1),
+            decl_acc = List.filled(n_decls, 0),
+            on_stack = List.filled(n_decls, 0u8),
+            scc_stack = [],
+            next_index = 0,
+        }
+    }
+
+    pure fn expr_get(self, eid Int) Int {
+        if eid < 0 { return -1 }
+        if self.use_u8 {
+            if eid < self.expr_u8.len() {
+                let b = self.expr_u8[eid]
+                return if b != 255u8 { b.as(Int) } else { -1 }
+            }
+            return -1
+        }
+        if eid < self.expr_i64.len() { self.expr_i64[eid] } else { -1 }
+    }
+
+    pure fn expr_set(inout self, eid Int, mask Int) {
+        if eid < 0 { return }
+        if self.use_u8 {
+            if eid < self.expr_u8.len() { self.expr_u8[eid] = (mask & 127).wrapping_as(UInt8) }
+        } else if eid < self.expr_i64.len() {
+            self.expr_i64[eid] = mask
+        }
+    }
+}
+
+record LocalExprMemo {
+    ids      List[Int]
+    masks    List[Int]
+    lows     List[Int]
+    tab_keys List[Int]
+    tab_vals List[Int]
+    tab_mask Int
+    used     Bool
+}
+
+impl LocalExprMemo {
+    pure fn new() LocalExprMemo {
+        LocalExprMemo { ids = [], masks = [], lows = [], tab_keys = [], tab_vals = [], tab_mask = 0, used = false }
+    }
+
+    pure fn hash_eid(eid Int) Int {
+        let a = wrapping { (eid ^ (eid >> 29)) * (-4658895280553007687) }
+        a ^ (a >> 32)
+    }
+
+    pure fn find_slot(self, eid Int) Int {
+        if !self.used { return -1 }
+        let n = self.ids.len()
+        if self.tab_keys.len() == 0 {
+            var i = 0
+            while i < n {
+                if self.ids[i] == eid { return i }
+                i = wrapping { i + 1 }
+            }
+            return -1
+        }
+        let mask = self.tab_mask
+        var p = LocalExprMemo.hash_eid(eid) & mask
+        while true {
+            let k = self.tab_keys[p]
+            if k < 0 { return -1 }
+            if k == eid { return self.tab_vals[p] }
+            p = wrapping { p + 1 } & mask
+        }
+        -1
+    }
+
+    pure fn rehash_table(inout self, new_cap Int) {
+        var ks = List.filled(new_cap, -1)
+        var vs = List.filled(new_cap, -1)
+        let mask = wrapping { new_cap - 1 }
+        var i = 0
+        while i < self.ids.len() {
+            let k = self.ids[i]
+            var p = LocalExprMemo.hash_eid(k) & mask
+            while ks[p] >= 0 {
+                p = wrapping { p + 1 } & mask
+            }
+            ks[p] = k
+            vs[p] = i
+            i = wrapping { i + 1 }
+        }
+        self.tab_keys = ks
+        self.tab_vals = vs
+        self.tab_mask = mask
+    }
+
+    pure fn set_val(inout self, eid Int, mask Int, low Int) {
+        let slot = self.ids.len()
+        self.ids.push(eid)
+        self.masks.push(mask)
+        self.lows.push(low)
+        if !self.used {
+            self.used = true
+        }
+        let n = self.ids.len()
+        if n == 9 {
+            self.rehash_table(32)
+        } else if n > 9 {
+            let cap = self.tab_keys.len()
+            if wrapping { n * 2 } >= cap {
+                self.rehash_table(wrapping { cap * 2 })
+            } else {
+                let tmask = self.tab_mask
+                var p = LocalExprMemo.hash_eid(eid) & tmask
+                while self.tab_keys[p] >= 0 {
+                    if self.tab_keys[p] == eid {
+                        self.tab_vals[p] = slot
+                        return
+                    }
+                    p = wrapping { p + 1 } & tmask
+                }
+                self.tab_keys[p] = eid
+                self.tab_vals[p] = slot
+            }
+        }
+    }
 }
 
 pure fn sort_dedup_texts(xs List[Text]) List[Text] {
@@ -82,21 +238,20 @@ impl KernelState {
         }
     }
 
-    pure fn expr_axiom_mask(
+    /// Computes `(mask, dep_low)` for expression `e` using iterative post-order traversal.
+    /// `dep_low == AUDIT_INF_LOW` means `e` depends exclusively on finalized declarations and
+    /// is permanently memoized; otherwise `e` reached an active SCC ancestor and stays local.
+    pure fn expr_axiom_mask_scc(
         self,
         e ExprId,
-        ax_bit_by_decl List[Int],
-        inout decl_mask List[Int],
-        inout expr_mask List[Int],
-    ) Int {
+        inout memo AxiomAuditMemo,
+    ) (Int, Int) {
         let eid = e.raw()
-        if eid >= 0 && eid < expr_mask.len() {
-            let cached = expr_mask[eid]
-            if cached >= 0 {
-                return cached
-            }
+        let c0 = memo.expr_get(eid)
+        if c0 >= 0 {
+            return (c0, AUDIT_INF_LOW)
         }
-        // Iterative explicit stack for post-order bitmask computation (zero recursion overflow!).
+        var loc = LocalExprMemo.new()
         var work List[Int] = [eid]
         while work.len() > 0 {
             let cur = match work.pop() {
@@ -104,42 +259,23 @@ impl KernelState {
                 None => { break }
             }
             if cur >= 0 {
-                if cur < expr_mask.len() && expr_mask[cur] >= 0 {
+                if memo.expr_get(cur) >= 0 || loc.find_slot(cur) >= 0 {
                     continue
                 }
                 let ce = ExprId.from(cur)
                 let tag = self.exprs.tag_code(ce)
                 if tag == TAG_CONST {
-                    let nm = NameId.from(self.exprs.field_a(ce))
-                    let didx = self.env.lookup_idx(nm)
-                    let m = if didx >= 0 {
-                        self.decl_axiom_mask(didx, ax_bit_by_decl, decl_mask, expr_mask)
-                    } else {
-                        0
-                    }
-                    if cur < expr_mask.len() {
-                        expr_mask[cur] = m
-                    }
+                    let didx = self.env.lookup_idx(NameId.from(self.exprs.field_a(ce)))
+                    let (m, l) = if didx >= 0 { self.decl_axiom_mask_scc(didx, memo) } else { (0, AUDIT_INF_LOW) }
+                    if l >= AUDIT_INF_LOW { memo.expr_set(cur, m) } else { loc.set_val(cur, m, l) }
                 } else if tag == TAG_NAT_VAL {
                     let didx = self.env.lookup_idx(self.wk.nat)
-                    let m = if didx >= 0 {
-                        self.decl_axiom_mask(didx, ax_bit_by_decl, decl_mask, expr_mask)
-                    } else {
-                        0
-                    }
-                    if cur < expr_mask.len() {
-                        expr_mask[cur] = m
-                    }
+                    let (m, l) = if didx >= 0 { self.decl_axiom_mask_scc(didx, memo) } else { (0, AUDIT_INF_LOW) }
+                    if l >= AUDIT_INF_LOW { memo.expr_set(cur, m) } else { loc.set_val(cur, m, l) }
                 } else if tag == TAG_STR_VAL {
                     let didx = self.env.lookup_idx(self.wk.string_ty)
-                    let m = if didx >= 0 {
-                        self.decl_axiom_mask(didx, ax_bit_by_decl, decl_mask, expr_mask)
-                    } else {
-                        0
-                    }
-                    if cur < expr_mask.len() {
-                        expr_mask[cur] = m
-                    }
+                    let (m, l) = if didx >= 0 { self.decl_axiom_mask_scc(didx, memo) } else { (0, AUDIT_INF_LOW) }
+                    if l >= AUDIT_INF_LOW { memo.expr_set(cur, m) } else { loc.set_val(cur, m, l) }
                 } else if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
                     work.push(wrapping { -1 - cur })
                     work.push(self.exprs.field_a(ce))
@@ -153,87 +289,144 @@ impl KernelState {
                     work.push(wrapping { -1 - cur })
                     work.push(self.exprs.field_a(ce))
                 } else {
-                    if cur < expr_mask.len() {
-                        expr_mask[cur] = 0
-                    }
+                    memo.expr_set(cur, 0)
                 }
             } else {
                 let id = wrapping { -1 - cur }
-                if id >= 0 && id < expr_mask.len() {
-                    if expr_mask[id] >= 0 {
-                        continue
-                    }
-                    let ie = ExprId.from(id)
-                    let tag = self.exprs.tag_code(ie)
-                    var m = 0
-                    if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
-                        let ia = self.exprs.field_a(ie)
-                        let ib = self.exprs.field_b(ie)
-                        let ma = if ia < expr_mask.len() && expr_mask[ia] >= 0 { expr_mask[ia] } else { 0 }
-                        let mb = if ib < expr_mask.len() && expr_mask[ib] >= 0 { expr_mask[ib] } else { 0 }
-                        m = ma | mb
-                    } else if tag == TAG_LET {
-                        let ia = self.exprs.field_a(ie)
-                        let ib = self.exprs.field_b(ie)
-                        let ic = self.exprs.field_c(ie)
-                        let ma = if ia < expr_mask.len() && expr_mask[ia] >= 0 { expr_mask[ia] } else { 0 }
-                        let mb = if ib < expr_mask.len() && expr_mask[ib] >= 0 { expr_mask[ib] } else { 0 }
-                        let mc = if ic < expr_mask.len() && expr_mask[ic] >= 0 { expr_mask[ic] } else { 0 }
-                        m = ma | mb | mc
-                    } else if tag == TAG_PROJ {
-                        let ia = self.exprs.field_a(ie)
-                        let ma = if ia < expr_mask.len() && expr_mask[ia] >= 0 { expr_mask[ia] } else { 0 }
-                        let tn = NameId.from(self.exprs.field_b(ie))
-                        let tdidx = self.env.lookup_idx(tn)
-                        let mt = if tdidx >= 0 {
-                            self.decl_axiom_mask(tdidx, ax_bit_by_decl, decl_mask, expr_mask)
-                        } else {
-                            0
-                        }
-                        m = ma | mt
-                    }
-                    expr_mask[id] = m
+                if id < 0 || memo.expr_get(id) >= 0 || loc.find_slot(id) >= 0 {
+                    continue
                 }
+                let ie = ExprId.from(id)
+                let tag = self.exprs.tag_code(ie)
+                var m = 0
+                var l = AUDIT_INF_LOW
+                if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                    let ia = self.exprs.field_a(ie)
+                    let ib = self.exprs.field_b(ie)
+                    let ca = memo.expr_get(ia)
+                    if ca >= 0 {
+                        m = m | ca
+                    } else {
+                        let sa = loc.find_slot(ia)
+                        if sa >= 0 {
+                            m = m | loc.masks[sa]
+                            if loc.lows[sa] < l { l = loc.lows[sa] }
+                        }
+                    }
+                    let cb = memo.expr_get(ib)
+                    if cb >= 0 {
+                        m = m | cb
+                    } else {
+                        let sb = loc.find_slot(ib)
+                        if sb >= 0 {
+                            m = m | loc.masks[sb]
+                            if loc.lows[sb] < l { l = loc.lows[sb] }
+                        }
+                    }
+                } else if tag == TAG_LET {
+                    let ia = self.exprs.field_a(ie)
+                    let ib = self.exprs.field_b(ie)
+                    let ic = self.exprs.field_c(ie)
+                    let ca = memo.expr_get(ia)
+                    if ca >= 0 {
+                        m = m | ca
+                    } else {
+                        let sa = loc.find_slot(ia)
+                        if sa >= 0 {
+                            m = m | loc.masks[sa]
+                            if loc.lows[sa] < l { l = loc.lows[sa] }
+                        }
+                    }
+                    let cb = memo.expr_get(ib)
+                    if cb >= 0 {
+                        m = m | cb
+                    } else {
+                        let sb = loc.find_slot(ib)
+                        if sb >= 0 {
+                            m = m | loc.masks[sb]
+                            if loc.lows[sb] < l { l = loc.lows[sb] }
+                        }
+                    }
+                    let cc = memo.expr_get(ic)
+                    if cc >= 0 {
+                        m = m | cc
+                    } else {
+                        let sc = loc.find_slot(ic)
+                        if sc >= 0 {
+                            m = m | loc.masks[sc]
+                            if loc.lows[sc] < l { l = loc.lows[sc] }
+                        }
+                    }
+                } else if tag == TAG_PROJ {
+                    let ia = self.exprs.field_a(ie)
+                    let ca = memo.expr_get(ia)
+                    if ca >= 0 {
+                        m = m | ca
+                    } else {
+                        let sa = loc.find_slot(ia)
+                        if sa >= 0 {
+                            m = m | loc.masks[sa]
+                            if loc.lows[sa] < l { l = loc.lows[sa] }
+                        }
+                    }
+                    let tdidx = self.env.lookup_idx(NameId.from(self.exprs.field_b(ie)))
+                    if tdidx >= 0 {
+                        let (mt, lt) = self.decl_axiom_mask_scc(tdidx, memo)
+                        m = m | mt
+                        if lt < l { l = lt }
+                    }
+                }
+                if l >= AUDIT_INF_LOW { memo.expr_set(id, m) } else { loc.set_val(id, m, l) }
             }
         }
-        if eid >= 0 && eid < expr_mask.len() && expr_mask[eid] >= 0 {
-            expr_mask[eid]
-        } else {
-            0
-        }
+        let fin = memo.expr_get(eid)
+        if fin >= 0 { return (fin, AUDIT_INF_LOW) }
+        let sl = loc.find_slot(eid)
+        if sl >= 0 { (loc.masks[sl], loc.lows[sl]) } else { (0, AUDIT_INF_LOW) }
     }
 
-    pure fn decl_axiom_mask(
+    /// Tarjan SCC declaration mask closure: returns `(mask, lowlink)` where `lowlink == AUDIT_INF_LOW`
+    /// once `didx`'s SCC has closed and broadcast the exact union mask to every SCC member.
+    pure fn decl_axiom_mask_scc(
         self,
         didx Int,
-        ax_bit_by_decl List[Int],
-        inout decl_mask List[Int],
-        inout expr_mask List[Int],
-    ) Int {
-        if didx < 0 || didx >= decl_mask.len() {
-            return 0
+        inout memo AxiomAuditMemo,
+    ) (Int, Int) {
+        if didx < 0 || didx >= memo.decl_mask.len() {
+            return (0, AUDIT_INF_LOW)
         }
-        let cached = decl_mask[didx]
+        let cached = memo.decl_mask[didx]
         if cached >= 0 {
-            return cached
+            return (cached, AUDIT_INF_LOW)
         }
-        if cached == -2 {
-            // Cycle guard (mutual inductive / recursor references)
-            return 0
+        if memo.on_stack[didx] == 1u8 {
+            return (0, memo.decl_index[didx])
         }
-        decl_mask[didx] = -2
+        let my_idx = memo.next_index
+        memo.next_index = wrapping { my_idx + 1 }
+        memo.decl_index[didx] = my_idx
+        memo.decl_acc[didx] = 0
+        memo.on_stack[didx] = 1u8
+        memo.scc_stack.push(didx)
+
         let decl = self.env.get_decl(didx)
         let dk = self.env.decl_kinds[didx]
         var mask = 0
+        var low = my_idx
         if dk == DK_AXIOM {
-            let bit = ax_bit_by_decl[didx]
-            if bit >= 0 && bit < 62 {
+            let bit = memo.ax_bit_by_decl[didx]
+            let max_bit = if memo.use_u8 { 7 } else { 62 }
+            if bit >= 0 && bit < max_bit {
                 mask = mask | (1 << bit)
             }
         }
-        mask = mask | self.expr_axiom_mask(decl.ty, ax_bit_by_decl, decl_mask, expr_mask)
+        let (tm, tl) = self.expr_axiom_mask_scc(decl.ty, memo)
+        mask = mask | tm
+        if tl < low { low = tl }
         if decl.has_val {
-            mask = mask | self.expr_axiom_mask(decl.val, ax_bit_by_decl, decl_mask, expr_mask)
+            let (vm, vl) = self.expr_axiom_mask_scc(decl.val, memo)
+            mask = mask | vm
+            if vl < low { low = vl }
         }
         if dk == DK_IND {
             let info = self.env.ind_infos[decl.aux_idx]
@@ -241,203 +434,63 @@ impl KernelState {
             while i < info.ctors.len() {
                 let cd = self.env.lookup_idx(info.ctors[i])
                 if cd >= 0 {
-                    mask = mask | self.decl_axiom_mask(cd, ax_bit_by_decl, decl_mask, expr_mask)
+                    let (cm, cl) = self.decl_axiom_mask_scc(cd, memo)
+                    mask = mask | cm
+                    if cl < low { low = cl }
                 }
                 i = wrapping { i + 1 }
             }
         } else if dk == DK_CTOR {
-            let info = self.env.ctor_infos[decl.aux_idx]
-            let id = self.env.lookup_idx(info.induct)
+            let id = self.env.lookup_idx(self.env.ctor_infos[decl.aux_idx].induct)
             if id >= 0 {
-                mask = mask | self.decl_axiom_mask(id, ax_bit_by_decl, decl_mask, expr_mask)
+                let (im, il) = self.decl_axiom_mask_scc(id, memo)
+                mask = mask | im
+                if il < low { low = il }
             }
         } else if dk == DK_REC {
             let info = self.env.rec_infos[decl.aux_idx]
             var i = 0
             while i < info.rules.len() {
-                mask = mask | self.expr_axiom_mask(info.rules[i].rhs, ax_bit_by_decl, decl_mask, expr_mask)
+                let (rm, rl) = self.expr_axiom_mask_scc(info.rules[i].rhs, memo)
+                mask = mask | rm
+                if rl < low { low = rl }
                 i = wrapping { i + 1 }
             }
             i = 0
             while i < info.all.len() {
                 let ad = self.env.lookup_idx(info.all[i])
                 if ad >= 0 {
-                    mask = mask | self.decl_axiom_mask(ad, ax_bit_by_decl, decl_mask, expr_mask)
+                    let (am, al) = self.decl_axiom_mask_scc(ad, memo)
+                    mask = mask | am
+                    if al < low { low = al }
                 }
                 i = wrapping { i + 1 }
             }
         }
-        decl_mask[didx] = mask
-        mask
-    }
-
-    /// Compact 1-byte-per-expr axiom mask pass for `<= 7` axioms (`255u8` = unvisited,
-    /// bits `0..6` = axioms), 8x lower peak RAM than 64-bit `Int` mask arrays.
-    pure fn expr_axiom_mask_u8(
-        self,
-        e ExprId,
-        ax_bit_by_decl List[Int],
-        inout decl_mask List[Int],
-        inout expr_mask List[UInt8],
-    ) Int {
-        let eid = e.raw()
-        if eid >= 0 && eid < expr_mask.len() {
-            let cached = expr_mask[eid]
-            if cached != 255u8 {
-                return cached.as(Int)
-            }
-        }
-        var work List[Int] = [eid]
-        while work.len() > 0 {
-            let cur = match work.pop() {
-                Some(x) => x
-                None => { break }
-            }
-            if cur >= 0 {
-                if cur < expr_mask.len() && expr_mask[cur] != 255u8 {
-                    continue
+        memo.decl_acc[didx] = mask
+        if low == my_idx {
+            var scc_members List[Int] = []
+            var scc_union = 0
+            while memo.scc_stack.len() > 0 {
+                let w = match memo.scc_stack.pop() {
+                    Some(v) => v
+                    None => { break }
                 }
-                let ce = ExprId.from(cur)
-                let tag = self.exprs.tag_code(ce)
-                if tag == TAG_CONST {
-                    let didx = self.env.lookup_idx(NameId.from(self.exprs.field_a(ce)))
-                    let m = if didx >= 0 {
-                        self.decl_axiom_mask_u8(didx, ax_bit_by_decl, decl_mask, expr_mask)
-                    } else {
-                        0
-                    }
-                    if cur < expr_mask.len() { expr_mask[cur] = (m & 127).wrapping_as(UInt8) }
-                } else if tag == TAG_NAT_VAL {
-                    let didx = self.env.lookup_idx(self.wk.nat)
-                    let m = if didx >= 0 {
-                        self.decl_axiom_mask_u8(didx, ax_bit_by_decl, decl_mask, expr_mask)
-                    } else {
-                        0
-                    }
-                    if cur < expr_mask.len() { expr_mask[cur] = (m & 127).wrapping_as(UInt8) }
-                } else if tag == TAG_STR_VAL {
-                    let didx = self.env.lookup_idx(self.wk.string_ty)
-                    let m = if didx >= 0 {
-                        self.decl_axiom_mask_u8(didx, ax_bit_by_decl, decl_mask, expr_mask)
-                    } else {
-                        0
-                    }
-                    if cur < expr_mask.len() { expr_mask[cur] = (m & 127).wrapping_as(UInt8) }
-                } else if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
-                    work.push(wrapping { -1 - cur })
-                    work.push(self.exprs.field_a(ce))
-                    work.push(self.exprs.field_b(ce))
-                } else if tag == TAG_LET {
-                    work.push(wrapping { -1 - cur })
-                    work.push(self.exprs.field_a(ce))
-                    work.push(self.exprs.field_b(ce))
-                    work.push(self.exprs.field_c(ce))
-                } else if tag == TAG_PROJ {
-                    work.push(wrapping { -1 - cur })
-                    work.push(self.exprs.field_a(ce))
-                } else if cur < expr_mask.len() {
-                    expr_mask[cur] = 0u8
-                }
-            } else {
-                let id = wrapping { -1 - cur }
-                if id >= 0 && id < expr_mask.len() && expr_mask[id] == 255u8 {
-                    let ie = ExprId.from(id)
-                    let tag = self.exprs.tag_code(ie)
-                    var m = 0
-                    if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
-                        let ia = self.exprs.field_a(ie)
-                        let ib = self.exprs.field_b(ie)
-                        let ma = if ia < expr_mask.len() && expr_mask[ia] != 255u8 { expr_mask[ia].as(Int) } else { 0 }
-                        let mb = if ib < expr_mask.len() && expr_mask[ib] != 255u8 { expr_mask[ib].as(Int) } else { 0 }
-                        m = ma | mb
-                    } else if tag == TAG_LET {
-                        let ia = self.exprs.field_a(ie)
-                        let ib = self.exprs.field_b(ie)
-                        let ic = self.exprs.field_c(ie)
-                        let ma = if ia < expr_mask.len() && expr_mask[ia] != 255u8 { expr_mask[ia].as(Int) } else { 0 }
-                        let mb = if ib < expr_mask.len() && expr_mask[ib] != 255u8 { expr_mask[ib].as(Int) } else { 0 }
-                        let mc = if ic < expr_mask.len() && expr_mask[ic] != 255u8 { expr_mask[ic].as(Int) } else { 0 }
-                        m = ma | mb | mc
-                    } else if tag == TAG_PROJ {
-                        let ia = self.exprs.field_a(ie)
-                        let ma = if ia < expr_mask.len() && expr_mask[ia] != 255u8 { expr_mask[ia].as(Int) } else { 0 }
-                        let tdidx = self.env.lookup_idx(NameId.from(self.exprs.field_b(ie)))
-                        let mt = if tdidx >= 0 {
-                            self.decl_axiom_mask_u8(tdidx, ax_bit_by_decl, decl_mask, expr_mask)
-                        } else {
-                            0
-                        }
-                        m = ma | mt
-                    }
-                    expr_mask[id] = (m & 127).wrapping_as(UInt8)
+                memo.on_stack[w] = 0u8
+                scc_union = scc_union | memo.decl_acc[w]
+                scc_members.push(w)
+                if w == didx {
+                    break
                 }
             }
-        }
-        if eid >= 0 && eid < expr_mask.len() && expr_mask[eid] != 255u8 {
-            expr_mask[eid].as(Int)
-        } else {
-            0
-        }
-    }
-
-    pure fn decl_axiom_mask_u8(
-        self,
-        didx Int,
-        ax_bit_by_decl List[Int],
-        inout decl_mask List[Int],
-        inout expr_mask List[UInt8],
-    ) Int {
-        if didx < 0 || didx >= decl_mask.len() {
-            return 0
-        }
-        let cached = decl_mask[didx]
-        if cached >= 0 {
-            return cached
-        }
-        if cached == -2 {
-            return 0
-        }
-        decl_mask[didx] = -2
-        let decl = self.env.get_decl(didx)
-        let dk = self.env.decl_kinds[didx]
-        var mask = 0
-        if dk == DK_AXIOM {
-            let bit = ax_bit_by_decl[didx]
-            if bit >= 0 && bit < 7 {
-                mask = mask | (1 << bit)
+            var mi = 0
+            while mi < scc_members.len() {
+                memo.decl_mask[scc_members[mi]] = scc_union
+                mi = wrapping { mi + 1 }
             }
+            return (scc_union, AUDIT_INF_LOW)
         }
-        mask = mask | self.expr_axiom_mask_u8(decl.ty, ax_bit_by_decl, decl_mask, expr_mask)
-        if decl.has_val {
-            mask = mask | self.expr_axiom_mask_u8(decl.val, ax_bit_by_decl, decl_mask, expr_mask)
-        }
-        if dk == DK_IND {
-            let info = self.env.ind_infos[decl.aux_idx]
-            var i = 0
-            while i < info.ctors.len() {
-                let cd = self.env.lookup_idx(info.ctors[i])
-                if cd >= 0 { mask = mask | self.decl_axiom_mask_u8(cd, ax_bit_by_decl, decl_mask, expr_mask) }
-                i = wrapping { i + 1 }
-            }
-        } else if dk == DK_CTOR {
-            let id = self.env.lookup_idx(self.env.ctor_infos[decl.aux_idx].induct)
-            if id >= 0 { mask = mask | self.decl_axiom_mask_u8(id, ax_bit_by_decl, decl_mask, expr_mask) }
-        } else if dk == DK_REC {
-            let info = self.env.rec_infos[decl.aux_idx]
-            var i = 0
-            while i < info.rules.len() {
-                mask = mask | self.expr_axiom_mask_u8(info.rules[i].rhs, ax_bit_by_decl, decl_mask, expr_mask)
-                i = wrapping { i + 1 }
-            }
-            i = 0
-            while i < info.all.len() {
-                let ad = self.env.lookup_idx(info.all[i])
-                if ad >= 0 { mask = mask | self.decl_axiom_mask_u8(ad, ax_bit_by_decl, decl_mask, expr_mask) }
-                i = wrapping { i + 1 }
-            }
-        }
-        decl_mask[didx] = mask
-        mask
+        (mask, low)
     }
 
     /// Fallback DFS for bundles with `> 62` distinct axioms.
@@ -521,12 +574,11 @@ impl KernelState {
                     per_root,
             })
         }
-        // Fast O(V + E) shared-DAG bitmask path when <= 62 axioms exist in the bundle
+        // Fast O(V + E) Tarjan-SCC bitmask path when <= 62 axioms exist in the bundle
         // (1-byte `UInt8` table when <= 7 axioms; 64-bit `Int` table for 8..=62 axioms).
         if n_axs <= 62 {
             let n_decls = self.env.decls.len()
             var ax_bit_by_decl = List.filled(n_decls, -1)
-            var decl_mask = List.filled(n_decls, -1)
             var ai = 0
             while ai < n_axs {
                 let ad = self.env.lookup_idx(self.env.axiom_decls[ai])
@@ -535,10 +587,7 @@ impl KernelState {
                 }
                 ai = wrapping { ai + 1 }
             }
-            let n_exprs = self.exprs.len()
-            let use_u8 = n_axs <= 7
-            var expr_mask_u8 List[UInt8] = if use_u8 { List.filled(n_exprs, 255u8) } else { [] }
-            var expr_mask List[Int] = if use_u8 { [] } else { List.filled(n_exprs, -1) }
+            var memo = AxiomAuditMemo.new(n_decls, self.exprs.len(), n_axs, ax_bit_by_decl)
             var union_mask = 0
             var ri = 0
             while ri < roots.len() {
@@ -555,11 +604,7 @@ impl KernelState {
                 if rdidx < 0 {
                     return Err(self.err(MissingRoot, "root theorem not found in bundle: " ++ rname))
                 }
-                let m = if use_u8 {
-                    self.decl_axiom_mask_u8(rdidx, ax_bit_by_decl, decl_mask, expr_mask_u8)
-                } else {
-                    self.decl_axiom_mask(rdidx, ax_bit_by_decl, decl_mask, expr_mask)
-                }
+                let (m, _) = self.decl_axiom_mask_scc(rdidx, memo)
                 union_mask = union_mask | m
                 var r_ax_texts List[Text] = []
                 ai = 0

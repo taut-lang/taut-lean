@@ -241,9 +241,7 @@ impl WorkerState {
         Ok(WorkerRequest { id, cmd, path, has_source, source, has_smt2, smt2, fuel, strict, allow_axioms })
     }
 
-    /// Pure in-memory verification of one parsed request against a fresh isolated O(1) CoW clone
-    /// of the lazily initialized Prelude snapshot (zero cross-request leakage!).
-    pub pure fn verify_request_pure(inout self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
+    pure fn prepare_worker_elab(inout self, req WorkerRequest) (Text, Result[Elaborator, FrontError]) {
         let mode_str = if req.strict && req.allow_axioms.len() == 0 {
             "strict-zero-axiom"
         } else if req.allow_axioms.len() == 0 {
@@ -288,6 +286,17 @@ impl WorkerState {
         }
         if has_custom_ax {
             elab.opts.strict_mode = false
+        }
+        (mode_str, Ok(elab))
+    }
+
+    /// Pure in-memory verification of one parsed request against a fresh isolated O(1) CoW clone
+    /// of the lazily initialized Prelude snapshot (zero cross-request leakage!).
+    pub pure fn verify_request_pure(inout self, req WorkerRequest, src Text) (Text, Result[FrontReport, FrontError]) {
+        let (mode_str, elab_res) = self.prepare_worker_elab(req)
+        var elab = match elab_res {
+            Ok(e) => e
+            Err(fe) => return (mode_str, Err(fe))
         }
         (mode_str, elab.verify_source_in_place(src))
     }
@@ -348,17 +357,24 @@ impl WorkerState {
             let res = Smt2Solver.new(req.fuel).solve_text(smt_src)
             return (false, format_smt2_response(req.id, res, t0.elapsed_ms()))
         }
-        let src = if req.has_source {
-            req.source
+        let (mode_str, res) = if req.has_source {
+            self.verify_request_pure(req, req.source)
         } else if req.path.len() > 0 {
-            match fs.read(req.path) {
+            let src = match fs.read(req.path) {
                 Ok(s) => s
                 Err(e) => return (false, format_error_response(req.id, "failed to read `" ++ req.path ++ "`: " ++ e.message(), t0.elapsed_ms()))
+            }
+            let (ms_mode, elab_res) = self.prepare_worker_elab(req)
+            match elab_res {
+                Ok(e0) => {
+                    var elab = e0
+                    (ms_mode, elab.verify_path_in_place(req.path, src))
+                }
+                Err(fe) => (ms_mode, Err(fe))
             }
         } else {
             return (false, format_error_response(req.id, "request must specify `path` or `source`", t0.elapsed_ms()))
         }
-        let (mode_str, res) = self.verify_request_pure(req, src)
         let ms = t0.elapsed_ms()
         match res {
             Ok(rep) => (false, format_ok_response(req.id, mode_str, rep, ms))
@@ -387,24 +403,81 @@ impl WorkerState {
     }
 }
 
+pure fn normalize_lean_path(path Text) Text {
+    let n = path.len()
+    let is_abs = n > 0 && (path.byte_at(0) == 47 || path.byte_at(0) == 92)
+    var parts List[Text] = []
+    var start = 0
+    var i = 0
+    while i <= n {
+        let at_sep = i == n || path.byte_at(i) == 47 || path.byte_at(i) == 92
+        if at_sep {
+            if i > start && start >= 0 && i <= n {
+                let seg = path.slice(start, i)
+                if seg == "." {
+                    // skip current-dir marker
+                } else if seg == ".." {
+                    if parts.len() > 0 && parts[wrapping { parts.len() - 1 }] != ".." {
+                        discard parts.pop()
+                    } else if !is_abs {
+                        parts.push("..")
+                    }
+                } else {
+                    parts.push(seg)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let tb = text.TextBuilder.new()
+    if is_abs { tb.push("/") }
+    for pi, seg in parts {
+        if pi > 0 { tb.push("/") }
+        tb.push(seg)
+    }
+    tb.finish()
+}
+
 pure fn parent_dir_of_path(path Text) Text {
     let n = path.len()
     var i = wrapping { n - 1 }
     while i >= 0 {
         let b = path.byte_at(i)
         if b == 47 || b == 92 {
-            return path.slice(0, i)
+            return if i == 0 { "/" } else { path.slice(0, i) }
         }
         i = wrapping { i - 1 }
     }
     ""
 }
 
-pure fn mod_name_to_lean_path(base_dir Text, mod_nm Text) Text {
+pure fn validate_import_mod_name(mod_nm Text) Bool {
+    let n = mod_nm.len()
+    if n == 0 { return false }
+    var seg_start = 0
+    var i = 0
+    while i <= n {
+        let at_dot = i == n || mod_nm.byte_at(i) == 46
+        if at_dot {
+            if i <= seg_start || seg_start < 0 || i > n { return false }
+            let seg = mod_nm.slice(seg_start, i)
+            if seg == "." || seg == ".." { return false }
+            seg_start = i + 1
+        } else {
+            let b = mod_nm.byte_at(i)
+            if b < 32 || b == 47 || b == 92 { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+pure fn mod_name_to_lean_path(root_dir Text, mod_nm Text) Text {
     let tb = text.TextBuilder.new()
-    if base_dir.len() > 0 {
-        tb.push(base_dir)
-        tb.push("/")
+    if root_dir.len() > 0 {
+        tb.push(root_dir)
+        if root_dir != "/" { tb.push("/") }
     }
     let n = mod_nm.len()
     var i = 0
@@ -414,7 +487,7 @@ pure fn mod_name_to_lean_path(base_dir Text, mod_nm Text) Text {
         i = wrapping { i + 1 }
     }
     tb.push(".lean")
-    tb.finish()
+    normalize_lean_path(tb.finish())
 }
 
 pure fn is_std_lean_import(mod_nm Text) Bool {
@@ -432,7 +505,7 @@ pure fn text_list_contains(xs List[Text], target Text) Bool {
 impl Elaborator {
     fn load_imports_for(
         inout self,
-        base_dir Text,
+        root_dir Text,
         arena AstArena,
         decls List[DeclAstId],
         inout visited List[Text],
@@ -442,39 +515,79 @@ impl Elaborator {
             let dn = arena.decl(did)
             if dn.kind != DkImport { continue }
             if is_std_lean_import(dn.name) { continue }
-            let imp_path = mod_name_to_lean_path(base_dir, dn.name)
+            if !validate_import_mod_name(dn.name) {
+                return Err(FrontError.new(FrontElabError, "invalid import module name `" ++ dn.name ++ "`", dn.line, dn.col))
+            }
+            let imp_path = mod_name_to_lean_path(root_dir, dn.name)
             if text_list_contains(visited, imp_path) { continue }
             if text_list_contains(in_stack, imp_path) {
                 return Err(FrontError.new(FrontElabError, "cyclic import of `" ++ dn.name ++ "`", dn.line, dn.col))
             }
             let imp_src = match fs.read(imp_path) {
                 Ok(s) => s
-                Err(_) => continue
+                Err(e) => return Err(FrontError.new(
+                        FrontElabError,
+                        "failed to resolve import `" ++ dn.name ++ "` (`" ++ imp_path ++ "`): " ++ e.message(),
+                        dn.line,
+                        dn.col,
+                ))
             }
             let (i_arena, i_decls) = Parser.parse_source(imp_src)?
             in_stack.push(imp_path)
-            let imp_dir = parent_dir_of_path(imp_path)
-            discard self.load_imports_for(imp_dir, i_arena, i_decls, visited, in_stack)?
+            match self.load_imports_for(root_dir, i_arena, i_decls, visited, in_stack) {
+                Ok(_) => {}
+                Err(fe) => {
+                    discard in_stack.pop()
+                    return Err(fe)
+                }
+            }
             let saved_scopes = self.scopes
-            self.scopes = []
+            let saved_exports = self.exports
+            let saved_gunivs = self.global_univs
+            let saved_mctx = self.mctx
+            let saved_lparams = self.active_lparams
+            let saved_locals = self.local_vars
+            let saved_rec = self.rec_rules
+            self.scopes = [ScopeFrame { is_namespace = false, name = "", opened = [], univs = [], vars = [] }]
+            self.exports = []
+            self.global_univs = []
+            self.reset_decl_state()
+            var imp_err Option[FrontError] = None
             for _, idid in i_decls {
-                discard self.elab_decl(i_arena, idid)?
+                match self.elab_decl(i_arena, idid) {
+                    Ok(_) => {}
+                    Err(fe) => {
+                        imp_err = Some(fe)
+                        break
+                    }
+                }
             }
             self.scopes = saved_scopes
+            self.exports = saved_exports
+            self.global_univs = saved_gunivs
+            self.mctx = saved_mctx
+            self.active_lparams = saved_lparams
+            self.local_vars = saved_locals
+            self.rec_rules = saved_rec
             discard in_stack.pop()
+            match imp_err {
+                Some(fe) => return Err(fe)
+                None => {}
+            }
             visited.push(imp_path)
         }
         Ok(true)
     }
 
-    /// Verifies a `.lean` file on disk, automatically resolving, cycle-checking, and
-    /// kernel-checking sibling `.lean` `import` modules in the same strict zero-axiom environment.
+    /// Verifies a `.lean` file on disk, resolving, cycle-checking, scope-isolating, and
+    /// kernel-checking all sibling `.lean` `import` modules fail-closed against a fixed root dir.
     pub fn verify_path_in_place(inout self, file_path Text, src Text) Result[FrontReport, FrontError] {
         let (arena, decls) = Parser.parse_source(src)?
-        let base_dir = parent_dir_of_path(file_path)
+        let canon_entry = normalize_lean_path(file_path)
+        let root_dir = parent_dir_of_path(canon_entry)
         var visited List[Text] = []
-        var in_stack List[Text] = [file_path]
-        discard self.load_imports_for(base_dir, arena, decls, visited, in_stack)?
+        var in_stack List[Text] = [canon_entry]
+        discard self.load_imports_for(root_dir, arena, decls, visited, in_stack)?
         self.elab_file(arena, decls)
     }
 }
