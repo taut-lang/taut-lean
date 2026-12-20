@@ -10,7 +10,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, replace_expr_id}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, replace_expr_id, expr_mentions_fvar}
 
 pure fn short_ctor_name(full Text) Text {
     var last_dot = -1
@@ -83,6 +83,14 @@ pure fn validate_case_alts(
             }
         }
         seen_ctors.push(found_ci)
+    }
+    if seen_wild && seen_ctors.len() >= ctors.len() {
+        return Err(FrontError.new(
+                FrontTacticError,
+                "unused wildcard `_` arm in `cases`/`induction` (all constructors already covered)",
+                line,
+                col,
+        ))
     }
     Ok(true)
 }
@@ -365,14 +373,22 @@ impl Elaborator {
                                     var cnt_i = 0
                                     let dom_p = replace_expr_id(self.ks, dom0, idx_e, p_e, cnt_i, 0)
                                     if cnt_i > 0 {
-                                        // Locally-nameless lift of `bod0` when inserting `p = idx_e` between `hr` and `bod0`
+                                        // Locally-nameless lift of `bod0` when inserting `p = idx_e` between `hr` and `bod0`:
+                                        // ONLY generalize `idx_e -> p_e` in dependent type/index args tied to `hr_fv`
+                                        // (never rewriting unrelated index occurrences like `s = s`!).
                                         let hr_fv = self.ks.lctx.push_decl(dom_p)
                                         let hr_e = self.ks.exprs.mk_fvar(hr_fv)
                                         let open_bod0 = self.ks.exprs.instantiate1(bod0, hr_e)
                                         var cnt_b = 0
-                                        let open_bod_p = replace_expr_id(self.ks, open_bod0, idx_e, p_e, cnt_b, 0)
-                                        let hr_used = self.ks.exprs.abstract_fvars(open_bod0, [hr_fv]) != open_bod0
-                                        let open_bod = if hr_used && cnt_b > 0 { open_bod_p } else { open_bod0 }
+                                        let open_bod = self.replace_dep_index_for_fvar(
+                                            ts,
+                                            open_bod0,
+                                            idx_e,
+                                            p_e,
+                                            hr_fv,
+                                            cnt_b,
+                                            0
+                                        )
                                         let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_i], self.ks.levels)
                                         let eq_pi = self.ks.exprs.mk_apps(eq_c, [idx_ty, p_e, idx_e])
                                         let eq_nmid = self.ks.names.intern_dotted(eq_nm)
@@ -490,7 +506,6 @@ impl Elaborator {
         if nd.case_alts.len() > 0 {
             discard validate_case_alts(nd.case_alts, mut_ctors, nd.line, nd.col)?
         }
-        let decl_lctx_len_before_cases = match ts.goal_lctx() { Ok(lc) => lc.decls.len() Err(_) => 0 }
         let n_br = match if is_ind { ts.induction(self.ks, cur_fv) } else { ts.cases(self.ks, cur_fv) } {
             Ok(n) => n
             Err(me) => return Err(FrontError.from_meta(me))
@@ -512,25 +527,8 @@ impl Elaborator {
                         discard self.exec_tactic(arena, alt.body, ts)?
                     }
                     None => {
-                        // Mark unnamed constructor fields introduced by `cases h : e` as inaccessible (`_...`)
-                        // so `rename_i p1 p2` targets constructor fields and skips user-named `h`!
-                        let gid_c = ts.goals[0]
-                        let gidx_c = gid_c.raw()
-                        if gidx_c < ts.mctx.decls.len() {
-                            var dc = ts.mctx.decls[gidx_c]
-                            let n_old = if decl_lctx_len_before_cases > 0 { wrapping { decl_lctx_len_before_cases - 1 } } else { 0 }
-                            var fi_c = n_old
-                            while fi_c < dc.lctx.decls.len() {
-                                let fnm_c = self.ks.names.format(dc.lctx.decls[fi_c].user_name)
-                                if !fnm_c.starts_with("_") {
-                                    var fld_d = dc.lctx.decls[fi_c]
-                                    fld_d.user_name = self.ks.names.intern_dotted("_" ++ fnm_c)
-                                    dc.lctx.decls[fi_c] = fld_d
-                                }
-                                fi_c = wrapping { fi_c + 1 }
-                            }
-                            ts.mctx.decls[gidx_c] = dc
-                        }
+                        // Constructor fields from `unpack_minor` are already marked `inaccessible = true`,
+                        // while `eq_witness_nm` is an explicit user hypothesis (`inaccessible = false`).
                         discard ts.intro(self.ks, eq_witness_nm)
                     }
                 }
@@ -754,52 +752,122 @@ impl Elaborator {
         Ok(true)
     }
 
-    /// Lean 4 `rename_i n1 n2 ...`: renames ONLY the last `k` inaccessible/auto-generated local decls
-    /// (`a_0`, `_...`, `#...`, excluding `_ih*`), failing closed when fewer exist (never overwriting explicit user hyps!).
-    pub pure fn tac_rename_i(
+    /// Replaces `idx_e -> p_e` ONLY in dependent type/index arguments of applications
+    /// whose later arguments mention `hr_fv` (never rewriting independent occurrences like `s = s`).
+    pure fn replace_dep_index_for_fvar(
         inout self,
         inout ts TacticState,
-        names List[Text],
-        line Int,
-        col Int,
-    ) Result[Bool, FrontError] {
-        if names.len() == 0 { return Ok(true) }
-        if ts.goals.len() == 0 {
-            return Err(FrontError.new(FrontTacticError, "rename_i: no open goals", line, col))
-        }
-        let gid = ts.goals[0]
-        let idx = gid.raw()
-        if idx >= ts.mctx.decls.len() {
-            return Err(FrontError.new(FrontTacticError, "rename_i: invalid goal", line, col))
-        }
-        var d = ts.mctx.decls[idx]
-        let n_ren = names.len()
-        var rev_slots List[Int] = []
-        var j = wrapping { d.lctx.decls.len() - 1 }
-        while j >= 0 && rev_slots.len() < n_ren {
-            let unm = self.ks.names.format(d.lctx.decls[j].user_name)
-            let is_ih = unm == "_ih" || unm.starts_with("_ih_")
-            let is_auto = !is_ih
-                && (unm.len() == 0 || unm.starts_with("_") || unm.starts_with("#") || unm.starts_with("a_"))
-            if is_auto { rev_slots.push(j) }
-            j = wrapping { j - 1 }
-        }
-        if rev_slots.len() < n_ren {
-            return Err(FrontError.new(FrontTacticError, "rename_i: not enough inaccessible hypotheses", line, col))
-        }
-        var i = 0
-        while i < n_ren {
-            let nm = names[i]
-            let slot = rev_slots[wrapping { n_ren - 1 - i }]
-            if nm != "_" && nm.len() > 0 {
-                let nid = self.ks.names.intern_dotted(nm)
-                var ld = d.lctx.decls[slot]
-                ld.user_name = nid
-                d.lctx.decls[slot] = ld
+        e0 ExprId,
+        idx_e ExprId,
+        p_e ExprId,
+        hr_fv FVarId,
+        inout count Int,
+        depth Int,
+    ) ExprId {
+        if depth > 48 { return e0 }
+        let e = ts.mctx.instantiate_mvars(self.ks, e0)
+        if !expr_mentions_fvar(self.ks, e, hr_fv) { return e }
+        let nd = self.ks.exprs.node(e)
+        match nd.tag {
+            App => {
+                let (hd, args) = self.ks.exprs.unwind_app(e)
+                var has_hr_after List[Bool] = []
+                for _, _ in args { has_hr_after.push(false) }
+                var seen_hr = false
+                var j = wrapping { args.len() - 1 }
+                while j >= 0 {
+                    has_hr_after[j] = seen_hr
+                    if expr_mentions_fvar(self.ks, args[j], hr_fv) { seen_hr = true }
+                    j = wrapping { j - 1 }
+                }
+                var cur_ty = match ts.mctx.infer_type_meta(self.ks, hd) { Ok(t) => t Err(_) => ExprId.from(0) }
+                var new_args List[ExprId] = []
+                var changed = false
+                for ai, a in args {
+                    var is_dep_param = false
+                    var next_ty = ExprId.from(0)
+                    if cur_ty.raw() > 0 {
+                        let cw = ts.mctx.whnf_meta(self.ks, cur_ty)
+                        let cnd = self.ks.exprs.node(cw)
+                        if cnd.tag == ForallE {
+                            let pbod = ExprId.from(cnd.b.as(Int))
+                            is_dep_param = self.ks.exprs.has_loose_bvars(pbod)
+                            next_ty = pbod
+                        }
+                    }
+                    let na = if is_dep_param && has_hr_after[ai] {
+                        var sub_c = 0
+                        let r1 = replace_expr_id(self.ks, a, idx_e, p_e, sub_c, 0)
+                        if sub_c > 0 {
+                            count = wrapping { count + sub_c }
+                            r1
+                        } else {
+                            self.replace_dep_index_for_fvar(ts, a, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                        }
+                    } else {
+                        self.replace_dep_index_for_fvar(ts, a, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                    }
+                    if na != a { changed = true }
+                    new_args.push(na)
+                    cur_ty = if next_ty.raw() > 0 { self.ks.exprs.instantiate1(next_ty, na) } else { ExprId.from(0) }
+                }
+                let nhd = self.replace_dep_index_for_fvar(ts, hd, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                if nhd != hd { changed = true }
+                if changed { self.ks.exprs.mk_apps(nhd, new_args) } else { e }
             }
-            i = wrapping { i + 1 }
+            Lam | ForallE => {
+                let dom = ExprId.from(nd.a.as(Int))
+                let bod = ExprId.from(nd.b.as(Int))
+                let nm = NameId.from(nd.c.as(Int))
+                let bi = self.ks.exprs.binder_info(e)
+                let ndom = self.replace_dep_index_for_fvar(ts, dom, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                let fv = self.ks.lctx.push_decl(ndom)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                let open_b = self.ks.exprs.instantiate1(bod, fve)
+                let nb_open = self.replace_dep_index_for_fvar(
+                    ts,
+                    open_b,
+                    idx_e,
+                    p_e,
+                    hr_fv,
+                    count,
+                    wrapping { depth + 1 }
+                )
+                let nbod = self.ks.exprs.abstract_fvars(nb_open, [fv])
+                if ndom == dom && nbod == bod { e }
+                else if nd.tag == Lam { self.ks.exprs.mk_lam(nm, ndom, nbod, bi) }
+                else { self.ks.exprs.mk_forall(nm, ndom, nbod, bi) }
+            }
+            LetE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let val = ExprId.from(nd.b.as(Int))
+                let bod = ExprId.from(nd.c.as(Int))
+                let nm = NameId.from(nd.d.as(Int))
+                let nondep = self.ks.exprs.is_nondep(e)
+                let nty = self.replace_dep_index_for_fvar(ts, ty, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                let nval = self.replace_dep_index_for_fvar(ts, val, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                let fv = self.ks.lctx.push_let(nty, nval)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                let open_b = self.ks.exprs.instantiate1(bod, fve)
+                let nb_open = self.replace_dep_index_for_fvar(
+                    ts,
+                    open_b,
+                    idx_e,
+                    p_e,
+                    hr_fv,
+                    count,
+                    wrapping { depth + 1 }
+                )
+                let nbod = self.ks.exprs.abstract_fvars(nb_open, [fv])
+                if nty == ty && nval == val && nbod == bod { e }
+                else { self.ks.exprs.mk_let(nm, nty, nval, nbod, nondep) }
+            }
+            Proj => {
+                let inner = ExprId.from(nd.a.as(Int))
+                let ni = self.replace_dep_index_for_fvar(ts, inner, idx_e, p_e, hr_fv, count, wrapping { depth + 1 })
+                if ni == inner { e } else { self.ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ni) }
+            }
+            _ => e
         }
-        ts.mctx.decls[idx] = d
-        Ok(true)
     }
 }
