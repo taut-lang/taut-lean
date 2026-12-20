@@ -97,7 +97,10 @@ impl Elaborator {
         }
         // Otherwise elaborate base expression and project field / dot-method
         let (base_e, base_ty0) = self.elab_term(arena, nd.a, None)?
-        let base_ty = self.mctx.whnf_meta(self.ks, base_ty0)
+        var base_ty = self.mctx.whnf_meta(self.ks, base_ty0)
+        if !nd.flag && self.mctx.expr_to_mvar(self.ks, base_ty).is_some() {
+            base_ty = self.resolve_mvar_proj_struct(nd.text_val, base_e, base_ty)
+        }
         let (bh, bargs) = self.ks.exprs.unwind_app(base_ty)
         let bnd = self.ks.exprs.node(bh)
         if bnd.tag != Const {
@@ -131,25 +134,8 @@ impl Elaborator {
             }
             None => {}
         }
-        // Generalized Lean 4 dot-notation: `<TypeHead>.<field> base_e`
-        let method_nm = self.ks.names.intern_dotted(tstr ++ "." ++ nd.text_val)
-        if self.ks.env.has_decl(method_nm) {
-            let (mc, mty0) = self.mk_const_with_levels(method_nm, nd.level_names)?
-            let lctx = self.build_lctx_named()
-            let (mc1, mty1) = self.insert_implicits(mc, mty0, lctx)
-            let mw = self.mctx.whnf_meta(self.ks, mty1)
-            let mnd = self.ks.exprs.node(mw)
-            if mnd.tag == ForallE {
-                let dom = ExprId.from(mnd.a.as(Int))
-                let body = ExprId.from(mnd.b.as(Int))
-                discard self.unify_types(base_ty, dom, nd.line, nd.col)?
-                let app_e = self.ks.exprs.mk_app(mc1, base_e)
-                let res_ty = self.ks.exprs.instantiate1(body, base_e)
-                let (e2, t2) = self.insert_implicits(app_e, res_ty, lctx)
-                return self.coerce_to_expected(e2, t2, expected, nd.line, nd.col)
-            }
-        }
-        Err(FrontError.new(FrontUnknownIdent, "unknown field/method `" ++ nd.text_val ++ "` on `" ++ tstr ++ "`", nd.line, nd.col))
+        // Generalized Lean 4 dot-notation: `<TypeHead>.<field>` (incl. recursive dot-calls & non-first receiver!)
+        self.elab_proj_dot_method(arena, nd, tstr, base_e, base_ty, expected)
     }
 
     pure fn elab_app_chain(
@@ -177,38 +163,70 @@ impl Elaborator {
         if hnd.kind == TmIdent && hnd.text_val == "outParam" && args.len() == 1 {
             return self.elab_term(arena, args[0], expected)
         }
-        // Check structural recursion call `fn_name rec_arg rest_args...`!
+        // Polymorphic `max a b` / `min a b` over `Int` and `Nat`
+        if hnd.kind == TmIdent && (hnd.text_val == "max" || hnd.text_val == "min") && args.len() == 2 {
+            let (ae, aty) = self.elab_term(arena, args[0], expected)?
+            let (be, _) = self.elab_term(arena, args[1], Some(aty))?
+            let aw = self.mctx.whnf_meta(self.ks, aty)
+            let and0 = self.ks.exprs.node(aw)
+            if and0.tag == Const {
+                let anm = self.ks.names.format(NameId.from(and0.a.as(Int)))
+                if anm == "Int" || anm == "Nat" {
+                    let fn_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(anm ++ "." ++ hnd.text_val))
+                    let res = self.ks.exprs.mk_apps(fn_c, [ae, be])
+                    return self.coerce_to_expected(res, aty, expected, hnd.line, hnd.col)
+                }
+            }
+        }
+        // Check structural recursion call `fn_name fixed_prefix... rec_arg rest_args...`!
         if hnd.kind == TmIdent && args.len() >= 1 && self.rec_rules.len() > 0 {
-            let a0_nd = arena.term(args[0])
-            if a0_nd.kind == TmIdent {
-                match self.find_local(a0_nd.text_val) {
-                    Some(lv) => {
-                        for _, rr in self.rec_rules {
-                            if rr.fn_name == hnd.text_val && rr.scrut_fv == lv.fv {
-                                var cur_e = rr.ih_expr
-                                var cur_ty = self.infer_type(cur_e)?
-                                var ai = 1
-                                while ai < args.len() {
-                                    let lctx = self.build_lctx_named()
-                                    let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
-                                    cur_e = ce
-                                    cur_ty = self.mctx.whnf_meta(self.ks, ct)
-                                    let fnd = self.ks.exprs.node(cur_ty)
-                                    if fnd.tag != ForallE {
-                                        return Err(FrontError.new(FrontTypeMismatch, "too many arguments in recursive call", hnd.line, hnd.col))
-                                    }
-                                    let dom = ExprId.from(fnd.a.as(Int))
-                                    let body = ExprId.from(fnd.b.as(Int))
-                                    let (ae, _) = self.elab_term(arena, args[ai], Some(dom))?
-                                    cur_e = self.ks.exprs.mk_app(cur_e, ae)
-                                    cur_ty = self.ks.exprs.instantiate1(body, ae)
-                                    ai = wrapping { ai + 1 }
-                                }
-                                return self.coerce_to_expected(cur_e, cur_ty, expected, hnd.line, hnd.col)
-                            }
+            for _, rr in self.rec_rules {
+                if rr.fn_name != hnd.text_val || rr.rec_arg_idx < 0 || rr.rec_arg_idx >= args.len() { continue }
+                var matched_rec = false
+                if rr.match_expr.raw() == 0 {
+                    let rec_nd = arena.term(args[rr.rec_arg_idx])
+                    if rec_nd.kind == TmIdent {
+                        match self.find_local(rec_nd.text_val) {
+                            Some(lv) => if lv.fv == rr.scrut_fv { matched_rec = true }
+                            None => {}
                         }
                     }
-                    None => {}
+                } else {
+                    let snap_r = self.mctx.save()
+                    match self.elab_term(arena, args[rr.rec_arg_idx], None) {
+                        Ok((ae_r, _)) => {
+                            let ae_i = self.mctx.instantiate_mvars(self.ks, ae_r)
+                            if front_expr_eq(self.ks, ae_i, rr.match_expr, 0) { matched_rec = true }
+                            else { self.mctx.restore(snap_r) }
+                        }
+                        Err(_) => { self.mctx.restore(snap_r) }
+                    }
+                }
+                if matched_rec {
+                    var cur_e = rr.ih_expr
+                    var cur_ty = self.infer_type(cur_e)?
+                    var ai = rr.fixed_prefix
+                    while ai < args.len() {
+                        if ai == rr.rec_arg_idx {
+                            ai = wrapping { ai + 1 }
+                            continue
+                        }
+                        let lctx = self.build_lctx_named()
+                        let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
+                        cur_e = ce
+                        cur_ty = self.mctx.whnf_meta(self.ks, ct)
+                        let fnd = self.ks.exprs.node(cur_ty)
+                        if fnd.tag != ForallE {
+                            return Err(FrontError.new(FrontTypeMismatch, "too many arguments in recursive call", hnd.line, hnd.col))
+                        }
+                        let dom = ExprId.from(fnd.a.as(Int))
+                        let body = ExprId.from(fnd.b.as(Int))
+                        let (ae, _) = self.elab_term(arena, args[ai], Some(dom))?
+                        cur_e = self.ks.exprs.mk_app(cur_e, ae)
+                        cur_ty = self.ks.exprs.instantiate1(body, ae)
+                        ai = wrapping { ai + 1 }
+                    }
+                    return self.coerce_to_expected(cur_e, cur_ty, expected, hnd.line, hnd.col)
                 }
             }
         }
@@ -221,7 +239,22 @@ impl Elaborator {
                 break
             }
         }
-        let (mut_e, mut_ty) = if has_named_arg && !is_explicit {
+        let (mut_e, mut_ty) = if hnd.kind == TmDotIdent {
+            match expected {
+                Some(exp0) => {
+                    let ew = self.mctx.whnf_meta(self.ks, exp0)
+                    let (eh, _) = self.ks.exprs.unwind_app(ew)
+                    let ehnd = self.ks.exprs.node(eh)
+                    if ehnd.tag == Const {
+                        let tnm = self.ks.names.format(NameId.from(ehnd.a.as(Int)))
+                        self.elab_ident(tnm ++ "." ++ hnd.text_val, hnd.level_names, false, None, hnd.line, hnd.col)?
+                    } else {
+                        self.elab_term(arena, cur, None)?
+                    }
+                }
+                None => self.elab_term(arena, cur, None)?
+            }
+        } else if has_named_arg && !is_explicit {
             match self.try_flatten_dotted(arena, cur) {
                 Some((full, lvls)) => match self.resolve_const_name(full) {
                     Some(nm) => self.mk_const_with_levels(nm, lvls)?
@@ -375,6 +408,10 @@ impl Elaborator {
                     cur_ty = ct
                 }
             }
+            if arena.term(arg_tid).kind == TmHole && arena.term(arg_tid).flag {
+                let (ce_dd, ct_dd) = self.fill_dotdot_args(cur_e, cur_ty)
+                cur_e = ce_dd; cur_ty = ct_dd; continue
+            }
             cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
             let fnd = self.ks.exprs.node(cur_ty)
             if fnd.tag != ForallE {
@@ -472,14 +509,22 @@ impl Elaborator {
             let app = self.ks.exprs.mk_apps(c, [le, re])
             return self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
         }
-        // Boolean short-circuit ops
-        if nd.bin_op.match(OpBAnd | OpBOr) {
+        // Boolean short-circuit & xor ops (`&&`, `||`, `^^`)
+        if nd.bin_op.match(OpBAnd | OpBOr | OpBXor) {
             let (le, _) = self.elab_term(arena, nd.a, Some(bool_c))?
             let (re, _) = self.elab_term(arena, nd.b, Some(bool_c))?
-            let cnm = if nd.bin_op == OpBAnd { "Bool.and" } else { "Bool.or" }
+            let cnm = if nd.bin_op == OpBAnd { "Bool.and" } else if nd.bin_op == OpBOr { "Bool.or" } else { "Bool.xor" }
             let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cnm))
             let app = self.ks.exprs.mk_apps(c, [le, re])
             return self.coerce_to_expected(app, bool_c, expected, nd.line, nd.col)
+        }
+        // Equality transport `h ▸ e` (`Eq.rec` / `Eq.mpr`, 0 axioms)
+        if nd.bin_op == OpTransport {
+            return self.elab_transport(arena, nd, expected)
+        }
+        // Membership `x ∈ xs`, `x ∉ xs` (`List.mem`)
+        if nd.bin_op.match(OpMem | OpNotMem) {
+            return self.elab_membership(arena, nd, expected)
         }
         // Product / Sum types (`A × B`, `A ⊕ B`)
         if nd.bin_op.match(OpProd | OpSum) {
@@ -535,7 +580,7 @@ impl Elaborator {
             let app = self.ks.exprs.mk_apps(cc, [hty, he, te])
             return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
         }
-        // List append `xs ++ ys`
+        // List / String append `xs ++ ys`
         if nd.bin_op == OpAppend {
             let (le, lty) = self.elab_term(arena, nd.a, expected)?
             let (re, _) = self.elab_term(arena, nd.b, Some(lty))?
@@ -549,7 +594,12 @@ impl Elaborator {
                 let app = self.ks.exprs.mk_apps(ac, [largs[0], le, re])
                 return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
             }
-            return Err(FrontError.new(FrontTypeMismatch, "`++` requires List operands", nd.line, nd.col))
+            if lnd.tag == Const && self.ks.names.format(NameId.from(lnd.a.as(Int))) == "String" {
+                let ac = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("String.append"))
+                let app = self.ks.exprs.mk_apps(ac, [le, re])
+                return self.coerce_to_expected(app, lty, expected, nd.line, nd.col)
+            }
+            return Err(FrontError.new(FrontTypeMismatch, "`++` requires List or String operands", nd.line, nd.col))
         }
         // Equality, Inequality, Order, Arithmetic, Bitwise: elaborate operands with smart Nat->Int literal matching!
         let lhs_is_lit = arena.term(nd.a).kind == TmNatLit

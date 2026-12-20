@@ -99,9 +99,6 @@ theorem Int.mul_eq_subNatNat (x y : Int) :
       dsimp only [Int.mul, Int.posPart, Int.negPart]
       rw [Nat.zero_mul (Nat.succ b), Nat.zero_add]
 
-theorem Int.le_refl (x : Int) : Int.le x x := by
-  cases x with | ofNat n => exact Nat.le_refl n | negSucc n => exact Nat.le_refl n
-
 theorem Int.le_of_eq {x y : Int} (h : x = y) : Int.le x y := by
   rw [h]; exact Int.le_refl y
 
@@ -310,6 +307,22 @@ theorem Int.add_mul (x y z : Int) : Int.mul (Int.add x y) z = Int.add (Int.mul x
 theorem Int.mul_add (x y z : Int) : Int.mul x (Int.add y z) = Int.add (Int.mul x y) (Int.mul x z) := by
   rw [Int.mul_comm x (Int.add y z), Int.add_mul, Int.mul_comm y x, Int.mul_comm z x]
 
+theorem Int.mul_sub (a b c : Int) : Int.mul a (Int.sub b c) = Int.sub (Int.mul a b) (Int.mul a c) := by
+  dsimp only [Int.sub]; rw [Int.mul_add, Int.mul_neg]
+
+theorem Int.sub_mul (a b c : Int) : Int.mul (Int.sub a b) c = Int.sub (Int.mul a c) (Int.mul b c) := by
+  dsimp only [Int.sub]; rw [Int.add_mul, Int.neg_mul]
+
+theorem Int.mul_nonneg {a b : Int} (ha : Int.le (Int.ofNat 0) a) (hb : Int.le (Int.ofNat 0) b) :
+    Int.le (Int.ofNat 0) (Int.mul a b) := by
+  revert ha; revert hb
+  cases a with
+  | ofNat an =>
+    cases b with
+    | ofNat bn => intro _ _; rfl
+    | negSucc bn => intro hb _; exfalso; exact Bool.false_ne_true hb
+  | negSucc an => intro _ ha; exfalso; exact Bool.false_ne_true ha
+
 theorem Int.mul_assoc_ofNat (x y : Int) (c : Nat) :
     Int.mul (Int.mul x y) (Int.ofNat c) = Int.mul x (Int.mul y (Int.ofNat c)) := by
   cases x with
@@ -356,7 +369,7 @@ theorem Int.ediv_add_emod (a b : Int) : Int.add (Int.mul b (Int.div a b)) (Int.m
   dsimp only [Int.mod, Int.sub]
   rw [Int.add_comm (Int.mul b (Int.div a b)), Int.add_assoc, Int.neg_add_cancel, Int.add_zero]
 
-theorem Int.emod_nonneg (a : Int) {k : Nat} (hk : Nat.lt 0 k) : Int.le (Int.ofNat 0) (Int.mod a (Int.ofNat k)) := by
+theorem Int.emod_nonneg_nat (a : Int) {k : Nat} (hk : Nat.lt 0 k) : Int.le (Int.ofNat 0) (Int.mod a (Int.ofNat k)) := by
   revert hk
   cases k with
   | zero => intro hk; exfalso; exact Nat.not_le_of_gt hk (Nat.le_refl 0)
