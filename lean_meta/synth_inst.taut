@@ -549,7 +549,7 @@ impl InstanceSynth {
             let snap = mctx.save()
             match mctx.mk_const_fresh_levels(ks, entry.name) {
                 Ok((inst_c, us)) => {
-                    let cand_ty = ks.exprs.subst_level_params(entry.ty, entry.level_params, us, ks.levels)
+                    let cand_ty = ks.expr_subst_lparams(entry.ty, entry.level_params, us)
                     match self.try_candidate(tc_env, mctx, ks, lctx, inst_c, cand_ty, goal, depth)? {
                         Some(term) => {
                             discard self.active_goals.pop()
@@ -580,5 +580,144 @@ impl InstanceSynth {
         target_ty ExprId,
     ) Result[ExprId, MetaError] {
         self.synth_rec(tc_env, mctx, ks, lctx, target_ty, 0)
+    }
+}
+
+impl MetavarContext {
+    /// Zero-allocation fast path for `instantiate_mvars[_checked]` on small/medium trees (`budget > 0`).
+    /// If `budget` drops to `0`, caller falls back to the `IntCache`-memoized `inst_expr_rec`.
+    pure fn inst_expr_fast(self, inout ks KernelState, e ExprId, inout budget Int) (ExprId, Bool) {
+        if !ks.exprs.has_fvar(e) && !ks.exprs.has_lparam(e) { return (e, false) }
+        if budget <= 0 { return (e, true) }
+        budget = wrapping { budget - 1 }
+        let nd = ks.exprs.node(e)
+        match nd.tag {
+            FVar => match self.expr_to_mvar(ks, e) {
+                Some(mid) => {
+                    let st = self.mvar_state[mid.raw()]
+                    if st == MVarUnassigned { return (e, true) }
+                    if st == MVarAssigned { return self.inst_expr_fast(ks, self.mvar_val[mid.raw()], budget) }
+                    let pe = MetavarContext.mk_mvar_expr(ks, self.mvar_delay_pending[mid.raw()])
+                    let (body, bu) = self.inst_expr_fast(ks, pe, budget)
+                    if bu || budget <= 0 { return (e, true) }
+                    (ks.exprs.abstract_fvars(body, self.mvar_delay_fvs[mid.raw()]), false)
+                }
+                None => (e, false)
+            }
+            Sort => {
+                let u = LevelId.from(nd.a.as(Int))
+                let nu = self.instantiate_level_mvars(ks, u)
+                let res = if nu == u { e } else { ks.exprs.mk_sort(nu, ks.levels) }
+                (res, self.has_unassigned_lmvars(ks, nu))
+            }
+            Const => {
+                let nm = NameId.from(nd.a.as(Int))
+                let us = ks.exprs.const_levels(e)
+                var changed = false
+                var has_un = false
+                var nus List[LevelId] = []
+                for _, u in us {
+                    let nu = self.instantiate_level_mvars(ks, u)
+                    if nu != u { changed = true }
+                    if self.has_unassigned_lmvars(ks, nu) { has_un = true }
+                    nus.push(nu)
+                }
+                (if changed { ks.exprs.mk_const(nm, nus, ks.levels) } else { e }, has_un)
+            }
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                let (nf, uf) = self.inst_expr_fast(ks, f, budget)
+                if budget <= 0 { return (e, true) }
+                let (na, ua) = self.inst_expr_fast(ks, a, budget)
+                if budget <= 0 { return (e, true) }
+                (if nf == f && na == a { e } else { ks.exprs.mk_app(nf, na) }, uf || ua)
+            }
+            Lam | ForallE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let body = ExprId.from(nd.b.as(Int))
+                let (nty, ut) = self.inst_expr_fast(ks, ty, budget)
+                if budget <= 0 { return (e, true) }
+                let (nbody, ub) = self.inst_expr_fast(ks, body, budget)
+                if budget <= 0 { return (e, true) }
+                if nty != ty || nbody != body {
+                    let nm = NameId.from(nd.c.as(Int))
+                    let bi = ks.exprs.binder_info(e)
+                    let r = if nd.tag == Lam { ks.exprs.mk_lam(nm, nty, nbody, bi) } else { ks.exprs.mk_forall(nm, nty, nbody, bi) }
+                    return (r, ut || ub)
+                }
+                (e, ut || ub)
+            }
+            LetE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let val = ExprId.from(nd.b.as(Int))
+                let body = ExprId.from(nd.c.as(Int))
+                let (nty, ut) = self.inst_expr_fast(ks, ty, budget)
+                if budget <= 0 { return (e, true) }
+                let (nval, uv) = self.inst_expr_fast(ks, val, budget)
+                if budget <= 0 { return (e, true) }
+                let (nbody, ub) = self.inst_expr_fast(ks, body, budget)
+                if budget <= 0 { return (e, true) }
+                if nty != ty || nval != val || nbody != body {
+                    return (ks.exprs.mk_let(NameId.from(nd.d.as(Int)), nty, nval, nbody, ks.exprs.is_nondep(e)), ut || uv || ub)
+                }
+                (e, ut || uv || ub)
+            }
+            Proj => {
+                let s = ExprId.from(nd.a.as(Int))
+                let (ns, us) = self.inst_expr_fast(ks, s, budget)
+                if budget <= 0 { return (e, true) }
+                (if ns == s { e } else { ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ns) }, us)
+            }
+            _ => (e, false)
+        }
+    }
+}
+
+impl TacticState {
+    pub pure fn seq(inout self, inout ks KernelState, ops List[TacticOp]) Result[Bool, MetaError] {
+        let snap = self.save()
+        for _, op in ops { match self.run_op(ks, op) { Ok(_) => {} Err(e) => { self.restore(snap); return Err(e) } } }
+        Ok(true)
+    }
+
+    pub pure fn first_of(inout self, inout ks KernelState, ops List[TacticOp]) Result[Bool, MetaError] {
+        for _, op in ops {
+            let snap = self.save()
+            if self.run_op(ks, op).is_ok() { return Ok(true) }
+            self.restore(snap)
+        }
+        Err(MetaError.new(MetaTacticFailed, "first_of: all candidates failed"))
+    }
+
+    pub pure fn try_op(inout self, inout ks KernelState, op TacticOp) Bool {
+        let snap = self.save()
+        if self.run_op(ks, op).is_ok() { return true }
+        self.restore(snap)
+        false
+    }
+
+    pub pure fn repeat_op(inout self, inout ks KernelState, op TacticOp, max_iters Int) Int {
+        var count = 0
+        while count < max_iters && self.goals.len() > 0 && self.try_op(ks, op) { count = wrapping { count + 1 } }
+        count
+    }
+
+    pub pure fn all_goals(inout self, inout ks KernelState, op TacticOp) Result[Bool, MetaError] {
+        let snap = self.save()
+        let orig = self.goals
+        var next List[MVarId] = []
+        for _, g in orig {
+            self.goals = [g]
+            match self.run_op(ks, op) {
+                Ok(_) => { for _, ng in self.goals { next.push(ng) } }
+                Err(e) => {
+                    self.restore(snap)
+                    return Err(e)
+                }
+            }
+        }
+        self.goals = next
+        Ok(true)
     }
 }

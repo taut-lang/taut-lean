@@ -26,13 +26,13 @@ impl Elaborator {
             Some(t) => t
             None => return Err(FrontError.new(FrontElabError, "`by` tactic block requires an expected type", nd.line, nd.col))
         }
+        discard self.solve_pending_insts()?
         let goal_ty = self.mctx.instantiate_mvars(self.ks, goal_ty0)
         let init_lctx = self.build_lctx_named()
-        var tac_mctx = MetavarContext.new()
         let anon = self.ks.names.anon()
-        let (root_mvar, _) = tac_mctx.mk_mvar(self.ks, anon, init_lctx, goal_ty)
+        let (root_mvar, _) = self.mctx.mk_mvar(self.ks, anon, init_lctx, goal_ty)
         var ts = TacticState {
-            mctx = tac_mctx,
+            mctx = self.mctx,
             root_mvar,
             goal_type = goal_ty,
             level_params = self.active_lparams,
@@ -62,13 +62,15 @@ impl Elaborator {
                     ts.goals.len(),
             ))
         }
+        self.mctx = ts.mctx
         let root_e = MetavarContext.mk_mvar_expr(self.ks, ts.root_mvar)
-        let (proof, has_un) = ts.mctx.instantiate_mvars_checked(self.ks, root_e)
-        if has_un {
-            return Err(FrontError.new(FrontTacticError, "tactic proof contains unassigned metavariables", nd.line, nd.col))
+        let (proof, has_un) = self.mctx.instantiate_mvars_checked(self.ks, root_e)
+        if has_un && self.mctx.collect_unassigned_mvars(self.ks, proof).len() > 0 {
+            let ps = self.ks.exprs.format_short(proof, self.ks.names, self.ks.levels, 0)
+            return Err(FrontError.new(FrontTacticError, "tactic proof contains unassigned metavariables: " ++ ps, nd.line, nd.col))
         }
         self.certified_count = wrapping { self.certified_count + ts.certs.len() }
-        Ok((proof, goal_ty))
+        Ok((proof, self.mctx.instantiate_mvars(self.ks, goal_ty)))
     }
 
     pure fn elab_term_in_goal(
@@ -129,25 +131,16 @@ impl Elaborator {
         let decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
         let goal_ty = ts.mctx.instantiate_mvars(self.ks, decl.ty)
         match find_ite_subterm(self.ks, goal_ty, 0) {
-            Some((ite_occ, is_dite, u, args)) => {
-                // args = [α, cond, dec_inst, t_br, e_br]
-                let alpha = args[0]
+            Some((_, _, _, args)) => {
+                // args = [α, cond, dec_inst, t_br, e_br]; split ALL ite/dite with same (cond, dec_inst)!
                 let cond = args[1]
                 let dec_inst = args[2]
-                let t_br = args[3]
-                let e_br = args[4]
                 let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
                 let dec_ty = self.ks.exprs.mk_app(dec_c, cond)
                 let d_fv = self.ks.lctx.push_decl(dec_ty)
                 let d_e = self.ks.exprs.mk_fvar(d_fv)
-                let ite_c = self.ks.exprs.mk_const(
-                    self.ks.names.intern_dotted(if is_dite { "dite" } else { "ite" }),
-                    [u],
-                    self.ks.levels
-                )
-                let ite_d = self.ks.exprs.mk_apps(ite_c, [alpha, cond, d_e, t_br, e_br])
                 var cnt = 0
-                let body_d = replace_expr_id(self.ks, goal_ty, ite_occ, ite_d, cnt, 0)
+                let body_d = replace_same_cond_ites(self.ks, goal_ty, cond, dec_inst, d_e, 0, cnt, 0)
                 if cnt == 0 {
                     return Err(FrontError.at0(FrontTacticError, "split: failed to abstract `ite`"))
                 }
@@ -167,22 +160,10 @@ impl Elaborator {
 
                 let ht_fve = self.ks.exprs.mk_fvar(ht_fv)
                 let hf_fve = self.ks.exprs.mk_fvar(hf_fv)
-                let t_repl = if is_dite {
-                    let tnd = self.ks.exprs.node(t_br)
-                    if tnd.tag == Lam { self.ks.exprs.instantiate1(ExprId.from(tnd.b.as(Int)), ht_fve) } else { self.ks.exprs.mk_app(t_br, ht_fve) }
-                } else {
-                    t_br
-                }
-                let e_repl = if is_dite {
-                    let end = self.ks.exprs.node(e_br)
-                    if end.tag == Lam { self.ks.exprs.instantiate1(ExprId.from(end.b.as(Int)), hf_fve) } else { self.ks.exprs.mk_app(e_br, hf_fve) }
-                } else {
-                    e_br
-                }
                 var c1 = 0
-                let ty_t = replace_expr_id(self.ks, goal_ty, ite_occ, t_repl, c1, 0)
+                let ty_t = replace_same_cond_ites(self.ks, goal_ty, cond, dec_inst, ht_fve, 1, c1, 0)
                 var c2 = 0
-                let ty_f = replace_expr_id(self.ks, goal_ty, ite_occ, e_repl, c2, 0)
+                let ty_f = replace_same_cond_ites(self.ks, goal_ty, cond, dec_inst, hf_fve, 2, c2, 0)
 
                 let anon = self.ks.names.anon()
                 let (gt, _) = ts.mctx.mk_mvar(self.ks, anon, lctx_t, ty_t)
@@ -310,6 +291,35 @@ impl Elaborator {
             }
             ts.restore(snap)
         }
+        // 3b. Handle disjunctive goals `P ∨ Q` constructively via `OmegaProofSynth.build_em` (0 axioms!)
+        if ghnd.tag == Const && self.ks.names.format(NameId.from(ghnd.a.as(Int))) == "Or" {
+            let (_, gargs_or) = self.ks.exprs.unwind_app(gtw)
+            if gargs_or.len() == 2 {
+                let snap_l = ts.save()
+                if ts.left(self.ks).is_ok() && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
+                    return Ok(true)
+                }
+                ts.restore(snap_l)
+                let snap_r = ts.save()
+                if ts.right(self.ks).is_ok() && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
+                    return Ok(true)
+                }
+                ts.restore(snap_r)
+                discard self.ensure_lin_prelude()?
+                match OmegaProofSynth.build_em(ts.mctx, self.ks, gargs_or[0]) {
+                    Some(em_pf) => {
+                        let snap_or = ts.save()
+                        if OmegaProofSynth.split_or_goal_em(self.ks, ts, gtw, gargs_or[0], gargs_or[1], em_pf)
+                            && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
+                        {
+                            return Ok(true)
+                        }
+                        ts.restore(snap_or)
+                    }
+                    None => {}
+                }
+            }
+        }
         // 4. Split disjunctive hypotheses `Or`
         let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
         for _, ld in lctx.decls {
@@ -336,10 +346,37 @@ impl Elaborator {
                 }
             }
         }
-        // 5. Try M3 `omega_certify` (OmegaSolver + OmegaCert.verify — single solve, no duplicate!)
+        // 5. Ensure 0-axiom reflective LIA prelude is loaded; try direct proof first, then split `Int.toNat` / `Nat.sub`
+        discard self.ensure_lin_prelude()?
         let g = match ts.current_goal() { Ok(v) => v Err(me) => return Err(FrontError.from_meta(me)) }
         let decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
         let goal_ty = ts.mctx.instantiate_mvars(self.ks, decl.ty)
+        match OmegaProofSynth.try_prove_goal(ts.mctx, self.ks, decl.lctx, goal_ty) {
+            Some(pf) => {
+                let snap_pf = ts.save()
+                if ts.exact(self.ks, pf).is_ok() { return Ok(true) }
+                ts.restore(snap_pf)
+            }
+            None => {}
+        }
+        if depth < 6 {
+            let snap_tn = ts.save()
+            if OmegaProofSynth.split_tonat_goal(self.ks, ts) {
+                if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
+                    && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
+                    return Ok(true)
+                }
+                ts.restore(snap_tn)
+            }
+            let snap_ns = ts.save()
+            if OmegaProofSynth.split_natsub_goal(self.ks, ts) {
+                if self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
+                    && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok() {
+                    return Ok(true)
+                }
+                ts.restore(snap_ns)
+            }
+        }
         match ts.omega_certify(self.ks) {
             Ok(OmegaDecProved(_, _)) => {
                 discard self.ensure_cert_axiom("Taut.CertifiedOmega", line, col)?
@@ -406,13 +443,24 @@ impl Elaborator {
         }
     }
 
-    pure fn rename_goal_tail_hyps(inout self, inout ts TacticState, names List[Text]) {
+    pure fn rename_goal_tail_hyps_opts(inout self, inout ts TacticState, names List[Text], skip_ih Bool) {
         if names.len() == 0 || ts.goals.len() == 0 { return }
         let gid = ts.goals[0]
         let idx = gid.raw()
         if idx >= ts.mctx.decls.len() { return }
         var d = ts.mctx.decls[idx]
-        let n_decls = d.lctx.decls.len()
+        var n_decls = d.lctx.decls.len()
+        // Skip synthetic `_ih` binders emitted by `cases` on recursive inductives (like `Nat`/`List`)
+        if skip_ih {
+            while n_decls > 0 {
+                let tail_nm = self.ks.names.format(d.lctx.decls[n_decls - 1].user_name)
+                if tail_nm == "_ih" || tail_nm.starts_with("_ih_") {
+                    n_decls = n_decls - 1
+                } else {
+                    break
+                }
+            }
+        }
         let n_ren = names.len()
         if n_ren > n_decls { return }
         let start = wrapping { n_decls - n_ren }
@@ -428,6 +476,10 @@ impl Elaborator {
             i = wrapping { i + 1 }
         }
         ts.mctx.decls[idx] = d
+    }
+
+    pure fn rename_goal_tail_hyps(inout self, inout ts TacticState, names List[Text]) {
+        self.rename_goal_tail_hyps_opts(ts, names, true)
     }
 
     pure fn tac_rcases_rec(
@@ -496,43 +548,6 @@ impl Elaborator {
             match ts.change(self.ks, gt1) { Ok(b) => return Ok(b) Err(_) => {} }
         }
         Ok(false)
-    }
-
-    pure fn tac_simp(inout self, arena AstArena, rules List[RwRule], inout ts TacticState) Result[Bool, FrontError] {
-        var progress = false
-        var iter = 0
-        while iter < 16 && ts.goals.len() > 0 {
-            if ts.rfl(self.ks).is_ok() || ts.apply_const(self.ks, "True.intro").is_ok()
-                || ts.assumption(self.ks).is_ok() {
-                return Ok(true)
-            }
-            var step_prog = false
-            match self.tac_dsimp_unfold(arena, rules, [], ts) {
-                Ok(true) => {
-                    step_prog = true
-                    progress = true
-                }
-                _ => {}
-            }
-            for _, r in rules {
-                match self.elab_term_in_goal(arena, r.term, ts, None) {
-                    Ok((le, _)) => {
-                        if ts.rw(self.ks, le, r.reverse).is_ok() {
-                            step_prog = true; progress = true; break
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            if !step_prog { break }
-            iter = wrapping { iter + 1 }
-        }
-        if ts.goals.len() > 0
-            && (ts.rfl(self.ks).is_ok() || ts.apply_const(self.ks, "True.intro").is_ok() || ts.assumption(self.ks).is_ok() || ts.decide(self.ks).is_ok())
-        {
-            return Ok(true)
-        }
-        Ok(progress)
     }
 
     // =========================================================================
@@ -615,22 +630,40 @@ impl Elaborator {
                 Ok(true)
             }
             TcRepeat => {
-                if nd.sub_tacs.len() == 0 { return Ok(true) }
-                var iters = 0
-                while iters < 64 && ts.goals.len() > 0 {
-                    let snap = ts.save()
-                    let prev_g = ts.goals
-                    let res = self.exec_tactic(arena, nd.sub_tacs[0], ts)
-                    if res.is_err() {
-                        ts.restore(snap)
-                        break
-                    }
-                    // Guard against zero-progress infinite loops (`try` / `simp` no-op)
-                    if ts.goals.len() == prev_g.len() && ts.goals.len() > 0 && ts.goals[0] == prev_g[0] {
-                        break
-                    }
-                    iters = wrapping { iters + 1 }
+                if nd.sub_tacs.len() == 0 || ts.goals.len() == 0 { return Ok(true) }
+                // Lean 4 `repeat` / `repeat'`: depth-first worklist over current head goal (or all goals for `repeat'`)
+                var pending List[MVarId] = []
+                var tail List[MVarId] = []
+                if nd.flag {
+                    pending = ts.goals
+                } else {
+                    pending.push(ts.goals[0])
+                    for gi, gg in ts.goals { if gi > 0 { tail.push(gg) } }
                 }
+                var done List[MVarId] = []
+                var steps = 0
+                while pending.len() > 0 && steps < 96 {
+                    let g = pending[0]
+                    var rest List[MVarId] = []
+                    for pi, pg in pending { if pi > 0 { rest.push(pg) } }
+                    ts.goals = [g]
+                    let snap = ts.save()
+                    let res = self.exec_tactic(arena, nd.sub_tacs[0], ts)
+                    let unchanged = ts.goals.len() == 1 && ts.goals[0] == g
+                    if res.is_err() || unchanged {
+                        ts.restore(snap)
+                        done.push(g)
+                        pending = rest
+                    } else {
+                        var next_p = ts.goals
+                        for _, rg in rest { next_p.push(rg) }
+                        pending = next_p
+                    }
+                    steps = wrapping { steps + 1 }
+                }
+                for _, pg in pending { done.push(pg) }
+                for _, tg in tail { done.push(tg) }
+                ts.goals = done
                 Ok(true)
             }
             TcAllGoals => {
@@ -645,6 +678,7 @@ impl Elaborator {
                 ts.goals = out
                 Ok(true)
             }
+            TcAnyGoals => if nd.sub_tacs.len() == 0 { Ok(true) } else { self.tac_any_goals(arena, nd.sub_tacs[0], ts) }
             TcIntro => {
                 if nd.names.len() == 0 {
                     if nd.flag {
@@ -683,10 +717,7 @@ impl Elaborator {
                 let res = if nd.kind == TcExact { ts.exact(self.ks, e) } else { ts.refine(self.ks, e) }
                 match res { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             }
-            TcApply => {
-                let (e, _) = self.elab_term_in_goal(arena, nd.term, ts, None)?
-                match ts.apply(self.ks, e) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
-            }
+            TcApply => self.tac_apply_deferred(arena, nd.term, ts)
             TcAssumption => match ts.assumption(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcRfl => match ts.rfl(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcTrivial => {
@@ -703,14 +734,12 @@ impl Elaborator {
                 let (mid, _) = self.elab_term_in_goal(arena, nd.term, ts, None)?
                 match ts.trans(self.ks, mid) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             }
-            TcRw => self.tac_rw_at(arena, nd.rw_rules, nd.at_target, ts)
+            TcRw => self.tac_rw_or_iff(arena, nd.rw_rules, nd.at_target, ts)
             TcDsimp => self.tac_dsimp_unfold_at(arena, nd.rw_rules, [], nd.at_target, ts)
             TcUnfold => self.tac_dsimp_unfold_at(arena, [], nd.names, nd.at_target, ts)
             TcSimp => {
-                if nd.at_target.len() > 0 {
-                    discard self.tac_dsimp_unfold_at(arena, nd.rw_rules, [], nd.at_target, ts)
-                }
-                self.tac_simp(arena, nd.rw_rules, ts)
+                let disch Option[TacId] = if nd.sub_tacs.len() > 0 { Some(nd.sub_tacs[0]) } else { None }
+                self.tac_simp_main(arena, nd.flag, nd.flag2, nd.rw_rules, nd.at_target, disch, ts)
             }
             TcHave => {
                 var ty = ExprId.from(0)
@@ -744,16 +773,19 @@ impl Elaborator {
             TcConstructor => match ts.constructor(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcLeft => match ts.left(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcRight => match ts.right(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
-            TcSplit => self.tac_split_ite(ts)
+            TcSplit => self.tac_split_ite_at(nd.at_target, ts)
             TcByCases => self.tac_by_cases(arena, nd.name, nd.term, ts, nd.line, nd.col)
             TcCases | TcInduction => {
                 let is_ind = nd.kind == TcInduction
-                let (tgt_e, _) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+                let (tgt_e, tgt_ty) = self.elab_term_in_goal(arena, nd.term, ts, None)?
                 let tnd = self.ks.exprs.node(tgt_e)
-                if tnd.tag != FVar {
-                    return Err(FrontError.new(FrontTacticError, "cases/induction target must be a local variable", nd.line, nd.col))
+                let fv = if tnd.tag == FVar {
+                    FVarId.from(tnd.a.as(Int))
+                } else if !is_ind {
+                    self.tac_generalize_for_cases(tgt_e, tgt_ty, ts)?
+                } else {
+                    return Err(FrontError.new(FrontTacticError, "induction target must be a local variable", nd.line, nd.col))
                 }
-                let fv = FVarId.from(tnd.a.as(Int))
                 let n_br = match if is_ind { ts.induction(self.ks, fv) } else { ts.cases(self.ks, fv) } {
                     Ok(n) => n
                     Err(me) => return Err(FrontError.from_meta(me))
@@ -768,7 +800,7 @@ impl Elaborator {
                         ts.goals = [bg]
                         if bi < nd.case_alts.len() {
                             let alt = nd.case_alts[bi]
-                            self.rename_goal_tail_hyps(ts, alt.binders)
+                            self.rename_goal_tail_hyps_opts(ts, alt.binders, !is_ind)
                             discard self.exec_tactic(arena, alt.body, ts)?
                         }
                         for _, ng in ts.goals { rem.push(ng) }
@@ -778,13 +810,7 @@ impl Elaborator {
                 }
                 Ok(true)
             }
-            TcRcases => {
-                let tgt_nd = arena.term(nd.term)
-                if tgt_nd.kind != TmIdent {
-                    return Err(FrontError.new(FrontTacticError, "rcases expects hypothesis name", nd.line, nd.col))
-                }
-                self.tac_rcases_rec(tgt_nd.text_val, nd.names, ts, 0)
-            }
+            TcRcases => self.tac_rcases_dispatch(arena, nd, ts)
             TcSubst => {
                 if nd.names.len() > 0 {
                     for _, snm in nd.names {
@@ -860,6 +886,7 @@ impl Elaborator {
             TcOmega | TcLinarith => self.tac_omega_ext(ts, nd.line, nd.col, 0)
             TcBvDecide => self.tac_bv_decide_ext(ts, nd.line, nd.col)
             TcNormNum => self.tac_norm_num(ts, nd.line, nd.col, 0)
+            TcExactModCast => self.tac_exact_mod_cast(arena, nd.term, ts)
             TcCalc => self.tac_calc(arena, nd.term, nd.calc_steps, ts, nd.line, nd.col)
         }
     }
