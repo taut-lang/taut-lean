@@ -1,0 +1,329 @@
+// tests/tolean_cache_test.taut
+// End-to-end tests for Phase IR-1E Zero-Trust-Bypass Pre-Elaborated Prelude & Versioned `.tolean` Cache:
+//   1. Embedded `lin.tolean` & `bv.tolean` fast-path hit (`embedded_prelude_count() == 8`, 0 axioms, 0 fallback).
+//   2. On-disk versioned `.tolean` module cache: cold write -> warm hit with full semantic parity
+//      (inductives, structures, typeclasses, instances, recursive defs / `rec_eq_lemmas`, theorems).
+//   3. Cryptographic cache key invalidation across: source edit, transitive import edit, trust policy
+//      (`strict_mode`, `allow_certified`, `allow_sorry`, `allow_axioms`), and module name.
+//   4. Fail-closed tamper rejection: flipped payload byte (SHA-256 mismatch), key substitution,
+//      forged re-hashed ill-typed proof term (rejected by `lean_kernel`), forged re-hashed smuggled
+//      axiom (rejected under strict mode), and forged `FVar` node in Expr table — ALL with atomic rollback!
+
+import std.crypto
+import std.os.fs
+import std.testing
+import taut_lean.formal_base.{fast_sha256_hex}
+import taut_lean.lean_front.{
+    Elaborator, FrontOptions, FrontErrKind,
+    embedded_prelude_count, lookup_embedded_prelude_pre,
+    tolean_prelude_key, tolean_module_cache_key, tolean_parse_header_only,
+    TOLEAN_MAGIC_LINE, TOLEAN_PAYLOAD_SEP,
+}
+
+pure fn build_signed_tolean(key Text, payload Text) Text {
+    let sha = crypto.crypto_sha256_hex(payload)
+    TOLEAN_MAGIC_LINE ++ "\nK " ++ key ++ "\nS " ++ sha ++ "\n" ++ TOLEAN_PAYLOAD_SEP ++ payload
+}
+
+@test
+fn test_tolean_embedded_prelude_fast_path_and_zero_axioms() {
+    // 0. Bit-for-bit FIPS 180-4 SHA-256 parity with std.crypto across block boundaries (0, 3, 55, 56, 63, 64, 65, 128)
+    let sha_samples = [
+        "",
+        "abc",
+        "0123456789012345678901234567890123456789012345678901234",
+        "01234567890123456789012345678901234567890123456789012345",
+        "012345678901234567890123456789012345678901234567890123456789012",
+        "0123456789012345678901234567890123456789012345678901234567890123",
+        "01234567890123456789012345678901234567890123456789012345678901234",
+        "01234567890123456789012345678901234567890123456789012345678901230123456789012345678901234567890123456789012345678901234567890123",
+    ]
+    for _, sample in sha_samples {
+        testing.assert_eq(
+            fast_sha256_hex(sample),
+            crypto.crypto_sha256_hex(sample),
+            "fast_sha256_hex must match std.crypto.crypto_sha256_hex bit-for-bit",
+        )
+    }
+
+    testing.assert_eq(embedded_prelude_count(), 8, "lean_front/prelude/ MUST keep strictly 8 source assets")
+
+    let lin_blob = match lookup_embedded_prelude_pre("lin.tolean") {
+        Some(b) => b
+        None => {
+            testing.assert_true(false, "missing embedded prelude_pre/lin.tolean")
+            return
+        }
+    }
+    let bv_blob = match lookup_embedded_prelude_pre("bv.tolean") {
+        Some(b) => b
+        None => {
+            testing.assert_true(false, "missing embedded prelude_pre/bv.tolean")
+            return
+        }
+    }
+    match tolean_parse_header_only(lin_blob) {
+        Ok((fk, _, _)) => testing.assert_eq(fk, tolean_prelude_key("lin"), "lin.tolean key matches live source SHA-256")
+        Err(fe) => testing.assert_true(false, "lin.tolean header parse failed: " ++ fe.format())
+    }
+    match tolean_parse_header_only(bv_blob) {
+        Ok((fk, _, _)) => testing.assert_eq(fk, tolean_prelude_key("bv"), "bv.tolean key matches live source SHA-256")
+        Err(fe) => testing.assert_true(false, "bv.tolean header parse failed: " ++ fe.format())
+    }
+
+    var elab = match Elaborator.new(FrontOptions.strict()) {
+        Ok(e) => e
+        Err(fe) => {
+            testing.assert_true(false, "Elaborator.new failed: " ++ fe.format())
+            return
+        }
+    }
+    match elab.try_load_embedded_prelude_tolean("lin") {
+        Ok(hit) => testing.assert_true(hit, "lin.tolean must hit fast path directly")
+        Err(fe) => testing.assert_true(false, "lin.tolean kernel replay failed: " ++ fe.format())
+    }
+    elab.lin_prelude_loaded = true
+    match elab.try_load_embedded_prelude_tolean("bv") {
+        Ok(hit) => testing.assert_true(hit, "bv.tolean must hit fast path directly")
+        Err(fe) => testing.assert_true(false, "bv.tolean kernel replay failed: " ++ fe.format())
+    }
+    elab.bv_prelude_loaded = true
+    testing.assert_eq(elab.ks.env.axiom_decls.len(), 0, "embedded lin+bv preludes must introduce 0 axioms")
+
+    let bv_user = "theorem bv_and_self_64 (x : BitVec 64) : (BitVec.and x x) = x := by\n"
+        ++ "  apply BitVec.eq_of_getLsbD_eq\n"
+        ++ "  intro i hi\n"
+        ++ "  rw [BitVec.getLsbD_and]\n"
+        ++ "  cases x.getLsbD i <;> rfl\n\n"
+        ++ "theorem lin_check (a b : Int) (h : a ≤ b) : a + 1 ≤ b + 1 := by omega\n"
+    match elab.verify_source_in_place(bv_user) {
+        Ok(rep) => {
+            testing.assert_eq(rep.thms_checked, 2, "both bv & omega theorems verified via pre-elaborated prelude")
+            testing.assert_eq(
+                rep.axiom_report.union_axioms.len(),
+                0,
+                "0 axioms after pre-elaborated prelude + user proofs"
+            )
+        }
+        Err(fe) => testing.assert_true(false, "user verification after embedded tolean failed: " ++ fe.format())
+    }
+}
+
+@test
+fn test_tolean_disk_cache_cold_warm_invalidation_and_tamper_rejection() {
+    let dir = "/tmp/taut_lean_tolean_cache_test"
+    let cache_dir = dir ++ "/cache"
+    discard fs.remove_dir_all(dir)
+    testing.assert_true(fs.mkdir_all(dir), "create test dir")
+
+    let base_src = "inductive Color where\n"
+        ++ "  | red\n"
+        ++ "  | blue\n\n"
+        ++ "structure Pair where\n"
+        ++ "  x : Nat\n"
+        ++ "  y : Nat\n\n"
+        ++ "class TagOf (α : Type) where\n"
+        ++ "  tagOf : α → Nat\n\n"
+        ++ "instance : TagOf Color where\n"
+        ++ "  tagOf := fun c => match c with | Color.red => 1 | Color.blue => 2\n\n"
+        ++ "def stepAdd (k : Nat) : Nat → Nat\n"
+        ++ "  | 0 => k\n"
+        ++ "  | Nat.succ n => Nat.succ (stepAdd k n)\n\n"
+        ++ "theorem pair_sum (p : Pair) : p.x + p.y = p.y + p.x := by omega\n"
+    let mid_src = "import Base\n\n"
+        ++ "def doublePair (p : Pair) : Nat := p.x + p.x + p.y + p.y\n\n"
+        ++ "theorem mid_step (k : Nat) : stepAdd k 1 = Nat.succ k := by simp [stepAdd]\n"
+        ++ "theorem mid_tag : TagOf.tagOf Color.red = 1 := rfl\n"
+    let top_src = "import Mid\n\n"
+        ++ "theorem top_ok (p : Pair) : doublePair p = 2 * (p.x + p.y) := by\n"
+        ++ "  dsimp only [doublePair]\n"
+        ++ "  omega\n\n"
+        ++ "theorem top_step (k : Nat) : stepAdd k 2 = Nat.succ (Nat.succ k) := by\n"
+        ++ "  simp [stepAdd]\n"
+    testing.assert_true(fs.write(dir ++ "/Base.lean", base_src).is_ok(), "write Base.lean")
+    testing.assert_true(fs.write(dir ++ "/Mid.lean", mid_src).is_ok(), "write Mid.lean")
+    testing.assert_true(fs.write(dir ++ "/Top.lean", top_src).is_ok(), "write Top.lean")
+
+    var opts = FrontOptions.strict()
+    opts.use_cache = true
+    opts.cache_dir = cache_dir
+
+    // 1. Cold run: populates cache_dir with Base + Mid `.tolean` files
+    var elab_cold = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(fe) => {
+            testing.assert_true(false, "cold new: " ++ fe.format())
+            return
+        }
+    }
+    let rep_cold = match elab_cold.verify_path_in_place(dir ++ "/Top.lean", top_src) {
+        Ok(r) => r
+        Err(fe) => {
+            testing.assert_true(false, "cold verify: " ++ fe.format())
+            return
+        }
+    }
+    testing.assert_eq(rep_cold.axiom_report.union_axioms.len(), 0, "cold run: 0 axioms")
+    let base_key = tolean_module_cache_key("Base", crypto.crypto_sha256_hex(base_src), [], opts)
+    let mid_key = tolean_module_cache_key("Mid", crypto.crypto_sha256_hex(mid_src), [("Base", base_key)], opts)
+    let base_cache_path = cache_dir ++ "/" ++ base_key ++ ".tolean"
+    let mid_cache_path = cache_dir ++ "/" ++ mid_key ++ ".tolean"
+    testing.assert_true(fs.exists(base_cache_path), "Base.tolean written to cache")
+    testing.assert_true(fs.exists(mid_cache_path), "Mid.tolean written to cache")
+
+    // 2. Warm run: hits both Base.tolean & Mid.tolean with exact FrontReport parity!
+    var elab_warm = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(fe) => {
+            testing.assert_true(false, "warm new: " ++ fe.format())
+            return
+        }
+    }
+    let rep_warm = match elab_warm.verify_path_in_place(dir ++ "/Top.lean", top_src) {
+        Ok(r) => r
+        Err(fe) => {
+            testing.assert_true(false, "warm verify: " ++ fe.format())
+            return
+        }
+    }
+    testing.assert_eq(rep_warm.decls_checked, rep_cold.decls_checked, "warm decls parity")
+    testing.assert_eq(rep_warm.thms_checked, rep_cold.thms_checked, "warm thms parity")
+    testing.assert_eq(rep_warm.defs_checked, rep_cold.defs_checked, "warm defs parity")
+    testing.assert_eq(rep_warm.inds_checked, rep_cold.inds_checked, "warm inds parity")
+    testing.assert_eq(rep_warm.axioms_checked, rep_cold.axioms_checked, "warm axioms parity")
+    testing.assert_eq(rep_warm.axiom_report.union_axioms.len(), 0, "warm run: 0 axioms")
+
+    // 3. Cache key invalidation across trust policy & transitive source changes
+    var opts_cert = opts
+    opts_cert.allow_certified = true
+    var opts_compat = opts
+    opts_compat.strict_mode = false
+    opts_compat.allow_axioms = ["Custom.Ax"]
+    let k_cert = tolean_module_cache_key("Base", crypto.crypto_sha256_hex(base_src), [], opts_cert)
+    let k_compat = tolean_module_cache_key("Base", crypto.crypto_sha256_hex(base_src), [], opts_compat)
+    let k_other_mod = tolean_module_cache_key("Base2", crypto.crypto_sha256_hex(base_src), [], opts)
+    testing.assert_true(k_cert != base_key, "allow_certified change must invalidate cache key")
+    testing.assert_true(k_compat != base_key, "allow_axioms/strict change must invalidate cache key")
+    testing.assert_true(k_other_mod != base_key, "module name change must invalidate cache key")
+
+    // 4. Tamper test 1: flip 1 byte in Mid.tolean payload -> MUST FAIL CLOSED (SHA-256 mismatch)!
+    let orig_mid_blob = match fs.read(mid_cache_path) {
+        Ok(s) => s
+        Err(_) => {
+            testing.assert_true(false, "read Mid.tolean failed")
+            return
+        }
+    }
+    let tampered_sha_blob = orig_mid_blob ++ " "
+    testing.assert_true(fs.write(mid_cache_path, tampered_sha_blob).is_ok(), "write tampered Mid.tolean")
+    var elab_t1 = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(_) => {
+            testing.assert_true(false, "elab_t1 new failed")
+            return
+        }
+    }
+    testing.assert_true(
+        elab_t1.verify_path_in_place(dir ++ "/Top.lean", top_src).is_err(),
+        "tampered payload byte MUST fail closed (never silently bypass!)",
+    )
+
+    // 5. Tamper test 2: substitute wrong cache key in header -> MUST FAIL CLOSED!
+    let bad_key_blob = match tolean_parse_header_only(orig_mid_blob) {
+        Ok((_, _, pay)) => build_signed_tolean(base_key, pay)
+        Err(_) => {
+            testing.assert_true(false, "parse orig_mid_blob failed")
+            return
+        }
+    }
+    testing.assert_true(fs.write(mid_cache_path, bad_key_blob).is_ok(), "write wrong-key Mid.tolean")
+    var elab_t2 = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(_) => {
+            testing.assert_true(false, "elab_t2 new failed")
+            return
+        }
+    }
+    testing.assert_true(
+        elab_t2.verify_path_in_place(dir ++ "/Top.lean", top_src).is_err(),
+        "wrong cache key header MUST fail closed",
+    )
+
+    // 6. Tamper test 3: validly re-signed forged payload with ILL-TYPED proof term (`ForgedBadThm : False := Nat.zero`)!
+    let bad_thm_payload2 = "M 0 0 0 0 0 0 0 0\n"
+        ++ "N 5\n0\n1 0 5:False\n1 0 3:Nat\n1 2 4:zero\n1 0 12:ForgedBadThm\n"
+        ++ "L 0\n"
+        ++ "E 2\n3 1 0\n3 3 0\n"
+        ++ "D 1\nT 4 0 0 1\n"
+        ++ "C 0\nJ 0\nP 0\nR 0\nU 1 1\n12:ForgedBadThm\n12:ForgedBadThm\nEND\n"
+    let forged_bad_thm = build_signed_tolean(mid_key, bad_thm_payload2)
+    testing.assert_true(fs.write(mid_cache_path, forged_bad_thm).is_ok(), "write forged ill-typed Mid.tolean")
+    var elab_t3 = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(_) => {
+            testing.assert_true(false, "elab_t3 new failed")
+            return
+        }
+    }
+    let decls_before_t3 = elab_t3.ks.env.decls.len()
+    testing.assert_true(
+        elab_t3.tolean_decode_and_check(forged_bad_thm, mid_key, false).is_err(),
+        "forged re-hashed ill-typed theorem MUST be rejected by lean_kernel",
+    )
+    testing.assert_eq(elab_t3.ks.env.decls.len(), decls_before_t3, "failed tolean replay must roll back atomically")
+
+    // 7. Tamper test 4: validly re-signed forged payload smuggling `axiom ForgedEvil : False` under strict mode!
+    let smuggled_ax_payload = "M 0 0 0 0 0 0 1 0\n"
+        ++ "N 3\n0\n1 0 5:False\n1 0 10:ForgedEvil\n"
+        ++ "L 0\n"
+        ++ "E 1\n3 1 0\n"
+        ++ "D 1\nA 2 0 0 0\n"
+        ++ "C 0\nJ 0\nP 0\nR 0\nU 1 0\n10:ForgedEvil\nEND\n"
+    let forged_ax = build_signed_tolean(mid_key, smuggled_ax_payload)
+    var elab_t4 = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(_) => {
+            testing.assert_true(false, "elab_t4 new failed")
+            return
+        }
+    }
+    match elab_t4.tolean_decode_and_check(forged_ax, mid_key, false) {
+        Ok(_) => testing.assert_true(false, "smuggled axiom in forged .tolean MUST be rejected under strict mode")
+        Err(fe) => testing.assert_eq(fe.kind, FrontAxiomViolation, "smuggled axiom rejected as FrontAxiomViolation")
+    }
+    testing.assert_eq(elab_t4.ks.env.axiom_decls.len(), 0, "smuggled axiom must be rolled back completely")
+
+    // 8. Tamper test 5: validly re-signed forged payload containing FVar node (tag 1) in Expr table!
+    let fvar_payload = "M 0 0 0 0 0 0 0 0\nN 1\n0\nL 0\nE 1\n1 0\nD 0\nC 0\nJ 0\nP 0\nR 0\nU 0 0\nEND\n"
+    let forged_fvar = build_signed_tolean(mid_key, fvar_payload)
+    var elab_t5 = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(_) => {
+            testing.assert_true(false, "elab_t5 new failed")
+            return
+        }
+    }
+    testing.assert_true(
+        elab_t5.tolean_decode_and_check(forged_fvar, mid_key, false).is_err(),
+        "FVar in closed cached Expr table MUST be rejected fail-closed",
+    )
+
+    // 9. Transitive import edit invalidates Mid's cache key and reflects updated Base!
+    let base_v2 = base_src ++ "\ndef extraConst : Nat := 42\n"
+    let top_v2 = top_src ++ "\ntheorem top_extra : extraConst = 42 := rfl\n"
+    testing.assert_true(fs.write(dir ++ "/Base.lean", base_v2).is_ok(), "update Base.lean")
+    testing.assert_true(fs.write(dir ++ "/Top.lean", top_v2).is_ok(), "update Top.lean")
+    var elab_v2 = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(_) => {
+            testing.assert_true(false, "elab_v2 new failed")
+            return
+        }
+    }
+    match elab_v2.verify_path_in_place(dir ++ "/Top.lean", top_v2) {
+        Ok(rep_v2) => testing.assert_eq(rep_v2.axiom_report.union_axioms.len(), 0, "edited Base invalidated Mid and succeeded")
+        Err(fe) => testing.assert_true(false, "transitive edit verification failed: " ++ fe.format())
+    }
+
+    discard fs.remove_dir_all(dir)
+}

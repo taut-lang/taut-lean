@@ -4,11 +4,20 @@
 // `Result`/`Option`/tuple heap allocations.
 
 import taut_lean.formal_base.{
-    NameId, LevelId, ExprId, FVarId, BinderInfo, ErrKind, KernelError, LVL_SUCC,
+    NameId, LevelId, ExprId, FVarId, BinderInfo, ErrKind, KernelError, BigNat, LVL_SUCC,
 }
 
 const MAX_DELTA_STEPS Int = 2000000
 const DEFEQ_MASK_U32  Int = 4294967295
+const MAX_OFFSET_PEEL Int = 64
+
+record NatOffset {
+    base         ExprId
+    offset       BigNat
+    is_zero_base Bool
+    ok           Bool
+    err          Bool
+}
 
 impl KernelState {
     /// Unboxed `is_prop`: `1` = Prop, `0` = non-Prop, `-1` = error.
@@ -271,23 +280,138 @@ impl KernelState {
         2
     }
 
-    /// Returns `>= 0` (predecessor `ExprId`) if `e` is `NatVal(k>0)` or `Nat.succ x`, else `-1`.
-    pure fn peel_nat_succ_raw(inout self, e ExprId) Int {
+    /// Fast O(1) pre-filter for `peel_nat_offset` (avoids touching non-Nat apps or symbolic `Nat.add x y`).
+    pure fn has_nat_offset_head(self, e ExprId) Bool {
         let tag = self.exprs.tag_code(e)
         if tag == TAG_NAT_VAL {
-            let v = self.exprs.nat_val(e)
-            if !v.is_zero() {
-                return self.exprs.mk_nat_val(v.pred()).raw()
-            }
-            return -1
+            return !self.exprs.nat_val(e).is_zero()
         }
-        if tag == TAG_APP {
-            let f = ExprId.from(self.exprs.field_a(e))
-            if self.exprs.tag_code(f) == TAG_CONST && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ {
-                return self.exprs.field_b(e)
+        if tag != TAG_APP {
+            return false
+        }
+        let f = ExprId.from(self.exprs.field_a(e))
+        let ftag = self.exprs.tag_code(f)
+        if ftag == TAG_CONST && self.exprs.field_a(f) == self.wk.nat_succ.raw() && self.exprs.const_lv_len(f) == 0 {
+            return true
+        }
+        if ftag == TAG_APP {
+            let ff = ExprId.from(self.exprs.field_a(f))
+            if self.exprs.tag_code(ff) == TAG_CONST
+                && self.exprs.field_a(ff) == self.wk.nat_add.raw()
+                && self.exprs.const_lv_len(ff) == 0
+                && self.env.lookup_kind_u8_lim(self.wk.nat_add, self.env_visible_limit) == DK_DEF
+            {
+                let rhs = ExprId.from(self.exprs.field_b(e))
+                let rt = self.exprs.tag_code(rhs)
+                if rt == TAG_NAT_VAL {
+                    return !self.exprs.nat_val(rhs).is_zero()
+                }
+                return rt == TAG_APP || rt == TAG_CONST
             }
         }
-        -1
+        false
+    }
+
+    /// Peels a `Nat.succ` / `Nat.add _ k` / `NatVal` offset chain in O(depth <= 64), returning
+    /// `(base, offset)` such that `e =_def Nat.succ^offset base` under exact Lean 4 CIC rules.
+    pure fn peel_nat_offset(inout self, e0 ExprId) NatOffset {
+        var cur = e0
+        var acc = BigNat.zero()
+        var is_zero_base = false
+        var depth = 0
+        while depth < MAX_OFFSET_PEEL {
+            let cr = self.whnf_core_raw(cur)
+            if cr < 0 {
+                return NatOffset { base = cur, offset = acc, is_zero_base = false, ok = false, err = true }
+            }
+            cur = ExprId.from(cr)
+            let tag = self.exprs.tag_code(cur)
+            if tag == TAG_NAT_VAL {
+                let v = self.exprs.nat_val(cur)
+                acc = acc.add(v)
+                cur = self.expr_mk_const0(self.wk.nat_zero)
+                is_zero_base = true
+                break
+            }
+            if tag == TAG_CONST && self.exprs.field_a(cur) == self.wk.nat_zero.raw()
+                && self.exprs.const_lv_len(cur) == 0 {
+                is_zero_base = true
+                break
+            }
+            if tag != TAG_APP {
+                break
+            }
+            let f = ExprId.from(self.exprs.field_a(cur))
+            let ftag = self.exprs.tag_code(f)
+            if ftag == TAG_CONST && self.exprs.field_a(f) == self.wk.nat_succ.raw() && self.exprs.const_lv_len(f) == 0 {
+                acc = acc.succ()
+                cur = ExprId.from(self.exprs.field_b(cur))
+                depth = wrapping { depth + 1 }
+                continue
+            }
+            if ftag == TAG_APP {
+                let ff = ExprId.from(self.exprs.field_a(f))
+                if self.exprs.tag_code(ff) == TAG_CONST
+                    && self.exprs.field_a(ff) == self.wk.nat_add.raw()
+                    && self.exprs.const_lv_len(ff) == 0
+                    && self.env.lookup_kind_u8_lim(self.wk.nat_add, self.env_visible_limit) == DK_DEF
+                {
+                    let rhs = ExprId.from(self.exprs.field_b(cur))
+                    match self.expr_to_bignat(rhs) {
+                        Err(e) => {
+                            discard self.fail_err(e.kind, e.detail)
+                            return NatOffset { base = cur, offset = acc, is_zero_base = false, ok = false, err = true }
+                        }
+                        Ok(Some(k)) => {
+                            acc = acc.add(k)
+                            cur = ExprId.from(self.exprs.field_b(f))
+                            depth = wrapping { depth + 1 }
+                            continue
+                        }
+                        Ok(None) => { break }
+                    }
+                }
+            }
+            break
+        }
+        NatOffset { base = cur, offset = acc, is_zero_base, ok = !acc.is_zero(), err = false }
+    }
+
+    pure fn rebuild_nat_offset(inout self, base ExprId, is_zero_base Bool, rem BigNat) ExprId {
+        if is_zero_base {
+            return self.exprs.mk_nat_val(rem)
+        }
+        if rem.is_zero() {
+            return base
+        }
+        if rem.is_one() {
+            let sc = self.expr_mk_const0(self.wk.nat_succ)
+            return self.expr_mk_app(sc, base)
+        }
+        let add_c = self.expr_mk_const0(self.wk.nat_add)
+        let k_e = self.exprs.mk_nat_val(rem)
+        self.expr_mk_apps(add_c, [base, k_e])
+    }
+
+    /// Public O(1) Nat offset cancellation helper shared with `lean_meta.Unifier`.
+    pub pure fn try_peel_nat_offset_pair(
+        inout self,
+        a ExprId,
+        b ExprId,
+    ) Result[Option[(ExprId, ExprId)], KernelError] {
+        if !self.has_nat_offset_head(a) || !self.has_nat_offset_head(b) {
+            return Ok(None)
+        }
+        let oa = self.peel_nat_offset(a)
+        if oa.err { return Err(self.take_err()) }
+        if !oa.ok { return Ok(None) }
+        let ob = self.peel_nat_offset(b)
+        if ob.err { return Err(self.take_err()) }
+        if !ob.ok { return Ok(None) }
+        let m = if oa.offset.le(ob.offset) { oa.offset } else { ob.offset }
+        let na = self.rebuild_nat_offset(oa.base, oa.is_zero_base, oa.offset.sub(m))
+        let nb = self.rebuild_nat_offset(ob.base, ob.is_zero_base, ob.offset.sub(m))
+        Ok(Some((na, nb)))
     }
 
     pure fn try_eta_fn_raw(inout self, lam_e ExprId, other_e ExprId) Int {
@@ -475,13 +599,22 @@ impl KernelState {
             if ta_l == TAG_STR_VAL && tb_l == TAG_STR_VAL {
                 return if self.exprs.str_val(a) == self.exprs.str_val(b) { 1 } else { 0 }
             }
-            if (ta_l == TAG_NAT_VAL || ta_l == TAG_APP) && (tb_l == TAG_NAT_VAL || tb_l == TAG_APP) {
-                let pa = self.peel_nat_succ_raw(a)
-                if pa >= 0 {
-                    let pb = self.peel_nat_succ_raw(b)
-                    if pb >= 0 {
-                        a = ExprId.from(pa)
-                        b = ExprId.from(pb)
+            if self.has_nat_offset_head(a) && self.has_nat_offset_head(b) {
+                let oa = self.peel_nat_offset(a)
+                if oa.err {
+                    return -1
+                }
+                if oa.ok {
+                    let ob = self.peel_nat_offset(b)
+                    if ob.err {
+                        return -1
+                    }
+                    if ob.ok {
+                        let m = if oa.offset.le(ob.offset) { oa.offset } else { ob.offset }
+                        let rem_a = oa.offset.sub(m)
+                        let rem_b = ob.offset.sub(m)
+                        a = self.rebuild_nat_offset(oa.base, oa.is_zero_base, rem_a)
+                        b = self.rebuild_nat_offset(ob.base, ob.is_zero_base, rem_b)
                         continue
                     }
                 }
@@ -560,6 +693,8 @@ impl KernelState {
                 unfold_a = true
                 unfold_b = true
             }
+            let tried_a = unfold_a
+            let tried_b = unfold_b
             if unfold_a {
                 let na = self.unfold_definition_step_raw(a)
                 if na == -2 { return -1 }
@@ -571,7 +706,25 @@ impl KernelState {
                 if nb >= 0 { b = ExprId.from(nb) } else { unfold_b = false }
             }
             if !unfold_a && !unfold_b {
-                break
+                if ra > 0 && !tried_a {
+                    let na = self.unfold_definition_step_raw(a)
+                    if na == -2 { return -1 }
+                    if na >= 0 {
+                        a = ExprId.from(na)
+                        unfold_a = true
+                    }
+                }
+                if rb > 0 && !tried_b {
+                    let nb = self.unfold_definition_step_raw(b)
+                    if nb == -2 { return -1 }
+                    if nb >= 0 {
+                        b = ExprId.from(nb)
+                        unfold_b = true
+                    }
+                }
+                if !unfold_a && !unfold_b {
+                    break
+                }
             }
         }
         if steps >= MAX_DELTA_STEPS {
