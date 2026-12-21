@@ -71,6 +71,285 @@ theorem Nat.not_lt_of_ge {n m : Nat} (h : Nat.le m n) : ¬ (Nat.lt n m) :=
 theorem Nat.not_lt {n m : Nat} : ¬ (Nat.lt n m) ↔ Nat.le m n :=
   Iff.intro (fun h => @Nat.le_of_not_lt m n h) (fun h => @Nat.not_lt_of_ge n m h)
 
+theorem Nat.not_le {n m : Nat} : ¬ (Nat.le n m) ↔ Nat.lt m n :=
+  Iff.intro
+    (fun h => match Nat.le_or_gt n m with | Or.inl hle => False.elim (h hle) | Or.inr hlt => hlt)
+    (fun h => @Nat.not_le_of_gt n m h)
+
+theorem Nat.dvd_refl (a : Nat) : Nat.dvd a a :=
+  ⟨1, Eq.symm (Nat.mul_one a)⟩
+
+theorem Nat.dvd_trans {a b c : Nat} (h1 : Nat.dvd a b) (h2 : Nat.dvd b c) : Nat.dvd a c := by
+  cases h1 with
+  | intro k1 hk1 =>
+    cases h2 with
+    | intro k2 hk2 =>
+      exact ⟨Nat.mul k1 k2, by rw [hk2, hk1, Nat.mul_assoc]⟩
+
+theorem Nat.dvd_add {a b c : Nat} (h1 : Nat.dvd a b) (h2 : Nat.dvd a c) : Nat.dvd a (Nat.add b c) := by
+  cases h1 with
+  | intro k1 hk1 =>
+    cases h2 with
+    | intro k2 hk2 =>
+      exact ⟨Nat.add k1 k2, by rw [hk1, hk2, Nat.mul_add]⟩
+
+theorem Nat.dvd_mul_right (a b : Nat) : Nat.dvd a (Nat.mul a b) := ⟨b, rfl⟩
+
+theorem Nat.dvd_mul_left (a b : Nat) : Nat.dvd b (Nat.mul a b) := ⟨a, Nat.mul_comm a b⟩
+
+theorem List.take_succ_eq_append_getElem {α : Type} {l : List α} {i : Nat} (h : Nat.lt i l.length) :
+    List.take (Nat.succ i) l = List.append (List.take i l) [List.getElem l i h] := by
+  revert h; revert i
+  induction l with
+  | nil =>
+    intro i h; exfalso; exact Bool.false_ne_true h
+  | cons hd tl ih =>
+    intro i h
+    cases i with
+    | zero => rfl
+    | succ k =>
+      dsimp only [List.take, List.append]
+      rw [@ih k h]
+      try rfl
+
+theorem List.mem_filter {α : Type} {x : α} {p : α → Bool} {l : List α} :
+    List.mem x (List.filter p l) ↔ List.mem x l ∧ p x = true := by
+  induction l with
+  | nil =>
+    exact Iff.intro (fun h => False.elim h) (fun h => False.elim h.1)
+  | cons hd tl ih =>
+    dsimp only [List.filter]
+    cases hp : p hd with
+    | false =>
+      dsimp only
+      exact Iff.intro
+        (fun h => let r := ih.mp h; ⟨Or.inr r.1, r.2⟩)
+        (fun h => match h.1 with
+          | Or.inl heq => False.elim (Bool.false_ne_true (Eq.trans (Eq.symm hp) (Eq.trans (congrArg p (Eq.symm heq)) h.2)))
+          | Or.inr htl => ih.mpr ⟨htl, h.2⟩)
+    | true =>
+      dsimp only
+      exact Iff.intro
+        (fun h => match h with
+          | Or.inl heq => ⟨Or.inl heq, Eq.trans (congrArg p heq) hp⟩
+          | Or.inr htl => let r := ih.mp htl; ⟨Or.inr r.1, r.2⟩)
+        (fun h => match h.1 with
+          | Or.inl heq => Or.inl heq
+          | Or.inr htl => Or.inr (ih.mpr ⟨htl, h.2⟩))
+
+theorem List.length_filter_le {α : Type} (p : α → Bool) (l : List α) :
+    Nat.le (List.filter p l).length l.length := by
+  induction l with
+  | nil => exact Nat.le_refl 0
+  | cons hd tl ih =>
+    dsimp only [List.filter]
+    cases p hd with
+    | false => exact Nat.le_step ih
+    | true => exact Nat.succ_le_succ ih
+
+theorem List.take_add {α : Type} {l : List α} {i j : Nat} :
+    List.take (Nat.add i j) l = List.append (List.take i l) (List.take j (List.drop i l)) := by
+  revert l
+  induction i with
+  | zero =>
+    intro l
+    rw [Nat.zero_add, List.take_zero, List.drop_zero]
+    rfl
+  | succ k ih =>
+    intro l
+    cases l with
+    | nil =>
+      simp only [List.take_nil, List.drop_nil]
+    | cons hd tl =>
+      rw [Nat.succ_add, List.take_succ_cons, List.take_succ_cons, List.drop_succ_cons]
+      dsimp only [List.append]
+      rw [ih]
+
+theorem List.mem_append {α : Type} {a : α} {s t : List α} :
+    List.mem a (List.append s t) ↔ List.mem a s ∨ List.mem a t := by
+  induction s with
+  | nil =>
+    exact Iff.intro (fun h => Or.inr h) (fun h => match h with | Or.inl hf => False.elim hf | Or.inr ht => ht)
+  | cons hd tl ih =>
+    exact Iff.intro
+      (fun h => match h with
+        | Or.inl heq => Or.inl (Or.inl heq)
+        | Or.inr htl => match ih.mp htl with | Or.inl hs => Or.inl (Or.inr hs) | Or.inr ht => Or.inr ht)
+      (fun h => match h with
+        | Or.inl hs => match hs with | Or.inl heq => Or.inl heq | Or.inr htl => Or.inr (ih.mpr (Or.inl htl))
+        | Or.inr ht => Or.inr (ih.mpr (Or.inr ht)))
+
+theorem List.mem_nil_iff {α : Type} (a : α) : List.mem a List.nil ↔ False := Iff.refl False
+
+theorem List.map_nil {α β : Type} (f : α → β) : List.map f List.nil = List.nil := rfl
+
+theorem List.map_cons {α β : Type} (f : α → β) (a : α) (l : List α) :
+    List.map f (List.cons a l) = List.cons (f a) (List.map f l) := rfl
+
+def List.isEmpty {α : Type} (l : List α) : Bool :=
+  @List.rec α (fun _ => Bool) true (fun _ _ _ => false) l
+
+def List.all {α : Type} (l : List α) (p : α → Bool) : Bool :=
+  @List.rec α (fun _ => Bool) true (fun x _ ih => Bool.and (p x) ih) l
+
+def List.any {α : Type} (l : List α) (p : α → Bool) : Bool :=
+  @List.rec α (fun _ => Bool) false (fun x _ ih => Bool.or (p x) ih) l
+
+def List.contains {α : Type} [BEq α] (l : List α) (a : α) : Bool :=
+  @List.rec α (fun _ => Bool) false (fun x _ ih => Bool.or (BEq.beq x a) ih) l
+
+theorem Int.natCast_nonneg (n : Nat) : Int.le (Int.ofNat 0) (Int.ofNat n) := Nat.zero_le n
+
+theorem Int.ofNat_lt {n m : Nat} : Int.lt (Int.ofNat n) (Int.ofNat m) ↔ Nat.lt n m :=
+  Iff.refl (Nat.lt n m)
+
+theorem Nat.le_succ_iff (n : Nat) : Nat.le n (Nat.succ n) ↔ True :=
+  Iff.intro (fun _ => True.intro) (fun _ => Nat.le_succ n)
+
+theorem Nat.lt_succ_self_iff (n : Nat) : Nat.lt n (Nat.succ n) ↔ True :=
+  Iff.intro (fun _ => True.intro) (fun _ => Nat.lt_succ_self n)
+
+theorem Nat.le_add_one_iff (n : Nat) : Nat.le n (Nat.add n 1) ↔ True :=
+  Iff.intro (fun _ => True.intro) (fun _ => Nat.le_succ n)
+
+theorem Nat.lt_add_one_iff (n : Nat) : Nat.lt n (Nat.add n 1) ↔ True :=
+  Iff.intro (fun _ => True.intro) (fun _ => Nat.lt_succ_self n)
+
+def List.Nodup {α : Type} (l : List α) : Prop :=
+  @List.rec α (fun _ => Prop) True (fun x xs ih => Not (List.mem x xs) ∧ ih) l
+
+theorem List.nodup_nil {α : Type} : List.Nodup (@List.nil α) ↔ True := Iff.refl True
+
+theorem List.nodup_cons {α : Type} {a : α} {l : List α} :
+    List.Nodup (List.cons a l) ↔ (Not (List.mem a l) ∧ List.Nodup l) :=
+  Iff.refl (Not (List.mem a l) ∧ List.Nodup l)
+
+theorem List.mem_map {α β : Type} {f : α → β} {b : β} {l : List α} :
+    List.mem b (List.map f l) ↔ Exists (fun a : α => List.mem a l ∧ f a = b) := by
+  induction l with
+  | nil =>
+    constructor
+    · intro h; exact False.elim h
+    · intro h; cases h with | intro _ hp => exact False.elim hp.1
+  | cons x xs ih =>
+    constructor
+    · intro h
+      cases h with
+      | inl heq => exact Exists.intro x (And.intro (Or.inl rfl) (Eq.symm heq))
+      | inr htl =>
+        cases ih.mp htl with
+        | intro a ha => exact Exists.intro a (And.intro (Or.inr ha.1) ha.2)
+    · intro h
+      cases h with
+      | intro a ha =>
+        cases ha.1 with
+        | inl hax => exact Or.inl (Eq.trans (Eq.symm ha.2) (congrArg f hax))
+        | inr htl => exact Or.inr (ih.mpr (Exists.intro a (And.intro htl ha.2)))
+
+def List.erase {α : Type} [BEq α] (l : List α) (a : α) : List α :=
+  @List.rec α (fun _ => List α) List.nil
+    (fun x xs ih => match BEq.beq x a with | true => xs | false => List.cons x ih) l
+
+theorem List.mem_erase_of_ne {α : Type} [BEq α] [LawfulBEq α] {a b : α} {l : List α} (h : a ≠ b) :
+    List.mem a (List.erase l b) ↔ List.mem a l := by
+  induction l with
+  | nil => exact Iff.refl False
+  | cons x xs ih =>
+    dsimp only [List.erase]
+    cases hxb : BEq.beq x b with
+    | true =>
+      have hx : x = b := LawfulBEq.eq_of_beq hxb
+      subst hx
+      constructor
+      · intro hm; exact Or.inr hm
+      · intro hm
+        cases hm with
+        | inl hae => exact False.elim (h hae)
+        | inr htl => exact htl
+    | false =>
+      constructor
+      · intro hm
+        cases hm with
+        | inl hae => exact Or.inl hae
+        | inr htl => exact Or.inr (ih.mp htl)
+      · intro hm
+        cases hm with
+        | inl hae => exact Or.inl hae
+        | inr htl => exact Or.inr (ih.mpr htl)
+
+theorem List.length_pos_of_mem {α : Type} {a : α} {l : List α} (h : List.mem a l) :
+    Nat.lt 0 (List.length l) := by
+  cases l with
+  | nil => exact False.elim h
+  | cons _ tl => exact Nat.succ_le_succ (Nat.zero_le (List.length tl))
+
+theorem List.length_erase_of_mem {α : Type} [BEq α] [LawfulBEq α] {a : α} {l : List α} (h : List.mem a l) :
+    List.length (List.erase l a) = Nat.sub (List.length l) 1 := by
+  induction l with
+  | nil => exact False.elim h
+  | cons x xs ih =>
+    dsimp only [List.erase]
+    cases hxa : BEq.beq x a with
+    | true =>
+      exact Eq.symm (Nat.succ_sub_one (List.length xs))
+    | false =>
+      have hne : x ≠ a := (beq_eq_false_iff_ne.mp hxa)
+      have htl : List.mem a xs := by
+        cases h with
+        | inl heq => exact False.elim (hne (Eq.symm heq))
+        | inr hm => exact hm
+      have hpos : Nat.lt 0 (List.length xs) := List.length_pos_of_mem htl
+      have ih_len := ih htl
+      dsimp only [List.length]
+      rw [ih_len]
+      have hstep : Nat.succ (Nat.sub (List.length xs) 1) = List.length xs := by
+        cases hxs : List.length xs with
+        | zero => rw [hxs] at hpos; exact False.elim (Bool.false_ne_true hpos)
+        | succ k => rw [Nat.succ_sub_one]
+      exact Eq.trans hstep (Eq.symm (Nat.succ_sub_one (List.length xs)))
+
+def List.finRange (n : Nat) : List (Fin n) :=
+  @Nat.rec (fun k => List (Fin k)) List.nil
+    (fun k ih => List.cons (Fin.mk 0 (Nat.succ_le_succ (Nat.zero_le k)))
+      (List.map (fun f : Fin k => Fin.mk (Nat.succ f.val) (Nat.succ_le_succ f.isLt)) ih))
+    n
+
+theorem List.length_map {α β : Type} (f : α → β) (l : List α) :
+    List.length (List.map f l) = List.length l := by
+  induction l with
+  | nil => rfl
+  | cons _ tl ih => dsimp only [List.map, List.length]; rw [ih]
+
+theorem List.length_finRange (n : Nat) : List.length (List.finRange n) = n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    dsimp only [List.finRange, List.length]
+    rw [List.length_map, ih]
+
+theorem List.mem_finRange {n : Nat} (a : Fin n) : List.mem a (List.finRange n) := by
+  revert a
+  induction n with
+  | zero => intro a; exact False.elim (Bool.false_ne_true a.isLt)
+  | succ k ih =>
+    intro a
+    cases a with
+    | mk v hv =>
+      cases v with
+      | zero => exact Or.inl rfl
+      | succ v' =>
+        right
+        apply List.mem_map.mpr
+        exact Exists.intro (Fin.mk v' (Nat.le_of_succ_le_succ hv)) (And.intro (ih (Fin.mk v' (Nat.le_of_succ_le_succ hv))) rfl)
+
+theorem Nat.lt_of_mul_lt_mul_left {a b c : Nat} (h : Nat.lt (Nat.mul a b) (Nat.mul a c)) : Nat.lt b c :=
+  match Nat.le_or_gt c b with
+  | Or.inl hcb => False.elim (Nat.not_le_of_gt h (Nat.mul_le_mul_left a hcb))
+  | Or.inr hbc => hbc
+
+theorem Nat.lt_iff_false_of_le {a b : Nat} (h : Nat.le b a) : Nat.lt a b ↔ False :=
+  Iff.intro (fun hlt => Nat.not_lt_of_ge h hlt) (fun hf => False.elim hf)
+
 theorem Nat.le_antisymm {a b : Nat} (h1 : Nat.le a b) (h2 : Nat.le b a) : a = b := by
   revert h2; revert h1; revert b
   induction a with
@@ -96,14 +375,6 @@ theorem Nat.add_right_cancel {a b c : Nat} (h : Nat.add a c = Nat.add b c) : a =
 
 theorem Nat.sub_add_cancel {a b : Nat} (h : Nat.le b a) : Nat.add (Nat.sub a b) b = a := by
   rw [Nat.add_comm]; exact Nat.add_sub_of_le h
-
-theorem Nat.add_sub_cancel (a b : Nat) : Nat.sub (Nat.add a b) b = a := by
-  induction b with
-  | zero => rfl
-  | succ b ih => rw [Nat.add_succ, Nat.sub_succ_succ]; exact ih
-
-theorem Nat.add_sub_cancel_left (a b : Nat) : Nat.sub (Nat.add a b) a = b := by
-  rw [Nat.add_comm]; exact Nat.add_sub_cancel b a
 
 theorem Nat.mul_zero (a : Nat) : Nat.mul a 0 = 0 := rfl
 
@@ -166,8 +437,9 @@ theorem Nat.divFuel_mul_le (fuel a b : Nat) : Nat.le (Nat.mul b (Nat.divFuel fue
       rw [Nat.sub_add_cancel hba] at hstep
       exact hstep
 
-theorem Nat.div_mul_le (a b : Nat) : Nat.le (Nat.mul b (Nat.div a b)) a :=
-  Nat.divFuel_mul_le a a b
+theorem Nat.div_mul_le (a b : Nat) : Nat.le (Nat.mul b (Nat.div a b)) a := by
+  rw [Nat.div_eq_divFuel]
+  exact Nat.divFuel_mul_le a a b
 
 theorem Nat.divFuel_lt_mul (fuel a b : Nat) (hfa : Nat.le a fuel) (hb : Nat.lt 0 b) :
     Nat.lt a (Nat.mul b (Nat.succ (Nat.divFuel fuel a b))) := by
@@ -203,8 +475,9 @@ theorem Nat.divFuel_lt_mul (fuel a b : Nat) (hfa : Nat.le a fuel) (hb : Nat.lt 0
       rw [Nat.succ_add (Nat.sub a b) b, Nat.sub_add_cancel hba] at hstep
       exact hstep
 
-theorem Nat.lt_mul_div_succ (a b : Nat) (hb : Nat.lt 0 b) : Nat.lt a (Nat.mul b (Nat.succ (Nat.div a b))) :=
-  Nat.divFuel_lt_mul a a b (Nat.le_refl a) hb
+theorem Nat.lt_mul_div_succ (a b : Nat) (hb : Nat.lt 0 b) : Nat.lt a (Nat.mul b (Nat.succ (Nat.div a b))) := by
+  rw [Nat.div_eq_divFuel]
+  exact Nat.divFuel_lt_mul a a b (Nat.le_refl a) hb
 
 theorem Nat.div_le_of_le_mul {a b c : Nat} (hb : Nat.lt 0 b) (h : Nat.le a (Nat.mul b c)) : Nat.le (Nat.div a b) c := by
   apply Nat.le_of_not_lt
@@ -221,12 +494,56 @@ theorem Nat.le_div_of_mul_le {a b c : Nat} (hb : Nat.lt 0 b) (h : Nat.le (Nat.mu
   have hm2 : Nat.lt a (Nat.mul b c) := Nat.lt_of_lt_of_le (Nat.lt_mul_div_succ a b hb) hm1
   exact Nat.not_le_of_gt hm2 h
 
-theorem Nat.div_lt_of_lt_mul {a b c : Nat} (hb : Nat.lt 0 b) (h : Nat.lt a (Nat.mul b c)) : Nat.lt (Nat.div a b) c := by
+theorem Nat.div_lt_of_lt_mul {m n k : Nat} (h : Nat.lt m (Nat.mul n k)) : Nat.lt (Nat.div m n) k := by
   apply Nat.le_of_not_lt
   intro hlt
-  have hm1 : Nat.le (Nat.mul b c) (Nat.mul b (Nat.div a b)) := Nat.mul_le_mul_left b hlt
-  have hm2 : Nat.le (Nat.mul b c) a := Nat.le_trans hm1 (Nat.div_mul_le a b)
+  have hm1 : Nat.le (Nat.mul n k) (Nat.mul n (Nat.div m n)) := Nat.mul_le_mul_left n hlt
+  have hm2 : Nat.le (Nat.mul n k) m := Nat.le_trans hm1 (Nat.div_mul_le m n)
   exact Nat.not_le_of_gt h hm2
+
+theorem Nat.div_zero (a : Nat) : Nat.div a 0 = 0 := by
+  rw [Nat.div_eq_divFuel]
+  cases a with | zero => rfl | succ k => rfl
+
+theorem Nat.zero_div (b : Nat) : Nat.div 0 b = 0 := by
+  rw [Nat.div_eq_divFuel]; try rfl
+
+theorem Nat.zero_mod (b : Nat) : Nat.mod 0 b = 0 := by
+  dsimp only [Nat.mod]
+  rw [Nat.zero_div, Nat.mul_zero]; try rfl
+
+theorem Nat.mod_zero (a : Nat) : Nat.mod a 0 = a := by
+  dsimp only [Nat.mod]
+  rw [Nat.div_zero, Nat.mul_zero, Nat.sub_zero]
+
+theorem Nat.div_le_div_right {a b c : Nat} (h : Nat.le a b) : Nat.le (Nat.div a c) (Nat.div b c) := by
+  cases c with
+  | zero => rw [Nat.div_zero, Nat.div_zero]
+  | succ k =>
+    have hpos : Nat.lt 0 (Nat.succ k) := rfl
+    apply Nat.le_div_of_mul_le hpos
+    exact Nat.le_trans (Nat.div_mul_le a (Nat.succ k)) h
+
+theorem Nat.mul_div_cancel (m : Nat) {n : Nat} (h : Nat.lt 0 n) : Nat.div (Nat.mul m n) n = m := by
+  apply Nat.le_antisymm
+  · have hlt : Nat.lt (Nat.mul m n) (Nat.mul n (Nat.succ m)) := by
+      rw [Nat.mul_comm n (Nat.succ m), Nat.succ_mul]
+      exact Nat.add_le_add_left h (Nat.mul m n)
+    exact Nat.le_of_succ_le_succ (Nat.div_lt_of_lt_mul hlt)
+  · apply Nat.le_div_of_mul_le h
+    rw [Nat.mul_comm]
+    exact Nat.le_refl (Nat.mul m n)
+
+theorem Nat.mul_left_comm (a b c : Nat) : Nat.mul a (Nat.mul b c) = Nat.mul b (Nat.mul a c) := by
+  rw [← Nat.mul_assoc, Nat.mul_comm a b, Nat.mul_assoc]
+
+theorem Nat.mul_div_cancel' {n m : Nat} (h : Nat.dvd n m) : Nat.mul n (Nat.div m n) = m := by
+  cases h with
+  | intro k hk =>
+    cases n with
+    | zero => rw [hk, Nat.zero_mul]; exact Eq.symm (Nat.zero_mul k)
+    | succ n' =>
+      rw [hk, Nat.mul_comm (Nat.succ n') k, Nat.mul_div_cancel k (Nat.succ_le_succ (Nat.zero_le n')), Nat.mul_comm]
 
 theorem Nat.div_add_mod (a b : Nat) : Nat.add (Nat.mul b (Nat.div a b)) (Nat.mod a b) = a :=
   Nat.add_sub_of_le (Nat.div_mul_le a b)
@@ -401,3 +718,44 @@ theorem Int.nat_le_of_subNatNat_le (a b c d : Nat) (h : Int.le (Int.subNatNat a 
         rw [Nat.add_comm b d, ← Nat.add_assoc (Nat.sub c d) d b, Nat.sub_add_cancel ht2] at s1
         exact s1
       exact Nat.not_le_of_gt hlt hle
+
+theorem Nat.pow_succ (n m : Nat) : Nat.pow n (Nat.succ m) = Nat.mul (Nat.pow n m) n := rfl
+
+theorem Nat.ne_of_lt {n m : Nat} (h : Nat.lt n m) : n ≠ m := by
+  intro heq
+  rw [heq] at h
+  exact Nat.not_le_of_gt h (Nat.le_refl m)
+
+theorem Nat.one_le_pow (n m : Nat) (h : Nat.lt 0 m) : Nat.le 1 (Nat.pow m n) :=
+  Nat.pow_pos h
+
+theorem Nat.div_mul_le_self (m n : Nat) : Nat.le (Nat.mul (Nat.div m n) n) m := by
+  rw [Nat.mul_comm]
+  exact Nat.div_mul_le m n
+
+theorem Int.neg_negOfNat (n : Nat) : Int.neg (Int.negOfNat n) = Int.ofNat n := by
+  cases n with
+  | zero => rfl
+  | succ k => rfl
+
+theorem Int.neg_ofNat_eq_negOfNat (n : Nat) : Int.neg (Int.ofNat n) = Int.negOfNat n := by
+  cases n with
+  | zero => rfl
+  | succ k => rfl
+
+theorem Int.tdiv_neg (a b : Int) : Int.tdiv a (Int.neg b) = Int.neg (Int.tdiv a b) := by
+  cases a with
+  | ofNat m =>
+    cases b with
+    | ofNat n =>
+      cases n with
+      | zero => dsimp only [Int.tdiv, Int.neg]; rw [Nat.div_zero]; try rfl
+      | succ k => exact Eq.symm (Int.neg_ofNat_eq_negOfNat (Nat.div m (Nat.succ k)))
+    | negSucc k => exact Eq.symm (Int.neg_negOfNat (Nat.div m (Nat.succ k)))
+  | negSucc m =>
+    cases b with
+    | ofNat n =>
+      cases n with
+      | zero => dsimp only [Int.tdiv, Int.neg]; rw [Nat.div_zero]; try rfl
+      | succ k => exact Eq.symm (Int.neg_negOfNat (Nat.div (Nat.succ m) (Nat.succ k)))
+    | negSucc k => exact Eq.symm (Int.neg_ofNat_eq_negOfNat (Nat.div (Nat.succ m) (Nat.succ k)))

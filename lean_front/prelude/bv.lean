@@ -11,7 +11,7 @@ theorem BitVec.toNat_ofNat {w n : Nat} : (BitVec.ofNat w n).toNat = Nat.mod n (N
   dsimp only [BitVec.ofNat, BitVec.toNat]
   have hlt : Nat.lt (Nat.mod n (Nat.pow 2 w)) (Nat.pow 2 w) := Nat.mod_lt n (Nat.two_pow_pos w)
   have hd : dite (Nat.lt (Nat.mod n (Nat.pow 2 w)) (Nat.pow 2 w)) (fun h => BitVec.mk (Nat.mod n (Nat.pow 2 w)) h) (fun _ => BitVec.mk 0 (Nat.two_pow_pos w)) = BitVec.mk (Nat.mod n (Nat.pow 2 w)) hlt := dif_pos hlt
-  rw [hd]
+  rw [hd]; try rfl
 
 theorem BitVec.eq_of_toNat_eq {w : Nat} {x y : BitVec w} (h : x.toNat = y.toNat) : x = y := by
   revert h
@@ -30,13 +30,26 @@ theorem BitVec.eq_of_getLsbD_eq {w : Nat} {x y : BitVec w} (h : ∀ (i : Nat), N
   BitVec.eq_of_toNat_eq (Nat.eq_of_testBit_eq_lt w x.toNat y.toNat x.isLt y.isLt h)
 
 theorem BitVec.toNat_ofInt {w : Nat} {i : Int} : (BitVec.ofInt w i).toNat = Int.toNat (Int.mod i (Int.ofNat (Nat.pow 2 w))) := by
-  dsimp only [BitVec.ofInt]
-  rw [BitVec.toNat_ofNat]
-  have hp : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 w)) := Nat.two_pow_pos w
-  have hnn : Int.le (Int.ofNat 0) (Int.mod i (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat i hp
-  have hlt : Int.lt (Int.mod i (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 w)) := Int.emod_lt i hp
-  have hnat : Nat.lt (Int.toNat (Int.mod i (Int.ofNat (Nat.pow 2 w)))) (Nat.pow 2 w) := by omega
-  exact Nat.mod_eq_of_lt hnat
+  cases i with
+  | ofNat n =>
+    change (BitVec.ofNat w n).toNat = Int.toNat (Int.mod (Int.ofNat n) (Int.ofNat (Nat.pow 2 w)))
+    rw [BitVec.toNat_ofNat]
+    have hq : Int.div (Int.ofNat n) (Int.ofNat (Nat.pow 2 w)) = Int.ofNat (Nat.div n (Nat.pow 2 w)) := rfl
+    have hm : Int.mul (Int.ofNat (Nat.pow 2 w)) (Int.ofNat (Nat.div n (Nat.pow 2 w))) = Int.ofNat (Nat.mul (Nat.pow 2 w) (Nat.div n (Nat.pow 2 w))) := rfl
+    have hdm := Int.ediv_add_emod (Int.ofNat n) (Int.ofNat (Nat.pow 2 w))
+    have hndm := Nat.div_add_mod n (Nat.pow 2 w)
+    have hp : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 w)) := Nat.two_pow_pos w
+    have hnn : Int.le (Int.ofNat 0) (Int.mod (Int.ofNat n) (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat (Int.ofNat n) hp
+    rw [hq, hm] at hdm
+    omega
+  | negSucc n =>
+    change (BitVec.ofNat w (Int.toNat (Int.mod (Int.negSucc n) (Int.ofNat (Nat.pow 2 w))))).toNat = Int.toNat (Int.mod (Int.negSucc n) (Int.ofNat (Nat.pow 2 w)))
+    rw [BitVec.toNat_ofNat]
+    have hp : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 w)) := Nat.two_pow_pos w
+    have hnn : Int.le (Int.ofNat 0) (Int.mod (Int.negSucc n) (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat (Int.negSucc n) hp
+    have hlt : Int.lt (Int.mod (Int.negSucc n) (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 w)) := Int.emod_lt (Int.negSucc n) hp
+    have hnat : Nat.lt (Int.toNat (Int.mod (Int.negSucc n) (Int.ofNat (Nat.pow 2 w)))) (Nat.pow 2 w) := by omega
+    exact Nat.mod_eq_of_lt hnat
 
 theorem BitVec.toInt_eq_toNat_cond {w : Nat} {x : BitVec w} :
     x.toInt = if Nat.lt (Nat.mul 2 x.toNat) (Nat.pow 2 w) then Int.ofNat x.toNat else Int.sub (Int.ofNat x.toNat) (Int.ofNat (Nat.pow 2 w)) := rfl
@@ -162,6 +175,50 @@ theorem Int.add_emod_right (a b : Int) : Int.mod (Int.add a b) b = Int.mod a b :
 theorem Int.ediv_mul_add_emod (a b : Int) : Int.add (Int.mul (Int.div a b) b) (Int.mod a b) = a := by
   rw [Int.mul_comm]; exact Int.ediv_add_emod a b
 
+theorem Int.mul_ediv_add_emod (a b : Int) : Int.add (Int.mul b (Int.div a b)) (Int.mod a b) = a :=
+  Int.ediv_add_emod a b
+
+private theorem Int.mul_emod_ofNat (a : Int) (n : Nat) :
+    Int.mod (Int.mul a (Int.ofNat n)) (Int.ofNat n) = Int.ofNat 0 := by
+  cases n with
+  | zero => rw [Int.mul_zero]; exact Int.zero_emod (Int.ofNat 0)
+  | succ k =>
+    have hk : Nat.lt 0 (Nat.succ k) := Nat.succ_le_succ (Nat.zero_le k)
+    have hdm := Int.ediv_add_emod (Int.mul a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))
+    have hr0 := Int.emod_nonneg_nat (Int.mul a (Int.ofNat (Nat.succ k))) hk
+    have hrl := Int.emod_lt (Int.mul a (Int.ofNat (Nat.succ k))) hk
+    have hsub : Int.mul (Int.ofNat (Nat.succ k)) (Int.sub a (Int.div (Int.mul a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k)))) = Int.mod (Int.mul a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k)) := by
+      rw [Int.mul_sub, Int.mul_comm (Int.ofNat (Nat.succ k)) a]; omega
+    cases hd : Int.sub a (Int.div (Int.mul a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))) with
+    | ofNat m =>
+      rw [hd] at hsub
+      cases m with
+      | zero => rw [Int.mul_zero] at hsub; exact Eq.symm hsub
+      | succ m' =>
+        have hge : Int.le (Int.ofNat (Nat.succ k)) (Int.mul (Int.ofNat (Nat.succ k)) (Int.ofNat (Nat.succ m'))) := by
+          have hm1 : Int.le (Int.ofNat 1) (Int.ofNat (Nat.succ m')) := by omega
+          have hmul := Int.mul_le_mul_ofNat_left (Nat.succ k) hm1
+          rw [Int.mul_one] at hmul; exact hmul
+        omega
+    | negSucc m =>
+      rw [hd] at hsub
+      have hlt0 : Int.lt (Int.mul (Int.ofNat (Nat.succ k)) (Int.negSucc m)) (Int.ofNat 0) := by
+        have hm1 : Int.lt (Int.negSucc m) (Int.ofNat 0) := by omega
+        have hmul := Int.mul_lt_mul_ofNat_left hk hm1
+        rw [Int.mul_zero] at hmul; exact hmul
+      omega
+
+theorem Int.mul_emod_left (a b : Int) : Int.mod (Int.mul a b) b = Int.ofNat 0 := by
+  cases b with
+  | ofNat n => exact Int.mul_emod_ofNat a n
+  | negSucc k =>
+    rw [Int.mod_negSucc]
+    have hneg : Int.mul a (Int.negSucc k) = Int.mul (Int.neg a) (Int.ofNat (Nat.succ k)) := by
+      have hs : Int.negSucc k = Int.neg (Int.ofNat (Nat.succ k)) := rfl
+      rw [hs, Int.mul_neg, Int.neg_mul]
+    rw [hneg]
+    exact Int.mul_emod_ofNat (Int.neg a) (Nat.succ k)
+
 theorem Int.emod_nonneg (a : Int) {b : Int} (hb : b ≠ 0) : Int.le (Int.ofNat 0) (Int.mod a b) := by
   cases b with
   | ofNat n =>
@@ -186,33 +243,6 @@ theorem Int.ediv_nonneg {a b : Int} (ha : Int.le (Int.ofNat 0) a) (hb : Int.le (
     | negSucc n => exfalso; omega
   | negSucc m => exfalso; omega
 
-theorem Int.emod_self {a : Int} : Int.mod a a = Int.ofNat 0 := by
-  cases a with
-  | ofNat n =>
-    cases n with
-    | zero => rfl
-    | succ k =>
-      have hpos : Nat.lt 0 (Nat.succ k) := Nat.succ_le_succ (Nat.zero_le k)
-      have hd1 : Nat.div (Nat.add 0 (Nat.mul (Nat.succ k) 1)) (Nat.succ k) = Nat.add (Nat.div 0 (Nat.succ k)) 1 :=
-        Nat.add_mul_div_left 0 1 hpos
-      rw [Nat.zero_add, Nat.mul_one] at hd1
-      have hd0 : Nat.div 0 (Nat.succ k) = 0 := Nat.div_eq_of_lt hpos
-      rw [hd0, Nat.zero_add] at hd1
-      dsimp only [Int.mod, Int.div, Int.sub]
-      rw [hd1]; omega
-  | negSucc k =>
-    rw [Int.mod_negSucc]
-    have hlt : Nat.lt k (Nat.succ k) := Nat.le_refl (Nat.succ k)
-    have hd0 : Nat.div k (Nat.succ k) = 0 := Nat.div_eq_of_lt hlt
-    dsimp only [Int.mod, Int.div, Int.sub]
-    rw [hd0]
-    have hm : Int.mul (Int.ofNat (Nat.succ k)) (Int.negSucc 0) = Int.neg (Int.ofNat (Nat.succ k)) := by
-      have h1 : Int.negSucc 0 = Int.neg (Int.ofNat 1) := rfl
-      rw [h1, Int.mul_neg, Int.mul_one]
-    rw [hm, Int.neg_neg]
-    have hn : Int.negSucc k = Int.neg (Int.ofNat (Nat.succ k)) := rfl
-    rw [hn]; omega
-
 theorem Int.mul_le_mul_of_nonneg_right {a b c : Int} (h : Int.le a b) (hc : Int.le (Int.ofNat 0) c) :
     Int.le (Int.mul a c) (Int.mul b c) := by
   cases c with
@@ -220,6 +250,14 @@ theorem Int.mul_le_mul_of_nonneg_right {a b c : Int} (h : Int.le a b) (hc : Int.
     rw [Int.mul_comm a (Int.ofNat w), Int.mul_comm b (Int.ofNat w)]
     exact Int.mul_le_mul_ofNat_left w h
   | negSucc k => exfalso; omega
+
+theorem Int.mul_le_mul_of_nonneg_left {a b c : Int} (h : Int.le a b) (hc : Int.le (Int.ofNat 0) c) :
+    Int.le (Int.mul c a) (Int.mul c b) := by
+  rw [Int.mul_comm c a, Int.mul_comm c b]
+  exact Int.mul_le_mul_of_nonneg_right h hc
+
+theorem BitVec.sshiftRight_eq {n : Nat} {x : BitVec n} {i : Nat} :
+    x.sshiftRight i = BitVec.ofInt n (Int.shiftRight x.toInt i) := rfl
 
 theorem BitVec.ofInt_toInt {w : Nat} {x : BitVec w} : BitVec.ofInt w x.toInt = x := by
   apply BitVec.eq_of_toNat_eq
@@ -259,6 +297,28 @@ theorem BitVec.toNat_ushiftRight {w : Nat} {x : BitVec w} {s : Nat} : (BitVec.us
     exact Nat.le_trans hm (Nat.div_mul_le x.toNat (Nat.pow 2 s))
   exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hdiv hx)
 
+theorem BitVec.toNat_add {w : Nat} {x y : BitVec w} :
+    (BitVec.add x y).toNat = Nat.mod (Nat.add x.toNat y.toNat) (Nat.pow 2 w) :=
+  BitVec.toNat_ofNat
+
+theorem BitVec.toNat_sub {w : Nat} {x y : BitVec w} :
+    (BitVec.sub x y).toNat = Nat.mod (Nat.sub (Nat.add x.toNat (Nat.pow 2 w)) y.toNat) (Nat.pow 2 w) :=
+  BitVec.toNat_ofNat
+
+theorem BitVec.toNat_neg {w : Nat} {x : BitVec w} :
+    (BitVec.neg x).toNat = Nat.mod (Nat.sub (Nat.pow 2 w) x.toNat) (Nat.pow 2 w) :=
+  BitVec.toNat_ofNat
+
+theorem BitVec.toNat_not {w : Nat} {x : BitVec w} :
+    (BitVec.not x).toNat = Nat.sub (Nat.sub (Nat.pow 2 w) 1) x.toNat := by
+  dsimp only [BitVec.not]
+  rw [BitVec.toNat_ofNat]
+  have hx := x.isLt
+  exact Nat.mod_eq_of_lt (by omega)
+
+def BitVec.truncate {w : Nat} (v : Nat) (x : BitVec w) : BitVec v :=
+  BitVec.ofNat v x.toNat
+
 theorem BitVec.toInt_ofInt_of_bounds {k : Nat} {q : Int}
     (hlo : Int.le (Int.neg (Int.ofNat (Nat.pow 2 k))) q)
     (hhi : Int.lt q (Int.ofNat (Nat.pow 2 k))) :
@@ -282,6 +342,9 @@ theorem BitVec.toInt_sshiftRight {w : Nat} {x : BitVec w} {s : Nat} : (x.sshiftR
       have hxn : Nat.lt x.toNat 1 := x.isLt
       dsimp only [BitVec.toInt]; split <;> omega
     rw [hx0]
+    have hz : Int.div (Int.ofNat 0) (Int.ofNat (Nat.pow 2 s)) = Int.ofNat 0 :=
+      congrArg Int.ofNat (Nat.zero_div (Nat.pow 2 s))
+    rw [hz]; try rfl
   | succ k =>
     intro x
     have hlo : Int.le (Int.neg (Int.ofNat (Nat.pow 2 k))) x.toInt := BitVec.le_toInt x
@@ -304,8 +367,8 @@ theorem BitVec.toInt_sshiftRight {w : Nat} {x : BitVec w} {s : Nat} : (x.sshiftR
 
 theorem BitVec.getLsbD_zero {w i : Nat} : (BitVec.ofNat w 0).getLsbD i = false := by
   dsimp only [BitVec.getLsbD]
-  rw [BitVec.toNat_ofNat]
-  try exact Nat.testBit_zero i
+  rw [BitVec.toNat_ofNat, Nat.zero_mod]
+  exact Nat.testBit_zero i
 
 theorem BitVec.getLsbD_and {w : Nat} {x y : BitVec w} {i : Nat} : (BitVec.and x y).getLsbD i = Bool.and (x.getLsbD i) (y.getLsbD i) := by
   dsimp only [BitVec.getLsbD]; rw [BitVec.toNat_and]; exact Nat.testBit_land x.toNat y.toNat i
@@ -371,10 +434,10 @@ theorem Nat.testBit_mul_two_pow (n s i : Nat) : Nat.testBit (Nat.mul n (Nat.pow 
     have hmul : Nat.mul n (Nat.pow 2 s) = Nat.add 0 (Nat.mul (Nat.pow 2 i) (Nat.mul n (Nat.pow 2 (Nat.sub s i)))) := by
       rw [Nat.zero_add, hs, Nat.mul_comm n, Nat.mul_assoc, Nat.mul_comm (Nat.pow 2 (Nat.sub s i)) n]
     have hmod0 : Nat.mod (Nat.div (Nat.mul n (Nat.pow 2 s)) (Nat.pow 2 i)) 2 = 0 := by
-      rw [hmul, Nat.add_mul_div_left _ _ h2i, Nat.zero_add, hsi, Nat.mul_comm n, Nat.mul_assoc]
+      rw [hmul, Nat.add_mul_div_left _ _ h2i, Nat.zero_div, Nat.zero_add, hsi, Nat.mul_comm n, Nat.mul_assoc]
       omega
     dsimp only [Nat.testBit]
-    rw [hmod0]
+    rw [hmod0]; try rfl
   · simp only [h, decide_false, Bool.not_false, Bool.true_and]
     have hi : Nat.pow 2 i = Nat.mul (Nat.pow 2 s) (Nat.pow 2 (Nat.sub i s)) := by
       rw [← Nat.pow_add, Nat.add_comm s, Nat.sub_add_cancel (Nat.le_of_not_lt h)]
@@ -382,7 +445,7 @@ theorem Nat.testBit_mul_two_pow (n s i : Nat) : Nat.testBit (Nat.mul n (Nat.pow 
     have hdiv_eq : Nat.div (Nat.mul n (Nat.pow 2 s)) (Nat.pow 2 i) = Nat.div n (Nat.pow 2 (Nat.sub i s)) := by
       rw [hi, ← Nat.div_div_eq_div_mul, Nat.mul_comm n (Nat.pow 2 s)]
       have h0 : Nat.div (Nat.add 0 (Nat.mul (Nat.pow 2 s) n)) (Nat.pow 2 s) = n := by
-        rw [Nat.add_mul_div_left _ _ h2s, Nat.zero_add]; try rfl
+        rw [Nat.add_mul_div_left _ _ h2s, Nat.zero_div, Nat.zero_add]
       rw [Nat.zero_add] at h0
       rw [h0]
     dsimp only [Nat.testBit]
@@ -403,11 +466,35 @@ theorem BitVec.msb_eq_decide_lt {w : Nat} {x : BitVec w} (hw : Nat.lt 0 w) :
   by_cases h : Nat.le (Nat.pow 2 (Nat.sub w 1)) x.toNat
   · simp only [h, decide_true]
     have hq1 : Nat.le 1 (Nat.div x.toNat (Nat.pow 2 (Nat.sub w 1))) := Nat.le_div_of_mul_le h2w1 (by rw [Nat.mul_one]; exact h)
-    have hq2 : Nat.lt (Nat.div x.toNat (Nat.pow 2 (Nat.sub w 1))) 2 := Nat.div_lt_of_lt_mul h2w1 (by rw [Nat.mul_comm, ← hpw]; exact hx)
+    have hq2 : Nat.lt (Nat.div x.toNat (Nat.pow 2 (Nat.sub w 1))) 2 := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm, ← hpw]; exact hx)
     have hq : Nat.div x.toNat (Nat.pow 2 (Nat.sub w 1)) = 1 := by omega
     rw [hq]; try rfl
   · simp only [h, decide_false]
     rw [Nat.div_eq_of_lt (Nat.lt_of_not_le h)]; try rfl
+
+theorem Nat.testBit_div_two_pow {n : Nat} (x i : Nat) :
+    Nat.testBit (Nat.div x (Nat.pow 2 n)) i = Nat.testBit x (Nat.add i n) := by
+  dsimp only [Nat.testBit]
+  rw [Nat.div_div_eq_div_mul, Nat.mul_comm (Nat.pow 2 n) (Nat.pow 2 i), ← Nat.pow_add]
+
+theorem Nat.testBit_shiftLeft {i j : Nat} (x : Nat) :
+    Nat.testBit (Nat.shl x i) j = Bool.and (decide (Nat.le i j)) (Nat.testBit x (Nat.sub j i)) := by
+  rw [Nat.shiftLeft_eq, Nat.testBit_mul_two_pow]
+  by_cases h : Nat.le i j
+  · have hnt : ¬ (Nat.lt j i) := Nat.not_lt_of_ge h
+    simp [h, hnt]
+  · have hlt : Nat.lt j i := Nat.lt_of_not_le h
+    simp [h, hlt]
+
+theorem BitVec.ushiftRight_eq {w : Nat} (x : BitVec w) (s : Nat) :
+    x >>> s = BitVec.ushiftRight x s := rfl
+
+theorem BitVec.getLsbD_ushiftRight {w : Nat} {x : BitVec w} {s i : Nat} :
+    (BitVec.ushiftRight x s).getLsbD i = x.getLsbD (Nat.add s i) := by
+  dsimp only [BitVec.getLsbD]
+  rw [BitVec.toNat_ushiftRight]
+  dsimp only [Nat.shr]
+  rw [Nat.testBit_div_two_pow, Nat.add_comm]
 
 theorem BitVec.getLsbD_sshiftRight {w : Nat} {x : BitVec w} {s i : Nat} :
     (x.sshiftRight s).getLsbD i = Bool.and (Bool.not (decide (Nat.le w i))) (if Nat.lt (Nat.add s i) w then x.getLsbD (Nat.add s i) else x.msb) := by
@@ -522,7 +609,7 @@ theorem BitVec.getLsbD_sshiftRight {w : Nat} {x : BitVec w} {s i : Nat} :
         have hhi_m : Nat.lt (Int.toNat (Int.add (Int.div x.toInt (Int.ofNat (Nat.pow 2 s))) (Int.ofNat (Nat.pow 2 w)))) (Nat.mul (Nat.pow 2 i) (Nat.pow 2 (Nat.sub w i))) :=
           Nat.lt_of_lt_of_le hq_lt (Nat.le_of_eq hpow_wi)
         have hhi_div : Nat.lt (Nat.div (Int.toNat (Int.add (Int.div x.toInt (Int.ofNat (Nat.pow 2 s))) (Int.ofNat (Nat.pow 2 w)))) (Nat.pow 2 i)) (Nat.pow 2 (Nat.sub w i)) :=
-          Nat.div_lt_of_lt_mul h2i_n hhi_m
+          Nat.div_lt_of_lt_mul hhi_m
         have hdiv_eq : Nat.div (Int.toNat (Int.add (Int.div x.toInt (Int.ofNat (Nat.pow 2 s))) (Int.ofNat (Nat.pow 2 w)))) (Nat.pow 2 i) = Nat.sub (Nat.pow 2 (Nat.sub w i)) 1 := by omega
         have hge2 : Nat.le 2 (Nat.pow 2 (Nat.sub w i)) := @Nat.pow_le_pow_right 2 rfl 1 (Nat.sub w i) (by omega)
         have heven : Nat.mod (Nat.pow 2 (Nat.sub w i)) 2 = 0 := by
@@ -535,4 +622,265 @@ theorem BitVec.getLsbD_sshiftRight {w : Nat} {x : BitVec w} {s i : Nat} :
         have hmod1 : Nat.mod (Nat.div (Int.toNat (Int.add (Int.div x.toInt (Int.ofNat (Nat.pow 2 s))) (Int.ofNat (Nat.pow 2 w)))) (Nat.pow 2 i)) 2 = 1 :=
           Eq.trans (Nat.congr (fun t => Nat.mod t 2) hdiv_eq) hodd
         dsimp only [Nat.testBit]
-        rw [hmod1]
+        rw [hmod1]; try rfl
+
+theorem BitVec.getLsbD_xor {w : Nat} {x y : BitVec w} {i : Nat} :
+    (BitVec.xor x y).getLsbD i = Bool.xor (x.getLsbD i) (y.getLsbD i) := by
+  dsimp only [BitVec.getLsbD, BitVec.xor]
+  rw [BitVec.toNat_ofNat]
+  by_cases h : Nat.lt i w
+  · rw [Nat.testBit_mod_two_pow, Nat.testBit_xor]
+    simp [h]
+  · have hle : Nat.le w i := Nat.le_of_not_lt h
+    have hp : Nat.le (Nat.pow 2 w) (Nat.pow 2 i) := @Nat.pow_le_pow_right 2 rfl _ _ hle
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.two_pow_pos w)) hp)]
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.isLt hp), Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le y.isLt hp)]
+
+theorem BitVec.getLsbD_not {w : Nat} {x : BitVec w} {i : Nat} :
+    (BitVec.not x).getLsbD i = Bool.and (decide (Nat.lt i w)) (Bool.not (x.getLsbD i)) := by
+  dsimp only [BitVec.getLsbD, BitVec.not]
+  rw [BitVec.toNat_ofNat]
+  have hx : Nat.lt x.toNat (Nat.pow 2 w) := x.isLt
+  have hsub_lt : Nat.lt (Nat.sub (Nat.sub (Nat.pow 2 w) 1) x.toNat) (Nat.pow 2 w) := by omega
+  rw [Nat.mod_eq_of_lt hsub_lt]
+  by_cases h : Nat.lt i w
+  · simp only [h, decide_true, Bool.true_and]
+    have h2i : Nat.lt 0 (Nat.pow 2 i) := Nat.two_pow_pos i
+    have h2wi : Nat.le 2 (Nat.pow 2 (Nat.sub w i)) := @Nat.pow_le_pow_right 2 rfl 1 (Nat.sub w i) (by omega)
+    have hpow : Nat.pow 2 w = Nat.mul (Nat.pow 2 i) (Nat.pow 2 (Nat.sub w i)) := by
+      rw [← Nat.pow_add]; congr 1; omega
+    have hdm : Nat.add (Nat.mul (Nat.pow 2 i) (Nat.div x.toNat (Nat.pow 2 i))) (Nat.mod x.toNat (Nat.pow 2 i)) = x.toNat :=
+      Nat.div_add_mod x.toNat (Nat.pow 2 i)
+    have hr : Nat.lt (Nat.mod x.toNat (Nat.pow 2 i)) (Nat.pow 2 i) := Nat.mod_lt x.toNat h2i
+    have hq_lt : Nat.lt (Nat.div x.toNat (Nat.pow 2 i)) (Nat.pow 2 (Nat.sub w i)) := by
+      apply Nat.div_lt_of_lt_mul; rw [← hpow]; exact hx
+    have hq_le : Nat.le (Nat.add (Nat.mul (Nat.pow 2 i) (Nat.div x.toNat (Nat.pow 2 i))) (Nat.pow 2 i)) (Nat.pow 2 w) := by
+      have h1 : Nat.le (Nat.mul (Nat.pow 2 i) (Nat.succ (Nat.div x.toNat (Nat.pow 2 i)))) (Nat.mul (Nat.pow 2 i) (Nat.pow 2 (Nat.sub w i))) :=
+        Nat.mul_le_mul_left (Nat.pow 2 i) hq_lt
+      rw [← hpow] at h1
+      exact h1
+    have hcomp : Nat.sub (Nat.sub (Nat.pow 2 w) 1) x.toNat =
+        Nat.add (Nat.sub (Nat.sub (Nat.pow 2 i) 1) (Nat.mod x.toNat (Nat.pow 2 i)))
+                (Nat.mul (Nat.pow 2 i) (Nat.sub (Nat.sub (Nat.pow 2 (Nat.sub w i)) 1) (Nat.div x.toNat (Nat.pow 2 i)))) := by
+      rw [Nat.mul_sub, Nat.mul_sub, Nat.mul_one, ← hpow]
+      omega
+    have hrem_lt : Nat.lt (Nat.sub (Nat.sub (Nat.pow 2 i) 1) (Nat.mod x.toNat (Nat.pow 2 i))) (Nat.pow 2 i) := by omega
+    have hdiv : Nat.div (Nat.sub (Nat.sub (Nat.pow 2 w) 1) x.toNat) (Nat.pow 2 i) =
+        Nat.sub (Nat.sub (Nat.pow 2 (Nat.sub w i)) 1) (Nat.div x.toNat (Nat.pow 2 i)) := by
+      rw [hcomp, Nat.add_mul_div_left _ _ h2i, Nat.div_eq_of_lt hrem_lt, Nat.zero_add]
+    have heven : Nat.mod (Nat.pow 2 (Nat.sub w i)) 2 = 0 := by
+      have he : Nat.pow 2 (Nat.sub w i) = Nat.mul 2 (Nat.pow 2 (Nat.sub (Nat.sub w i) 1)) := by
+        rw [← Nat.pow_succ']; congr 1; omega
+      omega
+    dsimp only [Nat.testBit]
+    rw [hdiv]
+    by_cases hbit : Nat.mod (Nat.div x.toNat (Nat.pow 2 i)) 2 = 1
+    · have h0 : Nat.mod (Nat.sub (Nat.sub (Nat.pow 2 (Nat.sub w i)) 1) (Nat.div x.toNat (Nat.pow 2 i))) 2 = 0 := by omega
+      rw [hbit, h0]; try rfl
+    · have h1 : Nat.mod (Nat.sub (Nat.sub (Nat.pow 2 (Nat.sub w i)) 1) (Nat.div x.toNat (Nat.pow 2 i))) 2 = 1 := by omega
+      rw [h1]
+      have h0 : Nat.mod (Nat.div x.toNat (Nat.pow 2 i)) 2 = 0 := by omega
+      rw [h0]; try rfl
+  · simp only [h, decide_false, Bool.false_and]
+    have hle : Nat.le w i := Nat.le_of_not_lt h
+    have hp : Nat.le (Nat.pow 2 w) (Nat.pow 2 i) := @Nat.pow_le_pow_right 2 rfl _ _ hle
+    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hsub_lt hp)
+
+theorem Int.emod_eq_of_exists_mul {a r : Int} {m : Nat} (q : Int) (hm : Nat.lt 0 m)
+    (hr0 : Int.le (Int.ofNat 0) r) (hrm : Int.lt r (Int.ofNat m))
+    (heq : a = Int.add (Int.mul (Int.ofNat m) q) r) : Int.mod a (Int.ofNat m) = r := by
+  have hq1 : Int.le q (Int.div a (Int.ofNat m)) := Int.le_ediv_of_mul_le_nat hm (by omega)
+  have hm_i : Int.lt (Int.ofNat 0) (Int.ofNat m) := hm
+  have hq2 : Int.lt (Int.div a (Int.ofNat m)) (Int.add q (Int.ofNat 1)) := by
+    apply Int.ediv_lt_of_lt_mul hm_i
+    rw [Int.add_mul, Int.one_mul, Int.mul_comm q (Int.ofNat m)]
+    omega
+  have hq : Int.div a (Int.ofNat m) = q := by omega
+  have hdm := Int.ediv_add_emod a (Int.ofNat m)
+  rw [hq] at hdm
+  omega
+
+theorem BitVec.ofInt_neg {w : Nat} {x : Int} : BitVec.ofInt w (Int.neg x) = BitVec.neg (BitVec.ofInt w x) := by
+  apply BitVec.eq_of_toNat_eq
+  dsimp only [BitVec.neg]
+  rw [BitVec.toNat_ofInt, BitVec.toNat_ofNat, BitVec.toNat_ofInt]
+  have hm : Nat.lt 0 (Nat.pow 2 w) := Nat.two_pow_pos w
+  have hm_i : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 w)) := hm
+  have hr0 : Int.le (Int.ofNat 0) (Int.mod x (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat x hm_i
+  have hrm : Int.lt (Int.mod x (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 w)) := Int.emod_lt x hm_i
+  have hdm := Int.ediv_add_emod x (Int.ofNat (Nat.pow 2 w))
+  by_cases hz : Int.mod x (Int.ofNat (Nat.pow 2 w)) = Int.ofNat 0
+  · have hmod : Int.mod (Int.neg x) (Int.ofNat (Nat.pow 2 w)) = Int.ofNat 0 := by
+      apply Int.emod_eq_of_exists_mul (Int.neg (Int.div x (Int.ofNat (Nat.pow 2 w)))) hm (by omega) (by omega)
+      rw [Int.mul_neg]; omega
+    rw [hmod, hz]
+    change 0 = Nat.mod (Nat.sub (Nat.pow 2 w) 0) (Nat.pow 2 w)
+    rw [Nat.sub_zero]
+    have h1 : Nat.mod (Nat.mul (Nat.pow 2 w) 1) (Nat.pow 2 w) = 0 := Nat.mul_mod_right (Nat.pow 2 w) 1
+    rw [Nat.mul_one] at h1
+    rw [h1]
+  · have hpos : Int.lt (Int.ofNat 0) (Int.mod x (Int.ofNat (Nat.pow 2 w))) := by omega
+    have hmod : Int.mod (Int.neg x) (Int.ofNat (Nat.pow 2 w)) = Int.sub (Int.ofNat (Nat.pow 2 w)) (Int.mod x (Int.ofNat (Nat.pow 2 w))) := by
+      apply Int.emod_eq_of_exists_mul (Int.sub (Int.neg (Int.div x (Int.ofNat (Nat.pow 2 w)))) (Int.ofNat 1)) hm (by omega) (by omega)
+      rw [Int.mul_sub, Int.mul_neg, Int.mul_one]; omega
+    rw [hmod]
+    have hlt : Nat.lt (Nat.sub (Nat.pow 2 w) (Int.toNat (Int.mod x (Int.ofNat (Nat.pow 2 w))))) (Nat.pow 2 w) := by omega
+    rw [Nat.mod_eq_of_lt hlt]
+    omega
+
+theorem BitVec.ofInt_add {w : Nat} {x y : Int} : BitVec.ofInt w (Int.add x y) = BitVec.add (BitVec.ofInt w x) (BitVec.ofInt w y) := by
+  apply BitVec.eq_of_toNat_eq
+  dsimp only [BitVec.add]
+  rw [BitVec.toNat_ofInt, BitVec.toNat_ofNat, BitVec.toNat_ofInt, BitVec.toNat_ofInt]
+  have hm : Nat.lt 0 (Nat.pow 2 w) := Nat.two_pow_pos w
+  have hm_i : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 w)) := hm
+  have hrx0 : Int.le (Int.ofNat 0) (Int.mod x (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat x hm_i
+  have hrxm : Int.lt (Int.mod x (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 w)) := Int.emod_lt x hm_i
+  have hry0 : Int.le (Int.ofNat 0) (Int.mod y (Int.ofNat (Nat.pow 2 w))) := Int.emod_nonneg_nat y hm_i
+  have hrym : Int.lt (Int.mod y (Int.ofNat (Nat.pow 2 w))) (Int.ofNat (Nat.pow 2 w)) := Int.emod_lt y hm_i
+  have hdmx := Int.ediv_add_emod x (Int.ofNat (Nat.pow 2 w))
+  have hdmy := Int.ediv_add_emod y (Int.ofNat (Nat.pow 2 w))
+  by_cases hsum : Int.lt (Int.add (Int.mod x (Int.ofNat (Nat.pow 2 w))) (Int.mod y (Int.ofNat (Nat.pow 2 w)))) (Int.ofNat (Nat.pow 2 w))
+  · have hmod : Int.mod (Int.add x y) (Int.ofNat (Nat.pow 2 w)) = Int.add (Int.mod x (Int.ofNat (Nat.pow 2 w))) (Int.mod y (Int.ofNat (Nat.pow 2 w))) := by
+      apply Int.emod_eq_of_exists_mul (Int.add (Int.div x (Int.ofNat (Nat.pow 2 w))) (Int.div y (Int.ofNat (Nat.pow 2 w)))) hm (by omega) hsum
+      rw [Int.mul_add]; omega
+    rw [hmod]
+    have hlt : Nat.lt (Nat.add (Int.toNat (Int.mod x (Int.ofNat (Nat.pow 2 w)))) (Int.toNat (Int.mod y (Int.ofNat (Nat.pow 2 w))))) (Nat.pow 2 w) := by omega
+    rw [Nat.mod_eq_of_lt hlt]; omega
+  · have hmod : Int.mod (Int.add x y) (Int.ofNat (Nat.pow 2 w)) = Int.sub (Int.add (Int.mod x (Int.ofNat (Nat.pow 2 w))) (Int.mod y (Int.ofNat (Nat.pow 2 w)))) (Int.ofNat (Nat.pow 2 w)) := by
+      apply Int.emod_eq_of_exists_mul (Int.add (Int.add (Int.div x (Int.ofNat (Nat.pow 2 w))) (Int.div y (Int.ofNat (Nat.pow 2 w)))) (Int.ofNat 1)) hm (by omega) (by omega)
+      rw [Int.mul_add, Int.mul_add, Int.mul_one]; omega
+    rw [hmod]
+    have hge : Nat.le (Nat.pow 2 w) (Nat.add (Int.toNat (Int.mod x (Int.ofNat (Nat.pow 2 w)))) (Int.toNat (Int.mod y (Int.ofNat (Nat.pow 2 w))))) := by omega
+    have hsub_lt : Nat.lt (Nat.sub (Nat.add (Int.toNat (Int.mod x (Int.ofNat (Nat.pow 2 w)))) (Int.toNat (Int.mod y (Int.ofNat (Nat.pow 2 w))))) (Nat.pow 2 w)) (Nat.pow 2 w) := by omega
+    have hrew : Nat.add (Int.toNat (Int.mod x (Int.ofNat (Nat.pow 2 w)))) (Int.toNat (Int.mod y (Int.ofNat (Nat.pow 2 w)))) =
+        Nat.add (Nat.sub (Nat.add (Int.toNat (Int.mod x (Int.ofNat (Nat.pow 2 w)))) (Int.toNat (Int.mod y (Int.ofNat (Nat.pow 2 w))))) (Nat.pow 2 w)) (Nat.mul (Nat.pow 2 w) 1) := by
+      rw [Nat.mul_one, Nat.sub_add_cancel hge]
+    rw [hrew, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hsub_lt]; omega
+
+theorem BitVec.sub_eq_add_neg {w : Nat} (a b : BitVec w) : BitVec.sub a b = BitVec.add a (BitVec.neg b) := by
+  apply BitVec.eq_of_toNat_eq
+  dsimp only [BitVec.sub, BitVec.add, BitVec.neg]
+  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  have hb := b.isLt
+  by_cases hb0 : b.toNat = 0
+  · rw [hb0, Nat.sub_zero, Nat.sub_zero]
+    have h1m : Nat.mod (Nat.mul (Nat.pow 2 w) 1) (Nat.pow 2 w) = 0 := Nat.mul_mod_right (Nat.pow 2 w) 1
+    rw [Nat.mul_one] at h1m
+    rw [h1m, Nat.add_zero]
+    have h2m : Nat.add a.toNat (Nat.pow 2 w) = Nat.add a.toNat (Nat.mul (Nat.pow 2 w) 1) := by rw [Nat.mul_one]
+    rw [h2m, Nat.add_mul_mod_self_left]
+  · have hlt : Nat.lt (Nat.sub (Nat.pow 2 w) b.toNat) (Nat.pow 2 w) := by omega
+    rw [Nat.mod_eq_of_lt hlt]
+    congr 1; omega
+
+theorem BitVec.ofInt_sub {w : Nat} {x y : Int} : BitVec.ofInt w (Int.sub x y) = BitVec.sub (BitVec.ofInt w x) (BitVec.ofInt w y) := by
+  have h1 : Int.sub x y = Int.add x (Int.neg y) := rfl
+  rw [h1, BitVec.ofInt_add, BitVec.ofInt_neg, BitVec.sub_eq_add_neg]
+
+theorem BitVec.getLsbD_ofNat {w n i : Nat} :
+    (BitVec.ofNat w n).getLsbD i = Bool.and (decide (Nat.lt i w)) (Nat.testBit n i) := by
+  dsimp only [BitVec.getLsbD]
+  rw [BitVec.toNat_ofNat, Nat.testBit_mod_two_pow]
+
+def BitVec.signExtend {w : Nat} (v : Nat) (x : BitVec w) : BitVec v :=
+  BitVec.ofInt v x.toInt
+
+theorem BitVec.toInt_signExtend_of_le {w v : Nat} {x : BitVec w} (h : Nat.le w v) :
+    (BitVec.signExtend v x).toInt = x.toInt := by
+  dsimp only [BitVec.signExtend]
+  cases w with
+  | zero =>
+    have hx0 : x.toNat = 0 := by have hlt := x.isLt; omega
+    have hxi : x.toInt = 0 := by
+      rw [BitVec.toInt_eq_toNat_cond, hx0]
+      try rfl
+    rw [hxi]
+    cases v with
+    | zero => rfl
+    | succ v' =>
+      have hp : Nat.lt 0 (Nat.pow 2 v') := Nat.two_pow_pos v'
+      have hlo : Int.le (Int.neg (Int.ofNat (Nat.pow 2 v'))) (Int.ofNat 0) := by omega
+      have hhi : Int.lt (Int.ofNat 0) (Int.ofNat (Nat.pow 2 v')) := hp
+      exact BitVec.toInt_ofInt_of_bounds hlo hhi
+  | succ w' =>
+    cases v with
+    | zero => exfalso; exact Nat.not_le_of_gt (Nat.succ_le_succ (Nat.zero_le w')) h
+    | succ v' =>
+      have hwv : Nat.le w' v' := Nat.le_of_succ_le_succ h
+      have hpow : Nat.le (Nat.pow 2 w') (Nat.pow 2 v') := @Nat.pow_le_pow_right 2 (Nat.le_refl 1) w' v' hwv
+      have hlo0 : Int.le (Int.neg (Int.ofNat (Nat.pow 2 w'))) x.toInt := BitVec.le_toInt x
+      have hhi0 : Int.lt x.toInt (Int.ofNat (Nat.pow 2 w')) := BitVec.toInt_lt
+      have hlo : Int.le (Int.neg (Int.ofNat (Nat.pow 2 v'))) x.toInt := by omega
+      have hhi : Int.lt x.toInt (Int.ofNat (Nat.pow 2 v')) := by omega
+      exact BitVec.toInt_ofInt_of_bounds hlo hhi
+
+theorem BitVec.getElem_and {w : Nat} {x y : BitVec w} {i : Nat} :
+    (BitVec.and x y).getLsbD i = Bool.and (x.getLsbD i) (y.getLsbD i) :=
+  BitVec.getLsbD_and
+
+theorem BitVec.getElem_or {w : Nat} {x y : BitVec w} {i : Nat} :
+    (BitVec.or x y).getLsbD i = Bool.or (x.getLsbD i) (y.getLsbD i) :=
+  BitVec.getLsbD_or
+
+theorem BitVec.getElem_xor {w : Nat} {x y : BitVec w} {i : Nat} :
+    (BitVec.xor x y).getLsbD i = Bool.xor (x.getLsbD i) (y.getLsbD i) :=
+  BitVec.getLsbD_xor
+
+theorem BitVec.getElem_zero {w i : Nat} :
+    (BitVec.ofNat w 0).getLsbD i = false :=
+  BitVec.getLsbD_zero
+
+theorem BitVec.getElem_ushiftRight {w : Nat} {x : BitVec w} {s i : Nat} :
+    (BitVec.ushiftRight x s).getLsbD i = x.getLsbD (Nat.add s i) :=
+  BitVec.getLsbD_ushiftRight
+
+theorem BitVec.ofInt_ofNat {w n : Nat} :
+    BitVec.ofInt w (Int.ofNat n) = BitVec.ofNat w n := rfl
+
+theorem BitVec.xor_self {w : Nat} {x : BitVec w} :
+    BitVec.xor x x = BitVec.ofNat w 0 := by
+  apply BitVec.eq_of_getLsbD_eq; intro i _
+  rw [BitVec.getLsbD_xor, BitVec.getLsbD_zero]
+  have hb : ∀ (b : Bool), Bool.xor b b = false := by intro b; cases b <;> rfl
+  exact hb (x.getLsbD i)
+
+theorem BitVec.toInt_eq_toNat_of_lt {n : Nat} {x : BitVec n}
+    (h : Nat.lt (Nat.mul 2 x.toNat) (Nat.pow 2 n)) :
+    x.toInt = Int.ofNat x.toNat := by
+  rw [BitVec.toInt_eq_toNat_cond, if_pos h]
+
+theorem BitVec.getLsbD_truncate {w v : Nat} {x : BitVec w} {i : Nat} :
+    (BitVec.truncate v x).getLsbD i = Bool.and (decide (Nat.lt i v)) (x.getLsbD i) := by
+  dsimp only [BitVec.truncate]
+  rw [BitVec.getLsbD_ofNat]
+
+theorem Nat.testBit_two_pow {n m : Nat} :
+    Nat.testBit (Nat.pow 2 n) m = decide (n = m) := by
+  by_cases h : n = m
+  · subst h
+    simp only [eq_self, decide_true]
+    dsimp only [Nat.testBit]
+    have hp : Nat.lt 0 (Nat.pow 2 n) := Nat.two_pow_pos n
+    have h1 : Nat.div (Nat.pow 2 n) (Nat.pow 2 n) = 1 :=
+      Eq.trans (Nat.congr (fun t => Nat.div t (Nat.pow 2 n)) (Eq.symm (Nat.one_mul (Nat.pow 2 n)))) (Nat.mul_div_cancel 1 hp)
+    rw [h1]; try rfl
+  · simp only [h, decide_false]
+    by_cases hlt : Nat.lt n m
+    · have hle : Nat.le (Nat.succ n) m := hlt
+      have hp1 : Nat.lt (Nat.pow 2 n) (Nat.pow 2 (Nat.succ n)) := by
+        rw [Nat.pow_succ']; have := Nat.two_pow_pos n; omega
+      have hp2 : Nat.le (Nat.pow 2 (Nat.succ n)) (Nat.pow 2 m) := @Nat.pow_le_pow_right 2 (Nat.le_refl 1) _ _ hle
+      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hp1 hp2)
+    · have hgt : Nat.lt m n := by omega
+      have hpow : Nat.pow 2 n = Nat.mul (Nat.pow 2 m) (Nat.pow 2 (Nat.sub n m)) := by
+        rw [← Nat.pow_add, Nat.add_comm m, Nat.sub_add_cancel (Nat.le_of_lt hgt)]
+      have h2m : Nat.lt 0 (Nat.pow 2 m) := Nat.two_pow_pos m
+      have hdiv : Nat.div (Nat.pow 2 n) (Nat.pow 2 m) = Nat.pow 2 (Nat.sub n m) := by
+        rw [hpow, Nat.mul_comm, Nat.mul_div_cancel _ h2m]
+      have hnm : Nat.pow 2 (Nat.sub n m) = Nat.mul 2 (Nat.pow 2 (Nat.sub (Nat.sub n m) 1)) := by
+        rw [← Nat.pow_succ']; congr 1; omega
+      dsimp only [Nat.testBit]
+      rw [hdiv, hnm]
+      have hmod : Nat.mod (Nat.mul 2 (Nat.pow 2 (Nat.sub (Nat.sub n m) 1))) 2 = 0 := by omega
+      rw [hmod]; try rfl

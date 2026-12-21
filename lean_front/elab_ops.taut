@@ -163,9 +163,22 @@ impl Elaborator {
         if hnd.kind == TmIdent && hnd.text_val == "outParam" && args.len() == 1 {
             return self.elab_term(arena, args[0], expected)
         }
-        // Check structural recursion call `fn_name fixed_prefix... rec_arg rest_args...` BEFORE built-in shortcuts!
-        if hnd.kind == TmIdent && args.len() >= 1 && self.rec_rules.len() > 0 {
-            match self.try_elab_rec_call(arena, hnd, args, expected)? {
+        if hnd.kind == TmIdent && hnd.text_val == "GetElem.getElem" && args.len() == 3 {
+            match self.try_elab_bitvec_get_elem(arena, args, expected, hnd.line, hnd.col)? {
+                Some(pair) => return Ok(pair)
+                None => {}
+            }
+        }
+        // Check structural recursion call `fn_name fixed_prefix... rec_arg rest_args...` (or `recv.method args...`)
+        if args.len() >= 1 && self.rec_rules.len() > 0 {
+            match self.try_flatten_dotted(arena, cur) {
+                Some((flat_fn, _)) => match self.try_elab_rec_call(arena, flat_fn, hnd.line, hnd.col, args, expected)? {
+                    Some(res_pair) => return Ok(res_pair)
+                    None => {}
+                }
+                None => {}
+            }
+            match self.try_elab_rec_dot_call(arena, hnd, args, expected)? {
                 Some(res_pair) => return Ok(res_pair)
                 None => {}
             }
@@ -392,7 +405,19 @@ impl Elaborator {
             let dom = self.mctx.instantiate_mvars(self.ks, ExprId.from(fnd.a.as(Int)))
             let body = ExprId.from(fnd.b.as(Int))
             var ae = ExprId.from(0)
-            if arena.term(arg_tid).kind == TmBy && wrapping { ai + 1 } < args.len()
+            var defer_arg = false
+            let arg_nd = arena.term(arg_tid)
+            if arg_nd.kind == TmBy {
+                defer_arg = true
+            } else if arg_nd.kind == TmLam {
+                for _, bid in arg_nd.binders {
+                    if !arena.binder(bid).has_ty {
+                        defer_arg = true
+                        break
+                    }
+                }
+            }
+            if defer_arg && wrapping { ai + 1 } < args.len()
                 && self.mctx.collect_unassigned_mvars(self.ks, dom).len() > 0
             {
                 let (bm, bme) = if use_pre && ai < pre_arg_mids.len() {
@@ -403,6 +428,24 @@ impl Elaborator {
                 }
                 def_by_mids.push(bm); def_by_tids.push(arg_tid); def_by_doms.push(dom)
                 ae = bme
+            } else if hnd.kind == TmIdent && hnd.text_val == "GetElem.getElem" && ai == 2
+                && arena.term(arg_tid).kind == TmHole
+            {
+                match self.try_solve_get_elem_proof(dom, hnd.line, hnd.col) {
+                    Some(pf) => {
+                        ae = pf
+                        if use_pre && ai < pre_arg_mvs.len() {
+                            var u_ge = Unifier.default()
+                            discard u_ge.is_def_eq_meta(self.mctx, self.ks, pre_arg_mvs[ai], ae)
+                        }
+                    }
+                    None => if use_pre && ai < pre_arg_mvs.len() {
+                        ae = self.mctx.instantiate_mvars(self.ks, pre_arg_mvs[ai])
+                    } else {
+                        let (ae0, _) = self.elab_term(arena, arg_tid, Some(dom))?
+                        ae = ae0
+                    }
+                }
             } else if use_pre && arena.term(arg_tid).kind == TmHole && ai < pre_arg_mvs.len() {
                 ae = self.mctx.instantiate_mvars(self.ks, pre_arg_mvs[ai])
             } else {
@@ -421,7 +464,9 @@ impl Elaborator {
         for di, bm in def_by_mids {
             let ddom = self.mctx.instantiate_mvars(self.ks, def_by_doms[di])
             let (be, _) = self.elab_term(arena, def_by_tids[di], Some(ddom))?
-            discard self.mctx.assign_mvar(self.ks, bm, be)
+            discard self.solve_pending_insts()?
+            let be_i = self.mctx.instantiate_mvars(self.ks, be)
+            discard self.mctx.assign_mvar(self.ks, bm, be_i)
         }
         if def_by_mids.len() > 0 {
             cur_e = self.mctx.instantiate_mvars(self.ks, cur_e)
@@ -586,7 +631,7 @@ impl Elaborator {
             le = l1; lty = lt1; re = r1
         } else {
             let (l1, lt1) = self.elab_term(arena, nd.a, op_exp)?
-            let r_exp = if nd.bin_op.match(OpShl | OpShr) { None } else { Some(lt1) }
+            let r_exp = if nd.bin_op.match(OpShl | OpShr | OpPow) { None } else { Some(lt1) }
             let (r1, _) = self.elab_term(arena, nd.b, r_exp)?
             le = l1; lty = lt1; re = r1
         }
@@ -682,7 +727,7 @@ impl Elaborator {
         if tname == "Int" {
             let nm = match nd.bin_op {
                 OpAdd => "Int.add" OpSub => "Int.sub" OpMul => "Int.mul"
-                OpDiv => "Int.div" OpMod => "Int.mod" OpShr => "Int.shiftRight"
+                OpDiv => "Int.div" OpMod => "Int.mod" OpPow => "Int.pow" OpShr => "Int.shiftRight"
                 _ => ""
             }
             if nm.len() > 0 {
@@ -802,64 +847,5 @@ impl Elaborator {
                 Err(FrontError.new(FrontElabError, "`~~~` requires BitVec operand", nd.line, nd.col))
             }
         }
-    }
-
-    pure fn elab_arrow(
-        inout self,
-        arena AstArena,
-        tid TermId,
-        expected Option[ExprId],
-    ) Result[(ExprId, ExprId), FrontError] {
-        let nd = arena.term(tid)
-        let (a_e0, a_ty) = self.elab_term(arena, nd.a, None)?
-        let a_e = self.coerce_bool_to_prop_if_bool(a_e0, a_ty)
-        let (b_e0, b_ty) = self.elab_term(arena, nd.b, None)?
-        let b_e = self.coerce_bool_to_prop_if_bool(b_e0, b_ty)
-        let u1 = self.ensure_sort_u(a_e)?
-        let u2 = self.ensure_sort_u(b_e)?
-        let im = self.ks.levels.mk_imax(u1, u2)
-        let arr = self.ks.exprs.mk_forall(self.ks.names.anon(), a_e, b_e, Default)
-        let sty = self.ks.exprs.mk_sort(im, self.ks.levels)
-        self.coerce_to_expected(arr, sty, expected, nd.line, nd.col)
-    }
-
-    pure fn elab_forall(
-        inout self,
-        arena AstArena,
-        tid TermId,
-        expected Option[ExprId],
-    ) Result[(ExprId, ExprId), FrontError] {
-        let nd = arena.term(tid)
-        let saved_len = self.local_vars.len()
-        var fvs List[FVarId] = []
-        var nms List[NameId] = []
-        var tys List[ExprId] = []
-        var bis List[BinderInfo] = []
-        for _, bid in nd.binders {
-            let bn = arena.binder(bid)
-            let bty = if bn.has_ty {
-                let (te, tety) = self.elab_term(arena, bn.ty, None)?
-                self.coerce_bool_to_prop_if_bool(te, tety)
-            } else {
-                let lctx = self.build_lctx_named()
-                let (_, u) = self.mctx.mk_lmvar(self.ks)
-                let su = self.ks.exprs.mk_sort(u, self.ks.levels)
-                let (_, me) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, su)
-                me
-            }
-            for _, vnm in bn.names {
-                let fv = self.push_local(vnm, bty)
-                fvs.push(fv)
-                nms.push(self.ks.names.intern_dotted(vnm))
-                tys.push(bty)
-                bis.push(bn.bi)
-            }
-        }
-        let (body0, bty) = self.elab_term(arena, nd.a, None)?
-        let body = self.coerce_bool_to_prop_if_bool(body0, bty)
-        let res = IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, body)
-        self.pop_locals(saved_len)
-        let rty = self.infer_type(res)?
-        self.coerce_to_expected(res, rty, expected, nd.line, nd.col)
     }
 }

@@ -1,0 +1,869 @@
+// lean_front/tactic_match.taut
+// General 0-Axiom Pattern-Matrix Tactic `match`, `nomatch` Term Elaborator,
+// `rintro`, `clear`, and Dependency-Aware `revert`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag, DeclKind}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, expr_mentions_fvar}
+
+record MatchScrut {
+    is_var   Bool
+    is_fresh Bool
+    var_name Text
+    term_id  TermId
+}
+
+record MatchLetBind {
+    name Text
+    ty   ExprId
+    val  ExprId
+}
+
+record MatchRow {
+    pats List[PatId]
+    lets List[MatchLetBind]
+    body TacId
+    line Int
+    col  Int
+}
+
+impl Parser {
+    /// Parses single- or multi-scrutinee tactic `match e1, e2, ... with | p1, p2 | q1, q2 => tac`.
+    pub pure fn parse_tac_match(inout self, t Token) Result[TacId, FrontError] {
+        var scruts List[TermId] = []
+        scruts.push(self.parse_term(0)?)
+        while self.eat(TokComma) {
+            scruts.push(self.parse_term(0)?)
+        }
+        discard self.expect(KwWith, "`with` in tactic `match`")?
+        var arms List[TacMatchArm] = []
+        while self.cur().kind == TokPipe {
+            let pt = self.bump()
+            var pat_rows List[List[PatId]] = []
+            while true {
+                var row List[PatId] = []
+                row.push(self.parse_pattern()?)
+                while self.eat(TokComma) {
+                    row.push(self.parse_pattern()?)
+                }
+                if row.len() != scruts.len() {
+                    return Err(FrontError.new(
+                            FrontParseError,
+                            "tactic `match` arm pattern count ("
+                            ++ text.from_int(row.len())
+                            ++ ") does not match scrutinee count ("
+                            ++ text.from_int(scruts.len())
+                            ++ ")",
+                            pt.line,
+                            pt.col,
+                    ))
+                }
+                pat_rows.push(row)
+                if !self.eat(TokPipe) { break }
+            }
+            discard self.expect(TokFatArrow, "`=>` in tactic `match` arm")?
+            let body = self.parse_tactic_block(pt.col)?
+            arms.push(TacMatchArm { pat_rows, body, line = pt.line, col = pt.col })
+            if self.is_new_line() && self.cur().col < t.col { break }
+        }
+        var nd = AstArena.mk_tac_base(TcMatch, t.line, t.col)
+        nd.term = scruts[0]
+        nd.scruts = scruts
+        nd.match_arms = arms
+        Ok(self.arena.add_tac(nd))
+    }
+
+    /// Parses `rintro pat1 pat2 ...` using recursive `RPat` atoms.
+    pub pure fn parse_tac_rintro(inout self, t Token) Result[TacId, FrontError] {
+        var rpats List[RPatId] = []
+        var nms List[Text] = []
+        while !self.at_eof() && !self.is_new_line() {
+            let k = self.cur().kind
+            if !k.match(TokIdent | TokUnderscore | TokLAngle | TokLParen) { break }
+            rpats.push(self.parse_rpat_atom(nms)?)
+        }
+        if rpats.len() == 0 {
+            return Err(self.err_here("expected pattern(s) after `rintro`"))
+        }
+        var nd = AstArena.mk_tac_base(TcRintro, t.line, t.col)
+        nd.names = nms
+        nd.rpats = rpats
+        Ok(self.arena.add_tac(nd))
+    }
+}
+
+pure fn lctx_has_fvar(lctx MetaLocalCtx, fv FVarId) Bool {
+    for _, d in lctx.decls {
+        if d.fvar_id == fv { return true }
+    }
+    false
+}
+
+impl Elaborator {
+    /// Closes the current goal ONLY by proving `False` from the local hypotheses (via `False.rec`),
+    /// never by proving the original goal target (for discharging genuinely unreachable omitted `match` arms).
+    pub pure fn tac_close_unreachable_branch(inout self, inout ts TacticState, line Int, col Int) Bool {
+        if ts.goals.len() == 0 { return false }
+        let snap = ts.save()
+        let g = match ts.current_goal() { Ok(v) => v Err(_) => return false }
+        let decl = match ts.goal_decl() { Ok(d) => d Err(_) => return false }
+        let gt = ts.mctx.instantiate_mvars(self.ks, decl.ty)
+        let u = match ts.mctx.ensure_sort_meta(self.ks, gt) {
+            Ok(lv) => lv
+            Err(_) => {
+                ts.restore(snap)
+                return false
+            }
+        }
+        let false_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("False"))
+        let (fg, fg_e) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), decl.lctx, false_c)
+        let frec = self.ks.exprs.mk_const(self.ks.names.intern_dotted("False.rec"), [u], self.ks.levels)
+        let mot = self.ks.exprs.mk_lam(self.ks.names.anon(), false_c, gt, Default)
+        let assign_e = self.ks.exprs.mk_apps(frec, [mot, fg_e])
+        if ts.mctx.assign_mvar(self.ks, g, assign_e).is_err() {
+            ts.restore(snap)
+            return false
+        }
+        ts.replace_head_goal([fg])
+        if (ts.contradiction(self.ks).is_ok() || self.tac_omega_ext(ts, line, col, 0).is_ok()) && ts.goals.len() == 0 {
+            return true
+        }
+        ts.restore(snap)
+        false
+    }
+
+    /// Elaborates Lean 4 `nomatch e1, e2, ...` into a 0-axiom kernel-checked proof via `cases`,
+    /// failing closed if any scrutinee case remains habitable.
+    pub pure fn elab_nomatch(
+        inout self,
+        arena AstArena,
+        scruts List[TermId],
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        let goal_ty0 = match expected {
+            Some(t) => t
+            None => return Err(FrontError.new(FrontElabError, "`nomatch` requires an expected type", line, col))
+        }
+        discard self.solve_pending_insts()?
+        let goal_ty = self.mctx.instantiate_mvars(self.ks, goal_ty0)
+        let init_lctx = self.build_lctx_named()
+        let (root_mvar, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), init_lctx, goal_ty)
+        var ts = TacticState {
+            mctx = self.mctx,
+            root_mvar,
+            goal_type = goal_ty,
+            level_params = self.active_lparams,
+            goals = [root_mvar],
+            tc_env = self.tc_env,
+            certs = [],
+        }
+        for _, sid in scruts {
+            if ts.goals.len() == 0 { break }
+            var cur_goals = ts.goals
+            var next_goals List[MVarId] = []
+            for _, g in cur_goals {
+                ts.goals = [g]
+                var cnd = AstArena.mk_tac_base(TcCases, line, col)
+                cnd.term = sid
+                discard self.tac_cases_or_induction(arena, cnd, false, ts)?
+                for _, rg in ts.goals { next_goals.push(rg) }
+            }
+            ts.goals = next_goals
+        }
+        if ts.goals.len() > 0 {
+            return Err(FrontError.new(
+                    FrontElabError,
+                    "`nomatch`: scrutinee is not uninhabited (" ++ text.from_int(ts.goals.len()) ++ " remaining case(s))",
+                    line,
+                    col,
+            ))
+        }
+        self.mctx = ts.mctx
+        let root_e = MetavarContext.mk_mvar_expr(self.ks, ts.root_mvar)
+        let (proof, has_un) = self.mctx.instantiate_mvars_checked(self.ks, root_e)
+        if has_un && self.mctx.collect_unassigned_mvars(self.ks, proof).len() > 0 {
+            return Err(FrontError.new(FrontElabError, "`nomatch`: proof contains unassigned metavariables", line, col))
+        }
+        Ok((proof, self.mctx.instantiate_mvars(self.ks, goal_ty)))
+    }
+
+    /// Executes `rintro pat1 pat2 ...` across all subgoals generated by earlier patterns.
+    pub pure fn tac_rintro(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        let snap = ts.save()
+        let g0 = match ts.current_goal() { Ok(v) => v Err(me) => return Err(FrontError.from_meta(me)) }
+        var orig_tail List[MVarId] = []
+        for gi, g in ts.goals { if gi > 0 { orig_tail.push(g) } }
+        var active List[MVarId] = [g0]
+        for _, rpid in nd.rpats {
+            let rp = arena.rpat(rpid)
+            var next_active List[MVarId] = []
+            for _, ag in active {
+                ts.goals = [ag]
+                if rp.kind == RpVar && rp.name != "rfl" {
+                    let intro_nm = if rp.name == "_" { "" } else { rp.name }
+                    match ts.intro(self.ks, intro_nm) {
+                        Ok(_) => {}
+                        Err(me) => {
+                            ts.restore(snap)
+                            return Err(FrontError.from_meta(me))
+                        }
+                    }
+                } else {
+                    let tmp_nm = self.fresh_internal_name("ri")
+                    match ts.intro(self.ks, tmp_nm) {
+                        Ok(_) => {}
+                        Err(me) => {
+                            ts.restore(snap)
+                            return Err(FrontError.from_meta(me))
+                        }
+                    }
+                    match self.tac_rcases_pat(tmp_nm, arena, rpid, ts, 0) {
+                        Ok(_) => {}
+                        Err(fe) => {
+                            ts.restore(snap)
+                            return Err(fe)
+                        }
+                    }
+                }
+                for _, rg in ts.goals { next_active.push(rg) }
+            }
+            active = next_active
+        }
+        var out_goals = active
+        for _, tg in orig_tail { out_goals.push(tg) }
+        ts.goals = out_goals
+        Ok(true)
+    }
+
+    /// Executes `clear h1 h2 ...` in newest-first local-context order, failing closed on any
+    /// missing hypothesis or remaining target/local dependency (including `let` values).
+    pub pure fn tac_clear(
+        inout self,
+        names List[Text],
+        inout ts TacticState,
+        line Int,
+        col Int,
+    ) Result[Bool, FrontError] {
+        if names.len() == 0 { return Ok(true) }
+        let snap = ts.save()
+        let decl0 = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
+        // Resolve every named hyp up-front (failing closed on any unknown hyp)
+        var target_fvs List[FVarId] = []
+        var target_nms List[Text] = []
+        for _, nm in names {
+            let fv = match ts.hyp_fvar(self.ks, nm) {
+                Ok(f) => f
+                Err(me) => {
+                    ts.restore(snap)
+                    return Err(FrontError.from_meta(me))
+                }
+            }
+            var dup = false
+            for _, prev in target_fvs { if prev == fv { dup = true; break } }
+            if !dup {
+                target_fvs.push(fv)
+                target_nms.push(nm)
+            }
+        }
+        // Remove in reverse `lctx` order so `clear x h_uses_x` clears `h_uses_x` before `x`
+        var ordered_fvs List[FVarId] = []
+        var ordered_nms List[Text] = []
+        var idx = wrapping { decl0.lctx.decls.len() - 1 }
+        while idx >= 0 {
+            let fv_i = decl0.lctx.decls[idx].fvar_id
+            for ti, tfv in target_fvs {
+                if tfv == fv_i {
+                    ordered_fvs.push(tfv)
+                    ordered_nms.push(target_nms[ti])
+                    break
+                }
+            }
+            idx = wrapping { idx - 1 }
+        }
+        for oi, fv in ordered_fvs {
+            let g = match ts.current_goal() { Ok(v) => v Err(me) => { ts.restore(snap); return Err(FrontError.from_meta(me)) } }
+            let d = match ts.goal_decl() { Ok(v) => v Err(me) => { ts.restore(snap); return Err(FrontError.from_meta(me)) } }
+            let gt = ts.mctx.instantiate_mvars(self.ks, d.ty)
+            if expr_mentions_fvar(self.ks, gt, fv) {
+                ts.restore(snap)
+                return Err(FrontError.new(FrontTacticError, "clear: goal depends on `" ++ ordered_nms[oi] ++ "`", line, col))
+            }
+            let lctx1 = d.lctx.remove_fvar(fv)
+            for _, o in lctx1.decls {
+                let oty = ts.mctx.instantiate_mvars(self.ks, o.ty)
+                if expr_mentions_fvar(self.ks, oty, fv) {
+                    ts.restore(snap)
+                    return Err(FrontError.new(FrontTacticError, "clear: hypothesis depends on `" ++ ordered_nms[oi] ++ "`", line, col))
+                }
+                if o.has_val {
+                    let oval = ts.mctx.instantiate_mvars(self.ks, o.val)
+                    if expr_mentions_fvar(self.ks, oval, fv) {
+                        ts.restore(snap)
+                        return Err(FrontError.new(FrontTacticError, "clear: local `let` value depends on `" ++ ordered_nms[oi] ++ "`", line, col))
+                    }
+                }
+            }
+            let (g1, g1_e) = ts.mctx.mk_mvar(self.ks, d.user_name, lctx1, gt)
+            match ts.mctx.assign_mvar(self.ks, g, g1_e) {
+                Ok(_) => {}
+                Err(me) => {
+                    ts.restore(snap)
+                    return Err(FrontError.from_meta(me))
+                }
+            }
+            ts.replace_head_goal([g1])
+        }
+        Ok(true)
+    }
+
+    /// Recursively reverts `fv` and all local hypotheses depending on `fv` in exact dependency order,
+    /// prepending reverted names to `gen_reverted` in outermost-first re-introduction order.
+    pure fn revert_with_deps(
+        inout self,
+        fv FVarId,
+        inout ts TacticState,
+        inout gen_reverted List[Text],
+        depth Int,
+    ) {
+        if depth > 32 { return }
+        let lc0 = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return }
+        let ld_self = match lc0.find_by_fvar(fv) { Some(d) => d None => return }
+        let self_nm = self.ks.names.format(ld_self.user_name)
+        var dep_fvs List[FVarId] = []
+        var ri = wrapping { lc0.decls.len() - 1 }
+        while ri >= 0 {
+            let o = lc0.decls[ri]
+            if o.fvar_id != fv {
+                let oty = ts.mctx.instantiate_mvars(self.ks, o.ty)
+                var mentions = self.ks.exprs.abstract_fvars(oty, [fv]) != oty
+                if !mentions && o.has_val {
+                    let oval = ts.mctx.instantiate_mvars(self.ks, o.val)
+                    mentions = self.ks.exprs.abstract_fvars(oval, [fv]) != oval
+                }
+                if mentions { dep_fvs.push(o.fvar_id) }
+            }
+            ri = wrapping { ri - 1 }
+        }
+        for _, dfv in dep_fvs {
+            self.revert_with_deps(dfv, ts, gen_reverted, wrapping { depth + 1 })
+        }
+        if ts.revert(self.ks, fv).is_ok() {
+            var merged List[Text] = [self_nm]
+            for _, prev in gen_reverted { merged.push(prev) }
+            gen_reverted = merged
+        }
+    }
+
+    /// Dependency-aware `revert h1 h2 ...`: transitively reverts hypotheses depending on each target
+    /// in exact reverse dependency order, failing closed if any requested hyp is missing or un-reverted.
+    pub pure fn tac_revert_all(
+        inout self,
+        names List[Text],
+        inout ts TacticState,
+        line Int,
+        col Int,
+    ) Result[Bool, FrontError] {
+        let snap = ts.save()
+        var ri = wrapping { names.len() - 1 }
+        while ri >= 0 {
+            let nm = names[ri]
+            let fv = match ts.hyp_fvar(self.ks, nm) {
+                Ok(f) => f
+                Err(me) => {
+                    ts.restore(snap)
+                    return Err(FrontError.from_meta(me))
+                }
+            }
+            var dummy_rev List[Text] = []
+            self.revert_with_deps(fv, ts, dummy_rev, 0)
+            // Verify `fv` was actually reverted (fail closed!)
+            match ts.goal_lctx() {
+                Ok(lc_after) => if lctx_has_fvar(lc_after, fv) {
+                    ts.restore(snap)
+                    return Err(FrontError.new(FrontTacticError, "revert: failed to revert `" ++ nm ++ "`", line, col))
+                }
+                Err(me) => {
+                    ts.restore(snap)
+                    return Err(FrontError.from_meta(me))
+                }
+            }
+            ri = wrapping { ri - 1 }
+        }
+        Ok(true)
+    }
+
+    /// General multi-scrutinee / constructor / Nat / or-pattern tactic `match` compiler.
+    /// Isolates head goal `[g0]`, executes catch-all arms strictly, and discharges omitted branches
+    /// ONLY via `tac_close_unreachable_branch` (`False.rec`).
+    pub pure fn tac_match(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        let snap = ts.save()
+        let g0 = match ts.current_goal() { Ok(v) => v Err(me) => return Err(FrontError.from_meta(me)) }
+        var orig_tail List[MVarId] = []
+        for gi, g in ts.goals { if gi > 0 { orig_tail.push(g) } }
+        ts.goals = [g0]
+
+        var scruts List[MatchScrut] = []
+        for _, sid in nd.scruts {
+            let snd = arena.term(sid)
+            if snd.kind == TmIdent && ts.hyp_fvar(self.ks, snd.text_val).is_ok() {
+                scruts.push(MatchScrut { is_var = true, is_fresh = false, var_name = snd.text_val, term_id = sid })
+            } else {
+                scruts.push(MatchScrut { is_var = false, is_fresh = false, var_name = "", term_id = sid })
+            }
+        }
+        var rows List[MatchRow] = []
+        for _, arm in nd.match_arms {
+            for _, prow in arm.pat_rows {
+                rows.push(MatchRow { pats = prow, lets = [], body = arm.body, line = arm.line, col = arm.col })
+            }
+        }
+        match self.tac_match_matrix(arena, scruts, rows, ts, nd.line, nd.col, 0) {
+            Ok(_) => {}
+            Err(fe) => {
+                ts.restore(snap)
+                return Err(fe)
+            }
+        }
+        if ts.goals.len() > 0 {
+            ts.restore(snap)
+            return Err(FrontError.new(FrontTacticError, "tactic `match` left unsolved goals", nd.line, nd.col))
+        }
+        ts.goals = orig_tail
+        Ok(true)
+    }
+
+    pure fn tac_match_rename_fvar(inout self, inout ts TacticState, fv FVarId, new_name Text, make_accessible Bool) {
+        if ts.goals.len() == 0 || new_name.len() == 0 || new_name == "_" { return }
+        let gid = ts.goals[0]
+        let idx = gid.raw()
+        if idx >= ts.mctx.decls.len() { return }
+        var d = ts.mctx.decls[idx]
+        let nid = self.ks.names.intern_dotted(new_name)
+        for i, ld in d.lctx.decls {
+            if ld.fvar_id == fv {
+                var nld = ld
+                nld.user_name = nid
+                if make_accessible { nld.inaccessible = false }
+                d.lctx.decls[i] = nld
+                break
+            }
+        }
+        ts.mctx.decls[idx] = d
+    }
+
+    pure fn tac_match_strip_col0(rows List[MatchRow]) List[MatchRow] {
+        var out List[MatchRow] = []
+        for _, r in rows {
+            var rest List[PatId] = []
+            for pi, pid in r.pats { if pi > 0 { rest.push(pid) } }
+            out.push(MatchRow { pats = rest, lets = r.lets, body = r.body, line = r.line, col = r.col })
+        }
+        out
+    }
+
+    pure fn tac_match_matrix(
+        inout self,
+        arena0 AstArena,
+        scruts List[MatchScrut],
+        rows List[MatchRow],
+        inout ts TacticState,
+        line Int,
+        col Int,
+        depth Int,
+    ) Result[Bool, FrontError] {
+        if depth > 24 {
+            return Err(FrontError.new(FrontTacticError, "tactic `match`: nesting depth limit exceeded", line, col))
+        }
+        if ts.goals.len() == 0 { return Ok(true) }
+        // Base case: all scrutinee columns matched
+        if scruts.len() == 0 {
+            if rows.len() == 0 {
+                if self.tac_close_unreachable_branch(ts, line, col) { return Ok(true) }
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: unhandled case", line, col))
+            }
+            let r0 = rows[0]
+            for _, lb in r0.lets {
+                if lb.name.len() > 0 && lb.name != "_" {
+                    if ts.let_stmt(self.ks, lb.name, lb.ty, lb.val).is_err() {
+                        return Err(FrontError.new(FrontTacticError, "tactic `match`: failed to bind `" ++ lb.name ++ "`", r0.line, r0.col))
+                    }
+                }
+            }
+            discard self.exec_tactic(arena0, r0.body, ts)?
+            if ts.goals.len() > 0 {
+                return Err(FrontError.new(FrontTacticError, "tactic `match` arm left unsolved goals", r0.line, r0.col))
+            }
+            return Ok(true)
+        }
+        if rows.len() == 0 {
+            if self.tac_close_unreachable_branch(ts, line, col) { return Ok(true) }
+            return Err(FrontError.new(FrontTacticError, "tactic `match`: unhandled case", line, col))
+        }
+        var arena = arena0
+        let s0 = scruts[0]
+        var tail_scruts List[MatchScrut] = []
+        for si, sc in scruts { if si > 0 { tail_scruts.push(sc) } }
+        // Resolve scrutinee 0 to `(e0, ty0, fv0_opt)`
+        var fv0_opt Option[FVarId] = None
+        var e0 = ExprId.from(0)
+        var ty0 = ExprId.from(0)
+        if s0.is_var {
+            let fv = match ts.hyp_fvar(self.ks, s0.var_name) {
+                Ok(f) => f
+                Err(me) => return Err(FrontError.from_meta(me))
+            }
+            let lctx0 = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+            match lctx0.find_by_fvar(fv) {
+                Some(ld) => {
+                    fv0_opt = Some(fv)
+                    e0 = self.ks.exprs.mk_fvar(fv)
+                    let ty0_i = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+                    ty0 = ts.mctx.whnf_meta(self.ks, ty0_i)
+                }
+                None => return Err(FrontError.new(FrontTacticError, "tactic `match`: missing scrutinee `" ++ s0.var_name ++ "`", line, col))
+            }
+        } else {
+            let (ve, vty) = self.elab_term_in_goal(arena, s0.term_id, ts, None)?
+            e0 = ts.mctx.instantiate_mvars(self.ks, ve)
+            let vty_i = ts.mctx.instantiate_mvars(self.ks, vty)
+            ty0 = ts.mctx.whnf_meta(self.ks, vty_i)
+            let end_nd = self.ks.exprs.node(e0)
+            if end_nd.tag == FVar { fv0_opt = Some(FVarId.from(end_nd.a.as(Int))) }
+        }
+        // Inspect inductive info of `ty0`
+        let (sh, sargs) = self.ks.exprs.unwind_app(ty0)
+        let shnd = self.ks.exprs.node(sh)
+        var is_ind = false
+        var ind_nm = NameId.from(0)
+        var ctors List[NameId] = []
+        var ind_params List[ExprId] = []
+        var ind_us List[LevelId] = []
+        if shnd.tag == Const {
+            let cand_nm = NameId.from(shnd.a.as(Int))
+            let didx = self.ks.env.lookup_idx(cand_nm)
+            if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclInd {
+                is_ind = true
+                ind_nm = cand_nm
+                let iinfo = self.ks.env.ind_infos[self.ks.env.get_decl(didx).aux_idx]
+                ctors = iinfo.ctors
+                ind_us = self.ks.exprs.const_levels(sh)
+                var pi = 0
+                while pi < iinfo.num_params && pi < sargs.len() {
+                    ind_params.push(sargs[pi])
+                    pi = wrapping { pi + 1 }
+                }
+            }
+        }
+        // Classify col-0 patterns across all rows
+        var all_var_or_wild = true
+        var has_nat_lit_gt0 = false
+        var max_nat = -1
+        for _, r in rows {
+            let p0 = arena.pat(r.pats[0])
+            if p0.kind == PatWild { continue }
+            if p0.kind == PatIdent {
+                if is_ind && find_ctor_idx_for_pat(self.ks, ind_nm, ctors, p0) >= 0 {
+                    all_var_or_wild = false
+                    continue
+                }
+                if p0.name.contains(".") {
+                    return Err(FrontError.new(FrontTacticError, "tactic `match`: unknown constructor pattern `" ++ p0.name ++ "`", p0.line, p0.col))
+                }
+                continue
+            }
+            all_var_or_wild = false
+            if p0.kind == PatNatLit {
+                if p0.int_val > 0 { has_nat_lit_gt0 = true }
+                if p0.int_val > max_nat { max_nat = p0.int_val }
+            }
+        }
+        // Case A: column 0 is purely wildcards / variable binders (no case split needed!)
+        if all_var_or_wild {
+            // Fast path: if `s0` is a freshly introduced ctor field and every row binds the same var name, rename in place!
+            var uniform_nm = ""
+            var can_rename = s0.is_fresh && fv0_opt.is_some()
+            if can_rename {
+                for _, r in rows {
+                    let p0 = arena.pat(r.pats[0])
+                    if p0.kind == PatIdent && p0.name != "_" {
+                        if uniform_nm.len() == 0 {
+                            uniform_nm = p0.name
+                        } else if uniform_nm != p0.name {
+                            can_rename = false; break
+                        }
+                    } else if p0.kind != PatWild {
+                        can_rename = false; break
+                    }
+                }
+            }
+            if can_rename && uniform_nm.len() > 0 {
+                match fv0_opt {
+                    Some(fv0) => self.tac_match_rename_fvar(ts, fv0, uniform_nm, true)
+                    None => {}
+                }
+                let next_rows = Elaborator.tac_match_strip_col0(rows)
+                return self.tac_match_matrix(arena, tail_scruts, next_rows, ts, line, col, wrapping { depth + 1 })
+            }
+            var next_rows List[MatchRow] = []
+            for _, r in rows {
+                let p0 = arena.pat(r.pats[0])
+                var lets = r.lets
+                if p0.kind == PatIdent && p0.name != "_" && (!s0.is_var || p0.name != s0.var_name) {
+                    lets.push(MatchLetBind { name = p0.name, ty = ty0, val = e0 })
+                }
+                var rest List[PatId] = []
+                for pi, pid in r.pats { if pi > 0 { rest.push(pid) } }
+                next_rows.push(MatchRow { pats = rest, lets, body = r.body, line = r.line, col = r.col })
+            }
+            return self.tac_match_matrix(arena, tail_scruts, next_rows, ts, line, col, wrapping { depth + 1 })
+        }
+        if !is_ind {
+            return Err(FrontError.new(FrontTacticError, "tactic `match`: scrutinee type is not inductive", line, col))
+        }
+        // Ensure we have a local FVar `fv0` to `cases` on (generalizing compound scrutinees cleanly)
+        var fv0 = match fv0_opt {
+            Some(f) => f
+            None => {
+                let g_nm = self.fresh_internal_name("ms")
+                let h_eq_nm = self.fresh_internal_name("ms_eq")
+                var gnd = AstArena.mk_tac_base(TcGeneralize, line, col)
+                gnd.name = g_nm
+                gnd.names = [h_eq_nm]
+                gnd.term = s0.term_id
+                discard self.tac_generalize(arena, gnd, ts)?
+                match ts.hyp_fvar(self.ks, g_nm) {
+                    Ok(f) => f
+                    Err(me) => return Err(FrontError.from_meta(me))
+                }
+            }
+        }
+        // Case B: `Nat` column with numeric literals `> 0` (`0, 1, 2, ...`): bounded `cases` peeling!
+        if ind_nm == self.ks.wk.nat && has_nat_lit_gt0 {
+            if max_nat > 64 {
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: Nat literal exceeds limit 64", line, col))
+            }
+            return self.tac_match_nat_lits(arena, fv0, tail_scruts, rows, max_nat, ts, line, col, depth)
+        }
+        // Case C: General inductive constructor split via `ts.cases(self.ks, fv0)`
+        let wild_pid = arena.add_pat(PatNode { kind = PatWild, name = "_", int_val = 0, sub_pats = [], line, col })
+        // Validate every non-wild col-0 pattern resolves to a valid constructor with exact field arity
+        for _, r in rows {
+            let p0 = arena.pat(r.pats[0])
+            let mc = find_ctor_idx_for_pat(self.ks, ind_nm, ctors, p0)
+            if mc == -1 {
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: unsupported constructor pattern `" ++ p0.name ++ "`", p0.line, p0.col))
+            }
+        }
+        let pre_lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+        let n_br = match ts.cases(self.ks, fv0) {
+            Ok(n) => n
+            Err(me) => return Err(FrontError.from_meta(me))
+        }
+        if n_br != ctors.len() {
+            return Err(FrontError.new(FrontTacticError, "tactic `match`: branch count mismatch", line, col))
+        }
+        let br_goals = ts.goals
+        for ci, cnm in ctors {
+            let cdidx = self.ks.env.lookup_idx(cnm)
+            let nf = self.ks.env.ctor_infos[self.ks.env.get_decl(cdidx).aux_idx].num_fields
+            ts.goals = [br_goals[ci]]
+            let br_lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+            // First `nf` FVars absent from `pre_lctx` are the exact constructor fields in order
+            var field_fvs List[FVarId] = []
+            if nf > 0 {
+                for _, ld in br_lctx.decls {
+                    if !lctx_has_fvar(pre_lctx, ld.fvar_id) {
+                        field_fvs.push(ld.fvar_id)
+                        if field_fvs.len() == nf { break }
+                    }
+                }
+            }
+            if field_fvs.len() != nf {
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: constructor field count mismatch", line, col))
+            }
+            var field_scruts List[MatchScrut] = []
+            for _, ffv in field_fvs {
+                let fnm = self.fresh_internal_name("mf")
+                self.tac_match_rename_fvar(ts, ffv, fnm, false)
+                field_scruts.push(MatchScrut { is_var = true, is_fresh = true, var_name = fnm, term_id = TermId.from(0) })
+            }
+            var next_scruts = field_scruts
+            for _, sc in tail_scruts { next_scruts.push(sc) }
+            // Reconstructed constructor term for wildcard-var bindings
+            var ctor_args = ind_params
+            for _, ffv in field_fvs { ctor_args.push(self.ks.exprs.mk_fvar(ffv)) }
+            let ctor_c = self.ks.exprs.mk_const(cnm, ind_us, self.ks.levels)
+            let ctor_e = self.ks.exprs.mk_apps(ctor_c, ctor_args)
+            var sub_rows List[MatchRow] = []
+            for _, r in rows {
+                let p0 = arena.pat(r.pats[0])
+                let mc = find_ctor_idx_for_pat(self.ks, ind_nm, ctors, p0)
+                if mc == -2 {
+                    var npats List[PatId] = []
+                    var fi = 0
+                    while fi < nf {
+                        npats.push(wild_pid)
+                        fi = wrapping { fi + 1 }
+                    }
+                    for pi, pid in r.pats { if pi > 0 { npats.push(pid) } }
+                    var lets = r.lets
+                    if p0.kind == PatIdent && p0.name != "_" {
+                        lets.push(MatchLetBind { name = p0.name, ty = ty0, val = ctor_e })
+                    }
+                    sub_rows.push(MatchRow { pats = npats, lets, body = r.body, line = r.line, col = r.col })
+                } else if mc == ci {
+                    var sub_ps List[PatId] = []
+                    if p0.kind.match(PatCtor | PatAnonCtor | PatCons | PatSucc) {
+                        if p0.sub_pats.len() != nf {
+                            return Err(FrontError.new(FrontTacticError, "tactic `match`: constructor pattern arity mismatch", p0.line, p0.col))
+                        }
+                        sub_ps = p0.sub_pats
+                    } else if nf != 0 {
+                        return Err(FrontError.new(FrontTacticError, "tactic `match`: constructor expects fields", p0.line, p0.col))
+                    }
+                    var npats = sub_ps
+                    for pi, pid in r.pats { if pi > 0 { npats.push(pid) } }
+                    sub_rows.push(MatchRow { pats = npats, lets = r.lets, body = r.body, line = r.line, col = r.col })
+                }
+            }
+            if sub_rows.len() == 0 {
+                if !self.tac_close_unreachable_branch(ts, line, col) {
+                    return Err(FrontError.new(
+                            FrontTacticError,
+                            "tactic `match`: unhandled case " ++ self.ks.names.format(cnm) ++ " (missing wildcard arm)",
+                            line,
+                            col,
+                    ))
+                }
+                continue
+            }
+            discard self.tac_match_matrix(arena, next_scruts, sub_rows, ts, line, col, wrapping { depth + 1 })?
+        }
+        ts.goals = []
+        Ok(true)
+    }
+
+    pure fn tac_match_nat_lits(
+        inout self,
+        arena AstArena,
+        fv0 FVarId,
+        tail_scruts List[MatchScrut],
+        rows List[MatchRow],
+        max_nat Int,
+        inout ts TacticState,
+        line Int,
+        col Int,
+        depth Int,
+    ) Result[Bool, FrontError] {
+        let nat_ty = self.ks.exprs.mk_const0(self.ks.wk.nat)
+        let zero_c = self.ks.exprs.mk_const0(self.ks.wk.nat_zero)
+        let succ_c = self.ks.exprs.mk_const0(self.ks.wk.nat_succ)
+        var cur_fv = fv0
+        var k = 0
+        while k <= max_nat {
+            let pre_lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+            let n_br = match ts.cases(self.ks, cur_fv) {
+                Ok(n) => n
+                Err(me) => return Err(FrontError.from_meta(me))
+            }
+            if n_br != 2 || ts.goals.len() != 2 {
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: expected Nat cases", line, col))
+            }
+            let g_zero = ts.goals[0]
+            let g_succ = ts.goals[1]
+            // Build Nat literal value `k` for variable catch-all binding
+            var kval = zero_c
+            var si = 0
+            while si < k {
+                kval = self.ks.exprs.mk_app(succ_c, kval)
+                si = wrapping { si + 1 }
+            }
+            var k_rows List[MatchRow] = []
+            for _, r in rows {
+                let p0 = arena.pat(r.pats[0])
+                var matched = false
+                var lets = r.lets
+                if p0.kind == PatNatLit && p0.int_val == k {
+                    matched = true
+                } else if p0.kind == PatWild {
+                    matched = true
+                } else if p0.kind == PatIdent {
+                    if p0.name == "Nat.zero" || p0.name == "zero" {
+                        matched = k == 0
+                    } else if p0.name.contains(".") {
+                        return Err(FrontError.new(FrontTacticError, "tactic `match`: unknown constructor pattern `" ++ p0.name ++ "`", p0.line, p0.col))
+                    } else {
+                        matched = true
+                        if p0.name != "_" { lets.push(MatchLetBind { name = p0.name, ty = nat_ty, val = kval }) }
+                    }
+                }
+                if matched {
+                    var rest List[PatId] = []
+                    for pi, pid in r.pats { if pi > 0 { rest.push(pid) } }
+                    k_rows.push(MatchRow { pats = rest, lets, body = r.body, line = r.line, col = r.col })
+                }
+            }
+            ts.goals = [g_zero]
+            if k_rows.len() == 0 {
+                if !self.tac_close_unreachable_branch(ts, line, col) {
+                    return Err(FrontError.new(FrontTacticError, "tactic `match`: unhandled case " ++ text.from_int(k), line, col))
+                }
+            } else {
+                discard self.tac_match_matrix(arena, tail_scruts, k_rows, ts, line, col, wrapping { depth + 1 })?
+            }
+            ts.goals = [g_succ]
+            let succ_lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+            for _, ld in succ_lctx.decls {
+                if !lctx_has_fvar(pre_lctx, ld.fvar_id) {
+                    cur_fv = ld.fvar_id
+                    break
+                }
+            }
+            k = wrapping { k + 1 }
+        }
+        // Tail `> max_nat`: filter to catch-all / wild / var rows (strictly executing catch-all arms!)
+        var rem_val = self.ks.exprs.mk_fvar(cur_fv)
+        var ri = 0
+        while ri <= max_nat {
+            rem_val = self.ks.exprs.mk_app(succ_c, rem_val)
+            ri = wrapping { ri + 1 }
+        }
+        var tail_rows List[MatchRow] = []
+        for _, r in rows {
+            let p0 = arena.pat(r.pats[0])
+            var matched = false
+            var lets = r.lets
+            if p0.kind == PatWild {
+                matched = true
+            } else if p0.kind == PatIdent && !p0.name.contains(".") && p0.name != "zero" {
+                matched = true
+                if p0.name != "_" { lets.push(MatchLetBind { name = p0.name, ty = nat_ty, val = rem_val }) }
+            }
+            if matched {
+                var rest List[PatId] = []
+                for pi, pid in r.pats { if pi > 0 { rest.push(pid) } }
+                tail_rows.push(MatchRow { pats = rest, lets, body = r.body, line = r.line, col = r.col })
+            }
+        }
+        if tail_rows.len() == 0 {
+            if !self.tac_close_unreachable_branch(ts, line, col) {
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: missing wildcard arm", line, col))
+            }
+            return Ok(true)
+        }
+        self.tac_match_matrix(arena, tail_scruts, tail_rows, ts, line, col, wrapping { depth + 1 })
+    }
+}

@@ -11,21 +11,8 @@
 
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
-import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
-import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, Unifier, replace_expr_id}
-
-pure fn parse_strict_nat_label(s Text) Int {
-    if s.len() == 0 { return -1 }
-    var acc = 0
-    var i = 0
-    while i < s.len() {
-        let b = s.byte_at(i)
-        if b < 48 || b > 57 { return -1 }
-        acc = wrapping { acc * 10 + (b - 48) }
-        i = wrapping { i + 1 }
-    }
-    acc
-}
+import taut_lean.lean_kernel.{KernelState, ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, InstanceSynth, TacticState, Unifier, replace_expr_id}
 
 impl Elaborator {
     /// Lazily registers Lean 4 kernel `Quot`, `Quot.mk`, `Quot.lift`, `Quot.sound`
@@ -33,6 +20,7 @@ impl Elaborator {
     pub pure fn ensure_quot_funext(inout self) Result[Bool, FrontError] {
         let fn_nm = self.ks.names.intern_dotted("funext")
         if self.ks.env.has_decl(fn_nm) { return Ok(true) }
+        let saved_ks_lctx = self.ks.lctx
         let u_nm = self.ks.names.intern_dotted("u")
         let v_nm = self.ks.names.intern_dotted("v")
         // 1. Register `Quot`, `Quot.mk`, `Quot.lift`, `Quot.sound` (kernel primitives + standard Quot.sound)
@@ -127,7 +115,190 @@ impl Elaborator {
         let wbis = [Implicit, Implicit, Implicit, Implicit, Default]
         let funext_ty = IndBuilder.wrap_forall(self.ks, wfvs, wnms, wtys, wbis, goal_eq)
         let funext_val = IndBuilder.wrap_lam(self.ks, wfvs, wnms, wtys, wbis, body_pf)
-        IndBuilder.register_thm(self.ks, "funext", [u_nm, v_nm], funext_ty, funext_val)
+        let res = IndBuilder.register_thm(self.ks, "funext", [u_nm, v_nm], funext_ty, funext_val)
+        self.ks.lctx = saved_ks_lctx
+        self.ks.infer_cache.clear()
+        self.ks.check_cache.clear()
+        self.ks.whnf_cache.clear()
+        self.ks.whnf_core_cache.clear()
+        self.ks.unfold_cache.clear()
+        self.ks.def_eq_cache.clear()
+        res
+    }
+
+    /// Lazily registers Lean 4's standard permitted classical axioms (`propext`, `Classical.choice`,
+    /// plus `Quot.sound` via `funext`) and proves Diaconescu's theorem (`Classical.em`) and
+    /// `Classical.propDecidable` directly through `lean_kernel`. Never called on constructive files.
+    pub pure fn ensure_classical_em(inout self) Result[Bool, FrontError] {
+        let pd_nm = self.ks.names.intern_dotted("Classical.propDecidable")
+        if self.ks.env.has_decl(pd_nm) { return Ok(true) }
+        let saved_ks_lctx = self.ks.lctx
+        discard self.ensure_quot_funext()?
+        let u_nm = self.ks.names.intern_dotted("u")
+        if !self.ks.env.has_decl(self.ks.wk.propext) {
+            let pe_ty = px(self.ks, "(PiI Prop (PiI Prop (Pi (Iff #1 #0) (Eq/1 Prop #2 #1))))")
+            match self.ks.check_axiom(RawDecl {
+                    kind = DeclAxiom, name = self.ks.wk.propext, level_params = [], ty = pe_ty, val = ExprId.from(0),
+                    hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+            }) { Ok(_) => {} Err(ke) => return Err(FrontError.from_kernel(ke)) }
+        }
+        let ne_nm = self.ks.names.intern_dotted("Nonempty")
+        if !self.ks.env.has_decl(ne_nm) {
+            let ne_a = mk_p(self.ks, "α", "SortU", Default)
+            let ne_ae = self.ks.exprs.mk_fvar(ne_a.fv)
+            let f_val = mk_f(self.ks, "val", ne_ae, false, false)
+            let c_in = self.ks.names.intern_dotted("Nonempty.intro")
+            discard self.prelude.reg_ind_simple(
+                self.ks, "Nonempty", [u_nm], [ne_a], [], "0",
+                [CtorSpec { name = c_in, fields = [f_val], ret_idx = [] }]
+            )?
+        }
+        if !self.ks.env.has_decl(self.ks.wk.classical_choice) {
+            let ch_ty = px(self.ks, "(PiI SortU (Pi (Nonempty/u #0) #1))")
+            match self.ks.check_axiom(RawDecl {
+                    kind = DeclAxiom, name = self.ks.wk.classical_choice, level_params = [u_nm], ty = ch_ty, val = ExprId.from(0),
+                    hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+            }) { Ok(_) => {} Err(ke) => return Err(FrontError.from_kernel(ke)) }
+        }
+        let em_src = "theorem Classical.em (p : Prop) : Or p (Not p) := by\n"
+            ++ "  let U : Bool → Prop := fun x => Or (Eq x true) p\n"
+            ++ "  let V : Bool → Prop := fun x => Or (Eq x false) p\n"
+            ++ "  have exU : Nonempty (Subtype U) := @Nonempty.intro _ (@Subtype.mk Bool U true (Or.inl rfl))\n"
+            ++ "  have exV : Nonempty (Subtype V) := @Nonempty.intro _ (@Subtype.mk Bool V false (Or.inl rfl))\n"
+            ++ "  cases hu : (Classical.choice exU).val with\n"
+            ++ "  | false =>\n"
+            ++ "    cases (Classical.choice exU).property with\n"
+            ++ "    | inl h => exfalso; exact Bool.false_ne_true (Eq.trans (Eq.symm hu) h)\n"
+            ++ "    | inr hp => exact Or.inl hp\n"
+            ++ "  | true =>\n"
+            ++ "    cases hv : (Classical.choice exV).val with\n"
+            ++ "    | true =>\n"
+            ++ "      cases (Classical.choice exV).property with\n"
+            ++ "      | inl h => exfalso; exact Bool.true_ne_false (Eq.trans (Eq.symm hv) h)\n"
+            ++ "      | inr hp => exact Or.inl hp\n"
+            ++ "    | false =>\n"
+            ++ "      right\n"
+            ++ "      intro hp\n"
+            ++ "      have hUV : U = V := @funext Bool (fun _ => Prop) U V (fun x => propext (Iff.intro (fun (_ : U x) => @Or.inr (Eq x false) p hp) (fun (_ : V x) => @Or.inr (Eq x true) p hp)))\n"
+            ++ "      have huv_eq : (Classical.choice exU).val = (Classical.choice exV).val := by\n"
+            ++ "        have h : ∀ (W : Bool → Prop) (hW : U = W) (exW : Nonempty (Subtype W)), (Classical.choice exU).val = (Classical.choice exW).val := by\n"
+            ++ "          intro W hW; subst hW; intro exW; rfl\n"
+            ++ "        exact h V hUV exV\n"
+            ++ "      exact Bool.true_ne_false (Eq.trans (Eq.symm hu) (Eq.trans huv_eq hv))\n\n"
+            ++ "def Classical.propDecidable (p : Prop) : Decidable p :=\n"
+            ++ "  Classical.choice (@Or.rec p (Not p) (fun _ => Nonempty (Decidable p)) (fun h => @Nonempty.intro (Decidable p) (Decidable.isTrue h)) (fun h => @Nonempty.intro (Decidable p) (Decidable.isFalse h)) (Classical.em p))\n\n"
+            ++ "theorem Classical.byContradiction {p : Prop} (h : Not (Not p)) : p :=\n"
+            ++ "  @Or.rec p (Not p) (fun _ => p) (fun hp => hp) (fun hnp => False.elim (h hnp)) (Classical.em p)\n\n"
+            ++ "theorem Classical.byCases {p q : Prop} (hpq : p → q) (hnpq : Not p → q) : q :=\n"
+            ++ "  @Or.rec p (Not p) (fun _ => q) hpq hnpq (Classical.em p)\n\n"
+            ++ "def Classical.choose.{u} {α : Type u} {p : α → Prop} (h : Exists p) : α :=\n"
+            ++ "  (Classical.choice (@Exists.rec α p (fun _ => Nonempty (Subtype p)) (fun a ha => @Nonempty.intro (Subtype p) (@Subtype.mk α p a ha)) h)).val\n\n"
+            ++ "theorem Classical.choose_spec.{u} {α : Type u} {p : α → Prop} (h : Exists p) : p (Classical.choose h) :=\n"
+            ++ "  (Classical.choice (@Exists.rec α p (fun _ => Nonempty (Subtype p)) (fun a ha => @Nonempty.intro (Subtype p) (@Subtype.mk α p a ha)) h)).property\n"
+        let saved_opts = self.opts
+        let saved_scopes = self.scopes
+        let saved_exports = self.exports
+        let saved_gunivs = self.global_univs
+        let saved_udecls = self.user_decls
+        let saved_uthms = self.user_thms
+        let saved_udefs = self.user_defs
+        let saved_uinds = self.user_inds
+        let saved_uaxioms = self.user_axioms
+        let saved_cert = self.certified_count
+        let saved_mctx = self.mctx
+        let saved_lparams = self.active_lparams
+        let saved_lvars = self.local_vars
+        let saved_pinsts = self.pending_insts
+        let saved_rec = self.rec_rules
+        let saved_strict = self.ks.strict_mode
+        self.opts = FrontOptions.strict()
+        self.ks.strict_mode = true
+        self.scopes = [ScopeFrame { is_namespace = false, name = "", opened = [], univs = [], vars = [] }]
+        self.exports = []
+        self.global_univs = []
+        self.mctx = MetavarContext.new()
+        self.active_lparams = []
+        self.local_vars = []
+        self.pending_insts = []
+        self.rec_rules = []
+        let res = self.verify_source_in_place(em_src)
+        self.opts = saved_opts
+        self.ks.strict_mode = saved_strict
+        self.ks.lctx = saved_ks_lctx
+        self.ks.infer_cache.clear()
+        self.ks.check_cache.clear()
+        self.ks.whnf_cache.clear()
+        self.ks.whnf_core_cache.clear()
+        self.ks.unfold_cache.clear()
+        self.ks.def_eq_cache.clear()
+        self.scopes = saved_scopes
+        self.exports = saved_exports
+        self.global_univs = saved_gunivs
+        self.user_decls = saved_udecls
+        self.user_thms = saved_uthms
+        self.user_defs = saved_udefs
+        self.user_inds = saved_uinds
+        self.user_axioms = saved_uaxioms
+        self.certified_count = saved_cert
+        self.mctx = saved_mctx
+        self.active_lparams = saved_lparams
+        self.local_vars = saved_lvars
+        self.pending_insts = saved_pinsts
+        self.rec_rules = saved_rec
+        match res { Ok(_) => Ok(true) Err(fe) => Err(fe) }
+    }
+
+    /// Resolves `Decidable cond` for `by_cases`: tries constructive typeclass synthesis, then local
+    /// `[DecidableEq α]` hypotheses (0 axioms), and finally standard Lean 4 `Classical.propDecidable`.
+    pub pure fn synth_by_cases_dec(
+        inout self,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        cond ExprId,
+        dec_ty ExprId,
+        line Int,
+        col Int,
+    ) Result[ExprId, FrontError] {
+        var synth = InstanceSynth.default()
+        match synth.synth(self.tc_env, ts.mctx, self.ks, lctx, dec_ty) {
+            Ok(ie) => return Ok(ie)
+            Err(_) => {}
+        }
+        let dec_unfolded = self.unfold_abbrevs(dec_ty, 0)
+        match synth.synth(self.tc_env, ts.mctx, self.ks, lctx, dec_unfolded) {
+            Ok(ie2) => return Ok(ie2)
+            Err(_) => {}
+        }
+        match self.try_local_dec_eq(lctx, dec_unfolded) {
+            Some(de) => return Ok(de)
+            None => {}
+        }
+        discard self.ensure_classical_em()?
+        let pd_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Classical.propDecidable"))
+        Ok(self.ks.exprs.mk_app(pd_c, cond))
+    }
+
+    /// Extended `contradiction`: tries core `ts.contradiction`, then closes any disjoint-constructor
+    /// equality hypothesis (`false = true`, `none = some x`, `0 = n + 1`, etc.) with 0 axioms.
+    pub pure fn tac_contradiction_ext(
+        inout self,
+        inout ts TacticState,
+        line Int,
+        col Int,
+    ) Result[Bool, FrontError] {
+        match ts.contradiction(self.ks) {
+            Ok(b) => return Ok(b)
+            Err(_) => {}
+        }
+        let decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
+        for _, ld in decl.lctx.decls {
+            let fve = self.ks.exprs.mk_fvar(ld.fvar_id)
+            let lty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+            if match self.try_close_disjoint_ctor_eq(fve, lty, ts) { Ok(b) => b Err(_) => false } {
+                return Ok(true)
+            }
+        }
+        Err(FrontError.new(FrontTacticError, "contradiction: no contradictory hypotheses", line, col))
     }
 
     /// `funext [x1 x2 ...]`: applies kernel-verified `funext` and introduces binder names.
@@ -202,6 +373,19 @@ impl Elaborator {
                 let pe = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Prod.ext"), pus, self.ks.levels)
                 match ts.apply(self.ks, pe) {
                     Ok(b) => return Ok(b)
+                    Err(me) => return Err(FrontError.from_meta(me))
+                }
+            }
+            if thnd.tag == Const && self.ks.names.format(NameId.from(thnd.a.as(Int))) == "BitVec" {
+                discard self.ensure_bv_prelude()?
+                match ts.apply_const(self.ks, "BitVec.eq_of_getLsbD_eq") {
+                    Ok(_) => {
+                        for _, nm in names {
+                            let use_nm = if nm == "_" { "" } else { nm }
+                            discard ts.intro(self.ks, use_nm)
+                        }
+                        return Ok(true)
+                    }
                     Err(me) => return Err(FrontError.from_meta(me))
                 }
             }
@@ -423,315 +607,141 @@ impl Elaborator {
         Ok(true)
     }
 
-    /// 0-axiom `bv_omega`: tries `decide`/`rfl`, then BitVec->Nat/Int simp + `omega`.
+    pure fn expr_has_any_fvar(ks KernelState, e ExprId, depth Int) Bool {
+        if depth > 48 { return true }
+        let nd = ks.exprs.node(e)
+        match nd.tag {
+            FVar => true
+            App | Lam | ForallE => Elaborator.expr_has_any_fvar(ks, ExprId.from(nd.a.as(Int)), wrapping { depth + 1 })
+                || Elaborator.expr_has_any_fvar(ks, ExprId.from(nd.b.as(Int)), wrapping { depth + 1 })
+            LetE => Elaborator.expr_has_any_fvar(ks, ExprId.from(nd.a.as(Int)), wrapping { depth + 1 })
+                || Elaborator.expr_has_any_fvar(ks, ExprId.from(nd.b.as(Int)), wrapping { depth + 1 })
+                || Elaborator.expr_has_any_fvar(ks, ExprId.from(nd.c.as(Int)), wrapping { depth + 1 })
+            Proj => Elaborator.expr_has_any_fvar(ks, ExprId.from(nd.a.as(Int)), wrapping { depth + 1 })
+            _ => false
+        }
+    }
+
+    pure fn collect_bv_tonats(ks KernelState, e ExprId, inout out List[(ExprId, ExprId)], depth Int) {
+        if depth > 48 { return }
+        let (hd, args) = ks.exprs.unwind_app(e)
+        let hnd = ks.exprs.node(hd)
+        if hnd.tag == Const && args.len() == 2
+            && ks.names.format(NameId.from(hnd.a.as(Int))) == "BitVec.toNat"
+            && !ks.exprs.has_loose_bvars(args[0]) && !ks.exprs.has_loose_bvars(args[1])
+        {
+            var dup = false
+            for _, p in out {
+                if front_expr_eq(ks, p.1, args[1], 0) {
+                    dup = true
+                    break
+                }
+            }
+            if !dup { out.push((args[0], args[1])) }
+        }
+        let d1 = wrapping { depth + 1 }
+        let nd = ks.exprs.node(e)
+        match nd.tag {
+            App | Lam | ForallE => {
+                Elaborator.collect_bv_tonats(ks, ExprId.from(nd.a.as(Int)), out, d1)
+                Elaborator.collect_bv_tonats(ks, ExprId.from(nd.b.as(Int)), out, d1)
+            }
+            LetE => {
+                Elaborator.collect_bv_tonats(ks, ExprId.from(nd.b.as(Int)), out, d1)
+                Elaborator.collect_bv_tonats(ks, ExprId.from(nd.c.as(Int)), out, d1)
+            }
+            Proj => Elaborator.collect_bv_tonats(ks, ExprId.from(nd.a.as(Int)), out, d1)
+            _ => {}
+        }
+    }
+
+    /// 0-axiom `bv_omega`: tries `rfl`, ground `decide`, then BitVec->Nat/Int bridge + `omega`.
     pub pure fn tac_bv_omega(inout self, inout ts TacticState, line Int, col Int) Result[Bool, FrontError] {
         discard self.ensure_bv_prelude()?
         discard ts.intro_all(self.ks)
-        if ts.rfl(self.ks).is_ok() || ts.decide(self.ks).is_ok() {
+        let gt0 = match ts.goal_target(self.ks) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
+        if !Elaborator.expr_has_any_fvar(self.ks, gt0, 0)
+            && (ts.rfl(self.ks).is_ok() || ts.decide(self.ks).is_ok()) {
             return Ok(true)
         }
+        let gtw = ts.mctx.whnf_meta(self.ks, gt0)
+        let (gh, gargs) = self.ks.exprs.unwind_app(gtw)
+        let ghnd = self.ks.exprs.node(gh)
+        if ghnd.tag == Const && NameId.from(ghnd.a.as(Int)) == self.ks.wk.eq_ty && gargs.len() == 3 {
+            let ty_w = ts.mctx.whnf_meta(self.ks, gargs[0])
+            let (th, _) = self.ks.exprs.unwind_app(ty_w)
+            let thnd = self.ks.exprs.node(th)
+            if thnd.tag == Const && self.ks.names.format(NameId.from(thnd.a.as(Int))) == "BitVec" {
+                if ts.apply_const(self.ks, "BitVec.eq_of_toNat_eq").is_ok() {
+                    let tc_ops = [
+                        "HAdd.hAdd", "HSub.hSub", "Neg.neg", "Complement.complement", "OfNat.ofNat",
+                        "HAnd.hAnd", "HOr.hOr", "HXor.hXor", "HShiftLeft.hShiftLeft", "HShiftRight.hShiftRight",
+                        "instHAddBitVec", "instHSubBitVec", "instNegBitVec", "instComplementBitVec",
+                        "instOfNatBitVec", "instOfNatInt", "instHAndBitVec", "instHOrBitVec", "instHXorBitVec",
+                        "instHShiftLeftBitVec", "instHShiftRightBitVec",
+                    ]
+                    var u_nms List[NameId] = []
+                    for _, op in tc_ops {
+                        let id = self.ks.names.intern_dotted(op)
+                        if self.ks.env.has_decl(id) { u_nms.push(id) }
+                    }
+                    let gt1 = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => gt0 }
+                    let gt2 = zeta_unfold_rec(ts.mctx, self.ks, gt1, u_nms, 0)
+                    if gt2 != gt1 { discard ts.change(self.ks, gt2) }
+                    let bv_rules_nms = [
+                        "BitVec.toNat_add", "BitVec.toNat_sub", "BitVec.toNat_neg", "BitVec.toNat_not",
+                        "BitVec.toNat_ofNat", "BitVec.toNat_ofInt", "BitVec.toNat_and", "BitVec.toNat_or",
+                        "BitVec.toNat_shiftLeft", "BitVec.toNat_ushiftRight",
+                    ]
+                    var srules List[SimpRule] = []
+                    for _, rn in bv_rules_nms {
+                        let rid = self.ks.names.intern_dotted(rn)
+                        let rdidx = self.ks.env.lookup_idx(rid)
+                        if rdidx >= 0 {
+                            let rdecl = self.ks.env.get_decl(rdidx)
+                            let rce = self.ks.expr_mk_const0(rid)
+                            match self.simp_classify_rule(ts, rce, rdecl.ty, false, -1) {
+                                Some(sr) => srules.push(sr)
+                                None => {}
+                            }
+                        }
+                    }
+                    let dummy_a = AstArena.new()
+                    let lctx_s = match ts.goal_lctx() { Ok(lc) => lc Err(_) => MetaLocalCtx.new() }
+                    let gt3 = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => gt2 }
+                    match self.simp_prop_term(dummy_a, ts, lctx_s, srules, [], -1, gt3, true, None, 0) {
+                        Some((gt4, iff_pf)) => if !front_expr_eq(self.ks, gt3, gt4, 0) {
+                            let cur_g = match ts.current_goal() { Ok(g) => g Err(_) => MVarId.from(0) }
+                            let (nm, nme) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx_s, gt4)
+                            let mpr_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.mpr"))
+                            let ae = self.ks.exprs.mk_apps(mpr_c, [gt3, gt4, iff_pf, nme])
+                            discard ts.mctx.assign_mvar(self.ks, cur_g, ae)
+                            ts.replace_head_goal([nm])
+                        }
+                        None => {}
+                    }
+                    let gt5 = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => gt3 }
+                    var bv_tns List[(ExprId, ExprId)] = []
+                    Elaborator.collect_bv_tonats(self.ks, gt5, bv_tns, 0)
+                    let two_e = self.ks.exprs.mk_nat_val(BigNat.from_int(2))
+                    let pow_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Nat.pow"))
+                    let lt_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Nat.lt"))
+                    let tn_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.toNat"))
+                    let ilt_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.isLt"))
+                    for _, pair in bv_tns {
+                        let tn_e = self.ks.exprs.mk_apps(tn_c, [pair.0, pair.1])
+                        let pw_e = self.ks.exprs.mk_apps(pow_c, [two_e, pair.0])
+                        let bnd_ty = self.ks.exprs.mk_apps(lt_c, [tn_e, pw_e])
+                        let bnd_pf = self.ks.exprs.mk_apps(ilt_c, [pair.0, pair.1])
+                        let hnm = self.fresh_internal_name("bvlt")
+                        if ts.have_stmt(self.ks, hnm, bnd_ty).is_ok() {
+                            discard ts.exact(self.ks, bnd_pf)
+                        }
+                    }
+                }
+            }
+        }
         self.tac_omega_ext(ts, line, col, 0)
-    }
-
-    /// 0-axiom tactic `match e with | 0 | 1 | ... => tac`: splits bounded `Nat` scrutinee by `cases`,
-    /// isolating the focused goal from sibling goals and validating/executing every arm strictly.
-    pub pure fn tac_match(inout self, arena AstArena, nd TacNode, inout ts TacticState) Result[Bool, FrontError] {
-        if ts.goals.len() == 0 {
-            return Err(FrontError.new(FrontTacticError, "tactic `match`: no open goals", nd.line, nd.col))
-        }
-        if nd.case_alts.len() == 0 {
-            return Err(FrontError.new(FrontTacticError, "tactic `match`: empty arms", nd.line, nd.col))
-        }
-        let snap = ts.save()
-        let orig_g0 = ts.goals[0]
-        var orig_tail List[MVarId] = []
-        for gi, gg in ts.goals { if gi >= 1 { orig_tail.push(gg) } }
-        ts.goals = [orig_g0]
-        let (tgt_e, tgt_ty0) = match self.elab_term_in_goal(arena, nd.term, ts, None) {
-            Ok(p) => p
-            Err(fe) => {
-                ts.restore(snap)
-                return Err(fe)
-            }
-        }
-        let tnd = self.ks.exprs.node(tgt_e)
-        if tnd.tag != FVar {
-            ts.restore(snap)
-            return Err(FrontError.new(FrontTacticError, "tactic `match`: scrutinee must be a local variable", nd.line, nd.col))
-        }
-        let tgt_ty = ts.mctx.whnf_meta(self.ks, tgt_ty0)
-        let ttnd = self.ks.exprs.node(tgt_ty)
-        if ttnd.tag != Const || NameId.from(ttnd.a.as(Int)) != self.ks.wk.nat {
-            ts.restore(snap)
-            return Err(FrontError.new(FrontTacticError, "tactic `match`: only `Nat` scrutinees are supported", nd.line, nd.col))
-        }
-        // Validate every pattern label upfront: reject constructor patterns, duplicates, and arms after catch-all.
-        var max_n = 0
-        var has_nat = false
-        var seen_nats List[Int] = []
-        var wild_alt Option[TacCaseAlt] = None
-        var wild_var = ""
-        for _, alt in nd.case_alts {
-            for _, lbl in alt.binders {
-                let kv = parse_strict_nat_label(lbl)
-                if kv >= 0 {
-                    if wild_alt.is_some() {
-                        ts.restore(snap)
-                        return Err(FrontError.new(FrontTacticError, "tactic `match`: unreachable arm after catch-all", nd.line, nd.col))
-                    }
-                    for _, prev in seen_nats {
-                        if prev == kv {
-                            ts.restore(snap)
-                            return Err(FrontError.new(FrontTacticError, "tactic `match`: duplicate case `" ++ lbl ++ "`", nd.line, nd.col))
-                        }
-                    }
-                    seen_nats.push(kv)
-                    has_nat = true
-                    if kv > max_n { max_n = kv }
-                } else if lbl == "_" || lbl.len() == 0 {
-                    if wild_alt.is_some() {
-                        ts.restore(snap)
-                        return Err(FrontError.new(FrontTacticError, "tactic `match`: duplicate catch-all arm", nd.line, nd.col))
-                    }
-                    wild_alt = Some(alt)
-                    wild_var = ""
-                } else {
-                    var has_dot = false
-                    var ci = 0
-                    while ci < lbl.len() {
-                        if lbl.byte_at(ci) == 46 {
-                            has_dot = true
-                            break
-                        }
-                        ci = wrapping { ci + 1 }
-                    }
-                    let probe = PatNode { kind = PatIdent, name = lbl, int_val = 0, sub_pats = [], line = nd.line, col = nd.col }
-                    if has_dot || self.pat_ident_is_ctor_for(probe, tgt_ty) {
-                        ts.restore(snap)
-                        return Err(FrontError.new(
-                                FrontTacticError,
-                                "tactic `match`: unsupported constructor pattern `" ++ lbl ++ "`",
-                                nd.line,
-                                nd.col,
-                        ))
-                    }
-                    if alt.binders.len() > 1 {
-                        ts.restore(snap)
-                        return Err(FrontError.new(
-                                FrontTacticError,
-                                "tactic `match`: variable pattern `" ++ lbl ++ "` cannot appear in multi-pattern arm",
-                                nd.line,
-                                nd.col,
-                        ))
-                    }
-                    if wild_alt.is_some() {
-                        ts.restore(snap)
-                        return Err(FrontError.new(FrontTacticError, "tactic `match`: duplicate/unreachable catch-all arm", nd.line, nd.col))
-                    }
-                    wild_alt = Some(alt)
-                    wild_var = lbl
-                }
-            }
-        }
-        let nat_ty = self.ks.exprs.mk_const0(self.ks.wk.nat)
-        let zero_c = self.ks.exprs.mk_const0(self.ks.wk.nat_zero)
-        let succ_c = self.ks.exprs.mk_const0(self.ks.wk.nat_succ)
-        if !has_nat {
-            match wild_alt {
-                Some(wa) => {
-                    if wild_var.len() > 0 {
-                        if ts.let_stmt(self.ks, wild_var, nat_ty, tgt_e).is_err() {
-                            ts.restore(snap)
-                            return Err(FrontError.new(FrontTacticError, "tactic `match`: failed to bind `" ++ wild_var ++ "`", nd.line, nd.col))
-                        }
-                    }
-                    match self.exec_tactic(arena, wa.body, ts) {
-                        Ok(_) => {}
-                        Err(fe) => {
-                            ts.restore(snap)
-                            return Err(fe)
-                        }
-                    }
-                    if ts.goals.len() > 0 {
-                        ts.restore(snap)
-                        return Err(FrontError.new(FrontTacticError, "tactic `match` catch-all arm left unsolved goals", nd.line, nd.col))
-                    }
-                    ts.goals = orig_tail
-                    return Ok(true)
-                }
-                None => {
-                    ts.restore(snap)
-                    return Err(FrontError.new(FrontTacticError, "tactic `match`: no usable arms", nd.line, nd.col))
-                }
-            }
-        }
-        // Unroll `Nat` variable `0, 1, ..., max_n` strictly on the isolated goal `[orig_g0]`.
-        var cur_fv = FVarId.from(tnd.a.as(Int))
-        var k = 0
-        while k <= max_n {
-            let n_br = match ts.cases(self.ks, cur_fv) {
-                Ok(n) => n
-                Err(me) => {
-                    ts.restore(snap)
-                    return Err(FrontError.from_meta(me))
-                }
-            }
-            if n_br != 2 || ts.goals.len() < 2 { break }
-            let g_zero = ts.goals[0]
-            let g_succ = ts.goals[1]
-            ts.goals = [g_zero]
-            let ks = text.from_int(k)
-            var matched_num = false
-            for _, alt in nd.case_alts {
-                var hit = false
-                for _, lbl in alt.binders { if lbl == ks { hit = true; break } }
-                if hit {
-                    matched_num = true
-                    match self.exec_tactic(arena, alt.body, ts) {
-                        Ok(_) => {}
-                        Err(fe) => {
-                            ts.restore(snap)
-                            return Err(fe)
-                        }
-                    }
-                    break
-                }
-            }
-            if !matched_num {
-                match wild_alt {
-                    Some(wa) => {
-                        if wild_var.len() > 0 {
-                            var kval = zero_c
-                            var si = 0
-                            while si < k {
-                                kval = self.ks.exprs.mk_app(succ_c, kval)
-                                si = wrapping { si + 1 }
-                            }
-                            if ts.let_stmt(self.ks, wild_var, nat_ty, kval).is_err() {
-                                ts.restore(snap)
-                                return Err(FrontError.new(FrontTacticError, "tactic `match`: failed to bind `" ++ wild_var ++ "`", nd.line, nd.col))
-                            }
-                        }
-                        match self.exec_tactic(arena, wa.body, ts) {
-                            Ok(_) => {}
-                            Err(fe) => {
-                                ts.restore(snap)
-                                return Err(fe)
-                            }
-                        }
-                    }
-                    None => {
-                        if !self.tac_close_unreachable_branch(ts, nd.line, nd.col) {
-                            ts.restore(snap)
-                            return Err(FrontError.new(FrontTacticError, "tactic `match`: unhandled case " ++ ks, nd.line, nd.col))
-                        }
-                    }
-                }
-            }
-            if ts.goals.len() > 0 {
-                ts.restore(snap)
-                return Err(FrontError.new(FrontTacticError, "tactic `match` case " ++ ks ++ " left unsolved goals", nd.line, nd.col))
-            }
-            ts.goals = [g_succ]
-            let d = match ts.goal_decl() {
-                Ok(v) => v
-                Err(me) => {
-                    ts.restore(snap)
-                    return Err(FrontError.from_meta(me))
-                }
-            }
-            if d.lctx.decls.len() == 0 { break }
-            // Find the newly introduced predecessor Nat fvar (must have type `Nat`, skipping `_ih` and reverted hyps!)
-            var fi = wrapping { d.lctx.decls.len() - 1 }
-            while fi >= 0 {
-                let ldi = d.lctx.decls[fi]
-                let fnm = self.ks.names.format(ldi.user_name)
-                let ty_w = ts.mctx.whnf_meta(self.ks, ldi.ty)
-                let tnd_m = self.ks.exprs.node(ty_w)
-                if fnm != "_ih" && !fnm.starts_with("_ih_")
-                    && tnd_m.tag == Const && NameId.from(tnd_m.a.as(Int)) == self.ks.wk.nat {
-                    cur_fv = ldi.fvar_id
-                    break
-                }
-                fi = wrapping { fi - 1 }
-            }
-            k = wrapping { k + 1 }
-        }
-        // Close remaining `k > max_n` tail goal strictly on the isolated goal: if a catch-all arm (`_` or variable)
-        // was supplied, ALWAYS execute its tactic script (never skipping it with `omega`!).
-        if ts.goals.len() > 0 {
-            match wild_alt {
-                Some(wa) => {
-                    if wild_var.len() > 0 {
-                        var rem_val = self.ks.exprs.mk_fvar(cur_fv)
-                        var si = 0
-                        while si <= max_n {
-                            rem_val = self.ks.exprs.mk_app(succ_c, rem_val)
-                            si = wrapping { si + 1 }
-                        }
-                        if ts.let_stmt(self.ks, wild_var, nat_ty, rem_val).is_err() {
-                            ts.restore(snap)
-                            return Err(FrontError.new(FrontTacticError, "tactic `match`: failed to bind `" ++ wild_var ++ "`", nd.line, nd.col))
-                        }
-                    }
-                    match self.exec_tactic(arena, wa.body, ts) {
-                        Ok(_) => {}
-                        Err(fe) => {
-                            ts.restore(snap)
-                            return Err(fe)
-                        }
-                    }
-                    if ts.goals.len() > 0 {
-                        ts.restore(snap)
-                        return Err(FrontError.new(FrontTacticError, "tactic `match` wildcard arm left unsolved goals", nd.line, nd.col))
-                    }
-                    ts.goals = orig_tail
-                    return Ok(true)
-                }
-                None => {
-                    if self.tac_close_unreachable_branch(ts, nd.line, nd.col) && ts.goals.len() == 0 {
-                        ts.goals = orig_tail
-                        return Ok(true)
-                    }
-                    ts.restore(snap)
-                    return Err(FrontError.new(FrontTacticError, "tactic `match` missing wildcard arm for remaining cases", nd.line, nd.col))
-                }
-            }
-        }
-        ts.goals = orig_tail
-        Ok(true)
-    }
-
-    /// Closes the current goal ONLY by proving `False` from the local hypotheses (via `False.rec`),
-    /// never by proving the original goal target (for discharging genuinely unreachable omitted `match` arms).
-    pure fn tac_close_unreachable_branch(inout self, inout ts TacticState, line Int, col Int) Bool {
-        if ts.goals.len() == 0 { return false }
-        let snap = ts.save()
-        let g = match ts.current_goal() { Ok(v) => v Err(_) => return false }
-        let decl = match ts.goal_decl() { Ok(d) => d Err(_) => return false }
-        let gt = ts.mctx.instantiate_mvars(self.ks, decl.ty)
-        let u = match ts.mctx.ensure_sort_meta(self.ks, gt) {
-            Ok(lv) => lv
-            Err(_) => {
-                ts.restore(snap)
-                return false
-            }
-        }
-        let false_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("False"))
-        let (fg, fg_e) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), decl.lctx, false_c)
-        let frec = self.ks.exprs.mk_const(self.ks.names.intern_dotted("False.rec"), [u], self.ks.levels)
-        let mot = self.ks.exprs.mk_lam(self.ks.names.anon(), false_c, gt, Default)
-        let assign_e = self.ks.exprs.mk_apps(frec, [mot, fg_e])
-        if ts.mctx.assign_mvar(self.ks, g, assign_e).is_err() {
-            ts.restore(snap)
-            return false
-        }
-        ts.replace_head_goal([fg])
-        if (ts.contradiction(self.ks).is_ok() || self.tac_omega_ext(ts, line, col, 0).is_ok()) && ts.goals.len() == 0 {
-            return true
-        }
-        ts.restore(snap)
-        false
     }
 
     /// Rewrites recursive `def`s in `nms` strictly ONE step using their 0-axiom `f.eq_i` equational lemmas
@@ -766,13 +776,15 @@ impl Elaborator {
                         let (_, lv) = ts.mctx.mk_lmvar(self.ks); eus.push(lv); eli = wrapping { eli + 1 }
                     }
                     let ece = if eus.len() == 0 { self.ks.expr_mk_const0(eid) } else { self.ks.expr_mk_const(eid, eus) }
-                    if ts.rw(self.ks, ece, false).is_ok() {
+                    var rw_cnt = 0
+                    while rw_cnt < 16 && ts.goals.len() > 0 && ts.rw(self.ks, ece, false).is_ok() {
                         let gt0 = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => ExprId.from(0) }
                         if gt0.raw() > 0 {
                             let gt1 = zeta_unfold_rec(ts.mctx, self.ks, gt0, [], 0)
                             if gt1 != gt0 { discard ts.change(self.ks, gt1) }
                         }
-                        rid_prog = true; any_prog = true; break
+                        rid_prog = true; any_prog = true
+                        rw_cnt = wrapping { rw_cnt + 1 }
                     }
                 }
             }

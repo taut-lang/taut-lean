@@ -8,7 +8,7 @@
 //   - General `injection h [with h1 h2 ...]` for ANY inductive constructor (`Ind.rec` + `Eq.rec`)
 
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
 import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, replace_expr_id, expr_mentions_fvar}
 
@@ -28,16 +28,8 @@ pure fn ctor_name_matches(alt_name Text, ctor_full Text) Bool {
 }
 
 pure fn find_case_alt_for_ctor(alts List[TacCaseAlt], ctor_full Text) Option[TacCaseAlt] {
-    for _, alt in alts {
-        if ctor_name_matches(alt.ctor_name, ctor_full) {
-            return Some(alt)
-        }
-    }
-    for _, alt in alts {
-        if alt.ctor_name == "_" {
-            return Some(alt)
-        }
-    }
+    for _, alt in alts { if ctor_name_matches(alt.ctor_name, ctor_full) { return Some(alt) } }
+    for _, alt in alts { if alt.ctor_name == "_" { return Some(alt) } }
     None
 }
 
@@ -121,6 +113,30 @@ impl Elaborator {
         let (rh, _) = self.ks.exprs.unwind_app(rhs)
         let lnd = self.ks.exprs.node(lh)
         let rnd = self.ks.exprs.node(rh)
+        // Distinct `Nat` literals (`100 = 1`, `0 = 42`, etc.): 0-axiom `Bool.true_ne_false (congrArg (Nat.beq lhs) he)`!
+        let lhs_is_nv = lnd.tag == NatVal || (lnd.tag == Const && NameId.from(lnd.a.as(Int)) == self.ks.wk.nat_zero)
+        let rhs_is_nv = rnd.tag == NatVal || (rnd.tag == Const && NameId.from(rnd.a.as(Int)) == self.ks.wk.nat_zero)
+        if lhs_is_nv && rhs_is_nv {
+            let la = if lnd.tag == NatVal { self.ks.exprs.nat_val(lhs) } else { BigNat.zero() }
+            let rb = if rnd.tag == NatVal { self.ks.exprs.nat_val(rhs) } else { BigNat.zero() }
+            if !la.eq(rb) {
+                let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
+                let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+                let beq_c = self.ks.exprs.mk_const0(self.ks.wk.nat_beq)
+                let f_beq = self.ks.exprs.mk_app(beq_c, lhs)
+                let l1 = self.ks.levels.mk_nat(1)
+                let ca_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("congrArg"), [l1, l1], self.ks.levels)
+                let tf_eq = self.ks.exprs.mk_apps(ca_c, [nat_c, bool_c, lhs, rhs, f_beq, he])
+                let tnf_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Bool.true_ne_false"))
+                let pf_false = self.ks.exprs.mk_app(tnf_c, tf_eq)
+                let snap_n = ts.save()
+                if ts.exfalso(self.ks).is_ok() && ts.exact(self.ks, pf_false).is_ok() {
+                    return Ok(true)
+                }
+                ts.restore(snap_n)
+            }
+            return Ok(false)
+        }
         if lnd.tag != Const || rnd.tag != Const { return Ok(false) }
         let lnm = NameId.from(lnd.a.as(Int))
         let rnm = NameId.from(rnd.a.as(Int))
@@ -226,40 +242,6 @@ impl Elaborator {
         Ok(false)
     }
 
-    /// Recursively reverts `fv` and all local hypotheses depending on `fv` in exact dependency order,
-    /// prepending reverted names to `gen_reverted` in outermost-first re-introduction order.
-    pure fn revert_with_deps(
-        inout self,
-        fv FVarId,
-        inout ts TacticState,
-        inout gen_reverted List[Text],
-        depth Int,
-    ) {
-        if depth > 32 { return }
-        let lc0 = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return }
-        let ld_self = match lc0.find_by_fvar(fv) { Some(d) => d None => return }
-        let self_nm = self.ks.names.format(ld_self.user_name)
-        var dep_fvs List[FVarId] = []
-        var ri = wrapping { lc0.decls.len() - 1 }
-        while ri >= 0 {
-            let o = lc0.decls[ri]
-            if o.fvar_id != fv {
-                let oty = ts.mctx.instantiate_mvars(self.ks, o.ty)
-                let abs_chk = self.ks.exprs.abstract_fvars(oty, [fv])
-                if abs_chk != oty { dep_fvs.push(o.fvar_id) }
-            }
-            ri = wrapping { ri - 1 }
-        }
-        for _, dfv in dep_fvs {
-            self.revert_with_deps(dfv, ts, gen_reverted, wrapping { depth + 1 })
-        }
-        if ts.revert(self.ks, fv).is_ok() {
-            var merged List[Text] = [self_nm]
-            for _, prev in gen_reverted { merged.push(prev) }
-            gen_reverted = merged
-        }
-    }
-
     /// 0-axiom `cases [h :] e [with | ctor vars => ...]` and `induction e [generalizing ...] [with ...]`.
     pub pure fn tac_cases_or_induction(
         inout self,
@@ -278,12 +260,17 @@ impl Elaborator {
             }
             // Also check `h : a < 0` or `h : False` via `omega` / `contradiction` / `decide`
             let hw = ts.mctx.whnf_meta(self.ks, tgt_ty)
-            let (hh, _) = self.ks.exprs.unwind_app(hw)
+            let (hh, hargs) = self.ks.exprs.unwind_app(hw)
             let hhnd = self.ks.exprs.node(hh)
-            if hhnd.tag == Const && NameId.from(hhnd.a.as(Int)) == self.ks.wk.eq_ty {
+            if hhnd.tag == Const && NameId.from(hhnd.a.as(Int)) == self.ks.wk.eq_ty && hargs.len() == 3 {
                 let snap_c = ts.save()
                 if ts.contradiction(self.ks).is_ok() { return Ok(true) }
                 ts.restore(snap_c)
+                let lw = ts.mctx.whnf_meta(self.ks, hargs[1])
+                let rw = ts.mctx.whnf_meta(self.ks, hargs[2])
+                if self.elim_same_ctor_eq_rec(tgt_e, hargs[0], lw, rw, ts, nd.line, nd.col, 0) {
+                    return Ok(true)
+                }
             }
         }
         var gen_reverted List[Text] = []
@@ -498,13 +485,35 @@ impl Elaborator {
             }
             di = wrapping { di - 1 }
         }
+        var outer_reverted List[Text] = []
         for _, dfv in fv_dep_list {
-            self.revert_with_deps(dfv, ts, gen_reverted, 0)
+            self.revert_with_deps(dfv, ts, outer_reverted, 0)
         }
         // Record & validate constructor names upfront (fail closed on unknown or duplicate arms!)
         let mut_ctors List[Text] = self.collect_ind_ctor_names(cur_tgt_ty, ts)
+        // Handle Lean 4 inductive `List.Mem` arms (`| head => ... | tail _ htl => ...`) over `List.mem` (`Or (Eq y x) (List.mem y xs)`)
+        var is_list_mem_cases = false
+        if !is_ind && nd.case_alts.len() > 0 && mut_ctors.len() == 2 && mut_ctors[0] == "Or.inl" {
+            let cw_m = ts.mctx.whnf_meta(self.ks, cur_tgt_ty)
+            let (_, ca_m) = self.ks.exprs.unwind_app(cw_m)
+            if ca_m.len() == 2 {
+                let ca0_w = ts.mctx.whnf_meta_core(self.ks, ca_m[0], 0)
+                let (lh_m, la_m) = self.ks.exprs.unwind_app(ca0_w)
+                let lhnd_m = self.ks.exprs.node(lh_m)
+                if lhnd_m.tag == Const && NameId.from(lhnd_m.a.as(Int)) == self.ks.wk.eq_ty && la_m.len() == 3 {
+                    var has_ht = false
+                    for _, ca in nd.case_alts {
+                        if ca.ctor_name.match("head" | "tail" | "List.Mem.head" | "List.Mem.tail") {
+                            has_ht = true; break
+                        }
+                    }
+                    if has_ht { is_list_mem_cases = true }
+                }
+            }
+        }
         if nd.case_alts.len() > 0 {
-            discard validate_case_alts(nd.case_alts, mut_ctors, nd.line, nd.col)?
+            let val_ctors = if is_list_mem_cases { ["List.Mem.head", "List.Mem.tail"] } else { mut_ctors }
+            discard validate_case_alts(nd.case_alts, val_ctors, nd.line, nd.col)?
         }
         let n_br = match if is_ind { ts.induction(self.ks, cur_fv) } else { ts.cases(self.ks, cur_fv) } {
             Ok(n) => n
@@ -517,7 +526,30 @@ impl Elaborator {
         var rem List[MVarId] = []
         for bi, bg in br_g {
             ts.goals = [bg]
-            if eq_witness_nm.len() > 0 {
+            if is_list_mem_cases {
+                let mem_cname = if bi == 0 { "List.Mem.head" } else { "List.Mem.tail" }
+                match find_case_alt_for_ctor(nd.case_alts, mem_cname) {
+                    Some(alt) => {
+                        if bi == 0 {
+                            let heq_nm = self.fresh_internal_name("mem_hd")
+                            self.rename_goal_tail_hyps_opts(ts, [heq_nm], true)
+                            self.elim_process_idx_eqs(outer_reverted, idx_eq_nms, gen_reverted, ts)
+                            if ts.goals.len() > 0 {
+                                discard self.tac_subst_one(heq_nm, ts, nd.line, nd.col)
+                                discard self.exec_tactic(arena, alt.body, ts)?
+                            }
+                        } else {
+                            let htl_nm = if alt.binders.len() > 0 { alt.binders[wrapping { alt.binders.len() - 1 }] } else { "_" }
+                            if htl_nm != "_" { self.rename_goal_tail_hyps_opts(ts, [htl_nm], true) }
+                            self.elim_process_idx_eqs(outer_reverted, idx_eq_nms, gen_reverted, ts)
+                            if ts.goals.len() > 0 {
+                                discard self.exec_tactic(arena, alt.body, ts)?
+                            }
+                        }
+                    }
+                    None => self.elim_process_idx_eqs(outer_reverted, idx_eq_nms, gen_reverted, ts)
+                }
+            } else if eq_witness_nm.len() > 0 {
                 // Rename constructor fields FIRST if arm exists, then intro `h_eq`!
                 let cname = if bi < mut_ctors.len() { mut_ctors[bi] } else { "" }
                 match find_case_alt_for_ctor(nd.case_alts, cname) {
@@ -539,49 +571,15 @@ impl Elaborator {
                     match find_case_alt_for_ctor(nd.case_alts, cname) {
                         Some(alt) => {
                             self.rename_goal_tail_hyps_opts(ts, alt.binders, !is_ind)
-                            for _, enm in idx_eq_nms {
-                                match ts.intro(self.ks, enm) {
-                                    Ok(efv) => {
-                                        // Specialize any IH whose domain is `efv`'s equality type (`_idx_g = idx_e -> T`)
-                                        self.specialize_ihs_with_eq(efv, ts)
-                                        discard self.tac_subst_one(enm, ts, 0, 0)
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            for _, gnm in gen_reverted {
-                                discard ts.intro(self.ks, gnm)
-                            }
-                            discard self.exec_tactic(arena, alt.body, ts)?
-                        }
-                        None => {
-                            for _, enm in idx_eq_nms {
-                                match ts.intro(self.ks, enm) {
-                                    Ok(efv) => {
-                                        self.specialize_ihs_with_eq(efv, ts)
-                                        discard self.tac_subst_one(enm, ts, 0, 0)
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            for _, gnm in gen_reverted {
-                                discard ts.intro(self.ks, gnm)
+                            self.elim_process_idx_eqs(outer_reverted, idx_eq_nms, gen_reverted, ts)
+                            if ts.goals.len() > 0 {
+                                discard self.exec_tactic(arena, alt.body, ts)?
                             }
                         }
+                        None => self.elim_process_idx_eqs(outer_reverted, idx_eq_nms, gen_reverted, ts)
                     }
                 } else {
-                    for _, enm in idx_eq_nms {
-                        match ts.intro(self.ks, enm) {
-                            Ok(efv) => {
-                                self.specialize_ihs_with_eq(efv, ts)
-                                discard self.tac_subst_one(enm, ts, 0, 0)
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    for _, gnm in gen_reverted {
-                        discard ts.intro(self.ks, gnm)
-                    }
+                    self.elim_process_idx_eqs(outer_reverted, idx_eq_nms, gen_reverted, ts)
                 }
             }
             for _, ng in ts.goals { rem.push(ng) }
@@ -589,6 +587,92 @@ impl Elaborator {
         for _, tg in tail { rem.push(tg) }
         ts.goals = rem
         Ok(true)
+    }
+
+    /// Recursively injects same-constructor equalities, closes disjoint-constructor equalities,
+    /// and substitutes resulting FVar equalities (0 axioms).
+    pure fn elim_same_ctor_eq_rec(
+        inout self,
+        tgt_e ExprId,
+        eq_ty_arg ExprId,
+        lw ExprId,
+        rw ExprId,
+        inout ts TacticState,
+        line Int,
+        col Int,
+        depth Int,
+    ) Bool {
+        if depth > 6 || ts.goals.len() == 0 { return false }
+        let (lh, largs) = self.ks.exprs.unwind_app(lw)
+        let (rh, rargs) = self.ks.exprs.unwind_app(rw)
+        let lhnd = self.ks.exprs.node(lh)
+        let rhnd = self.ks.exprs.node(rh)
+        if lhnd.tag != Const || rhnd.tag != Const || lhnd.a != rhnd.a || largs.len() != rargs.len() {
+            return false
+        }
+        let cnm = NameId.from(lhnd.a.as(Int))
+        let cdidx = self.ks.env.lookup_idx(cnm)
+        if cdidx < 0 || self.ks.env.get_decl(cdidx).kind != DeclCtor { return false }
+        let pre_n = match ts.goal_lctx() { Ok(lc) => lc.decls.len() Err(_) => 0 }
+        if self.tac_injection_general(tgt_e, eq_ty_arg, lw, rw, cnm, largs, rargs, [], ts, line, col).is_err() {
+            return false
+        }
+        let post_lc = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return true }
+        var new_fvs List[(Text, FVarId)] = []
+        for li, ld in post_lc.decls {
+            if li >= pre_n { new_fvs.push((self.ks.names.format(ld.user_name), ld.fvar_id)) }
+        }
+        for _, pair in new_fvs {
+            if ts.goals.len() == 0 { return true }
+            self.elim_one_idx_eq_hyp(pair.0, pair.1, ts, wrapping { depth + 1 })
+        }
+        true
+    }
+
+    pure fn elim_one_idx_eq_hyp(inout self, enm Text, efv FVarId, inout ts TacticState, depth Int) {
+        if ts.goals.len() == 0 || depth > 6 { return }
+        self.specialize_ihs_with_eq(efv, ts)
+        if self.tac_subst_one(enm, ts, 0, 0).is_ok() { return }
+        let d = match ts.goal_decl() { Ok(v) => v Err(_) => return }
+        let ld = match d.lctx.find_by_fvar(efv) { Some(l) => l None => return }
+        let fve = self.ks.exprs.mk_fvar(efv)
+        let lty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+        if match self.try_close_disjoint_ctor_eq(fve, lty, ts) { Ok(b) => b Err(_) => false } { return }
+        let hw = ts.mctx.whnf_meta(self.ks, lty)
+        let (hh, hargs) = self.ks.exprs.unwind_app(hw)
+        let hhnd = self.ks.exprs.node(hh)
+        if hhnd.tag == Const && NameId.from(hhnd.a.as(Int)) == self.ks.wk.eq_ty && hargs.len() == 3 {
+            let lw = ts.mctx.whnf_meta(self.ks, hargs[1])
+            let rw = ts.mctx.whnf_meta(self.ks, hargs[2])
+            discard self.elim_same_ctor_eq_rec(fve, hargs[0], lw, rw, ts, 0, 0, depth)
+        }
+    }
+
+    pure fn elim_process_idx_eqs(
+        inout self,
+        outer_reverted List[Text],
+        idx_eq_nms List[Text],
+        inner_reverted List[Text],
+        inout ts TacticState,
+    ) {
+        for _, gnm in outer_reverted {
+            if ts.goals.len() == 0 { return }
+            discard ts.intro(self.ks, gnm)
+        }
+        var ei = wrapping { idx_eq_nms.len() - 1 }
+        while ei >= 0 {
+            if ts.goals.len() == 0 { return }
+            let enm = idx_eq_nms[ei]
+            match ts.intro(self.ks, enm) {
+                Ok(efv) => self.elim_one_idx_eq_hyp(enm, efv, ts, 0)
+                Err(_) => {}
+            }
+            ei = wrapping { ei - 1 }
+        }
+        for _, gnm in inner_reverted {
+            if ts.goals.len() == 0 { return }
+            discard ts.intro(self.ks, gnm)
+        }
     }
 
     pure fn specialize_ihs_with_eq(inout self, eq_fv FVarId, inout ts TacticState) {
@@ -627,129 +711,6 @@ impl Elaborator {
             out.push(self.ks.names.format(cnm))
         }
         out
-    }
-
-    /// 0-axiom general `injection h [with h1 h2 ...]` for ANY inductive constructor via `Ind.rec` + `Eq.rec`.
-    pub pure fn tac_injection_general(
-        inout self,
-        he ExprId,
-        alpha ExprId,
-        lhs ExprId,
-        rhs ExprId,
-        cnm NameId,
-        largs List[ExprId],
-        rargs List[ExprId],
-        names List[Text],
-        inout ts TacticState,
-        line Int,
-        col Int,
-    ) Result[Bool, FrontError] {
-        let cdidx = self.ks.env.lookup_idx(cnm)
-        let cinfo = self.ks.env.ctor_infos[self.ks.env.get_decl(cdidx).aux_idx]
-        let ind_nm = cinfo.induct
-        let ind_didx = self.ks.env.lookup_idx(ind_nm)
-        let idecl = self.ks.env.get_decl(ind_didx)
-        let iinfo = self.ks.env.ind_infos[idecl.aux_idx]
-        let rec_nm = self.ks.names.intern_dotted(self.ks.names.format(ind_nm) ++ ".rec")
-        let rd_rec = self.ks.env.lookup_idx(rec_nm)
-        if rd_rec < 0 || iinfo.num_indices != 0 {
-            return Err(FrontError.new(FrontTacticError, "injection: missing recursor or indexed inductive", line, col))
-        }
-        let rdecl = self.ks.env.get_decl(rd_rec)
-        let (ah, aargs) = self.ks.exprs.unwind_app(alpha)
-        let ind_us = self.ks.exprs.const_levels(ah)
-        let u_ty = match ts.mctx.ensure_sort_meta(self.ks, alpha) { Ok(u) => u Err(me) => return Err(FrontError.from_meta(me)) }
-        let anon = self.ks.names.anon()
-        var fi = 0
-        while fi < cinfo.num_fields {
-            let a_i = largs[wrapping { cinfo.num_params + fi }]
-            let b_i = rargs[wrapping { cinfo.num_params + fi }]
-            let f_ty = match ts.mctx.infer_type_meta(self.ks, a_i) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
-            let u_f = match ts.mctx.ensure_sort_meta(self.ks, f_ty) { Ok(u) => u Err(me) => return Err(FrontError.from_meta(me)) }
-            var rec_lvls List[LevelId] = []
-            if rdecl.level_params.len() == wrapping { idecl.level_params.len() + 1 } {
-                rec_lvls.push(u_f)
-                for _, u in ind_us { rec_lvls.push(u) }
-            } else {
-                rec_lvls = ind_us
-            }
-            // Build extractor `proj_i : alpha -> f_ty` returning `field_i` on `cnm` and `a_i` on other ctors!
-            let motive = self.ks.exprs.mk_lam(anon, alpha, f_ty, Default)
-            var rty = self.ks.expr_subst_lparams(rdecl.ty, rdecl.level_params, rec_lvls)
-            var params List[ExprId] = []
-            var pi = 0
-            while pi < iinfo.num_params && pi < aargs.len() {
-                params.push(aargs[pi])
-                let pw = ts.mctx.whnf_meta_core(self.ks, rty, 0)
-                let pnd = self.ks.exprs.node(pw)
-                rty = self.ks.exprs.instantiate1(ExprId.from(pnd.b.as(Int)), aargs[pi])
-                pi = wrapping { pi + 1 }
-            }
-            let mw = ts.mctx.whnf_meta_core(self.ks, rty, 0)
-            let mnd = self.ks.exprs.node(mw)
-            rty = self.ks.exprs.instantiate1(ExprId.from(mnd.b.as(Int)), motive)
-            var minors List[ExprId] = []
-            for _, c2 in iinfo.ctors {
-                let rw = ts.mctx.whnf_meta_core(self.ks, rty, 0)
-                let rnd_m = self.ks.exprs.node(rw)
-                let minor_ty = ExprId.from(rnd_m.a.as(Int))
-                let c2_didx = self.ks.env.lookup_idx(c2)
-                let c2_nf = if c2_didx >= 0 && self.ks.env.get_decl(c2_didx).kind == DeclCtor {
-                    self.ks.env.ctor_infos[self.ks.env.get_decl(c2_didx).aux_idx].num_fields
-                } else {
-                    0
-                }
-                var cur_m = minor_ty
-                var mfvs List[FVarId] = []
-                var mnms List[NameId] = []
-                var mtys List[ExprId] = []
-                var mbis List[BinderInfo] = []
-                var n_rec_c2 = 0
-                var g_cnt = 0
-                while g_cnt < wrapping { c2_nf + n_rec_c2 } {
-                    cur_m = ts.mctx.whnf_meta_core(self.ks, cur_m, 0)
-                    let fnd = self.ks.exprs.node(cur_m)
-                    if fnd.tag != ForallE { break }
-                    let dom = ExprId.from(fnd.a.as(Int))
-                    if g_cnt < c2_nf {
-                        let dw = ts.mctx.whnf_meta(self.ks, dom)
-                        let (dh, _) = self.ks.exprs.unwind_app(dw)
-                        let dnd = self.ks.exprs.node(dh)
-                        if dnd.tag == Const && NameId.from(dnd.a.as(Int)) == ind_nm {
-                            n_rec_c2 = wrapping { n_rec_c2 + 1 }
-                        }
-                    }
-                    let fv = self.ks.lctx.push_decl(dom)
-                    let fve = self.ks.exprs.mk_fvar(fv)
-                    mfvs.push(fv); mnms.push(anon); mtys.push(dom); mbis.push(self.ks.exprs.binder_info(cur_m))
-                    cur_m = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
-                    g_cnt = wrapping { g_cnt + 1 }
-                }
-                let body = if c2 == cnm && fi < mfvs.len() { self.ks.exprs.mk_fvar(mfvs[fi]) } else { a_i }
-                let m_e = IndBuilder.wrap_lam(self.ks, mfvs, mnms, mtys, mbis, body)
-                minors.push(m_e)
-                rty = self.ks.exprs.instantiate1(ExprId.from(rnd_m.b.as(Int)), m_e)
-            }
-            let x_fv = self.ks.lctx.push_decl(alpha)
-            let x_e = self.ks.exprs.mk_fvar(x_fv)
-            let rec_c = self.ks.exprs.mk_const(rec_nm, rec_lvls, self.ks.levels)
-            var rargs_all = params
-            rargs_all.push(motive)
-            for _, m in minors { rargs_all.push(m) }
-            rargs_all.push(x_e)
-            let proj_body = self.ks.exprs.mk_apps(rec_c, rargs_all)
-            let abs_proj = self.ks.exprs.abstract_fvars(proj_body, [x_fv])
-            let proj_fn = self.ks.exprs.mk_lam(anon, alpha, abs_proj, Default)
-            let ca_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("congrArg"), [u_ty, u_f], self.ks.levels)
-            let eq_pf = self.ks.exprs.mk_apps(ca_c, [alpha, f_ty, lhs, rhs, proj_fn, he])
-            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_f], self.ks.levels)
-            let eq_ty = self.ks.exprs.mk_apps(eq_c, [f_ty, a_i, b_i])
-            let h_nm = if fi < names.len() { names[fi] } else { "_inj_" ++ text.from_int(fi) }
-            discard match ts.have_stmt(self.ks, h_nm, eq_ty) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
-            match ts.exact(self.ks, eq_pf) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
-            fi = wrapping { fi + 1 }
-        }
-        Ok(true)
     }
 
     /// Replaces `idx_e -> p_e` ONLY in dependent type/index arguments of applications
