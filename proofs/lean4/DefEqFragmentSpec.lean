@@ -978,4 +978,100 @@ theorem thm_nat_offset_cancel_sound (Γ : FEnv) (k1 k2 m : Nat) (a b : FExpr)
   rw [← hk1, ← hk2, thm_natSuccN_add, thm_natSuccN_add]
   exact thm_natSuccN_congr Γ m _ _ hrem
 
+/-!
+## IR-1E Step 2 Mirrored-Model Soundness Invariants (S-3 Honest Scope)
+
+**Model-vs-Code Boundary (S-3)**: The theorems below are machine-checked (`0 sorry`,
+standard Lean 4 axioms only) over the **mirrored Lean 4 model** (`FExpr`, `List FExpr`)
+and are NOT a direct extraction of the active `.taut` kernel code (`lean_kernel/expr.taut`,
+`lean_kernel/expr_ops.taut`, `lean_kernel/typecheck.taut`). Runtime equivalence of the
+active `.taut` implementation is tested separately via `taut check` contracts and 3-backend
+unit/differential tests.
+-/
+
+/-- Mirrored metavariable FVar threshold matching `MVAR_FVAR_BASE` in `lean_meta/mctx.taut`
+    and `FLAG_HAS_MVAR_I` (`>= 1073741824`) in `lean_kernel/expr.taut`. -/
+def MVAR_FVAR_BASE : Nat := 1073741824
+
+/-- Mirrored `has_mvar` bit-5 propagation (`FLAG_HAS_MVAR_I`, `FLAG_PROPAGATE_MASK = 35`). -/
+def FExpr.hasMVar : FExpr → Bool
+  | .sort _       => false
+  | .bvar _       => false
+  | .fvar id      => decide (id ≥ MVAR_FVAR_BASE)
+  | .const _      => false
+  | .app f a      => f.hasMVar || a.hasMVar
+  | .lam ty bd    => ty.hasMVar || bd.hasMVar
+  | .forallE ty b => ty.hasMVar || b.hasMVar
+  | .other _      => false
+
+/-- Mirrored metavariable substitution (`MetavarContext.instantiate_mvars`) applying `σ`
+    exclusively to metavariable FVars (`id ≥ MVAR_FVAR_BASE`). -/
+def FExpr.instMVars (σ : Nat → Option FExpr) : FExpr → FExpr
+  | .sort u       => .sort u
+  | .bvar i       => .bvar i
+  | .fvar id      =>
+    if id ≥ MVAR_FVAR_BASE then
+      match σ id with
+      | some e' => e'
+      | none    => .fvar id
+    else .fvar id
+  | .const n      => .const n
+  | .app f a      => .app (f.instMVars σ) (a.instMVars σ)
+  | .lam ty bd    => .lam (ty.instMVars σ) (bd.instMVars σ)
+  | .forallE ty b => .forallE (ty.instMVars σ) (b.instMVars σ)
+  | .other tag    => .other tag
+
+/-- Mirrored-Model Soundness of O(1) `has_mvar == false` Short-Circuit:
+    whenever `e.hasMVar = false`, metavariable instantiation `e.instMVars σ` is
+    provably the identity `e` for every metavariable assignment `σ`. -/
+theorem thm_hasMVar_false_inst_id (σ : Nat → Option FExpr) (e : FExpr)
+    (h : e.hasMVar = false) :
+    e.instMVars σ = e := by
+  induction e with
+  | sort _ => rfl
+  | bvar _ => rfl
+  | fvar id =>
+    unfold FExpr.hasMVar at h
+    unfold FExpr.instMVars
+    have hlt : ¬ (id ≥ MVAR_FVAR_BASE) := by
+      intro hge
+      rw [decide_eq_true hge] at h
+      cases h
+    simp [hlt]
+  | const _ => rfl
+  | app f a ihf iha =>
+    unfold FExpr.hasMVar at h
+    simp only [Bool.or_eq_false_iff] at h
+    unfold FExpr.instMVars
+    rw [ihf h.1, iha h.2]
+  | lam ty bd iht ihb =>
+    unfold FExpr.hasMVar at h
+    simp only [Bool.or_eq_false_iff] at h
+    unfold FExpr.instMVars
+    rw [iht h.1, ihb h.2]
+  | forallE ty bd iht ihb =>
+    unfold FExpr.hasMVar at h
+    simp only [Bool.or_eq_false_iff] at h
+    unfold FExpr.instMVars
+    rw [iht h.1, ihb h.2]
+  | other _ => rfl
+
+/-- Mirrored `ExprScratchMark` rollback on an append-only expression arena:
+    truncating `base ++ scratch` back to watermark `base.length` restores the exact
+    committed prefix `base`. -/
+theorem thm_scratch_restore_exact (base scratch : List FExpr) :
+    (base ++ scratch).take base.length = base := by
+  induction base with
+  | nil => rfl
+  | cons x xs ih =>
+    change x :: (xs ++ scratch).take xs.length = x :: xs
+    rw [ih]
+
+/-- Mirrored-Model Soundness of `ExprScratchMark` Rollback Lookup Preservation:
+    every committed `ExprId` index `i < base.length` preserves its exact arena entry
+    after scratch allocation and watermark rollback (`restore_scratch`). -/
+theorem thm_scratch_restore_preserves_prefix (base scratch : List FExpr) (i : Nat) :
+    ((base ++ scratch).take base.length)[i]? = base[i]? := by
+  rw [thm_scratch_restore_exact]
+
 end DefEqFragmentSpec

@@ -94,10 +94,10 @@ theorem Int.mul_eq_subNatNat (x y : Int) :
       dsimp only [Int.mul, Int.posPart, Int.negPart]
       rw [Int.neg_eq_subNatNat]
       dsimp only [Int.posPart, Int.negPart]
-      rw [Nat.zero_mul b, Nat.zero_add]; try rfl
+      rw [Nat.zero_mul b, Nat.zero_add, Nat.zero_add]; try rfl
     | negSucc b =>
       dsimp only [Int.mul, Int.posPart, Int.negPart]
-      rw [Nat.zero_mul (Nat.succ b), Nat.zero_add]; try rfl
+      rw [Nat.zero_mul (Nat.succ b), Nat.zero_add, Nat.zero_add]; try rfl
 
 theorem Int.le_of_eq {x y : Int} (h : x = y) : Int.le x y := by
   rw [h]; exact Int.le_refl y
@@ -435,3 +435,10 @@ theorem Int.le_ediv_of_mul_le_nat {x r : Int} {d : Nat} (hd : Nat.lt 0 d)
   have h1 := Int.add_le_add_left hrm (Int.mul (Int.ofNat d) (Int.div r (Int.ofNat d)))
   rw [← Int.add_assoc (Int.mul (Int.ofNat d) (Int.div r (Int.ofNat d))) (Int.mod r (Int.ofNat d)) (Int.ofNat 1), hr] at h1
   exact Int.not_le_of_gt h1 (Int.le_trans hm h)
+
+theorem Int.neg_mul_neg (a b : Int) : Int.mul (Int.neg a) (Int.neg b) = Int.mul a b := by
+  rw [Int.neg_mul, Int.mul_neg, Int.neg_neg]
+
+theorem Int.natCast_mul (a b : Nat) : Int.ofNat (Nat.mul a b) = Int.mul (Int.ofNat a) (Int.ofNat b) := rfl
+
+theorem Int.sub_zero (a : Int) : Int.sub a (Int.ofNat 0) = a := Int.add_zero a

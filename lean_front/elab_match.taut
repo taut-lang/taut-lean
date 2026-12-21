@@ -8,6 +8,7 @@ import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNa
 import taut_lean.lean_kernel.{
     ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl,
 }
+import taut_lean.lean_meta.{Unifier}
 
 impl Elaborator {
     // =========================================================================
@@ -639,5 +640,166 @@ impl Elaborator {
             rec_app = self.ks.exprs.mk_app(rec_app, rfve)
         }
         self.coerce_to_expected(rec_app, ret_ty, expected, line, col)
+    }
+
+    /// Fallback dot-notation matcher for implicit receiver params (e.g. `BitVec.toInt_lt {w} {x : BitVec w}`).
+    pub pure fn elab_dot_method_implicit(
+        inout self,
+        mc ExprId,
+        mty0 ExprId,
+        base_e ExprId,
+        base_ty ExprId,
+        tstr Text,
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[Option[(ExprId, ExprId)], FrontError] {
+        let lctx = self.build_lctx_named()
+        var ce = mc
+        var ct = mty0
+        var step = 0
+        while step < 12 {
+            ct = self.mctx.whnf_meta(self.ks, ct)
+            let nd = self.ks.exprs.node(ct)
+            if nd.tag != ForallE { break }
+            let bi = self.ks.exprs.binder_info(ct)
+            if !bi.match(Implicit | InstImplicit) { break }
+            let dom = ExprId.from(nd.a.as(Int))
+            let body = ExprId.from(nd.b.as(Int))
+            if bi == Implicit {
+                let snap = self.mctx.save()
+                let dw = self.mctx.whnf_meta(self.ks, dom)
+                let (dh, _) = self.ks.exprs.unwind_app(dw)
+                let dhnd = self.ks.exprs.node(dh)
+                if dhnd.tag == Const && self.ks.names.format(NameId.from(dhnd.a.as(Int))) == tstr {
+                    var u = Unifier.default()
+                    if match u.is_def_eq_meta(self.mctx, self.ks, base_ty, dom) { Ok(b) => b Err(_) => false } {
+                        let app_e = self.ks.exprs.mk_app(ce, base_e)
+                        let res_ty = self.ks.exprs.instantiate1(body, base_e)
+                        let (e2, t2) = self.insert_implicits(app_e, res_ty, lctx)
+                        let pair = self.coerce_to_expected(e2, t2, expected, line, col)?
+                        return Ok(Some(pair))
+                    }
+                }
+                self.mctx.restore(snap)
+            }
+            let (mid, me) = self.mctx.mk_mvar(self.ks, NameId.from(nd.c.as(Int)), lctx, dom)
+            if bi == InstImplicit { self.pending_insts.push(PendingInst { mvar = mid, lctx }) }
+            ce = self.ks.exprs.mk_app(ce, me)
+            ct = self.ks.exprs.instantiate1(body, me)
+            step = wrapping { step + 1 }
+        }
+        Ok(None)
+    }
+
+    /// Coerces a ground `Nat` literal `k` to `Fin m` (`OfNat (Fin m)`) via 0-axiom `Eq.refl Bool.true`.
+    pub pure fn try_coerce_nat_to_fin(inout self, e ExprId, ew ExprId) Option[ExprId] {
+        let (eh, eargs) = self.ks.exprs.unwind_app(ew)
+        let ehnd = self.ks.exprs.node(eh)
+        if ehnd.tag != Const || self.ks.names.format(NameId.from(ehnd.a.as(Int))) != "Fin" || eargs.len() != 1 {
+            return None
+        }
+        let ew_n = self.mctx.whnf_meta(self.ks, eargs[0])
+        let e_w = self.mctx.whnf_meta(self.ks, e)
+        let r_m = OmegaProofSynth.try_const_bigint(self.mctx, self.ks, ew_n, 0)
+        let r_k = OmegaProofSynth.try_const_bigint(self.mctx, self.ks, e_w, 0)
+        match (r_m, r_k) {
+            (Some(bm), Some(bk)) => if !bm.neg && !bk.neg && !bm.mag.is_zero() {
+                let (_, rem) = bk.mag.div_rem(bm.mag)
+                let l1 = self.ks.levels.mk_nat(1)
+                let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [l1], self.ks.levels)
+                let bc = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+                let bt = self.ks.exprs.mk_const0(self.ks.wk.bool_true)
+                let pf = self.ks.exprs.mk_apps(refl_c, [bc, bt])
+                let fmk = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Fin.mk"))
+                let re = self.ks.exprs.mk_nat_val(rem)
+                return Some(self.ks.exprs.mk_apps(fmk, [eargs[0], re, pf]))
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// In `p = true` / `p = false` where `p : Prop` (e.g. `BitVec.ult x y = true`), coerces `p`
+    /// to `Bool` via `decide p` instead of coercing `true` to `Prop` (`true = true`).
+    pub pure fn maybe_coerce_prop_bool_eq_lhs(
+        inout self,
+        arena AstArena,
+        nd TermNode,
+        l1 ExprId,
+        lt1 ExprId,
+        bool_c ExprId,
+    ) Result[(ExprId, ExprId), FrontError] {
+        if !nd.bin_op.match(OpEq | OpNe) { return Ok((l1, lt1)) }
+        let rb = arena.term(nd.b)
+        if rb.kind != TmIdent || !rb.text_val.match("true" | "false" | "Bool.true" | "Bool.false") {
+            return Ok((l1, lt1))
+        }
+        let lw = self.mctx.whnf_meta(self.ks, lt1)
+        let lnd = self.ks.exprs.node(lw)
+        if lnd.tag == Sort {
+            let lu = self.ks.levels.normalize(LevelId.from(lnd.a.as(Int)))
+            if self.ks.levels.is_zero(lu) {
+                return self.coerce_to_expected(l1, lt1, Some(bool_c), nd.line, nd.col)
+            }
+        }
+        Ok((l1, lt1))
+    }
+
+    pure fn elab_unop(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        let nd = arena.term(tid)
+        let prop = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+        match nd.un_op {
+            UnNot => {
+                let (ae, _) = self.elab_term(arena, nd.a, Some(prop))?
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
+                let app = self.ks.exprs.mk_app(nc, ae)
+                self.coerce_to_expected(app, prop, expected, nd.line, nd.col)
+            }
+            UnBNot => {
+                let (ae, _) = self.elab_term(arena, nd.a, Some(bool_c))?
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Bool.not"))
+                let app = self.ks.exprs.mk_app(nc, ae)
+                self.coerce_to_expected(app, bool_c, expected, nd.line, nd.col)
+            }
+            UnNeg => {
+                let int_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int"))
+                let exp_arg = match expected {
+                    Some(e) => Some(e)
+                    None => if arena.term(nd.a).kind == TmNatLit { Some(int_c) } else { None }
+                }
+                let (ae, aty) = self.elab_term(arena, nd.a, exp_arg)?
+                let tn = self.head_const_name(aty)
+                if tn == "BitVec" {
+                    let lw = self.mctx.whnf_meta(self.ks, aty)
+                    let (_, bargs) = self.ks.exprs.unwind_app(lw)
+                    if bargs.len() == 1 {
+                        let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.neg"))
+                        let app = self.ks.exprs.mk_apps(c, [bargs[0], ae])
+                        return self.coerce_to_expected(app, aty, expected, nd.line, nd.col)
+                    }
+                }
+                let nc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.neg"))
+                let app = self.ks.exprs.mk_app(nc, ae)
+                self.coerce_to_expected(app, int_c, expected, nd.line, nd.col)
+            }
+            UnBitNot => {
+                let (ae, aty) = self.elab_term(arena, nd.a, expected)?
+                let lw = self.mctx.whnf_meta(self.ks, aty)
+                let (_, bargs) = self.ks.exprs.unwind_app(lw)
+                if bargs.len() == 1 {
+                    let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.not"))
+                    let app = self.ks.exprs.mk_apps(c, [bargs[0], ae])
+                    return self.coerce_to_expected(app, aty, expected, nd.line, nd.col)
+                }
+                Err(FrontError.new(FrontElabError, "`~~~` requires BitVec operand", nd.line, nd.col))
+            }
+        }
     }
 }

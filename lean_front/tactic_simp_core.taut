@@ -3,8 +3,12 @@
 // splitting, propositional congruence/equational lifting, closing & lambda-body simp).
 
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
-import taut_lean.lean_kernel.{KernelState, ExprTag, DeclKind}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat, IntCache}
+import taut_lean.lean_kernel.{
+    KernelState, ExprTag, DeclKind,
+    TAG_BVAR, TAG_FVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL, TAG_LET, TAG_PROJ,
+    TAG_NAT_VAL, TAG_STR_VAL,
+}
 import taut_lean.lean_meta.{MVarId, MetavarContext, MetaLocalCtx, TacticState, InstanceSynth, MVAR_FVAR_BASE}
 
 /// Returns `true` if `e` contains any `NatVal > 4096` (guarding symbolic `is_def_eq` from unary `Nat.add` blowup).
@@ -100,7 +104,7 @@ pure fn zeta_unfold_rec(
     zeta_unfold_lctx(mctx, ks, MetaLocalCtx.new(), e0, unfold, depth)
 }
 
-/// Locally-nameless beta/zeta/proj/unfold reducer that also unfolds explicitly named local `let`-bindings.
+/// Locally-nameless O(DAG)-memoized beta/zeta/proj/unfold reducer (zero `ExprNode`/`unwind_app` allocs).
 pure fn zeta_unfold_lctx(
     mctx MetavarContext,
     inout ks KernelState,
@@ -109,112 +113,143 @@ pure fn zeta_unfold_lctx(
     unfold List[NameId],
     depth Int,
 ) ExprId {
+    zeta_unfold_lctx_opts(mctx, ks, lctx, e0, unfold, true, depth)
+}
+
+pure fn zeta_unfold_lctx_opts(
+    mctx MetavarContext,
+    inout ks KernelState,
+    lctx MetaLocalCtx,
+    e0 ExprId,
+    unfold List[NameId],
+    do_zeta Bool,
+    depth Int,
+) ExprId {
+    var memo = IntCache.new(128)
+    zeta_unfold_lctx_memo(mctx, ks, lctx, e0, unfold, do_zeta, memo, depth)
+}
+
+pure fn zeta_unfold_lctx_memo(
+    mctx MetavarContext,
+    inout ks KernelState,
+    lctx MetaLocalCtx,
+    e0 ExprId,
+    unfold List[NameId],
+    do_zeta Bool,
+    inout memo IntCache,
+    depth Int,
+) ExprId {
     if depth > 64 { return e0 }
     let cur = mctx.instantiate_mvars(ks, e0)
-    let (h0, _) = ks.exprs.unwind_app(cur)
-    let hnd = ks.exprs.node(h0)
-    let d1 = wrapping { depth + 1 }
-    if hnd.tag == Const {
-        let nm = NameId.from(hnd.a.as(Int))
-        var should_unfold = false
-        for _, un in unfold {
-            if un == nm {
-                should_unfold = true
-                break
-            }
-        }
-        if should_unfold {
-            match ks.unfold_definition_step(cur) {
-                Some(u) => return zeta_unfold_lctx(mctx, ks, lctx, u, unfold, d1)
-                None => {}
-            }
-        }
+    let tag = ks.exprs.tag_code(cur)
+    if tag.match(TAG_SORT | TAG_BVAR | TAG_NAT_VAL | TAG_STR_VAL) { return cur }
+    let can_memo = !ks.exprs.has_loose_bvars(cur)
+    if can_memo {
+        let c = memo.get(cur.raw())
+        if c >= 0 { return ExprId.from(c) }
     }
-    let nd = ks.exprs.node(cur)
-    match nd.tag {
-        FVar => {
-            if unfold.len() > 0 && lctx.decls.len() > 0 {
-                match lctx.find_by_fvar(FVarId.from(nd.a.as(Int))) {
-                    Some(ld) => if ld.has_val {
-                        for _, un in unfold {
-                            if un == ld.user_name {
-                                return zeta_unfold_lctx(mctx, ks, lctx, ld.val, unfold, d1)
-                            }
-                        }
+    let d1 = wrapping { depth + 1 }
+    if unfold.len() > 0 && (tag == TAG_CONST || tag == TAG_APP) {
+        let h0 = if tag == TAG_CONST { cur } else { ks.exprs.app_head(cur) }
+        if ks.exprs.tag_code(h0) == TAG_CONST {
+            let nm = NameId.from(ks.exprs.field_a(h0))
+            var should_unfold = false
+            for _, un in unfold {
+                if un == nm {
+                    should_unfold = true
+                    break
+                }
+            }
+            if should_unfold {
+                match ks.unfold_definition_step(cur) {
+                    Some(u) => {
+                        let res = zeta_unfold_lctx_memo(mctx, ks, lctx, u, unfold, do_zeta, memo, d1)
+                        if can_memo { memo.set(cur.raw(), res.raw()) }
+                        return res
                     }
                     None => {}
                 }
             }
-            cur
         }
-        LetE => {
-            let ty = ExprId.from(nd.a.as(Int))
-            let val = zeta_unfold_lctx(mctx, ks, lctx, ExprId.from(nd.b.as(Int)), unfold, d1)
-            let bod = ExprId.from(nd.c.as(Int))
-            if !ks.exprs.has_loose_bvars(val) {
-                let inst = ks.exprs.instantiate1(bod, val)
-                zeta_unfold_lctx(mctx, ks, lctx, inst, unfold, d1)
-            } else {
-                let nty = zeta_unfold_lctx(mctx, ks, lctx, ty, unfold, d1)
-                let fv = ks.lctx.push_decl(nty)
-                let fve = ks.exprs.mk_fvar(fv)
-                let open_b = ks.exprs.instantiate1(bod, fve)
-                let red_b = zeta_unfold_lctx(mctx, ks, lctx, open_b, unfold, d1)
-                let nbod = ks.exprs.abstract_fvars(red_b, [fv])
-                ks.exprs.mk_let(NameId.from(nd.d.as(Int)), nty, val, nbod, ks.exprs.is_nondep(cur))
+    }
+    var out = cur
+    if tag == TAG_FVAR {
+        if unfold.len() > 0 && lctx.decls.len() > 0 {
+            match lctx.find_by_fvar(FVarId.from(ks.exprs.field_a(cur))) {
+                Some(ld) => if ld.has_val {
+                    for _, un in unfold {
+                        if un == ld.user_name {
+                            out = zeta_unfold_lctx_memo(mctx, ks, lctx, ld.val, unfold, do_zeta, memo, d1)
+                            break
+                        }
+                    }
+                }
+                None => {}
             }
         }
-        App => {
-            let f = ExprId.from(nd.a.as(Int))
-            let a = ExprId.from(nd.b.as(Int))
-            let nf = zeta_unfold_lctx(mctx, ks, lctx, f, unfold, d1)
-            let na = zeta_unfold_lctx(mctx, ks, lctx, a, unfold, d1)
-            let nf_nd = ks.exprs.node(nf)
-            if nf_nd.tag == Lam && !ks.exprs.has_loose_bvars(na) {
-                let beta = ks.exprs.instantiate1(ExprId.from(nf_nd.b.as(Int)), na)
-                return zeta_unfold_lctx(mctx, ks, lctx, beta, unfold, d1)
-            }
+    } else if tag == TAG_LET {
+        let ty = ExprId.from(ks.exprs.field_a(cur))
+        let val = zeta_unfold_lctx_memo(mctx, ks, lctx, ExprId.from(ks.exprs.field_b(cur)), unfold, do_zeta, memo, d1)
+        let bod = ExprId.from(ks.exprs.field_c(cur))
+        if do_zeta && !ks.exprs.has_loose_bvars(val) {
+            let inst = ks.exprs.instantiate1(bod, val)
+            out = zeta_unfold_lctx_memo(mctx, ks, lctx, inst, unfold, do_zeta, memo, d1)
+        } else {
+            let nty = zeta_unfold_lctx_memo(mctx, ks, lctx, ty, unfold, do_zeta, memo, d1)
+            let fv = ks.lctx.push_decl(nty)
+            let fve = ks.exprs.mk_fvar(fv)
+            let open_b = ks.exprs.instantiate1(bod, fve)
+            let red_b = zeta_unfold_lctx_memo(mctx, ks, lctx, open_b, unfold, do_zeta, memo, d1)
+            let nbod = ks.exprs.abstract_fvars(red_b, [fv])
+            out = ks.exprs.mk_let(NameId.from(ks.exprs.field_d(cur)), nty, val, nbod, ks.exprs.is_nondep(cur))
+        }
+    } else if tag == TAG_APP {
+        let f = ExprId.from(ks.exprs.field_a(cur))
+        let a = ExprId.from(ks.exprs.field_b(cur))
+        let nf = zeta_unfold_lctx_memo(mctx, ks, lctx, f, unfold, do_zeta, memo, d1)
+        let na = zeta_unfold_lctx_memo(mctx, ks, lctx, a, unfold, do_zeta, memo, d1)
+        if ks.exprs.tag_code(nf) == TAG_LAM && !ks.exprs.has_loose_bvars(na) {
+            let beta = ks.exprs.instantiate1(ExprId.from(ks.exprs.field_b(nf)), na)
+            out = zeta_unfold_lctx_memo(mctx, ks, lctx, beta, unfold, do_zeta, memo, d1)
+        } else {
             let rw = if nf == f && na == a { cur } else { ks.exprs.mk_app(nf, na) }
-            // Reduce iota on inductive recursors when major is a constructor (even if children didn't change!)
-            let (rh, _) = ks.exprs.unwind_app(rw)
-            let rhnd = ks.exprs.node(rh)
-            if rhnd.tag == Const {
-                let rd = ks.env.lookup_idx(NameId.from(rhnd.a.as(Int)))
-                if rd >= 0 && ks.env.get_decl(rd).kind == DeclRec {
+            out = rw
+            let rh = ks.exprs.app_head(rw)
+            if ks.exprs.tag_code(rh) == TAG_CONST {
+                let rd = ks.env.lookup_idx(NameId.from(ks.exprs.field_a(rh)))
+                if rd >= 0 && ks.env.decl_kinds[rd] == 7u8 {
                     match ks.whnf_core(rw) {
-                        Ok(red) => if red != rw { return zeta_unfold_lctx(mctx, ks, lctx, red, unfold, d1) }
+                        Ok(red) => if red != rw {
+                            out = zeta_unfold_lctx_memo(mctx, ks, lctx, red, unfold, do_zeta, memo, d1)
+                        }
                         Err(_) => {}
                     }
                 }
             }
-            rw
         }
-        Lam | ForallE => {
-            let ty = ExprId.from(nd.a.as(Int))
-            let body = ExprId.from(nd.b.as(Int))
-            let nty = zeta_unfold_lctx(mctx, ks, lctx, ty, unfold, d1)
-            let fv = ks.lctx.push_decl(nty)
-            let fve = ks.exprs.mk_fvar(fv)
-            let open_b = ks.exprs.instantiate1(body, fve)
-            let red_b = zeta_unfold_lctx(mctx, ks, lctx, open_b, unfold, d1)
-            let nbody = ks.exprs.abstract_fvars(red_b, [fv])
-            if nty == ty && nbody == body {
-                cur
-            } else if nd.tag == Lam {
-                ks.exprs.mk_lam(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(cur))
-            } else {
-                ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), nty, nbody, ks.exprs.binder_info(cur))
-            }
+    } else if tag == TAG_LAM || tag == TAG_FORALL {
+        let ty = ExprId.from(ks.exprs.field_a(cur))
+        let body = ExprId.from(ks.exprs.field_b(cur))
+        let nty = zeta_unfold_lctx_memo(mctx, ks, lctx, ty, unfold, do_zeta, memo, d1)
+        let fv = ks.lctx.push_decl(nty)
+        let fve = ks.exprs.mk_fvar(fv)
+        let open_b = ks.exprs.instantiate1(body, fve)
+        let red_b = zeta_unfold_lctx_memo(mctx, ks, lctx, open_b, unfold, do_zeta, memo, d1)
+        let nbody = ks.exprs.abstract_fvars(red_b, [fv])
+        if nty != ty || nbody != body {
+            let bnm = NameId.from(ks.exprs.field_c(cur))
+            let bi = ks.exprs.binder_info(cur)
+            out = if tag == TAG_LAM { ks.exprs.mk_lam(bnm, nty, nbody, bi) } else { ks.exprs.mk_forall(bnm, nty, nbody, bi) }
         }
-        Proj => {
-            let s = ExprId.from(nd.a.as(Int))
-            let ns = zeta_unfold_lctx(mctx, ks, lctx, s, unfold, d1)
-            let r = if ns == s { cur } else { ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), ns) }
-            let red = reduce_proj_ctor_only(ks, r)
-            if red != r { zeta_unfold_lctx(mctx, ks, lctx, red, unfold, d1) } else { r }
-        }
-        _ => cur
+    } else if tag == TAG_PROJ {
+        let s = ExprId.from(ks.exprs.field_a(cur))
+        let ns = zeta_unfold_lctx_memo(mctx, ks, lctx, s, unfold, do_zeta, memo, d1)
+        let r = if ns == s { cur } else { ks.exprs.mk_proj(NameId.from(ks.exprs.field_b(cur)), ks.exprs.field_c(cur), ns) }
+        let red = reduce_proj_ctor_only(ks, r)
+        out = if red != r { zeta_unfold_lctx_memo(mctx, ks, lctx, red, unfold, do_zeta, memo, d1) } else { r }
     }
+    if can_memo { memo.set(cur.raw(), out.raw()) }
+    out
 }
 
 /// Splits a space-separated `at` clause (`""`, `"*"`, `"h1 h2 ⊢"`, `"h1 h2"`, `"⊢"`) into
@@ -380,7 +415,7 @@ impl Elaborator {
         arena AstArena,
         inout ts TacticState,
         lctx MetaLocalCtx,
-        rules List[SimpRule],
+        ridx SimpRuleIndex,
         unfold_nms List[NameId],
         skip_fv Int,
         hd ExprId,
@@ -388,13 +423,13 @@ impl Elaborator {
         cur0 ExprId,
         allow_ground Bool,
         disch_tac Option[TacId],
+        inout nf_cache IntCache,
         depth Int,
     ) Option[(ExprId, ExprId)] {
         var cur_args = args0
         var cur = cur0
         var pf_opt Option[ExprId] = None
         var changed = false
-        var eq_nf List[Int] = []
         var cur_fty_opt Option[ExprId] = match ts.mctx.infer_type_meta(self.ks, hd) { Ok(t) => Some(t) Err(_) => None }
         var ai = 0
         while ai < cur_args.len() {
@@ -428,13 +463,13 @@ impl Elaborator {
                     arena,
                     ts,
                     lctx,
-                    rules,
+                    ridx,
                     unfold_nms,
                     skip_fv,
                     a0,
                     allow_ground,
                     disch_tac,
-                    eq_nf,
+                    nf_cache,
                     wrapping { depth + 1 },
                 ) {
                     Some((a1, pfa)) => {
@@ -468,10 +503,11 @@ impl Elaborator {
         arena AstArena,
         inout ts TacticState,
         lctx MetaLocalCtx,
-        rules List[SimpRule],
+        ridx SimpRuleIndex,
         skip_fv Int,
         cur ExprId,
         disch_tac Option[TacId],
+        inout nf_cache IntCache,
     ) Option[(ExprId, ExprId)] {
         let l1 = self.ks.levels.mk_nat(1)
         let prop = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
@@ -480,7 +516,7 @@ impl Elaborator {
         if ihnd0.tag == Const && iargs0.len() == 5
             && self.ks.names.format(NameId.from(ihnd0.a.as(Int))) == "ite"
         {
-            match self.simp_prop_term(arena, ts, lctx, rules, [], skip_fv, iargs0[1], false, disch_tac, 1) {
+            match self.simp_prop_term(arena, ts, lctx, ridx, [], skip_fv, iargs0[1], false, disch_tac, nf_cache, 1) {
                 Some((p1, iff_pf)) => {
                     let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
                     let dg = self.ks.exprs.mk_app(dec_c, p1)
@@ -519,17 +555,14 @@ impl Elaborator {
             }
             None => {}
         }
-        for _, r in rules {
-            if r.is_iff || (skip_fv >= 0 && r.src_fv == skip_fv) { continue }
-            match self.simp_try_rule_root(arena, ts, lctx, r, cur, disch_tac) {
-                Some((next_e, eq_pf)) => {
-                    if self.simp_is_prop(ts, next_e) {
-                        let fv = self.ks.lctx.push_decl(prop); let fve = self.ks.exprs.mk_fvar(fv)
-                        return Some((next_e, self.simp_lift_eq_to_iff(l1, prop, cur, next_e, eq_pf, fv, fve, cur)))
-                    }
+        match self.simp_try_rules_at_root(arena, ts, lctx, ridx, false, skip_fv, cur, disch_tac) {
+            Some((next_e, eq_pf)) => {
+                if self.simp_is_prop(ts, next_e) {
+                    let fv = self.ks.lctx.push_decl(prop); let fve = self.ks.exprs.mk_fvar(fv)
+                    return Some((next_e, self.simp_lift_eq_to_iff(l1, prop, cur, next_e, eq_pf, fv, fve, cur)))
                 }
-                None => {}
             }
+            None => {}
         }
         None
     }
@@ -599,7 +632,7 @@ impl Elaborator {
         arena AstArena,
         inout ts TacticState,
         lctx MetaLocalCtx,
-        rules List[SimpRule],
+        ridx SimpRuleIndex,
         unfold_nms List[NameId],
         skip_fv Int,
         cur ExprId,
@@ -618,9 +651,9 @@ impl Elaborator {
         var sub_lctx = lctx
         sub_lctx.push_decl(fv, bnm, dom, bi)
         let open_bod = self.ks.exprs.instantiate1(bod0, fve)
-        var lam_nf List[Int] = []
+        var lam_nf = IntCache.new(64)
         match self.simp_eq_term(
-            arena, ts, sub_lctx, rules, unfold_nms, skip_fv, open_bod, allow_ground, disch_tac, lam_nf,
+            arena, ts, sub_lctx, ridx, unfold_nms, skip_fv, open_bod, allow_ground, disch_tac, lam_nf,
             wrapping { depth + 1 },
         ) {
             Some((bod1, pf_bod)) => {
@@ -658,7 +691,7 @@ impl Elaborator {
         arena AstArena,
         inout ts TacticState,
         lctx MetaLocalCtx,
-        rules List[SimpRule],
+        ridx SimpRuleIndex,
         unfold_nms List[NameId],
         skip_fv Int,
         hd ExprId,
@@ -667,6 +700,7 @@ impl Elaborator {
         cur0 ExprId,
         allow_ground Bool,
         disch_tac Option[TacId],
+        inout nf_cache IntCache,
         depth Int,
     ) Option[(ExprId, ExprId)] {
         let pnd = self.ks.exprs.node(pred0)
@@ -687,7 +721,7 @@ impl Elaborator {
         var pf_opt Option[ExprId] = None
         var changed = false
         match self.simp_prop_term(
-            arena, ts, sub_lctx, rules, unfold_nms, skip_fv, open_bod0, allow_ground, disch_tac,
+            arena, ts, sub_lctx, ridx, unfold_nms, skip_fv, open_bod0, allow_ground, disch_tac, nf_cache,
             wrapping { depth + 1 },
         ) {
             Some((bod1, iff_b)) => {
@@ -760,7 +794,7 @@ impl Elaborator {
                     let elim_pf = self.ks.exprs.mk_apps(rc, [alpha, q_lam, b_val])
                     let comb = match pf_opt { Some(p) => self.simp_mk_iff_trans(cur0, cur_e, q_inst, p, elim_pf) None => elim_pf }
                     match self.simp_prop_term(
-                        arena, ts, lctx, rules, unfold_nms, skip_fv, q_inst, allow_ground, disch_tac,
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, q_inst, allow_ground, disch_tac, nf_cache,
                         wrapping { depth + 1 },
                     ) {
                         Some((q_fin, q_pf)) => return Some((q_fin, self.simp_mk_iff_trans(cur0, q_inst, q_fin, comb, q_pf)))

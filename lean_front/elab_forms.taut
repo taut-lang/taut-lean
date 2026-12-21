@@ -4,7 +4,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{InstanceSynth, Unifier}
+import taut_lean.lean_meta.{InstanceSynth, Unifier, replace_expr_id}
 
 impl Elaborator {
     /// Standard Lean 4 expected-type coercions (`Nat -> Int`, `Bool -> Prop` via `b = true`).
@@ -36,6 +36,9 @@ impl Elaborator {
                 {
                     let ofnat = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.ofNat"))
                     return Ok((self.ks.exprs.mk_app(ofnat, e), exp))
+                }
+                if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.nat {
+                    match self.try_coerce_nat_to_fin(e, ew) { Some(fe) => return Ok((fe, exp)) None => {} }
                 }
                 // Automatic Lean 4 `Coe Bool Prop` coercion (`b => Eq.{1} Bool b Bool.true`)
                 if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.bool_ty && end_nd.tag == Sort {
@@ -174,6 +177,15 @@ impl Elaborator {
         }
     }
 
+    pure fn is_poly_nat_lit_term(self, arena AstArena, tid TermId) Bool {
+        let nd = arena.term(tid)
+        if nd.kind == TmNatLit { return true }
+        if nd.kind == TmIf && !nd.flag {
+            return self.is_poly_nat_lit_term(arena, nd.b) && self.is_poly_nat_lit_term(arena, nd.c)
+        }
+        false
+    }
+
     pure fn elab_let(
         inout self,
         arena AstArena,
@@ -187,15 +199,47 @@ impl Elaborator {
         } else {
             None
         }
-        let (val_e, val_ty) = self.elab_term(arena, nd.b, ann_ty)?
+        let mctx_snap = self.mctx.save()
+        let saved_pending = self.pending_insts
+        let (val_e0, val_ty0) = self.elab_term(arena, nd.b, ann_ty)?
         let saved_len = self.local_vars.len()
         let saved_recs = self.rec_rules.len()
-        let fv = self.push_local_let(nd.text_val, val_ty, val_e)
+        var val_e = self.mctx.instantiate_mvars(self.ks, val_e0)
+        var val_ty = self.mctx.instantiate_mvars(self.ks, val_ty0)
+        var fv = self.push_local_let(nd.text_val, val_ty, val_e)
         self.propagate_rec_rule_alias(val_e, fv)
         let (body_e0, body_ty0) = self.elab_term(arena, nd.c, expected)?
         discard self.solve_pending_insts()?
-        let body_e = self.mctx.instantiate_mvars(self.ks, body_e0)
-        let body_ty = self.mctx.instantiate_mvars(self.ks, body_ty0)
+        var body_e = self.mctx.instantiate_mvars(self.ks, body_e0)
+        var body_ty = self.mctx.instantiate_mvars(self.ks, body_ty0)
+        // Lean 4 `OfNat` defaulting: if untyped `let v := if c then 1 else 0; body` defaulted `v : Nat`
+        // and EVERY occurrence of `v` in `body` was coerced via `Int.ofNat v`, re-elaborate `v` at `Int`.
+        if !nd.flag && self.is_poly_nat_lit_term(arena, nd.b) {
+            let vtw = self.mctx.whnf_meta_core(self.ks, val_ty, 0)
+            let vnd = self.ks.exprs.node(vtw)
+            if vnd.tag == Const && NameId.from(vnd.a.as(Int)) == self.ks.wk.nat {
+                let ofnat_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.ofNat"))
+                let fve_c = self.ks.exprs.mk_fvar(fv)
+                let coerced_fv = self.ks.exprs.mk_app(ofnat_c, fve_c)
+                var cnt_c = 0
+                let stripped = replace_expr_id(self.ks, body_e, coerced_fv, ofnat_c, cnt_c, 0)
+                if cnt_c > 0 && self.ks.exprs.abstract_fvars(stripped, [fv]) == stripped {
+                    while self.rec_rules.len() > saved_recs { discard self.rec_rules.pop() }
+                    self.pop_locals(saved_len)
+                    self.mctx.restore(mctx_snap)
+                    self.pending_insts = saved_pending
+                    let int_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int"))
+                    let (ve2, vt2) = self.elab_term(arena, nd.b, Some(int_c))?
+                    val_e = ve2; val_ty = vt2
+                    fv = self.push_local_let(nd.text_val, val_ty, val_e)
+                    self.propagate_rec_rule_alias(val_e, fv)
+                    let (be2, bt2) = self.elab_term(arena, nd.c, expected)?
+                    discard self.solve_pending_insts()?
+                    body_e = self.mctx.instantiate_mvars(self.ks, be2)
+                    body_ty = self.mctx.instantiate_mvars(self.ks, bt2)
+                }
+            }
+        }
         while self.rec_rules.len() > saved_recs { discard self.rec_rules.pop() }
         self.pop_locals(saved_len)
         let nm = self.ks.names.intern_dotted(nd.text_val)
@@ -295,8 +339,8 @@ impl Elaborator {
             return self.coerce_to_expected(res, tty, expected, nd.line, nd.col)
         }
         let (te, tty, ee) = if expected.is_none()
-            && arena.term(nd.b).kind == TmNatLit
-            && arena.term(nd.c).kind != TmNatLit
+            && ((arena.term(nd.b).kind == TmNatLit && arena.term(nd.c).kind != TmNatLit)
+            || arena.term(nd.b).kind == TmDotIdent)
         {
             let (e1, ety) = self.elab_term(arena, nd.c, None)?
             let (t1, _) = self.elab_term(arena, nd.b, Some(ety))?
@@ -801,18 +845,16 @@ impl Elaborator {
         inout self,
         arena AstArena,
         tid TermId,
-        expected Option[ExprId],
+        expected Option[ExprId]
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
         let (a_e0, a_ty) = self.elab_term(arena, nd.a, None)?
         let a_e = self.coerce_bool_to_prop_if_bool(a_e0, a_ty)
         let (b_e0, b_ty) = self.elab_term(arena, nd.b, None)?
         let b_e = self.coerce_bool_to_prop_if_bool(b_e0, b_ty)
-        let u1 = self.ensure_sort_u(a_e)?
-        let u2 = self.ensure_sort_u(b_e)?
-        let im = self.ks.levels.mk_imax(u1, u2)
+        let u1 = self.ensure_sort_u(a_e)?; let u2 = self.ensure_sort_u(b_e)?
         let arr = self.ks.exprs.mk_forall(self.ks.names.anon(), a_e, b_e, Default)
-        let sty = self.ks.exprs.mk_sort(im, self.ks.levels)
+        let sty = self.ks.exprs.mk_sort(self.ks.levels.mk_imax(u1, u2), self.ks.levels)
         self.coerce_to_expected(arr, sty, expected, nd.line, nd.col)
     }
 
@@ -820,14 +862,11 @@ impl Elaborator {
         inout self,
         arena AstArena,
         tid TermId,
-        expected Option[ExprId],
+        expected Option[ExprId]
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
         let saved_len = self.local_vars.len()
-        var fvs List[FVarId] = []
-        var nms List[NameId] = []
-        var tys List[ExprId] = []
-        var bis List[BinderInfo] = []
+        var fvs List[FVarId] = []; var nms List[NameId] = []; var tys List[ExprId] = []; var bis List[BinderInfo] = []
         for _, bid in nd.binders {
             let bn = arena.binder(bid)
             var shared_ty = ExprId.from(0)
@@ -836,20 +875,15 @@ impl Elaborator {
                 shared_ty = self.coerce_bool_to_prop_if_bool(te, tety)
             }
             for _, vnm in bn.names {
-                let vty = if bn.has_ty {
-                    shared_ty
-                } else {
+                let vty = if bn.has_ty { shared_ty } else {
                     let lctx = self.build_lctx_named()
                     let (_, u) = self.mctx.mk_lmvar(self.ks)
                     let su = self.ks.exprs.mk_sort(u, self.ks.levels)
                     let (_, me) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, su)
                     me
                 }
-                let fv = self.push_local_bi(vnm, vty, bn.bi)
-                fvs.push(fv)
-                nms.push(self.ks.names.intern_dotted(vnm))
-                tys.push(vty)
-                bis.push(bn.bi)
+                fvs.push(self.push_local_bi(vnm, vty, bn.bi))
+                nms.push(self.ks.names.intern_dotted(vnm)); tys.push(vty); bis.push(bn.bi)
             }
         }
         let (body0, bty) = self.elab_term(arena, nd.a, None)?
