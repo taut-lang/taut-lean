@@ -680,8 +680,6 @@ theorem Nat.dvd_gcdFuel (fuel a b d : Nat) (hfb : Nat.le b fuel) (ha : Nat.dvd d
           | intro kb hkb =>
             refine ⟨Nat.sub ka (Nat.mul kb (Nat.div a (Nat.succ b'))), ?_⟩
             rw [Nat.mul_sub, ← Nat.mul_assoc, ← hka, ← hkb]
-            have hda := Nat.div_add_mod a (Nat.succ b')
-            omega
       exact ih (Nat.succ b') (Nat.mod a (Nat.succ b')) hfk hb hrm
 
 theorem Nat.dvd_gcd {d a b : Nat} (ha : Nat.dvd d a) (hb : Nat.dvd d b) : Nat.dvd d (Nat.gcd a b) :=
