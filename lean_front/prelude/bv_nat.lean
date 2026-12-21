@@ -23,6 +23,10 @@ theorem Nat.mul_lt_mul_of_pos_right {a b c : Nat} (h : Nat.lt a b) (hc : Nat.lt 
   have h2 : Nat.lt (Nat.mul a c) (Nat.add (Nat.mul a c) c) := Nat.add_le_add_left hc (Nat.mul a c)
   exact Nat.le_trans h2 h1
 
+theorem Nat.mul_lt_mul_of_pos_left {a b c : Nat} (h : Nat.lt a b) (hc : Nat.lt 0 c) : Nat.lt (Nat.mul c a) (Nat.mul c b) := by
+  rw [Nat.mul_comm c a, Nat.mul_comm c b]
+  exact Nat.mul_lt_mul_of_pos_right h hc
+
 theorem Nat.pow_succ' (a n : Nat) : Nat.pow a (Nat.succ n) = Nat.mul a (Nat.pow a n) := by
   dsimp only [Nat.pow]
   exact Nat.mul_comm (Nat.pow a n) a
@@ -82,6 +86,11 @@ theorem Nat.add_mul_div_right (x y : Nat) {z : Nat} (H : Nat.lt 0 z) :
     Nat.div (Nat.add x (Nat.mul y z)) z = Nat.add (Nat.div x z) y := by
   rw [Nat.mul_comm y z]
   exact Nat.add_mul_div_left x y H
+
+theorem Nat.add_div_right (x : Nat) {z : Nat} (H : Nat.lt 0 z) :
+    Nat.div (Nat.add x z) z = Nat.add (Nat.div x z) 1 := by
+  have h1 : Nat.add x z = Nat.add x (Nat.mul 1 z) := by rw [Nat.one_mul]
+  rw [h1, Nat.add_mul_div_right x 1 H]
 
 theorem Nat.mul_add_mod (a b c : Nat) :
     Nat.mod (Nat.add (Nat.mul a b) c) a = Nat.mod c a := by
@@ -603,3 +612,265 @@ theorem Int.le_ediv_of_mul_le {a b c : Int} (hb : Int.lt (Int.ofNat 0) b) (h : I
     rw [Int.mul_comm c (Int.ofNat bn)] at h
     exact Int.le_ediv_of_mul_le_nat hb h
   | negSucc bn => intro hb _; exfalso; exact Bool.false_ne_true hb
+
+def Nat.gcdFuel (fuel a b : Nat) : Nat :=
+  match fuel with
+  | 0 => a
+  | Nat.succ k =>
+    match b with
+    | 0 => a
+    | Nat.succ b' => Nat.gcdFuel k (Nat.succ b') (Nat.mod a (Nat.succ b'))
+
+def Nat.gcd (a b : Nat) : Nat := Nat.gcdFuel b a b
+
+def Nat.Coprime (a b : Nat) : Prop := Nat.gcd a b = 1
+
+theorem Nat.gcdFuel_dvd_both (fuel a b : Nat) (hfb : Nat.le b fuel) :
+    Nat.dvd (Nat.gcdFuel fuel a b) a ∧ Nat.dvd (Nat.gcdFuel fuel a b) b := by
+  revert hfb; revert b; revert a
+  induction fuel with
+  | zero =>
+    intro a b hfb
+    have hb0 : b = 0 := by omega
+    rw [hb0]
+    exact ⟨Nat.dvd_refl a, ⟨0, rfl⟩⟩
+  | succ k ih =>
+    intro a b hfb
+    cases b with
+    | zero => exact ⟨Nat.dvd_refl a, ⟨0, rfl⟩⟩
+    | succ b' =>
+      dsimp only [Nat.gcdFuel]
+      have hpos : Nat.lt 0 (Nat.succ b') := rfl
+      have hlt : Nat.lt (Nat.mod a (Nat.succ b')) (Nat.succ b') := Nat.mod_lt a hpos
+      have hfk : Nat.le (Nat.mod a (Nat.succ b')) k := by omega
+      have hrec := ih (Nat.succ b') (Nat.mod a (Nat.succ b')) hfk
+      have hd1 : Nat.dvd (Nat.gcdFuel k (Nat.succ b') (Nat.mod a (Nat.succ b'))) (Nat.mul (Nat.succ b') (Nat.div a (Nat.succ b'))) :=
+        Nat.dvd_trans hrec.1 (Nat.dvd_mul_right (Nat.succ b') (Nat.div a (Nat.succ b')))
+      have hdsum : Nat.dvd (Nat.gcdFuel k (Nat.succ b') (Nat.mod a (Nat.succ b'))) (Nat.add (Nat.mul (Nat.succ b') (Nat.div a (Nat.succ b'))) (Nat.mod a (Nat.succ b'))) :=
+        Nat.dvd_add hd1 hrec.2
+      rw [Nat.div_add_mod] at hdsum
+      exact ⟨hdsum, hrec.1⟩
+
+theorem Nat.gcd_dvd_left (a b : Nat) : Nat.dvd (Nat.gcd a b) a :=
+  (Nat.gcdFuel_dvd_both b a b (Nat.le_refl b)).1
+
+theorem Nat.gcd_dvd_right (a b : Nat) : Nat.dvd (Nat.gcd a b) b :=
+  (Nat.gcdFuel_dvd_both b a b (Nat.le_refl b)).2
+
+theorem Nat.dvd_gcdFuel (fuel a b d : Nat) (hfb : Nat.le b fuel) (ha : Nat.dvd d a) (hb : Nat.dvd d b) :
+    Nat.dvd d (Nat.gcdFuel fuel a b) := by
+  revert hb; revert ha; revert hfb; revert b; revert a
+  induction fuel with
+  | zero =>
+    intro a b _ ha _
+    exact ha
+  | succ k ih =>
+    intro a b hfb ha hb
+    cases b with
+    | zero => exact ha
+    | succ b' =>
+      dsimp only [Nat.gcdFuel]
+      have hpos : Nat.lt 0 (Nat.succ b') := rfl
+      have hlt : Nat.lt (Nat.mod a (Nat.succ b')) (Nat.succ b') := Nat.mod_lt a hpos
+      have hfk : Nat.le (Nat.mod a (Nat.succ b')) k := by omega
+      have hrm : Nat.dvd d (Nat.mod a (Nat.succ b')) := by
+        cases ha with
+        | intro ka hka =>
+          cases hb with
+          | intro kb hkb =>
+            refine ⟨Nat.sub ka (Nat.mul kb (Nat.div a (Nat.succ b'))), ?_⟩
+            rw [Nat.mul_sub, ← Nat.mul_assoc, ← hka, ← hkb]
+            have hda := Nat.div_add_mod a (Nat.succ b')
+            omega
+      exact ih (Nat.succ b') (Nat.mod a (Nat.succ b')) hfk hb hrm
+
+theorem Nat.dvd_gcd {d a b : Nat} (ha : Nat.dvd d a) (hb : Nat.dvd d b) : Nat.dvd d (Nat.gcd a b) :=
+  Nat.dvd_gcdFuel b a b d (Nat.le_refl b) ha hb
+
+theorem Nat.le_of_dvd {a b : Nat} (hb : Nat.lt 0 b) (hd : Nat.dvd a b) : Nat.le a b := by
+  cases hd with
+  | intro k hk =>
+    cases k with
+    | zero => rw [Nat.mul_zero] at hk; rw [hk] at hb; exfalso; exact Bool.false_ne_true hb
+    | succ k' =>
+      have hle : Nat.le (Nat.mul a 1) (Nat.mul a (Nat.succ k')) := Nat.mul_le_mul_left a (Nat.succ_le_succ (Nat.zero_le k'))
+      rw [Nat.mul_one, ← hk] at hle
+      exact hle
+
+theorem Nat.pos_of_dvd_of_pos {a b : Nat} (hd : Nat.dvd a b) (hb : Nat.lt 0 b) : Nat.lt 0 a := by
+  cases hd with
+  | intro k hk =>
+    cases a with
+    | zero => rw [Nat.zero_mul] at hk; rw [hk] at hb; exfalso; exact Bool.false_ne_true hb
+    | succ a' => exact Nat.succ_le_succ (Nat.zero_le a')
+
+theorem Nat.gcd_le_left {a : Nat} (b : Nat) (h : Nat.lt 0 a) : Nat.le (Nat.gcd a b) a :=
+  Nat.le_of_dvd h (Nat.gcd_dvd_left a b)
+
+theorem Nat.gcd_le_right (a : Nat) {b : Nat} (h : Nat.lt 0 b) : Nat.le (Nat.gcd a b) b :=
+  Nat.le_of_dvd h (Nat.gcd_dvd_right a b)
+
+theorem Nat.gcd_pos_of_pos_left {a : Nat} (b : Nat) (h : Nat.lt 0 a) : Nat.lt 0 (Nat.gcd a b) :=
+  Nat.pos_of_dvd_of_pos (Nat.gcd_dvd_left a b) h
+
+theorem Nat.gcd_pos_of_pos_right (a : Nat) {b : Nat} (h : Nat.lt 0 b) : Nat.lt 0 (Nat.gcd a b) :=
+  Nat.pos_of_dvd_of_pos (Nat.gcd_dvd_right a b) h
+
+theorem Nat.gcd_comm (a b : Nat) : Nat.gcd a b = Nat.gcd b a := by
+  have ha1 : Nat.dvd (Nat.gcd a b) a := Nat.gcd_dvd_left a b
+  have hb1 : Nat.dvd (Nat.gcd a b) b := Nat.gcd_dvd_right a b
+  have ha2 : Nat.dvd (Nat.gcd b a) b := Nat.gcd_dvd_left b a
+  have hb2 : Nat.dvd (Nat.gcd b a) a := Nat.gcd_dvd_right b a
+  have hd12 : Nat.dvd (Nat.gcd a b) (Nat.gcd b a) := Nat.dvd_gcd hb1 ha1
+  have hd21 : Nat.dvd (Nat.gcd b a) (Nat.gcd a b) := Nat.dvd_gcd hb2 ha2
+  cases hg : Nat.gcd a b with
+  | zero =>
+    rw [hg] at ha1 hb1
+    cases ha1 with
+    | intro k1 hk1 =>
+      cases hb1 with
+      | intro k2 hk2 =>
+        rw [Nat.zero_mul] at hk1
+        rw [Nat.zero_mul] at hk2
+        rw [hk1, hk2]
+        rfl
+  | succ g' =>
+    have hpos1 : Nat.lt 0 (Nat.gcd a b) := by
+      rw [hg]
+      rfl
+    have hle1 : Nat.le (Nat.gcd b a) (Nat.gcd a b) := Nat.le_of_dvd hpos1 hd21
+    have hpos2 : Nat.lt 0 (Nat.gcd b a) := Nat.pos_of_dvd_of_pos hd21 hpos1
+    have hle2 : Nat.le (Nat.gcd a b) (Nat.gcd b a) := Nat.le_of_dvd hpos2 hd12
+    rw [← hg]
+    exact Nat.le_antisymm hle2 hle1
+
+theorem Nat.gcdFuel_bezout (fuel a b : Nat) (hfb : Nat.le b fuel) :
+    ∃ x : Int, ∃ y : Int, Int.add (Int.mul (Int.ofNat a) x) (Int.mul (Int.ofNat b) y) = Int.ofNat (Nat.gcdFuel fuel a b) := by
+  revert hfb; revert b; revert a
+  induction fuel with
+  | zero =>
+    intro a b hfb
+    refine ⟨Int.ofNat 1, Int.ofNat 0, ?_⟩
+    rw [Int.mul_one, Int.mul_zero, Int.add_zero]
+  | succ k ih =>
+    intro a b hfb
+    cases b with
+    | zero =>
+      refine ⟨Int.ofNat 1, Int.ofNat 0, ?_⟩
+      rw [Int.mul_one, Int.mul_zero, Int.add_zero]
+    | succ b' =>
+      dsimp only [Nat.gcdFuel]
+      have hpos : Nat.lt 0 (Nat.succ b') := rfl
+      have hlt : Nat.lt (Nat.mod a (Nat.succ b')) (Nat.succ b') := Nat.mod_lt a hpos
+      have hfk : Nat.le (Nat.mod a (Nat.succ b')) k := by omega
+      rcases ih (Nat.succ b') (Nat.mod a (Nat.succ b')) hfk with ⟨x, y, hxy⟩
+      refine ⟨y, Int.sub x (Int.mul (Int.ofNat (Nat.div a (Nat.succ b'))) y), ?_⟩
+      have hda : Int.ofNat a = Int.add (Int.mul (Int.ofNat (Nat.succ b')) (Int.ofNat (Nat.div a (Nat.succ b')))) (Int.ofNat (Nat.mod a (Nat.succ b'))) := by
+        rw [← Int.ofNat_mul, ← Int.ofNat_add, Nat.div_add_mod]
+      rw [hda, Int.add_mul, Int.mul_sub, Int.mul_assoc]
+      rw [← Int.mul_assoc (Int.ofNat (Nat.succ b')) (Int.ofNat (Nat.div a (Nat.succ b'))) y]
+      have hlin : Int.add (Int.add (Int.mul (Int.mul (Int.ofNat (Nat.succ b')) (Int.ofNat (Nat.div a (Nat.succ b')))) y) (Int.mul (Int.ofNat (Nat.mod a (Nat.succ b'))) y)) (Int.sub (Int.mul (Int.ofNat (Nat.succ b')) x) (Int.mul (Int.mul (Int.ofNat (Nat.succ b')) (Int.ofNat (Nat.div a (Nat.succ b')))) y)) = Int.add (Int.mul (Int.ofNat (Nat.succ b')) x) (Int.mul (Int.ofNat (Nat.mod a (Nat.succ b'))) y) := by omega
+      rw [hlin]
+      exact hxy
+
+theorem Nat.Coprime.symm {a b : Nat} (h : Nat.Coprime a b) : Nat.Coprime b a := by
+  dsimp only [Nat.Coprime]
+  rw [Nat.gcd_comm]
+  exact h
+
+theorem Nat.dvd_of_int_mul_eq {a c : Nat} {z : Int} (h : Int.mul (Int.ofNat a) z = Int.ofNat c) : Nat.dvd a c := by
+  cases z with
+  | ofNat k =>
+    refine ⟨k, ?_⟩
+    rw [← Int.ofNat_mul] at h
+    exact Eq.symm (TautLin.ofNat_inj h)
+  | negSucc k =>
+    cases a with
+    | zero =>
+      rw [Int.mul_comm, Int.mul_zero] at h
+      have hc0 : c = 0 := Eq.symm (TautLin.ofNat_inj h)
+      exact ⟨0, hc0⟩
+    | succ a' =>
+      have hneg : Int.lt (Int.mul (Int.ofNat (Nat.succ a')) (Int.negSucc k)) (Int.ofNat 0) := by
+        have hlt1 : Int.lt (Int.negSucc k) (Int.ofNat 0) := by omega
+        have hle1 : Int.lt (Int.mul (Int.ofNat (Nat.succ a')) (Int.negSucc k)) (Int.mul (Int.ofNat (Nat.succ a')) (Int.ofNat 0)) :=
+          Int.mul_lt_mul_ofNat_left (Nat.succ_le_succ (Nat.zero_le a')) hlt1
+        rw [Int.mul_zero] at hle1
+        exact hle1
+      omega
+
+theorem Nat.Coprime.dvd_of_dvd_mul_right {a b c : Nat} (hcop : Nat.Coprime a b) (hd : Nat.dvd a (Nat.mul c b)) : Nat.dvd a c := by
+  rcases Nat.gcdFuel_bezout b a b (Nat.le_refl b) with ⟨x, y, hxy⟩
+  have h1 : Int.add (Int.mul (Int.ofNat a) x) (Int.mul (Int.ofNat b) y) = Int.ofNat 1 := by
+    rw [hxy]; exact congrArg Int.ofNat hcop
+  cases hd with
+  | intro k hk =>
+    have hmul : Int.mul (Int.ofNat c) (Int.add (Int.mul (Int.ofNat a) x) (Int.mul (Int.ofNat b) y)) = Int.ofNat c := by
+      rw [h1, Int.mul_one]
+    rw [Int.mul_add, ← Int.mul_assoc, Int.mul_comm (Int.ofNat c) (Int.ofNat a), Int.mul_assoc] at hmul
+    rw [← Int.mul_assoc (Int.ofNat c) (Int.ofNat b) y, ← Int.ofNat_mul c b, hk, Int.ofNat_mul, Int.mul_assoc] at hmul
+    rw [← Int.mul_add] at hmul
+    exact Nat.dvd_of_int_mul_eq hmul
+
+theorem Nat.Coprime.dvd_of_dvd_mul_left {a b c : Nat} (hcop : Nat.Coprime a b) (hd : Nat.dvd a (Nat.mul b c)) : Nat.dvd a c := by
+  rw [Nat.mul_comm] at hd
+  exact Nat.Coprime.dvd_of_dvd_mul_right hcop hd
+
+theorem Nat.Coprime.mul_left {a b c : Nat} (ha : Nat.Coprime a c) (hb : Nat.Coprime b c) : Nat.Coprime (Nat.mul a b) c := by
+  dsimp only [Nat.Coprime]
+  have hd1 : Nat.dvd (Nat.gcd (Nat.mul a b) c) (Nat.mul a b) := Nat.gcd_dvd_left (Nat.mul a b) c
+  have hd2 : Nat.dvd (Nat.gcd (Nat.mul a b) c) c := Nat.gcd_dvd_right (Nat.mul a b) c
+  have hcop_da : Nat.Coprime (Nat.gcd (Nat.mul a b) c) a := by
+    dsimp only [Nat.Coprime]
+    have h1 : Nat.dvd (Nat.gcd (Nat.gcd (Nat.mul a b) c) a) c := Nat.dvd_trans (Nat.gcd_dvd_left _ _) hd2
+    have h2 : Nat.dvd (Nat.gcd (Nat.gcd (Nat.mul a b) c) a) a := Nat.gcd_dvd_right _ _
+    have h3 : Nat.dvd (Nat.gcd (Nat.gcd (Nat.mul a b) c) a) (Nat.gcd a c) := Nat.dvd_gcd h2 h1
+    rw [ha] at h3
+    have hle := Nat.le_of_dvd (by omega : Nat.lt 0 1) h3
+    have hpos := Nat.pos_of_dvd_of_pos h3 (by omega : Nat.lt 0 1)
+    omega
+  have hdb : Nat.dvd (Nat.gcd (Nat.mul a b) c) b := Nat.Coprime.dvd_of_dvd_mul_left hcop_da hd1
+  have hdbc : Nat.dvd (Nat.gcd (Nat.mul a b) c) (Nat.gcd b c) := Nat.dvd_gcd hdb hd2
+  rw [hb] at hdbc
+  have hle := Nat.le_of_dvd (by omega : Nat.lt 0 1) hdbc
+  have hpos := Nat.pos_of_dvd_of_pos hdbc (by omega : Nat.lt 0 1)
+  omega
+
+theorem Nat.Coprime.mul_right {a b c : Nat} (ha : Nat.Coprime a b) (hb : Nat.Coprime a c) : Nat.Coprime a (Nat.mul b c) :=
+  Nat.Coprime.symm (Nat.Coprime.mul_left (Nat.Coprime.symm ha) (Nat.Coprime.symm hb))
+
+theorem Nat.Coprime.pow_left (m : Nat) {a b : Nat} (h : Nat.Coprime a b) : Nat.Coprime (Nat.pow a m) b := by
+  induction m with
+  | zero =>
+    dsimp only [Nat.Coprime, Nat.pow]
+    have hle := Nat.gcd_le_left b (by omega : Nat.lt 0 1)
+    have hpos := Nat.gcd_pos_of_pos_left b (by omega : Nat.lt 0 1)
+    omega
+  | succ k ih =>
+    dsimp only [Nat.pow]
+    exact Nat.Coprime.mul_left ih h
+
+theorem Nat.Coprime.pow_right (m : Nat) {a b : Nat} (h : Nat.Coprime a b) : Nat.Coprime a (Nat.pow b m) :=
+  Nat.Coprime.symm (Nat.Coprime.pow_left m (Nat.Coprime.symm h))
+
+theorem Nat.testBit_or (a b i : Nat) : Nat.testBit (Nat.lor a b) i = Bool.or (Nat.testBit a i) (Nat.testBit b i) :=
+  Nat.testBit_lor a b i
+
+theorem Nat.eq_of_testBit_eq {a b : Nat} (h : ∀ i : Nat, Nat.testBit a i = Nat.testBit b i) : a = b := by
+  have ha : Nat.lt a (Nat.pow 2 (Nat.add a b)) :=
+    Nat.lt_of_lt_of_le (@Nat.lt_two_pow_self a) (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : a ≤ a + b))
+  have hb : Nat.lt b (Nat.pow 2 (Nat.add a b)) :=
+    Nat.lt_of_lt_of_le (@Nat.lt_two_pow_self b) (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : b ≤ a + b))
+  exact Nat.eq_of_testBit_eq_lt (Nat.add a b) a b ha hb (fun i _ => h i)
+
+theorem Nat.testBit_one (i : Nat) : Nat.testBit 1 i = decide (i = 0) := by
+  cases i with
+  | zero => decide
+  | succ k =>
+    have hlt : Nat.lt 1 (Nat.pow 2 (Nat.succ k)) := by
+      have hp := Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 1 ≤ Nat.succ k)
+      omega
+    rw [Nat.testBit_lt_two_pow hlt]
+    rfl
+
+theorem Nat.div_one (n : Nat) : Nat.div n 1 = n := by omega

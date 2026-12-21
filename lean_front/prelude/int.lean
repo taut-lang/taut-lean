@@ -759,3 +759,355 @@ theorem Int.tdiv_neg (a b : Int) : Int.tdiv a (Int.neg b) = Int.neg (Int.tdiv a 
       | zero => dsimp only [Int.tdiv, Int.neg]; rw [Nat.div_zero]; try rfl
       | succ k => exact Eq.symm (Int.neg_negOfNat (Nat.div (Nat.succ m) (Nat.succ k)))
     | negSucc k => exact Eq.symm (Int.neg_ofNat_eq_negOfNat (Nat.div (Nat.succ m) (Nat.succ k)))
+
+theorem Int.neg_tdiv (a b : Int) : Int.tdiv (Int.neg a) b = Int.neg (Int.tdiv a b) := by
+  cases a with
+  | ofNat m =>
+    cases m with
+    | zero =>
+      cases b with
+      | ofNat n => dsimp only [Int.neg, Int.tdiv]; rw [Nat.zero_div]; try rfl
+      | negSucc n => dsimp only [Int.neg, Int.tdiv]; rw [Nat.zero_div]; try rfl
+    | succ m' =>
+      cases b with
+      | ofNat n =>
+        cases n with
+        | zero => dsimp only [Int.neg, Int.tdiv]; rw [Nat.div_zero]; try rfl
+        | succ k => exact Eq.symm (Int.neg_ofNat_eq_negOfNat (Nat.div (Nat.succ m') (Nat.succ k)))
+      | negSucc k => exact Eq.symm (Int.neg_negOfNat (Nat.div (Nat.succ m') (Nat.succ k)))
+  | negSucc m =>
+    cases b with
+    | ofNat n =>
+      cases n with
+      | zero => dsimp only [Int.neg, Int.tdiv]; rw [Nat.div_zero]; try rfl
+      | succ k => exact Eq.symm (Int.neg_negOfNat (Nat.div (Nat.succ m) (Nat.succ k)))
+    | negSucc k => exact Eq.symm (Int.neg_ofNat_eq_negOfNat (Nat.div (Nat.succ m) (Nat.succ k)))
+
+theorem Nat.lt_trans {n m k : Nat} (h1 : Nat.lt n m) (h2 : Nat.lt m k) : Nat.lt n k :=
+  Nat.le_trans (Nat.le_step h1) h2
+
+theorem List.append_assoc {α : Type} (l₁ l₂ l₃ : List α) :
+    List.append (List.append l₁ l₂) l₃ = List.append l₁ (List.append l₂ l₃) := by
+  induction l₁ with
+  | nil => rfl
+  | cons x xs ih =>
+    dsimp only [List.append]
+    rw [ih]
+
+theorem List.getElem?_append_right {α : Type} {l₁ l₂ : List α} {i : Nat} (h : Nat.le l₁.length i) :
+    List.getElem? (List.append l₁ l₂) i = List.getElem? l₂ (Nat.sub i l₁.length) := by
+  revert h; revert i
+  induction l₁ with
+  | nil =>
+    intro i _
+    rw [Nat.sub_zero]
+    rfl
+  | cons x xs ih =>
+    intro i h
+    cases i with
+    | zero => exfalso; exact Bool.false_ne_true h
+    | succ k =>
+      dsimp only [List.append, List.getElem?, List.length]
+      rw [Nat.sub_succ_succ]
+      exact @ih k h
+
+theorem List.all_eq_true {α : Type} {l : List α} {p : α → Bool} :
+    List.all l p = true ↔ (∀ x : α, List.mem x l → p x = true) := by
+  induction l with
+  | nil =>
+    exact Iff.intro (fun _ _ hm => False.elim hm) (fun _ => rfl)
+  | cons hd tl ih =>
+    dsimp only [List.all]
+    constructor
+    · intro h x hx
+      cases hx with
+      | inl heq =>
+        rw [heq]
+        exact Bool.and_left h
+      | inr htl =>
+        exact ih.mp (Bool.and_right h) x htl
+    · intro h
+      have hhd : p hd = true := h hd (Or.inl rfl)
+      have htl : List.all tl p = true := ih.mpr (fun x hx => h x (Or.inr hx))
+      rw [hhd, htl]
+      rfl
+
+theorem Nat.mul_pos {a b : Nat} (ha : Nat.lt 0 a) (hb : Nat.lt 0 b) : Nat.lt 0 (Nat.mul a b) := by
+  have h1 : Nat.le (Nat.mul 1 1) (Nat.mul a b) :=
+    Nat.le_trans (Nat.mul_le_mul_right 1 ha) (Nat.mul_le_mul_left a hb)
+  exact h1
+
+theorem Nat.pos_of_ne_zero {n : Nat} (h : n ≠ 0) : Nat.lt 0 n := by
+  cases n with
+  | zero => exact False.elim (h rfl)
+  | succ k => exact Nat.succ_le_succ (Nat.zero_le k)
+
+theorem Nat.le_of_mul_le_mul_left {a b c : Nat} (h : Nat.le (Nat.mul c a) (Nat.mul c b)) (hc : Nat.lt 0 c) :
+    Nat.le a b := by
+  cases Nat.le_or_gt a b with
+  | inl hle => exact hle
+  | inr hgt =>
+    have h1 : Nat.le (Nat.mul c (Nat.succ b)) (Nat.mul c a) := Nat.mul_le_mul_left c hgt
+    rw [Nat.mul_succ] at h1
+    have h2 : Nat.lt (Nat.mul c b) (Nat.add (Nat.mul c b) c) := Nat.add_le_add_left hc (Nat.mul c b)
+    exact False.elim (Nat.not_le_of_gt (Nat.le_trans h2 h1) h)
+
+instance instDecidableListMem {α : Type} [inst : DecidableEq α] (x : α) (l : List α) :
+    Decidable (List.mem x l) :=
+  @List.rec α (fun l => Decidable (List.mem x l))
+    (Decidable.isFalse (fun h => h))
+    (fun hd tl ih =>
+      match inst x hd with
+      | Decidable.isTrue h => Decidable.isTrue (Or.inl h)
+      | Decidable.isFalse hne =>
+        match ih with
+        | Decidable.isTrue htl => Decidable.isTrue (Or.inr htl)
+        | Decidable.isFalse hntl =>
+          Decidable.isFalse (fun hm =>
+            match hm with
+            | Or.inl h => hne h
+            | Or.inr h => hntl h))
+    l
+
+theorem dif_pos.{u} {α : Sort u} {c : Prop} [inst : Decidable c] {t : c → α} {e : ¬ c → α} (hc : c) :
+    dite c t e = t hc := by
+  cases inst with
+  | isFalse hnc => exfalso; exact hnc hc
+  | isTrue hc' => rfl
+
+theorem dif_neg.{u} {α : Sort u} {c : Prop} [inst : Decidable c] {t : c → α} {e : ¬ c → α} (hnc : ¬ c) :
+    dite c t e = e hnc := by
+  cases inst with
+  | isFalse hnc' => rfl
+  | isTrue hc => exfalso; exact hnc hc
+
+theorem Nat.succ_pos (n : Nat) : Nat.lt 0 (Nat.succ n) :=
+  Nat.succ_le_succ (Nat.zero_le n)
+
+theorem not_and {a b : Prop} : ¬ (a ∧ b) ↔ (a → ¬ b) :=
+  Iff.intro (fun h ha hb => h (And.intro ha hb)) (fun h hab => h hab.1 hab.2)
+
+theorem List.any_eq_false {α : Type} {l : List α} {p : α → Bool} :
+    List.any l p = false ↔ (∀ x : α, List.mem x l → ¬ (p x = true)) := by
+  induction l with
+  | nil =>
+    exact Iff.intro (fun _ _ hm => False.elim hm) (fun _ => rfl)
+  | cons hd tl ih =>
+    dsimp only [List.any]
+    constructor
+    · intro h x hx
+      cases hhd : p hd with
+      | true =>
+        rw [hhd] at h
+        exact False.elim (Bool.true_ne_false h)
+      | false =>
+        rw [hhd] at h
+        cases hx with
+        | inl heq =>
+          rw [heq, hhd]
+          exact Bool.false_ne_true
+        | inr htl =>
+          exact ih.mp h x htl
+    · intro h
+      have hhd : p hd = false := by
+        cases hb : p hd with
+        | false => rfl
+        | true => exact False.elim (h hd (Or.inl rfl) hb)
+      have htl : List.any tl p = false := ih.mpr (fun x hx => h x (Or.inr hx))
+      rw [hhd, htl]
+      rfl
+
+def List.rangeAux (n : Nat) (acc : List Nat) : List Nat :=
+  @Nat.rec (fun _ => List Nat → List Nat) (fun l => l) (fun k ih l => ih (List.cons k l)) n acc
+
+def List.range (n : Nat) : List Nat := List.rangeAux n List.nil
+
+theorem List.mem_rangeAux (n : Nat) (acc : List Nat) (i : Nat) :
+    List.mem i (List.rangeAux n acc) ↔ (Nat.lt i n ∨ List.mem i acc) := by
+  revert acc
+  induction n with
+  | zero =>
+    intro acc
+    dsimp only [List.rangeAux]
+    constructor
+    · intro h; exact Or.inr h
+    · intro h
+      cases h with
+      | inl hlt => exact False.elim (Bool.false_ne_true hlt)
+      | inr hm => exact hm
+  | succ k ih =>
+    intro acc
+    dsimp only [List.rangeAux]
+    rw [ih (List.cons k acc)]
+    constructor
+    · intro h
+      cases h with
+      | inl hlt => exact Or.inl (Nat.le_step hlt)
+      | inr hm =>
+        cases hm with
+        | inl heq => rw [heq]; exact Or.inl (Nat.le_refl (Nat.succ k))
+        | inr hacc => exact Or.inr hacc
+    · intro h
+      cases h with
+      | inl hlt =>
+        have hle : Nat.le i k := Nat.le_of_succ_le_succ hlt
+        cases Nat.le_or_gt k i with
+        | inl hki => exact Or.inr (Or.inl (Nat.le_antisymm hle hki))
+        | inr hlk => exact Or.inl hlk
+      | inr hacc => exact Or.inr (Or.inr hacc)
+
+theorem List.mem_range {i n : Nat} : List.mem i (List.range n) ↔ Nat.lt i n := by
+  dsimp only [List.range]
+  rw [List.mem_rangeAux]
+  constructor
+  · intro h
+    cases h with
+    | inl hlt => exact hlt
+    | inr hf => exact False.elim hf
+  · intro h; exact Or.inl h
+
+def Int.dvd (a b : Int) : Prop := ∃ c : Int, b = Int.mul a c
+
+instance instDvdInt : Dvd Int := Dvd.mk Int.dvd
+
+def Int.sign (x : Int) : Int :=
+  @Int.rec (fun _ => Int) (fun n => @Nat.rec (fun _ => Int) (Int.ofNat 0) (fun _ _ => Int.ofNat 1) n) (fun _ => Int.negSucc 0) x
+
+theorem Fin.ext {n : Nat} {i j : Fin n} (h : i.val = j.val) : i = j :=
+  Fin.eq_of_val_eq h
+
+theorem Nat.min_def (a b : Nat) : Nat.min a b = if Nat.le a b then a else b := by
+  dsimp only [Nat.min]
+  by_cases h : Nat.le a b
+  · rw [if_pos h]; dsimp only [Nat.le] at h; rw [h]
+  · rw [if_neg h]
+    cases hb : Nat.ble a b with
+    | false => rfl
+    | true => exact False.elim (h hb)
+
+theorem Nat.max_def (a b : Nat) : Nat.max a b = if Nat.le a b then b else a := by
+  dsimp only [Nat.max]
+  by_cases h : Nat.le a b
+  · rw [if_pos h]; dsimp only [Nat.le] at h; rw [h]
+  · rw [if_neg h]
+    cases hb : Nat.ble a b with
+    | false => rfl
+    | true => exact False.elim (h hb)
+
+theorem Int.zero_fdiv (b : Int) : Int.fdiv (Int.ofNat 0) b = Int.ofNat 0 := by
+  cases b with
+  | ofNat n => rfl
+  | negSucc n => rfl
+
+theorem Int.zero_tdiv (b : Int) : Int.tdiv (Int.ofNat 0) b = Int.ofNat 0 := by
+  cases b with
+  | ofNat n => dsimp only [Int.tdiv]; rw [Nat.zero_div]
+  | negSucc n => dsimp only [Int.tdiv]; rw [Nat.zero_div]; try rfl
+
+theorem List.nodup_map {α β : Type} {f : α → β} {l : List α}
+    (hinj : ∀ x y : α, f x = f y → x = y) (h : List.Nodup l) : List.Nodup (List.map f l) := by
+  induction l with
+  | nil => exact True.intro
+  | cons a tl ih =>
+    dsimp only [List.map, List.Nodup]
+    constructor
+    · intro hm
+      cases List.mem_map.mp hm with
+      | intro x hx =>
+        have heq : x = a := hinj x a hx.2
+        rw [heq] at hx
+        exact h.1 hx.1
+    · exact ih h.2
+
+theorem List.nodup_finRange (n : Nat) : List.Nodup (List.finRange n) := by
+  induction n with
+  | zero => exact True.intro
+  | succ k ih =>
+    dsimp only [List.finRange, List.Nodup]
+    constructor
+    · intro hm
+      cases List.mem_map.mp hm with
+      | intro f hf =>
+        have hval : (Fin.mk (Nat.succ f.val) (Nat.succ_le_succ f.isLt)).val = (Fin.mk 0 (Nat.succ_le_succ (Nat.zero_le k))).val := by rw [hf.2]
+        exact Nat.succ_ne_zero f.val hval
+    · refine List.nodup_map ?_ ih
+      intro x y hxy
+      have hv : (Fin.mk (Nat.succ x.val) (Nat.succ_le_succ x.isLt)).val = (Fin.mk (Nat.succ y.val) (Nat.succ_le_succ y.isLt)).val := by rw [hxy]
+      exact Fin.eq_of_val_eq (Nat.congr Nat.pred hv)
+
+theorem List.nodup_append {α : Type} {l₁ l₂ : List α} :
+    List.Nodup (List.append l₁ l₂) ↔ (List.Nodup l₁ ∧ List.Nodup l₂ ∧ ∀ a : α, List.mem a l₁ → ∀ b : α, List.mem b l₂ → a ≠ b) := by
+  induction l₁ with
+  | nil =>
+    constructor
+    · intro h
+      exact And.intro True.intro (And.intro h (fun _ hf => False.elim hf))
+    · intro h; exact h.2.1
+  | cons x xs ih =>
+    dsimp only [List.append, List.Nodup]
+    constructor
+    · intro h
+      have hsub := ih.mp h.2
+      refine And.intro (And.intro (fun hxm => h.1 (List.mem_append.mpr (Or.inl hxm))) hsub.1) (And.intro hsub.2.1 ?_)
+      intro a ha b hb
+      cases ha with
+      | inl hax =>
+        rw [hax]
+        intro hxb
+        rw [hxb] at h
+        exact h.1 (List.mem_append.mpr (Or.inr hb))
+      | inr haxs => exact hsub.2.2 a haxs b hb
+    · intro h
+      refine And.intro ?_ (ih.mpr (And.intro h.1.2 (And.intro h.2.1 (fun a ha b hb => h.2.2 a (Or.inr ha) b hb))))
+      intro hm
+      cases List.mem_append.mp hm with
+      | inl hxs => exact h.1.1 hxs
+      | inr hl2 => exact h.2.2 x (Or.inl rfl) x hl2 rfl
+
+theorem Nat.lt_irrefl (n : Nat) : ¬ (Nat.lt n n) := (Nat.lt_irrefl_iff n).mp
+
+theorem Nat.sub_self (n : Nat) : Nat.sub n n = 0 := Nat.sub_eq_zero_of_le (Nat.le_refl n)
+
+def Int.natAbs (x : Int) : Nat := Int.rec (fun _ => Nat) (fun n => n) (fun n => Nat.succ n) x
+
+theorem not_or {a b : Prop} : ¬ (a ∨ b) ↔ (¬ a ∧ ¬ b) :=
+  Iff.intro
+    (fun h => And.intro (fun ha => h (Or.inl ha)) (fun hb => h (Or.inr hb)))
+    (fun h hor => match hor with | Or.inl ha => h.1 ha | Or.inr hb => h.2 hb)
+
+theorem bne_eq_not_beq {α : Type} [BEq α] (a b : α) : bne a b = Bool.not (BEq.beq a b) := rfl
+
+theorem bne_self_eq_false {α : Type} [BEq α] [LawfulBEq α] (a : α) : bne a a = false :=
+  congrArg Bool.not (beq_self_eq_true a)
+
+theorem beq_eq_decide {α : Type} [BEq α] [LawfulBEq α] [DecidableEq α] (a b : α) :
+    BEq.beq a b = decide (a = b) := by
+  by_cases h : a = b
+  · rw [decide_eq_true h]
+    exact beq_iff_eq.mpr h
+  · rw [decide_eq_false h]
+    exact beq_eq_false_iff_ne.mpr h
+
+theorem Nat.beq_eq_decide (a b : Nat) : Nat.beq a b = decide (a = b) := by
+  by_cases h : a = b
+  · rw [decide_eq_true h, h]; exact Nat.beq_refl b
+  · rw [decide_eq_false h]
+    cases hb : Nat.beq a b with
+    | false => rfl
+    | true => exfalso; exact h (Nat.eq_of_beq_core a b hb)
+
+theorem Nat.beq_inst_eq_decide (a b : Nat) : @BEq.beq Nat instBEqNat a b = decide (a = b) :=
+  Nat.beq_eq_decide a b
+
+theorem Int.sub_eq_add_neg (a b : Int) : Int.sub a b = Int.add a (Int.neg b) := rfl
+
+def Bool.noConfusionType.{u} (P : Sort u) (v1 v2 : Bool) : Sort u :=
+  @Bool.rec (fun _ => Sort u)
+    (@Bool.rec (fun _ => Sort u) (P → P) P v2)
+    (@Bool.rec (fun _ => Sort u) P (P → P) v2)
+    v1
+
+def Bool.noConfusion.{u} {P : Sort u} {v1 v2 : Bool} (h : v1 = v2) : Bool.noConfusionType P v1 v2 :=
+  @Eq.rec Bool v1 (fun x _ => Bool.noConfusionType P v1 x)
+    (@Bool.rec (fun b => Bool.noConfusionType P b b) (fun p => p) (fun p => p) v1)
+    v2 h

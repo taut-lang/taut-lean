@@ -3,14 +3,9 @@
 // `simp_all`, and 1-step `Iff` `rw` Tactic Engine.
 
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
-import taut_lean.lean_kernel.{ExprTag, DeclKind}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat, IntCache}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, TAG_SORT, TAG_BVAR, TAG_STR_VAL, TAG_CONST, TAG_LET}
 import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, InstanceSynth, replace_expr_id}
-
-pure fn simp_nf_contains(nf List[Int], raw Int) Bool {
-    for _, v in nf { if v == raw { return true } }
-    false
-}
 
 impl Elaborator {
     /// Top-down + bottom-up equality simplifier returning `Some((e', pf : e = e'))` when `e` changed.
@@ -19,24 +14,34 @@ impl Elaborator {
         arena AstArena,
         inout ts TacticState,
         lctx MetaLocalCtx,
-        rules List[SimpRule],
+        ridx SimpRuleIndex,
         unfold_nms List[NameId],
         skip_fv Int,
         e0 ExprId,
         allow_ground Bool,
         disch_tac Option[TacId],
-        inout nf_cache List[Int],
+        inout nf_cache IntCache,
         depth Int,
     ) Option[(ExprId, ExprId)] {
         if depth > 36 { return None }
         var cur = ts.mctx.instantiate_mvars(self.ks, e0)
-        if simp_nf_contains(nf_cache, cur.raw()) { return None }
-        let nd0 = self.ks.exprs.node(cur)
-        if nd0.tag.match(Sort | BVar | StrVal) { return None }
+        if nf_cache.get(cur.raw()) >= 0 { return None }
+        let tag0 = self.ks.exprs.tag_code(cur)
+        if tag0.match(TAG_SORT | TAG_BVAR | TAG_STR_VAL) { return None }
         var pf_opt Option[ExprId] = None
         var changed = false
         if unfold_nms.len() > 0 {
-            let u1 = zeta_unfold_lctx(ts.mctx, self.ks, lctx, cur, unfold_nms, 0)
+            let u1 = if depth == 0 {
+                zeta_unfold_lctx(ts.mctx, self.ks, lctx, cur, unfold_nms, 0)
+            } else {
+                simp_unfold_root_only(self.ks, lctx, cur, unfold_nms)
+            }
+            if u1 != cur {
+                cur = u1
+                changed = true
+            }
+        } else if self.ks.exprs.tag_code(cur) == TAG_LET {
+            let u1 = zeta_unfold_lctx(ts.mctx, self.ks, lctx, cur, [], 0)
             if u1 != cur {
                 cur = u1
                 changed = true
@@ -55,22 +60,16 @@ impl Elaborator {
                 }
                 None => {}
             }
-            var hit = false
-            for _, r in rules {
-                if r.is_iff || (skip_fv >= 0 && r.src_fv == skip_fv) { continue }
-                match self.simp_try_rule_root(arena, ts, lctx, r, cur, disch_tac) {
-                    Some((next_e, step_pf)) => {
-                        pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, step_pf)
-                        cur = next_e
-                        changed = true
-                        hit = true
-                        break
-                    }
-                    None => {}
+            match self.simp_try_rules_at_root(arena, ts, lctx, ridx, false, skip_fv, cur, disch_tac) {
+                Some((next_e, step_pf)) => {
+                    pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, step_pf)
+                    cur = next_e
+                    changed = true
+                    top_step = wrapping { top_step + 1 }
+                    continue
                 }
+                None => break
             }
-            if !hit { break }
-            top_step = wrapping { top_step + 1 }
         }
         // Phase 2: Simplify `decide` / `ite` conditions via 0-axiom `Iff` congruence
         var sub_changed = false
@@ -79,38 +78,30 @@ impl Elaborator {
         var ehnm0 = ""
         if ehnd0.tag == Const {
             ehnm0 = self.ks.names.format(NameId.from(ehnd0.a.as(Int)))
-            if ehnm0.match("decide" | "Nat.testBit") && !self.ks.exprs.has_fvar(cur) {
-                let cw = ts.mctx.whnf_meta(self.ks, cur)
-                let cnd = self.ks.exprs.node(cw)
-                if cnd.tag == Const {
-                    let cnm = NameId.from(cnd.a.as(Int))
-                    if cnm == self.ks.wk.bool_true || cnm == self.ks.wk.bool_false {
-                        let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
-                        let refl_c = self.ks.exprs.mk_const(
-                            self.ks.wk.eq_refl,
-                            [self.ks.levels.mk_nat(1)],
-                            self.ks.levels
-                        )
-                        let rpf = self.ks.exprs.mk_apps(refl_c, [bool_c, cw])
+            if ehnm0.match("decide" | "Nat.testBit" | "BitVec.getLsbD") && !self.ks.exprs.has_fvar(cur) {
+                match self.simp_try_fold_ground_bool(ts, cur) {
+                    Some((cw, rpf)) => {
                         pf_opt = self.simp_chain_eq(ts, cur, cw, pf_opt, rpf)
-                        cur = cw; changed = true; sub_changed = true
-                        ehnm0 = ""
+                        cur = cw; changed = true; sub_changed = true; ehnm0 = ""
                     }
+                    None => {}
+                }
+            } else if allow_ground && ehnm0.match("Nat.pow" | "HPow.hPow")
+                && !self.ks.exprs.has_fvar(cur) && !self.ks.exprs.has_mvar(cur)
+            {
+                match self.simp_try_fold_ground_nat_pow(ts, cur) {
+                    Some((nv, rpf)) => {
+                        pf_opt = self.simp_chain_eq(ts, cur, nv, pf_opt, rpf)
+                        cur = nv; changed = true; sub_changed = true; ehnm0 = ""
+                    }
+                    None => {}
                 }
             }
             if ehnm0 == "decide" && eargs0.len() == 2 {
                 let p0 = eargs0[0]
                 match self.simp_prop_term(
-                    arena,
-                    ts,
-                    lctx,
-                    rules,
-                    unfold_nms,
-                    skip_fv,
-                    p0,
-                    allow_ground,
-                    disch_tac,
-                    wrapping { depth + 1 }
+                    arena, ts, lctx, ridx, unfold_nms, skip_fv, p0, allow_ground, disch_tac, nf_cache,
+                    wrapping { depth + 1 },
                 ) {
                     Some((p1, iff_pf)) => {
                         let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
@@ -141,16 +132,8 @@ impl Elaborator {
             } else if ehnm0 == "ite" && eargs0.len() == 5 {
                 let p0 = eargs0[1]
                 match self.simp_prop_term(
-                    arena,
-                    ts,
-                    lctx,
-                    rules,
-                    unfold_nms,
-                    skip_fv,
-                    p0,
-                    allow_ground,
-                    disch_tac,
-                    wrapping { depth + 1 }
+                    arena, ts, lctx, ridx, unfold_nms, skip_fv, p0, allow_ground, disch_tac, nf_cache,
+                    wrapping { depth + 1 },
                 ) {
                     Some((p1, iff_pf)) => {
                         let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
@@ -178,8 +161,117 @@ impl Elaborator {
                                 cur = next_e
                                 changed = true
                                 sub_changed = true
+                                // Collapse `ite True`/`ite False` immediately BEFORE touching the dead branch (even in `simp only`)!
+                                if self.ks.exprs.tag_code(p1) == TAG_CONST {
+                                    let coll_opt = match self.simp_collapse_ite_const(
+                                        u,
+                                        eargs0[0],
+                                        p1,
+                                        inst1,
+                                        eargs0[3],
+                                        eargs0[4]
+                                    ) {
+                                        Some(pair) => Some(pair)
+                                        None => self.simp_try_rules_at_root(arena, ts, lctx, ridx, false, skip_fv, cur, disch_tac)
+                                    }
+                                    match coll_opt {
+                                        Some((collapsed, c_pf)) => {
+                                            pf_opt = self.simp_chain_eq(ts, cur, collapsed, pf_opt, c_pf)
+                                            cur = collapsed
+                                            match self.simp_eq_term(
+                                                arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground,
+                                                disch_tac, nf_cache, wrapping { depth + 1 },
+                                            ) {
+                                                Some((fin_e, fin_pf)) => {
+                                                    pf_opt = self.simp_chain_eq(ts, cur, fin_e, pf_opt, fin_pf)
+                                                    cur = fin_e
+                                                }
+                                                None => {}
+                                            }
+                                            nf_cache.set(cur.raw(), 1)
+                                            return match pf_opt {
+                                                Some(p) => Some((cur, p))
+                                                None => None
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
                             }
                             None => {}
+                        }
+                    }
+                    None => {}
+                }
+            } else if ehnm0 == "dite" && eargs0.len() == 5 {
+                let p0 = eargs0[1]
+                match self.simp_prop_term(
+                    arena, ts, lctx, ridx, unfold_nms, skip_fv, p0, allow_ground, disch_tac, nf_cache,
+                    wrapping { depth + 1 },
+                ) {
+                    Some((p1, iff_pf)) => if self.ks.exprs.tag_code(p1) == TAG_CONST {
+                        let p1_nm = self.ks.names.format(NameId.from(self.ks.exprs.field_a(p1)))
+                        let us = self.ks.exprs.const_levels(eh0)
+                        let u = if us.len() > 0 { us[0] } else { self.ks.levels.mk_nat(1) }
+                        if p1_nm == "True" && self.ks.env.has_decl(self.ks.names.intern_dotted("dif_pos")) {
+                            let mpr_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.mpr"))
+                            let ti_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True.intro"))
+                            let hc = self.ks.exprs.mk_apps(mpr_c, [p0, p1, iff_pf, ti_c])
+                            let dp_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("dif_pos"),
+                                [u],
+                                self.ks.levels
+                            )
+                            let step_pf = self.ks.exprs.mk_apps(dp_c, [eargs0[0], p0, eargs0[2], eargs0[3], eargs0[4], hc])
+                            let b_fn = eargs0[3]
+                            let next_e = if self.ks.exprs.node(b_fn).tag == Lam {
+                                self.ks.exprs.instantiate1(ExprId.from(self.ks.exprs.field_b(b_fn)), hc)
+                            } else {
+                                self.ks.exprs.mk_app(b_fn, hc)
+                            }
+                            pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, step_pf)
+                            cur = next_e; changed = true
+                            match self.simp_eq_term(
+                                arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground,
+                                disch_tac, nf_cache, wrapping { depth + 1 },
+                            ) {
+                                Some((fin_e, fin_pf)) => {
+                                    pf_opt = self.simp_chain_eq(ts, cur, fin_e, pf_opt, fin_pf)
+                                    cur = fin_e
+                                }
+                                None => {}
+                            }
+                            nf_cache.set(cur.raw(), 1)
+                            return match pf_opt { Some(p) => Some((cur, p)) None => None }
+                        } else if p1_nm == "False" && self.ks.env.has_decl(self.ks.names.intern_dotted("dif_neg")) {
+                            let mp_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.mp"))
+                            let hnc = self.ks.exprs.mk_apps(mp_c, [p0, p1, iff_pf])
+                            let dn_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("dif_neg"),
+                                [u],
+                                self.ks.levels
+                            )
+                            let step_pf = self.ks.exprs.mk_apps(dn_c, [eargs0[0], p0, eargs0[2], eargs0[3], eargs0[4], hnc])
+                            let b_fn = eargs0[4]
+                            let next_e = if self.ks.exprs.node(b_fn).tag == Lam {
+                                self.ks.exprs.instantiate1(ExprId.from(self.ks.exprs.field_b(b_fn)), hnc)
+                            } else {
+                                self.ks.exprs.mk_app(b_fn, hnc)
+                            }
+                            pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, step_pf)
+                            cur = next_e; changed = true
+                            match self.simp_eq_term(
+                                arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground,
+                                disch_tac, nf_cache, wrapping { depth + 1 },
+                            ) {
+                                Some((fin_e, fin_pf)) => {
+                                    pf_opt = self.simp_chain_eq(ts, cur, fin_e, pf_opt, fin_pf)
+                                    cur = fin_e
+                                }
+                                None => {}
+                            }
+                            nf_cache.set(cur.raw(), 1)
+                            return match pf_opt { Some(p) => Some((cur, p)) None => None }
                         }
                     }
                     None => {}
@@ -240,17 +332,8 @@ impl Elaborator {
                 }
                 if !skip_arg {
                     match self.simp_eq_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        a0,
-                        allow_ground,
-                        disch_tac,
-                        nf_cache,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, a0, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     ) {
                         Some((a1, pf_a)) => match self.simp_congr_arg(ts, prefix_f, a0, a1, pf_a) {
                             Some(base_pf) => {
@@ -294,17 +377,8 @@ impl Elaborator {
         } else if nd.tag == Proj {
             let inner0 = ExprId.from(nd.a.as(Int))
             match self.simp_eq_term(
-                arena,
-                ts,
-                lctx,
-                rules,
-                unfold_nms,
-                skip_fv,
-                inner0,
-                allow_ground,
-                disch_tac,
-                nf_cache,
-                wrapping { depth + 1 }
+                arena, ts, lctx, ridx, unfold_nms, skip_fv, inner0, allow_ground, disch_tac, nf_cache,
+                wrapping { depth + 1 },
             ) {
                 Some((inner1, pf_in)) => {
                     let s_nm = NameId.from(nd.b.as(Int))
@@ -332,7 +406,7 @@ impl Elaborator {
             }
         } else if nd.tag == Lam {
             match self.simp_lam_body(
-                arena, ts, lctx, rules, unfold_nms, skip_fv, cur, allow_ground, disch_tac, depth,
+                arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground, disch_tac, depth,
             ) {
                 Some((next_lam, lam_pf)) => {
                     pf_opt = self.simp_chain_eq(ts, cur, next_lam, pf_opt, lam_pf)
@@ -357,33 +431,17 @@ impl Elaborator {
                     }
                     None => {}
                 }
-                var hit = false
-                for _, r in rules {
-                    if r.is_iff || (skip_fv >= 0 && r.src_fv == skip_fv) { continue }
-                    match self.simp_try_rule_root(arena, ts, lctx, r, cur, disch_tac) {
-                        Some((next_e, step_pf)) => {
-                            pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, step_pf)
-                            cur = next_e
-                            changed = true
-                            hit = true
-                            break
-                        }
-                        None => {}
+                match self.simp_try_rules_at_root(arena, ts, lctx, ridx, false, skip_fv, cur, disch_tac) {
+                    Some((next_e, step_pf)) => {
+                        pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, step_pf)
+                        cur = next_e
+                        changed = true
                     }
+                    None => break
                 }
-                if !hit { break }
                 match self.simp_eq_term(
-                    arena,
-                    ts,
-                    lctx,
-                    rules,
-                    unfold_nms,
-                    skip_fv,
-                    cur,
-                    allow_ground,
-                    disch_tac,
-                    nf_cache,
-                    wrapping { depth + 1 }
+                    arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground, disch_tac, nf_cache,
+                    wrapping { depth + 1 },
                 ) {
                     Some((sub_e, sub_pf)) => {
                         pf_opt = self.simp_chain_eq(ts, cur, sub_e, pf_opt, sub_pf)
@@ -395,10 +453,10 @@ impl Elaborator {
             }
         }
         if !changed {
-            nf_cache.push(cur.raw())
+            nf_cache.set(cur.raw(), 1)
             return None
         }
-        nf_cache.push(cur.raw())
+        nf_cache.set(cur.raw(), 1)
         match pf_opt {
             Some(p) => Some((cur, p))
             None => {
@@ -416,19 +474,24 @@ impl Elaborator {
         arena AstArena,
         inout ts TacticState,
         lctx MetaLocalCtx,
-        rules List[SimpRule],
+        ridx SimpRuleIndex,
         unfold_nms List[NameId],
         skip_fv Int,
         p0 ExprId,
         allow_ground Bool,
         disch_tac Option[TacId],
+        inout nf_cache IntCache,
         depth Int,
     ) Option[(ExprId, ExprId)] {
         if depth > 24 { return None }
         var cur = ts.mctx.instantiate_mvars(self.ks, p0)
         var pf_opt Option[ExprId] = None
         var changed = false
-        let u1 = zeta_unfold_lctx(ts.mctx, self.ks, lctx, cur, unfold_nms, 0)
+        let u1 = if depth == 0 {
+            zeta_unfold_lctx(ts.mctx, self.ks, lctx, cur, unfold_nms, 0)
+        } else {
+            simp_unfold_root_only(self.ks, lctx, cur, unfold_nms)
+        }
         if u1 != cur {
             cur = u1
             changed = true
@@ -439,28 +502,12 @@ impl Elaborator {
             let b0 = ExprId.from(cnd.b.as(Int))
             if !self.ks.exprs.has_loose_bvars(b0) && self.simp_is_prop(ts, a0) && self.simp_is_prop(ts, b0) {
                 let ra = self.simp_prop_term(
-                    arena,
-                    ts,
-                    lctx,
-                    rules,
-                    unfold_nms,
-                    skip_fv,
-                    a0,
-                    allow_ground,
-                    disch_tac,
-                    wrapping { depth + 1 }
+                    arena, ts, lctx, ridx, unfold_nms, skip_fv, a0, allow_ground, disch_tac, nf_cache,
+                    wrapping { depth + 1 },
                 )
                 let rb = self.simp_prop_term(
-                    arena,
-                    ts,
-                    lctx,
-                    rules,
-                    unfold_nms,
-                    skip_fv,
-                    b0,
-                    allow_ground,
-                    disch_tac,
-                    wrapping { depth + 1 }
+                    arena, ts, lctx, ridx, unfold_nms, skip_fv, b0, allow_ground, disch_tac, nf_cache,
+                    wrapping { depth + 1 },
                 )
                 if ra.is_some() || rb.is_some() {
                     let (a1, pfa) = match ra { Some(x) => x None => (a0, self.simp_mk_iff_refl(a0)) }
@@ -472,6 +519,64 @@ impl Elaborator {
                     cur = next_e
                     changed = true
                 }
+            } else if !self.ks.exprs.has_loose_bvars(b0) && self.ks.exprs.node(b0).tag == Const && {
+                let b0nd = self.ks.exprs.node(b0)
+                self.ks.names.format(NameId.from(b0nd.a.as(Int))) == "True"
+            } {
+                let true_c = b0
+                let ti = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True.intro"))
+                let ii_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.intro"))
+                let anon = self.ks.names.anon()
+                let fwd = self.ks.exprs.mk_lam(anon, cur, ti, Default)
+                let bwd_in = self.ks.exprs.mk_lam(anon, a0, ti, Default)
+                let bwd = self.ks.exprs.mk_lam(anon, true_c, bwd_in, Default)
+                let step_pf = self.ks.exprs.mk_apps(ii_c, [cur, true_c, fwd, bwd])
+                pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, true_c, pp, step_pf)) None => Some(step_pf) }
+                cur = true_c
+                changed = true
+            } else if self.ks.exprs.has_loose_bvars(b0) || !self.simp_is_prop(ts, a0) {
+                let bnm = NameId.from(cnd.c.as(Int))
+                let bbi = self.ks.exprs.binder_info(cur)
+                let fv = self.ks.lctx.push_decl(a0)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                var lctx1 = lctx
+                lctx1.push_decl(fv, bnm, a0, bbi)
+                let b_open = self.ks.exprs.instantiate1(b0, fve)
+                var nf_sub = IntCache.new(32)
+                match self.simp_prop_term(
+                    arena, ts, lctx1, ridx, unfold_nms, skip_fv, b_open, allow_ground, disch_tac, nf_sub,
+                    wrapping { depth + 1 },
+                ) {
+                    Some((b1_open, iff_pf)) => if !front_expr_eq(self.ks, b_open, b1_open, 0) {
+                        let b1 = self.ks.exprs.abstract_fvars(b1_open, [fv])
+                        let next_e = self.ks.exprs.mk_forall(bnm, a0, b1, bbi)
+                        let mp_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.mp"))
+                        let mpr_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.mpr"))
+                        let ii_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.intro"))
+                        let anon = self.ks.names.anon()
+                        let hf_fv = self.ks.lctx.push_decl(cur)
+                        let hf_e = self.ks.exprs.mk_fvar(hf_fv)
+                        let hf_app = self.ks.exprs.mk_app(hf_e, fve)
+                        let fwd_body = self.ks.exprs.mk_apps(mp_c, [b_open, b1_open, iff_pf, hf_app])
+                        let fwd_abs1 = self.ks.exprs.abstract_fvars(fwd_body, [fv])
+                        let fwd_lam1 = self.ks.exprs.mk_lam(bnm, a0, fwd_abs1, bbi)
+                        let fwd_abs2 = self.ks.exprs.abstract_fvars(fwd_lam1, [hf_fv])
+                        let fwd = self.ks.exprs.mk_lam(anon, cur, fwd_abs2, Default)
+                        let hb_fv = self.ks.lctx.push_decl(next_e)
+                        let hb_e = self.ks.exprs.mk_fvar(hb_fv)
+                        let hb_app = self.ks.exprs.mk_app(hb_e, fve)
+                        let bwd_body = self.ks.exprs.mk_apps(mpr_c, [b_open, b1_open, iff_pf, hb_app])
+                        let bwd_abs1 = self.ks.exprs.abstract_fvars(bwd_body, [fv])
+                        let bwd_lam1 = self.ks.exprs.mk_lam(bnm, a0, bwd_abs1, bbi)
+                        let bwd_abs2 = self.ks.exprs.abstract_fvars(bwd_lam1, [hb_fv])
+                        let bwd = self.ks.exprs.mk_lam(anon, next_e, bwd_abs2, Default)
+                        let step_pf = self.ks.exprs.mk_apps(ii_c, [cur, next_e, fwd, bwd])
+                        pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
+                        cur = next_e
+                        changed = true
+                    }
+                    None => {}
+                }
             }
         } else {
             let (hd, args) = self.ks.exprs.unwind_app(cur)
@@ -482,28 +587,12 @@ impl Elaborator {
                     let a0 = args[0]
                     let b0 = args[1]
                     let ra = self.simp_prop_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        a0,
-                        allow_ground,
-                        disch_tac,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, a0, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     )
                     let rb = self.simp_prop_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        b0,
-                        allow_ground,
-                        disch_tac,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, b0, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     )
                     if ra.is_some() || rb.is_some() {
                         let (a1, pfa) = match ra { Some(x) => x None => (a0, self.simp_mk_iff_refl(a0)) }
@@ -519,16 +608,8 @@ impl Elaborator {
                 } else if hstr == "Not" && args.len() == 1 {
                     let a0 = args[0]
                     match self.simp_prop_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        a0,
-                        allow_ground,
-                        disch_tac,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, a0, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     ) {
                         Some((a1, pfa)) => {
                             let cc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("TautSimp.not_congr"))
@@ -546,19 +627,9 @@ impl Elaborator {
                     var rhs = args[2]
                     let us = self.ks.exprs.const_levels(hd)
                     let u = if us.len() > 0 { us[0] } else { self.ks.levels.mk_nat(1) }
-                    var eq_nf List[Int] = []
                     match self.simp_eq_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        lhs,
-                        allow_ground,
-                        disch_tac,
-                        eq_nf,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, lhs, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     ) {
                         Some((lhs1, pfl)) => {
                             let fv = self.ks.lctx.push_decl(ty)
@@ -574,17 +645,8 @@ impl Elaborator {
                         None => {}
                     }
                     match self.simp_eq_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        rhs,
-                        allow_ground,
-                        disch_tac,
-                        eq_nf,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, rhs, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     ) {
                         Some((rhs1, pfr)) => {
                             let fv = self.ks.lctx.push_decl(ty)
@@ -604,19 +666,9 @@ impl Elaborator {
                     let u1 = self.ks.levels.mk_nat(1)
                     var a0 = args[0]
                     var b0 = args[1]
-                    var rel_nf List[Int] = []
                     match self.simp_eq_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        a0,
-                        allow_ground,
-                        disch_tac,
-                        rel_nf,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, a0, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     ) {
                         Some((a1, pfa)) => {
                             let fv = self.ks.lctx.push_decl(arg_ty)
@@ -632,17 +684,8 @@ impl Elaborator {
                         None => {}
                     }
                     match self.simp_eq_term(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        b0,
-                        allow_ground,
-                        disch_tac,
-                        rel_nf,
-                        wrapping { depth + 1 }
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, b0, allow_ground, disch_tac, nf_cache,
+                        wrapping { depth + 1 },
                     ) {
                         Some((b1, pfb)) => {
                             let fv = self.ks.lctx.push_decl(arg_ty)
@@ -659,7 +702,8 @@ impl Elaborator {
                     }
                 } else if hstr == "Exists" && args.len() == 2 {
                     match self.simp_prop_exists(
-                        arena, ts, lctx, rules, unfold_nms, skip_fv, hd, args[0], args[1], cur, allow_ground, disch_tac, depth,
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, hd, args[0], args[1], cur, allow_ground,
+                        disch_tac, nf_cache, depth,
                     ) {
                         Some((next_e, step_pf)) => {
                             pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
@@ -669,18 +713,7 @@ impl Elaborator {
                     }
                 } else if args.len() >= 1 {
                     match self.simp_prop_general_app(
-                        arena,
-                        ts,
-                        lctx,
-                        rules,
-                        unfold_nms,
-                        skip_fv,
-                        hd,
-                        args,
-                        cur,
-                        allow_ground,
-                        disch_tac,
-                        depth
+                        arena, ts, lctx, ridx, unfold_nms, skip_fv, hd, args, cur, allow_ground, disch_tac, nf_cache, depth,
                     ) {
                         Some((next_e, step_pf)) => {
                             pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
@@ -696,7 +729,7 @@ impl Elaborator {
         var step = 0
         while step < 8 {
             var hit = false
-            match self.simp_try_prop_iota_or_eq_rule(arena, ts, lctx, rules, skip_fv, cur, disch_tac) {
+            match self.simp_try_prop_iota_or_eq_rule(arena, ts, lctx, ridx, skip_fv, cur, disch_tac, nf_cache) {
                 Some((next_e, step_pf)) => {
                     pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
                     cur = next_e
@@ -717,32 +750,20 @@ impl Elaborator {
                 }
             }
             if !hit {
-                for _, r in rules {
-                    if !r.is_iff || (skip_fv >= 0 && r.src_fv == skip_fv) { continue }
-                    match self.simp_try_rule_root(arena, ts, lctx, r, cur, disch_tac) {
-                        Some((next_e, step_pf)) => {
-                            pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
-                            cur = next_e
-                            changed = true
-                            hit = true
-                            break
-                        }
-                        None => {}
+                match self.simp_try_rules_at_root(arena, ts, lctx, ridx, true, skip_fv, cur, disch_tac) {
+                    Some((next_e, step_pf)) => {
+                        pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
+                        cur = next_e
+                        changed = true
+                        hit = true
                     }
+                    None => {}
                 }
             }
             if !hit { break }
             match self.simp_prop_term(
-                arena,
-                ts,
-                lctx,
-                rules,
-                unfold_nms,
-                skip_fv,
-                cur,
-                allow_ground,
-                disch_tac,
-                wrapping { depth + 1 }
+                arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground, disch_tac, nf_cache,
+                wrapping { depth + 1 },
             ) {
                 Some((sub_e, sub_pf)) => {
                     pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, sub_e, pp, sub_pf)) None => Some(sub_pf) }
@@ -777,21 +798,23 @@ impl Elaborator {
             if self.simp_split_and_hyps(ts) { progress = true }
             if self.simp_try_close(ts, true, true) { return Ok(true) }
         }
-        var cached_rules List[SimpRule] = []
+        var cached_ridx = SimpRuleIndex.build(self.ks, [])
         var cached_unfold List[NameId] = []
         var has_cached = false
         let (at_hyps, at_inc_goal, at_star) = split_at_targets(at_target)
+        var nf_cache = IntCache.new(128)
         var round = 0
         while round < 8 && ts.goals.len() > 0 {
             var round_prog = false
-            let (rules, unfold_nms) = if !has_cached || is_simp_all {
-                let collected = self.simp_collect_rules(arena, is_only, is_simp_all, rw_rules, ts)
-                cached_rules = collected.0
+            nf_cache.clear()
+            let (ridx, unfold_nms) = if !has_cached || is_simp_all {
+                let collected = self.simp_collect_rules(arena, is_only, is_simp_all, allow_auto_close, rw_rules, ts)
+                cached_ridx = SimpRuleIndex.build(self.ks, collected.0)
                 cached_unfold = collected.1
                 has_cached = true
-                collected
+                (cached_ridx, cached_unfold)
             } else {
-                (cached_rules, cached_unfold)
+                (cached_ridx, cached_unfold)
             }
             if at_star || is_simp_all {
                 let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
@@ -799,7 +822,7 @@ impl Elaborator {
                     if ts.goals.len() == 0 { return Ok(true) }
                     let hnm = self.ks.names.format(ld.user_name)
                     let ty_i = ts.mctx.instantiate_mvars(self.ks, ld.ty)
-                    if self.simp_one_hyp(arena, ts, rules, unfold_nms, hnm, ld.fvar_id, ty_i, allow_ground, true, disch_tac) {
+                    if self.simp_one_hyp(arena, ts, ridx, unfold_nms, hnm, ld.fvar_id, ty_i, allow_ground, true, disch_tac) {
                         round_prog = true; progress = true
                         if ts.goals.len() == 0 { return Ok(true) }
                     }
@@ -816,7 +839,7 @@ impl Elaborator {
                     match lctx.find_by_fvar(fv) {
                         Some(ld) => {
                             let ty_i = ts.mctx.instantiate_mvars(self.ks, ld.ty)
-                            if self.simp_one_hyp(arena, ts, rules, unfold_nms, hnm, fv, ty_i, allow_ground, false, disch_tac) {
+                            if self.simp_one_hyp(arena, ts, ridx, unfold_nms, hnm, fv, ty_i, allow_ground, false, disch_tac) {
                                 round_prog = true; progress = true
                             }
                         }
@@ -826,14 +849,28 @@ impl Elaborator {
             }
             if ts.goals.len() == 0 { return Ok(true) }
             if at_inc_goal || at_star || is_simp_all {
-                let (rules2, unfold2) = if round_prog && is_simp_all {
-                    self.simp_collect_rules(arena, is_only, is_simp_all, rw_rules, ts)
+                let (ridx2, unfold2) = if round_prog && is_simp_all {
+                    let c2 = self.simp_collect_rules(arena, is_only, is_simp_all, allow_auto_close, rw_rules, ts)
+                    (SimpRuleIndex.build(self.ks, c2.0), c2.1)
                 } else {
-                    (rules, unfold_nms)
+                    (ridx, unfold_nms)
                 }
                 let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
                 let gt = match ts.goal_target(self.ks) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
-                match self.simp_prop_term(arena, ts, lctx, rules2, unfold2, -1, gt, allow_ground, disch_tac, 0) {
+                nf_cache.clear()
+                match self.simp_prop_term(
+                    arena,
+                    ts,
+                    lctx,
+                    ridx2,
+                    unfold2,
+                    -1,
+                    gt,
+                    allow_ground,
+                    disch_tac,
+                    nf_cache,
+                    0
+                ) {
                     Some((new_gt, iff_pf)) => if !front_expr_eq(self.ks, gt, new_gt, 0) {
                         let cur_g = match ts.current_goal() { Ok(g) => g Err(me) => return Err(FrontError.from_meta(me)) }
                         let (new_mid, new_me) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, new_gt)
@@ -853,7 +890,7 @@ impl Elaborator {
         if progress { return Ok(true) }
         // Reflexivity normalization rules (e.g. `Int.ofNat_eq_natCast` where coercion is already canonical)
         if is_only && rw_rules.len() > 0 {
-            for _, sr in cached_rules {
+            for _, sr in cached_ridx.rules {
                 if !sr.is_iff && self.simp_rule_is_refl_noop(ts, sr) { return Ok(true) }
             }
         }

@@ -1,0 +1,737 @@
+// lean_front/tactic_omega_lazy.taut
+// Two-Phase Lazy Sparse LIA Proof Synthesis (Phase-A Pure Numeric `RawLin` +
+// Phase-B Active-Certificate Compaction) — eliminates eager `TautLin` proof construction
+// on unused hypotheses and SAT/Unknown speculative `omega` calls (0 axioms, kernel-checked).
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, VarId, BinderInfo, BigNat, BigInt}
+import taut_lean.formal_core.{
+    LinearTerm, FarkasWeight, OmegaNodeKind, OmegaNode, OmegaCert, OmegaProblem, OmegaResult, OmegaSolver,
+}
+import taut_lean.lean_kernel.{
+    ExprTag, KernelState, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL, TAG_LET, TAG_PROJ, TAG_NAT_VAL,
+}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState}
+
+// =========================================================================
+// 1. Sparse Pure Numeric Linear Forms (`RawLin`) & Lazy Inequality Records
+// =========================================================================
+
+record RawLin {
+    terms List[LinearTerm]
+    cval  BigInt
+}
+
+impl RawLin {
+    pure fn const_val(k BigInt) RawLin {
+        RawLin { terms = [], cval = k }
+    }
+
+    pure fn var_unit(v VarId) RawLin {
+        RawLin { terms = [LinearTerm { var_id = v, coeff = BigInt.one() }], cval = BigInt.zero() }
+    }
+
+    pure fn scale(self, k BigInt) RawLin {
+        if k.is_zero() { return RawLin.const_val(BigInt.zero()) }
+        var out List[LinearTerm] = []
+        for _, t in self.terms {
+            let c = k.mul(t.coeff)
+            if !c.is_zero() { out.push(LinearTerm { var_id = t.var_id, coeff = c }) }
+        }
+        RawLin { terms = out, cval = k.mul(self.cval) }
+    }
+
+    pure fn negate(self) RawLin {
+        var out List[LinearTerm] = []
+        for _, t in self.terms {
+            out.push(LinearTerm { var_id = t.var_id, coeff = t.coeff.negate() })
+        }
+        RawLin { terms = out, cval = self.cval.negate() }
+    }
+
+    pure fn add(self, other RawLin) RawLin {
+        var out = self.terms
+        for _, ot in other.terms {
+            var found = false
+            var i = 0
+            while i < out.len() {
+                if out[i].var_id == ot.var_id {
+                    out[i] = LinearTerm { var_id = ot.var_id, coeff = out[i].coeff.add(ot.coeff) }
+                    found = true
+                    break
+                }
+                i = wrapping { i + 1 }
+            }
+            if !found { out.push(ot) }
+        }
+        var clean List[LinearTerm] = []
+        for _, t in out { if !t.coeff.is_zero() { clean.push(t) } }
+        RawLin { terms = clean, cval = self.cval.add(other.cval) }
+    }
+
+    pure fn sub(self, other RawLin) RawLin {
+        self.add(other.negate())
+    }
+}
+
+enum LazyIneqKind {
+    LazyHypRel
+    LazyHypNotRel
+    LazyEqFwd
+    LazyEqRev
+    LazyNatNonneg
+    LazyDivModEqFwd
+    LazyDivModEqRev
+    LazyDivModRemLt
+    LazyDivModRemNn
+}
+
+record LazyIneqSrc {
+    kind      LazyIneqKind
+    x_raw     ExprId
+    y_raw     ExprId
+    is_nat    Bool
+    is_strict Bool
+    h_pf      ExprId
+    aux_idx   Int
+}
+
+record LazyDiseqSrc {
+    x_raw  ExprId
+    y_raw  ExprId
+    is_nat Bool
+    h_pf   ExprId
+}
+
+// =========================================================================
+// 3. Phase-A Pure Numeric Collection + Phase-B Active-Cert Compaction
+// =========================================================================
+
+impl OmegaProofSynth {
+    pure fn push_lazy_ineq(inout self, la RawLin, lb RawLin, strict Bool, src LazyIneqSrc) {
+        let diff = la.sub(lb)
+        let fr = lb.cval.sub(la.cval)
+        if strict { self.prob.add_lt(diff.terms, fr) } else { self.prob.add_le(diff.terms, fr) }
+        self.lazy_ineqs.push(src)
+    }
+
+    pure fn push_lazy_diseq(inout self, la RawLin, lb RawLin, src LazyDiseqSrc) {
+        let diff = la.sub(lb)
+        let fr = lb.cval.sub(la.cval)
+        self.prob.add_neq(diff.terms, fr)
+        self.lazy_diseqs.push(src)
+    }
+
+    pure fn normalize_raw(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        e0 ExprId,
+        is_nat Bool,
+        depth Int,
+    ) Option[RawLin] {
+        if depth > 48 { return None }
+        let e = mctx.instantiate_mvars(ks, e0)
+        let d1 = wrapping { depth + 1 }
+        match OmegaProofSynth.try_const_bigint(mctx, ks, e, 0) {
+            Some(kv) => return Some(RawLin.const_val(kv))
+            None => {}
+        }
+        if ks.exprs.tag_code(e) == TAG_PROJ {
+            match ks.whnf_core(e) {
+                Ok(red) => if red != e { return self.normalize_raw(mctx, ks, red, is_nat, d1) }
+                Err(_) => {}
+            }
+        }
+        let (h, args) = ks.exprs.unwind_app(e)
+        if ks.exprs.tag_code(h) == TAG_CONST {
+            let nm = NameId.from(ks.exprs.field_a(h))
+            let ns = ks.names.format(nm)
+            if ns == "Subtype.val" && args.len() == 3 {
+                let pr = ks.exprs.mk_proj(ks.names.intern_dotted("Subtype"), 0, args[2])
+                return self.normalize_raw(mctx, ks, pr, is_nat, d1)
+            }
+            if ns == "Int.ofNat" && args.len() == 1 { return self.normalize_raw(mctx, ks, args[0], true, d1) }
+            if nm == ks.wk.nat_succ && args.len() == 1 {
+                let la = match self.normalize_raw(mctx, ks, args[0], true, d1) { Some(v) => v None => return None }
+                return Some(la.add(RawLin.const_val(BigInt.one())))
+            }
+            if ns == "Int.negSucc" && args.len() == 1 {
+                let la = match self.normalize_raw(mctx, ks, args[0], true, d1) { Some(v) => v None => return None }
+                return Some(la.add(RawLin.const_val(BigInt.one())).negate())
+            }
+            if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+                let la = match self.normalize_raw(mctx, ks, args[wrapping { args.len() - 1 }], false, d1) {
+                    Some(v) => v
+                    None => return None
+                }
+                return Some(la.negate())
+            }
+            let n = args.len()
+            if n >= 2 {
+                let a = args[wrapping { n - 2 }]
+                let b = args[wrapping { n - 1 }]
+                if nm == ks.wk.nat_add || ns.match("Int.add" | "HAdd.hAdd" | "Add.add") {
+                    let sub_nat = nm == ks.wk.nat_add || is_nat
+                    let la = match self.normalize_raw(mctx, ks, a, sub_nat, d1) { Some(v) => v None => return None }
+                    let lb = match self.normalize_raw(mctx, ks, b, sub_nat, d1) { Some(v) => v None => return None }
+                    return Some(la.add(lb))
+                }
+                if ns.match("Int.sub" | "HSub.hSub" | "Sub.sub") && !is_nat {
+                    let la = match self.normalize_raw(mctx, ks, a, false, d1) { Some(v) => v None => return None }
+                    let lb = match self.normalize_raw(mctx, ks, b, false, d1) { Some(v) => v None => return None }
+                    return Some(la.sub(lb))
+                }
+                if nm == ks.wk.nat_mul || ns.match("Int.mul" | "HMul.hMul" | "Mul.mul") {
+                    let sub_nat = nm == ks.wk.nat_mul || is_nat
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, a, 0) {
+                        Some(cv) => {
+                            let lb = match self.normalize_raw(mctx, ks, b, sub_nat, d1) { Some(v) => v None => return None }
+                            return Some(lb.scale(cv))
+                        }
+                        None => {}
+                    }
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, b, 0) {
+                        Some(cv) => {
+                            let la = match self.normalize_raw(mctx, ks, a, sub_nat, d1) { Some(v) => v None => return None }
+                            return Some(la.scale(cv))
+                        }
+                        None => {}
+                    }
+                }
+                if ns.match("Int.div" | "Int.ediv" | "Int.mod" | "Int.emod" | "Nat.div" | "Nat.mod" | "HDiv.hDiv" |
+                    "HMod.hMod") {
+                    let sub_nat = ns.match("Nat.div" | "Nat.mod") || is_nat
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, b, 0) {
+                        Some(kv) => if !kv.neg && !kv.mag.is_zero() {
+                            let (qv, rv) = self.intern_divmod_atom_lazy(ks, a, sub_nat, kv.mag)
+                            let is_mod = ns.match("Int.mod" | "Int.emod" | "Nat.mod" | "HMod.hMod")
+                            return Some(RawLin.var_unit(if is_mod { rv } else { qv }))
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let int_e = if is_nat { ks_capp(ks, "Int.ofNat", [e]) } else { e }
+        let vid = self.intern_int_atom(ks, int_e, is_nat, if is_nat { e } else { ExprId.from(0) })
+        Some(RawLin.var_unit(vid))
+    }
+
+    pure fn intern_divmod_atom_lazy(
+        inout self,
+        inout ks KernelState,
+        dividend_e ExprId,
+        is_nat Bool,
+        k BigNat,
+    ) (VarId, VarId) {
+        for _, dm in self.divmods {
+            if dm.divisor.eq(k) && dm.is_nat == is_nat && front_expr_eq(ks, dm.dividend_e, dividend_e, 0) {
+                return (dm.q_var, dm.r_var)
+            }
+        }
+        let dk = if k.is_zero() { BigNat.one() } else { k }
+        let k_nat = ks.exprs.mk_nat_val(dk)
+        let (q_e, r_e, q_nat, r_nat) = if is_nat {
+            let qn = ks_capp(ks, "Nat.div", [dividend_e, k_nat])
+            let rn = ks_capp(ks, "Nat.mod", [dividend_e, k_nat])
+            let qe = ks_capp(ks, "Int.ofNat", [qn])
+            let re = ks_capp(ks, "Int.ofNat", [rn])
+            (qe, re, qn, rn)
+        } else {
+            let k_int = ks_capp(ks, "Int.ofNat", [k_nat])
+            let qi = ks_capp(ks, "Int.div", [dividend_e, k_int])
+            let ri = ks_capp(ks, "Int.mod", [dividend_e, k_int])
+            (qi, ri, ExprId.from(0), ExprId.from(0))
+        }
+        let qv = self.intern_int_atom(ks, q_e, is_nat, q_nat)
+        let rv = self.intern_int_atom(ks, r_e, is_nat, r_nat)
+        self.divmods.push(ProofDivMod { dividend_e, is_nat, divisor = k, q_var = qv, r_var = rv })
+        (qv, rv)
+    }
+
+    pure fn assert_hyp_lazy(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        prop0 ExprId,
+        h_pf ExprId,
+        depth Int,
+    ) {
+        if depth > 64 { return }
+        if ks.exprs.tag_code(prop0) == TAG_CONST {
+            let pnm = NameId.from(ks.exprs.field_a(prop0))
+            if pnm == ks.wk.nat { return }
+        }
+        let p = ks_whnf(mctx, ks, prop0)
+        let (h, args) = ks.exprs.unwind_app(p)
+        if ks.exprs.tag_code(h) != TAG_CONST { return }
+        let nm = NameId.from(ks.exprs.field_a(h))
+        let ns = ks.names.format(nm)
+        let d1 = wrapping { depth + 1 }
+        if ns == "And" && args.len() == 2 {
+            let l_pf = ks_capp(ks, "And.left", [args[0], args[1], h_pf])
+            let r_pf = ks_capp(ks, "And.right", [args[0], args[1], h_pf])
+            self.assert_hyp_lazy(mctx, ks, args[0], l_pf, d1)
+            self.assert_hyp_lazy(mctx, ks, args[1], r_pf, d1)
+            return
+        }
+        if ns == "Ne" && args.len() == 3 {
+            let us = ks.exprs.const_levels(h)
+            let u = if us.len() > 0 { us[0] } else { ks.levels.mk_nat(1) }
+            let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+            let eq_e = ks.exprs.mk_apps(eq_c, [args[0], args[1], args[2]])
+            let not_e = ks_capp(ks, "Not", [eq_e])
+            self.assert_hyp_lazy(mctx, ks, not_e, h_pf, d1)
+            return
+        }
+        if ns == "Not" && args.len() == 1 {
+            let inner = ks_whnf(mctx, ks, args[0])
+            let (ih, iargs) = ks.exprs.unwind_app(inner)
+            if ks.exprs.tag_code(ih) != TAG_CONST { return }
+            let inm = NameId.from(ks.exprs.field_a(ih))
+            let ins = ks.names.format(inm)
+            if ins == "Ne" && iargs.len() == 3 {
+                let us = ks.exprs.const_levels(ih)
+                let u = if us.len() > 0 { us[0] } else { ks.levels.mk_nat(1) }
+                let eq_c = ks.exprs.mk_const(ks.wk.eq_ty, [u], ks.levels)
+                let eq_e = ks.exprs.mk_apps(eq_c, [iargs[0], iargs[1], iargs[2]])
+                match OmegaProofSynth.build_em(mctx, ks, eq_e) {
+                    Some(em_pf) => {
+                        let pos_pf = ks_capp(ks, "TautLin.of_not_not", [eq_e, em_pf, h_pf])
+                        self.assert_hyp_lazy(mctx, ks, eq_e, pos_pf, d1)
+                    }
+                    None => {}
+                }
+                return
+            }
+            if ins == "Not" && iargs.len() == 1 {
+                match OmegaProofSynth.build_em(mctx, ks, iargs[0]) {
+                    Some(em_pf) => {
+                        let pos_pf = ks_capp(ks, "TautLin.of_not_not", [iargs[0], em_pf, h_pf])
+                        self.assert_hyp_lazy(mctx, ks, iargs[0], pos_pf, d1)
+                    }
+                    None => {}
+                }
+                return
+            }
+            if ins == "Or" && iargs.len() == 2 {
+                let nl_pf = ks_capp(ks, "TautLin.not_or_left", [iargs[0], iargs[1], h_pf])
+                let nr_pf = ks_capp(ks, "TautLin.not_or_right", [iargs[0], iargs[1], h_pf])
+                let nl_ty = ks_capp(ks, "Not", [iargs[0]])
+                let nr_ty = ks_capp(ks, "Not", [iargs[1]])
+                self.assert_hyp_lazy(mctx, ks, nl_ty, nl_pf, d1)
+                self.assert_hyp_lazy(mctx, ks, nr_ty, nr_pf, d1)
+                return
+            }
+            if inm == ks.wk.eq_ty && iargs.len() == 3 {
+                let tw = mctx.whnf_meta(ks, iargs[0])
+                if ks.exprs.tag_code(tw) == TAG_CONST {
+                    let tn = NameId.from(ks.exprs.field_a(tw))
+                    let is_n = tn == ks.wk.nat
+                    if is_n || ks.names.format(tn) == "Int" {
+                        match self.normalize_raw(mctx, ks, iargs[1], is_n, 0) {
+                            Some(la) => match self.normalize_raw(mctx, ks, iargs[2], is_n, 0) {
+                                Some(lb) => self.push_lazy_diseq(
+                                    la, lb, LazyDiseqSrc { x_raw = iargs[1], y_raw = iargs[2], is_nat = is_n, h_pf }
+                                )
+                                None => {}
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                return
+            }
+            let n = iargs.len()
+            if n >= 2 && ins.match("Nat.le" | "Int.le" | "LE.le" | "Nat.lt" | "Int.lt" | "LT.lt" | "GE.ge" | "GT.gt") {
+                let is_ge = ins.match("GE.ge" | "GT.gt")
+                let is_strict = ins.match("Nat.lt" | "Int.lt" | "LT.lt" | "GT.gt")
+                let is_n = OmegaProofSynth.rel_is_nat(mctx, ks, ins, iargs)
+                let raw_a = iargs[wrapping { n - 2 }]
+                let raw_b = iargs[wrapping { n - 1 }]
+                let (x_raw, y_raw) = if is_ge { (raw_b, raw_a) } else { (raw_a, raw_b) }
+                match self.normalize_raw(mctx, ks, x_raw, is_n, 0) {
+                    Some(lx) => match self.normalize_raw(mctx, ks, y_raw, is_n, 0) {
+                        Some(ly) => self.push_lazy_ineq(
+                            ly,
+                            lx,
+                            !is_strict,
+                            LazyIneqSrc {
+                                kind = LazyHypNotRel,
+                                x_raw,
+                                y_raw,
+                                is_nat = is_n,
+                                is_strict,
+                                h_pf,
+                                aux_idx = 0,
+                            },
+                        )
+                        None => {}
+                    }
+                    None => {}
+                }
+            }
+            return
+        }
+        if nm == ks.wk.eq_ty && args.len() == 3 {
+            let tw = mctx.whnf_meta(ks, args[0])
+            if ks.exprs.tag_code(tw) == TAG_CONST {
+                let tn = NameId.from(ks.exprs.field_a(tw))
+                let is_n = tn == ks.wk.nat
+                if is_n || ks.names.format(tn) == "Int" {
+                    match self.normalize_raw(mctx, ks, args[1], is_n, 0) {
+                        Some(la) => match self.normalize_raw(mctx, ks, args[2], is_n, 0) {
+                            Some(lb) => {
+                                self.push_lazy_ineq(
+                                    la, lb, false,
+                                    LazyIneqSrc {
+                                        kind = LazyEqFwd, x_raw = args[1], y_raw = args[2],
+                                        is_nat = is_n, is_strict = false, h_pf, aux_idx = 0,
+                                    },
+                                )
+                                self.push_lazy_ineq(
+                                    lb, la, false,
+                                    LazyIneqSrc {
+                                        kind = LazyEqRev, x_raw = args[1], y_raw = args[2],
+                                        is_nat = is_n, is_strict = false, h_pf, aux_idx = 0,
+                                    },
+                                )
+                            }
+                            None => {}
+                        }
+                        None => {}
+                    }
+                }
+            }
+            return
+        }
+        let n = args.len()
+        if n >= 2 && ns.match("Nat.le" | "Int.le" | "LE.le" | "Nat.lt" | "Int.lt" | "LT.lt" | "GE.ge" | "GT.gt") {
+            let is_ge = ns.match("GE.ge" | "GT.gt")
+            let is_strict = ns.match("Nat.lt" | "Int.lt" | "LT.lt" | "GT.gt")
+            let is_n = OmegaProofSynth.rel_is_nat(mctx, ks, ns, args)
+            let raw_a = args[wrapping { n - 2 }]
+            let raw_b = args[wrapping { n - 1 }]
+            let (x_raw, y_raw) = if is_ge { (raw_b, raw_a) } else { (raw_a, raw_b) }
+            match self.normalize_raw(mctx, ks, x_raw, is_n, 0) {
+                Some(lx) => match self.normalize_raw(mctx, ks, y_raw, is_n, 0) {
+                    Some(ly) => self.push_lazy_ineq(
+                        lx, ly, is_strict,
+                        LazyIneqSrc {
+                            kind = LazyHypRel, x_raw, y_raw,
+                            is_nat = is_n, is_strict, h_pf, aux_idx = 0,
+                        },
+                    )
+                    None => {}
+                }
+                None => {}
+            }
+        }
+    }
+
+    pure fn emit_nat_and_divmod_lazy(inout self, mctx MetavarContext, inout ks KernelState) {
+        let zero_raw = RawLin.const_val(BigInt.zero())
+        let z = ExprId.from(0)
+        // First process all divmods (including any nested divmods discovered while normalizing dividends)
+        var di = 0
+        while di < self.divmods.len() {
+            let dm = self.divmods[di]
+            let dk = if dm.divisor.is_zero() { BigNat.one() } else { dm.divisor }
+            let dk_bi = BigInt.from_bignat(dk)
+            let llhs = RawLin.var_unit(dm.q_var).scale(dk_bi).add(RawLin.var_unit(dm.r_var))
+            match self.normalize_raw(mctx, ks, dm.dividend_e, dm.is_nat, 0) {
+                Some(la) => {
+                    self.push_lazy_ineq(
+                        llhs, la, false,
+                        LazyIneqSrc {
+                            kind = LazyDivModEqFwd, x_raw = z, y_raw = z,
+                            is_nat = dm.is_nat, is_strict = false, h_pf = z, aux_idx = di,
+                        },
+                    )
+                    self.push_lazy_ineq(
+                        la, llhs, false,
+                        LazyIneqSrc {
+                            kind = LazyDivModEqRev, x_raw = z, y_raw = z,
+                            is_nat = dm.is_nat, is_strict = false, h_pf = z, aux_idx = di,
+                        },
+                    )
+                }
+                None => {}
+            }
+            let lr = RawLin.var_unit(dm.r_var)
+            let k_raw = RawLin.const_val(dk_bi)
+            if !dm.is_nat {
+                self.push_lazy_ineq(
+                    zero_raw, lr, false,
+                    LazyIneqSrc {
+                        kind = LazyDivModRemNn, x_raw = z, y_raw = z,
+                        is_nat = false, is_strict = false, h_pf = z, aux_idx = di,
+                    },
+                )
+            }
+            self.push_lazy_ineq(
+                lr, k_raw, true,
+                LazyIneqSrc {
+                    kind = LazyDivModRemLt, x_raw = z, y_raw = z,
+                    is_nat = dm.is_nat, is_strict = true, h_pf = z, aux_idx = di,
+                },
+            )
+            di = wrapping { di + 1 }
+        }
+        // Now emit `0 <= v` for all discovered `Nat` variables (including divmod q/r vars!)
+        var vi = 0
+        while vi < self.var_is_nat.len() {
+            if self.var_is_nat[vi] {
+                self.push_lazy_ineq(
+                    zero_raw, RawLin.var_unit(VarId.from(vi)), false,
+                    LazyIneqSrc {
+                        kind = LazyNatNonneg, x_raw = z, y_raw = z,
+                        is_nat = true, is_strict = false, h_pf = z, aux_idx = vi,
+                    },
+                )
+            }
+            vi = wrapping { vi + 1 }
+        }
+    }
+
+    pure fn mark_cert_used(
+        self,
+        cert OmegaCert,
+        node_idx Int,
+        num_init Int,
+        inout used_ineqs List[Bool],
+        inout used_diseqs List[Bool],
+        inout used_vars List[Bool],
+        depth Int,
+    ) {
+        if depth > 64 || node_idx < 0 || node_idx >= cert.nodes.len() { return }
+        let nd = cert.nodes[node_idx]
+        let d1 = wrapping { depth + 1 }
+        match nd.kind {
+            OmegaFarkas => {
+                for _, w in nd.weights {
+                    if w.mult.is_pos() && w.ineq_idx >= 0 && w.ineq_idx < num_init {
+                        used_ineqs[w.ineq_idx] = true
+                    }
+                }
+            }
+            OmegaStrictToLe | OmegaGcdTighten => {
+                if nd.src_idx >= 0 && nd.src_idx < num_init { used_ineqs[nd.src_idx] = true }
+                self.mark_cert_used(cert, nd.child_a, num_init, used_ineqs, used_diseqs, used_vars, d1)
+            }
+            OmegaCombine => {
+                for _, w in nd.weights {
+                    if w.mult.is_pos() && w.ineq_idx >= 0 && w.ineq_idx < num_init {
+                        used_ineqs[w.ineq_idx] = true
+                    }
+                }
+                self.mark_cert_used(cert, nd.child_a, num_init, used_ineqs, used_diseqs, used_vars, d1)
+            }
+            OmegaCaseSplit => {
+                for _, t in nd.split_terms {
+                    let v = t.var_id.raw()
+                    if v >= 0 && v < used_vars.len() { used_vars[v] = true }
+                }
+                self.mark_cert_used(cert, nd.child_a, num_init, used_ineqs, used_diseqs, used_vars, d1)
+                self.mark_cert_used(cert, nd.child_b, num_init, used_ineqs, used_diseqs, used_vars, d1)
+            }
+            OmegaDiseqSplit => {
+                if nd.src_idx >= 0 && nd.src_idx < used_diseqs.len() { used_diseqs[nd.src_idx] = true }
+                self.mark_cert_used(cert, nd.child_a, num_init, used_ineqs, used_diseqs, used_vars, d1)
+                self.mark_cert_used(cert, nd.child_b, num_init, used_ineqs, used_diseqs, used_vars, d1)
+            }
+        }
+    }
+
+    pure fn mark_term_vars(
+        self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        e0 ExprId,
+        is_nat Bool,
+        inout used_vars List[Bool],
+        depth Int,
+    ) {
+        if depth > 48 { return }
+        let e = mctx.instantiate_mvars(ks, e0)
+        let d1 = wrapping { depth + 1 }
+        if OmegaProofSynth.try_const_bigint(mctx, ks, e, 0).is_some() { return }
+        if ks.exprs.tag_code(e) == TAG_PROJ {
+            match ks.whnf_core(e) {
+                Ok(red) => if red != e {
+                    self.mark_term_vars(mctx, ks, red, is_nat, used_vars, d1)
+                    return
+                }
+                Err(_) => {}
+            }
+        }
+        let (h, args) = ks.exprs.unwind_app(e)
+        if ks.exprs.tag_code(h) == TAG_CONST {
+            let nm = NameId.from(ks.exprs.field_a(h))
+            let ns = ks.names.format(nm)
+            if ns == "Subtype.val" && args.len() == 3 {
+                let pr = ks.exprs.mk_proj(ks.names.intern_dotted("Subtype"), 0, args[2])
+                self.mark_term_vars(mctx, ks, pr, is_nat, used_vars, d1)
+                return
+            }
+            if ns == "Int.ofNat" && args.len() == 1 {
+                self.mark_term_vars(mctx, ks, args[0], true, used_vars, d1)
+                return
+            }
+            if nm == ks.wk.nat_succ && args.len() == 1 {
+                self.mark_term_vars(mctx, ks, args[0], true, used_vars, d1)
+                return
+            }
+            if ns == "Int.negSucc" && args.len() == 1 {
+                self.mark_term_vars(mctx, ks, args[0], true, used_vars, d1)
+                return
+            }
+            if ns.match("Int.neg" | "Neg.neg") && args.len() >= 1 {
+                self.mark_term_vars(mctx, ks, args[wrapping { args.len() - 1 }], false, used_vars, d1)
+                return
+            }
+            let n = args.len()
+            if n >= 2 {
+                let a = args[wrapping { n - 2 }]
+                let b = args[wrapping { n - 1 }]
+                if nm == ks.wk.nat_add || ns.match("Int.add" | "HAdd.hAdd" | "Add.add") {
+                    let sn = nm == ks.wk.nat_add || is_nat
+                    self.mark_term_vars(mctx, ks, a, sn, used_vars, d1)
+                    self.mark_term_vars(mctx, ks, b, sn, used_vars, d1)
+                    return
+                }
+                if ns.match("Int.sub" | "HSub.hSub" | "Sub.sub") && !is_nat {
+                    self.mark_term_vars(mctx, ks, a, false, used_vars, d1)
+                    self.mark_term_vars(mctx, ks, b, false, used_vars, d1)
+                    return
+                }
+                if nm == ks.wk.nat_mul || ns.match("Int.mul" | "HMul.hMul" | "Mul.mul") {
+                    let sn = nm == ks.wk.nat_mul || is_nat
+                    if OmegaProofSynth.try_const_bigint(mctx, ks, a, 0).is_some() {
+                        self.mark_term_vars(mctx, ks, b, sn, used_vars, d1)
+                        return
+                    }
+                    if OmegaProofSynth.try_const_bigint(mctx, ks, b, 0).is_some() {
+                        self.mark_term_vars(mctx, ks, a, sn, used_vars, d1)
+                        return
+                    }
+                }
+                if ns.match("Int.div" | "Int.ediv" | "Int.mod" | "Int.emod" | "Nat.div" | "Nat.mod" | "HDiv.hDiv" |
+                    "HMod.hMod") {
+                    let sn = ns.match("Nat.div" | "Nat.mod") || is_nat
+                    match OmegaProofSynth.try_const_bigint(mctx, ks, b, 0) {
+                        Some(kv) => if !kv.neg && !kv.mag.is_zero() {
+                            for _, dm in self.divmods {
+                                if dm.divisor.eq(kv.mag) && dm.is_nat == sn && front_expr_eq(ks, dm.dividend_e, a, 0) {
+                                    let is_mod = ns.match("Int.mod" | "Int.emod" | "Nat.mod" | "HMod.hMod")
+                                    let v = if is_mod { dm.r_var.raw() } else { dm.q_var.raw() }
+                                    if v >= 0 && v < used_vars.len() { used_vars[v] = true }
+                                    return
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let int_e = if is_nat { ks_capp(ks, "Int.ofNat", [e]) } else { e }
+        for i, ex in self.var_exprs {
+            if OmegaProofSynth.atom_matches(ks, ex, int_e) {
+                if i < used_vars.len() { used_vars[i] = true }
+                return
+            }
+        }
+    }
+
+    pure fn build_compact_basis(
+        inout self,
+        mctx MetavarContext,
+        inout ks KernelState,
+        cert OmegaCert,
+    ) (List[Bool], List[Bool]) {
+        let ni = self.lazy_ineqs.len()
+        let nd = self.lazy_diseqs.len()
+        let nv = self.var_exprs.len()
+        var used_ineqs = List.filled(ni, false)
+        var used_diseqs = List.filled(nd, false)
+        var used_vars = List.filled(nv, false)
+        self.mark_cert_used(cert, cert.root, ni, used_ineqs, used_diseqs, used_vars, 0)
+        for i, u in used_ineqs {
+            if !u { continue }
+            if i < self.prob.ineqs.len() {
+                for _, t in self.prob.ineqs[i].terms {
+                    let v = t.var_id.raw()
+                    if v >= 0 && v < nv { used_vars[v] = true }
+                }
+            }
+            let src = self.lazy_ineqs[i]
+            match src.kind {
+                LazyHypRel | LazyHypNotRel | LazyEqFwd | LazyEqRev => {
+                    self.mark_term_vars(mctx, ks, src.x_raw, src.is_nat, used_vars, 0)
+                    self.mark_term_vars(mctx, ks, src.y_raw, src.is_nat, used_vars, 0)
+                }
+                LazyNatNonneg => {
+                    if src.aux_idx >= 0 && src.aux_idx < nv { used_vars[src.aux_idx] = true }
+                }
+                LazyDivModEqFwd | LazyDivModEqRev => {
+                    let dm = self.divmods[src.aux_idx]
+                    if dm.q_var.raw() < nv { used_vars[dm.q_var.raw()] = true }
+                    if dm.r_var.raw() < nv { used_vars[dm.r_var.raw()] = true }
+                    self.mark_term_vars(mctx, ks, dm.dividend_e, dm.is_nat, used_vars, 0)
+                }
+                LazyDivModRemLt | LazyDivModRemNn => {
+                    let dm = self.divmods[src.aux_idx]
+                    if dm.r_var.raw() < nv { used_vars[dm.r_var.raw()] = true }
+                }
+            }
+        }
+        for j, u in used_diseqs {
+            if !u { continue }
+            if j < self.prob.diseqs.len() {
+                for _, t in self.prob.diseqs[j].terms {
+                    let v = t.var_id.raw()
+                    if v >= 0 && v < nv { used_vars[v] = true }
+                }
+            }
+            let dsrc = self.lazy_diseqs[j]
+            self.mark_term_vars(mctx, ks, dsrc.x_raw, dsrc.is_nat, used_vars, 0)
+            self.mark_term_vars(mctx, ks, dsrc.y_raw, dsrc.is_nat, used_vars, 0)
+        }
+        self.var_remap = List.filled(nv, -1)
+        self.compact_var_exprs = []
+        for i, u in used_vars {
+            if u {
+                let ci = self.compact_var_exprs.len()
+                self.var_remap[i] = ci
+                self.compact_var_exprs.push(self.var_exprs[i])
+            }
+        }
+        self.cc = OmegaConstCache.init(ks)
+        self.env_e = self.cc.mk_expr_list_int(ks, self.compact_var_exprs)
+        (used_ineqs, used_diseqs)
+    }
+
+    pure fn dense_from_remapped_terms(self, terms List[LinearTerm]) List[BigInt] {
+        var max_v = -1
+        for _, t in terms {
+            let ov = t.var_id.raw()
+            let cv = if ov >= 0 && ov < self.var_remap.len() { self.var_remap[ov] } else { -1 }
+            if cv > max_v { max_v = cv }
+        }
+        if max_v < 0 { return [] }
+        var out List[BigInt] = []
+        var i = 0
+        while i <= max_v {
+            out.push(BigInt.zero())
+            i = wrapping { i + 1 }
+        }
+        for _, t in terms {
+            let ov = t.var_id.raw()
+            let cv = if ov >= 0 && ov < self.var_remap.len() { self.var_remap[ov] } else { -1 }
+            if cv >= 0 && cv < out.len() { out[cv] = out[cv].add(t.coeff) }
+        }
+        out
+    }
+}
