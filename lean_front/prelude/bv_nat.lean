@@ -29,7 +29,7 @@ theorem Nat.pow_succ' (a n : Nat) : Nat.pow a (Nat.succ n) = Nat.mul a (Nat.pow 
 
 theorem Nat.div_eq_of_lt {a b : Nat} (h : Nat.lt a b) : Nat.div a b = 0 := by
   have hb : Nat.lt 0 b := Nat.le_trans (Nat.succ_le_succ (Nat.zero_le a)) h
-  have h1 : Nat.lt (Nat.div a b) 1 := Nat.div_lt_of_lt_mul hb (by rw [Nat.mul_one]; exact h)
+  have h1 : Nat.lt (Nat.div a b) 1 := Nat.div_lt_of_lt_mul (by rw [Nat.mul_one]; exact h)
   have h2 : Nat.le (Nat.div a b) 0 := Nat.le_of_succ_le_succ h1
   exact Nat.le_antisymm h2 (Nat.zero_le (Nat.div a b))
 
@@ -46,7 +46,7 @@ theorem Nat.div_lt_iff_lt_mul {a b c : Nat} (hb : Nat.lt 0 b) : Iff (Nat.lt (Nat
     exact Nat.lt_of_lt_of_le (Nat.lt_mul_div_succ a b hb) h2
   · intro h
     rw [Nat.mul_comm c b] at h
-    exact Nat.div_lt_of_lt_mul hb h
+    exact Nat.div_lt_of_lt_mul h
 
 theorem Nat.add_mul_div_left (x y : Nat) {z : Nat} (hz : Nat.lt 0 z) : Nat.div (Nat.add x (Nat.mul z y)) z = Nat.add (Nat.div x z) y := by
   apply Nat.le_antisymm
@@ -56,7 +56,7 @@ theorem Nat.add_mul_div_left (x y : Nat) {z : Nat} (hz : Nat.lt 0 z) : Nat.div (
       rw [Nat.add_comm x (Nat.mul z y)]
       exact Nat.add_le_add_left h1 (Nat.mul z y)
     have h3 : Nat.lt (Nat.div (Nat.add x (Nat.mul z y)) z) (Nat.succ (Nat.add (Nat.div x z) y)) :=
-      Nat.div_lt_of_lt_mul hz h2
+      Nat.div_lt_of_lt_mul h2
     exact Nat.le_of_succ_le_succ h3
   · apply Nat.le_div_of_mul_le hz
     rw [Nat.mul_add]
@@ -74,9 +74,26 @@ theorem Nat.add_mul_mod_self_left (x y z : Nat) : Nat.mod (Nat.add x (Nat.mul z 
       rw [← Nat.add_assoc, Nat.sub_add_cancel hle]
     rw [← h1, Nat.add_sub_cancel]
 
+theorem Nat.mul_add_div {m : Nat} (H : Nat.lt 0 m) (x y : Nat) :
+    Nat.div (Nat.add (Nat.mul m x) y) m = Nat.add x (Nat.div y m) := by
+  rw [Nat.add_comm (Nat.mul m x) y, Nat.add_mul_div_left y x H, Nat.add_comm]
+
+theorem Nat.add_mul_div_right (x y : Nat) {z : Nat} (H : Nat.lt 0 z) :
+    Nat.div (Nat.add x (Nat.mul y z)) z = Nat.add (Nat.div x z) y := by
+  rw [Nat.mul_comm y z]
+  exact Nat.add_mul_div_left x y H
+
+theorem Nat.mul_add_mod (a b c : Nat) :
+    Nat.mod (Nat.add (Nat.mul a b) c) a = Nat.mod c a := by
+  rw [Nat.add_comm (Nat.mul a b) c, Nat.add_mul_mod_self_left]
+
+theorem Nat.add_mul_mod_self_right (x y z : Nat) :
+    Nat.mod (Nat.add x (Nat.mul y z)) z = Nat.mod x z := by
+  rw [Nat.mul_comm y z]
+  exact Nat.add_mul_mod_self_left x y z
+
 theorem Nat.mul_mod_right (m n : Nat) : Nat.mod (Nat.mul m n) m = 0 := by
-  rw [← Nat.zero_add (Nat.mul m n), Nat.add_mul_mod_self_left]
-  try (cases m with | zero => rfl | succ k => rfl)
+  rw [← Nat.zero_add (Nat.mul m n), Nat.add_mul_mod_self_left, Nat.zero_mod]
 
 theorem Nat.mul_mod_left (m n : Nat) : Nat.mod (Nat.mul m n) n = 0 := by
   rw [Nat.mul_comm]; exact Nat.mul_mod_right n m
@@ -105,17 +122,11 @@ theorem Nat.mul_mod (a b n : Nat) : Nat.mod (Nat.mul a b) n = Nat.mod (Nat.mul (
 theorem Nat.div_div_eq_div_mul (a b c : Nat) : Nat.div (Nat.div a b) c = Nat.div a (Nat.mul b c) := by
   cases b with
   | zero =>
-    rw [Nat.zero_mul]
-    have hz1 : Nat.div a 0 = 0 := by cases a with | zero => rfl | succ k => dsimp only [Nat.div, Nat.divFuel]; rfl
-    rw [hz1]
-    try rfl
+    rw [Nat.zero_mul, Nat.div_zero, Nat.zero_div]
   | succ b' =>
     cases c with
     | zero =>
-      rw [Nat.mul_zero]
-      have hz1 : Nat.div (Nat.div a (Nat.succ b')) 0 = 0 := by cases Nat.div a (Nat.succ b') with | zero => rfl | succ k => dsimp only [Nat.div, Nat.divFuel]; rfl
-      have hz2 : Nat.div a 0 = 0 := by cases a with | zero => rfl | succ k => dsimp only [Nat.div, Nat.divFuel]; rfl
-      rw [hz1, hz2]
+      rw [Nat.mul_zero, Nat.div_zero, Nat.div_zero]
     | succ c' =>
       have hb : Nat.lt 0 (Nat.succ b') := rfl
       have hc : Nat.lt 0 (Nat.succ c') := rfl
@@ -137,7 +148,7 @@ theorem Nat.shiftLeft_eq (a b : Nat) : Nat.shl a b = Nat.mul a (Nat.pow 2 b) := 
   induction b with
   | zero =>
     intro a
-    rw [Nat.mul_one]
+    rw [Nat.mul_one]; rfl
   | succ k ih =>
     intro a
     change Nat.shl (Nat.mul 2 a) k = Nat.mul a (Nat.pow 2 (Nat.succ k))
@@ -148,7 +159,7 @@ theorem Nat.shiftRight_eq_div_pow (a b : Nat) : Nat.shr a b = Nat.div a (Nat.pow
 theorem Nat.testBit_eq_decide_div_mod_eq (n i : Nat) : Nat.testBit n i = decide (Nat.mod (Nat.div n (Nat.pow 2 i)) 2 = 1) := rfl
 
 theorem Nat.testBit_lt_two_pow {n i : Nat} (h : Nat.lt n (Nat.pow 2 i)) : Nat.testBit n i = false := by
-  rw [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt h]
+  rw [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt h]; try rfl
 
 theorem Nat.testBit_zero (i : Nat) : Nat.testBit 0 i = false :=
   Nat.testBit_lt_two_pow (Nat.two_pow_pos i)
@@ -292,7 +303,7 @@ theorem Nat.bitwise_eq_aux (f : Bool → Bool → Bool) (a b : Nat) :
       cases f false true with
       | false => rfl
       | true => rfl
-    | succ b' => rw [Nat.zero_add]
+    | succ b' => rw [Nat.zero_add]; rfl
   | succ a' =>
     cases b with
     | zero => rfl
@@ -370,7 +381,8 @@ theorem Nat.testBit_bitwiseAux (f : Bool → Bool → Bool) (hf : f false false 
       intro a b hfl
       have ha0 : a = 0 := by omega
       have hb0 : b = 0 := by omega
-      rw [ha0, hb0, Nat.testBit_zero, hf]; try rfl
+      dsimp only [Nat.bitwiseAux]
+      simp only [ha0, hb0, Nat.testBit_zero, hf]
     | succ fl =>
       intro a b hfl
       revert hfl
@@ -402,7 +414,8 @@ theorem Nat.testBit_bitwiseAux (f : Bool → Bool → Bool) (hf : f false false 
       intro a b hfl
       have ha0 : a = 0 := by omega
       have hb0 : b = 0 := by omega
-      rw [ha0, hb0, Nat.testBit_zero, hf]; try rfl
+      dsimp only [Nat.bitwiseAux]
+      simp only [ha0, hb0, Nat.testBit_zero, hf]
     | succ fl =>
       intro a b hfl
       revert hfl
@@ -443,6 +456,82 @@ theorem Nat.testBit_lor (a b i : Nat) : Nat.testBit (Nat.lor a b) i = Bool.or (N
   dsimp only [Nat.lor]
   rw [Nat.bitwise_eq_aux]
   exact Nat.testBit_bitwiseAux Bool.or rfl i (Nat.add a b) a b (Nat.le_refl _)
+
+theorem Nat.testBit_xor (a b i : Nat) : Nat.testBit (Nat.xor a b) i = Bool.xor (Nat.testBit a i) (Nat.testBit b i) := by
+  dsimp only [Nat.xor]
+  rw [Nat.bitwise_eq_aux]
+  exact Nat.testBit_bitwiseAux Bool.xor rfl i (Nat.add a b) a b (Nat.le_refl _)
+
+theorem Nat.bitwiseAux_and_le_right (fl a b : Nat) : Nat.le (Nat.bitwiseAux Bool.and fl a b) b := by
+  revert b; revert a
+  induction fl with
+  | zero => intro a b; exact Nat.zero_le b
+  | succ k ih =>
+    intro a b
+    cases a with
+    | zero => exact Nat.zero_le b
+    | succ a' =>
+      cases b with
+      | zero => exact Nat.zero_le 0
+      | succ b' =>
+        rw [Nat.bitwiseAux_succ_succ]
+        have hrec := ih (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)
+        cases hb_mod : Nat.beq (Nat.mod (Nat.succ b') 2) 1 with
+        | false =>
+          cases Nat.beq (Nat.mod (Nat.succ a') 2) 1 with
+          | false =>
+            change Nat.le (Nat.add 0 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ b')
+            omega
+          | true =>
+            change Nat.le (Nat.add 0 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ b')
+            omega
+        | true =>
+          have hb1 : Nat.mod (Nat.succ b') 2 = 1 := Nat.eq_of_beq _ _ hb_mod
+          cases Nat.beq (Nat.mod (Nat.succ a') 2) 1 with
+          | false =>
+            change Nat.le (Nat.add 0 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ b')
+            omega
+          | true =>
+            change Nat.le (Nat.add 1 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ b')
+            omega
+
+theorem Nat.and_le_right {n m : Nat} : Nat.le (Nat.land n m) m := by
+  dsimp only [Nat.land]
+  rw [Nat.bitwise_eq_aux]
+  exact Nat.bitwiseAux_and_le_right (Nat.add n m) n m
+
+theorem Nat.bitwiseAux_and_le_left (fl a b : Nat) : Nat.le (Nat.bitwiseAux Bool.and fl a b) a := by
+  revert b; revert a
+  induction fl with
+  | zero => intro a b; exact Nat.zero_le a
+  | succ k ih =>
+    intro a b
+    cases a with
+    | zero => exact Nat.zero_le 0
+    | succ a' =>
+      cases b with
+      | zero => exact Nat.zero_le (Nat.succ a')
+      | succ b' =>
+        rw [Nat.bitwiseAux_succ_succ]
+        have hrec := ih (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)
+        cases ha_mod : Nat.beq (Nat.mod (Nat.succ a') 2) 1 with
+        | false =>
+          change Nat.le (Nat.add 0 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ a')
+          omega
+        | true =>
+          have ha1 : Nat.mod (Nat.succ a') 2 = 1 := Nat.eq_of_beq _ _ ha_mod
+          cases Nat.beq (Nat.mod (Nat.succ b') 2) 1 with
+          | false =>
+            change Nat.le (Nat.add 0 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ a')
+            omega
+          | true =>
+            change Nat.le (Nat.add 1 (Nat.mul 2 (Nat.bitwiseAux Bool.and k (Nat.div (Nat.succ a') 2) (Nat.div (Nat.succ b') 2)))) (Nat.succ a')
+            omega
+
+theorem Nat.and_le_left {n m : Nat} : Nat.le (Nat.land n m) n := by
+  dsimp only [Nat.land]
+  rw [Nat.bitwise_eq_aux]
+  exact Nat.bitwiseAux_and_le_left (Nat.add n m) n m
 
 theorem Nat.eq_of_testBit_eq_lt (w a b : Nat) (ha : Nat.lt a (Nat.pow 2 w)) (hb : Nat.lt b (Nat.pow 2 w))
     (h : ∀ (i : Nat), Nat.lt i w → Nat.testBit a i = Nat.testBit b i) : a = b := by

@@ -3,20 +3,6 @@
 -- Enables `omega` / `linarith` to synthesize genuine `lean_kernel`-verified proof terms
 -- with ZERO `Taut.CertifiedOmega`, ZERO `Classical.choice`, ZERO `propext` (axioms = []).
 
-theorem Nat.eq_of_beq (a b : Nat) (h : Nat.beq a b = true) : a = b := by
-  revert h; revert b
-  induction a with
-  | zero =>
-    intro b
-    cases b with
-    | zero => intro _; rfl
-    | succ k => intro h; exfalso; exact Bool.false_ne_true h
-  | succ n ih =>
-    intro b
-    cases b with
-    | zero => intro h; exfalso; exact Bool.false_ne_true h
-    | succ k => intro h; exact Nat.succ_congr n k (ih k h)
-
 theorem Int.eq_of_beq {x y : Int} (h : Int.beq x y = true) : x = y := by
   revert h
   cases x with
@@ -54,6 +40,44 @@ theorem Int.ofNat_sub_of_le {a b : Nat} (h : Nat.le b a) :
 theorem Int.ofNat_sub_of_lt {a b : Nat} (h : Nat.lt a b) :
     Int.ofNat (Nat.sub a b) = Int.ofNat 0 := by
   rw [Nat.sub_eq_zero_of_le (Nat.le_of_lt h)]
+
+theorem Int.ofNat_succ_eq (a : Nat) :
+    Int.ofNat (Nat.succ a) = Int.add (Int.ofNat a) (Int.ofNat 1) := rfl
+
+theorem Int.ofNat_add_eq (a b : Nat) :
+    Int.ofNat (Nat.add a b) = Int.add (Int.ofNat a) (Int.ofNat b) := rfl
+
+theorem Int.ofNat_hadd_eq (a b : Nat) :
+    Int.ofNat (@HAdd.hAdd Nat Nat Nat instHAddNat a b) = Int.add (Int.ofNat a) (Int.ofNat b) := rfl
+
+theorem Int.ofNat_mul_eq (a b : Nat) :
+    Int.ofNat (Nat.mul a b) = Int.mul (Int.ofNat a) (Int.ofNat b) := rfl
+
+theorem Int.ofNat_mul_eq_l (a b c : Nat) (h : a = c) :
+    Int.ofNat (Nat.mul a b) = Int.mul (Int.ofNat c) (Int.ofNat b) := by
+  rw [h]; rfl
+
+theorem Int.ofNat_mul_eq_r (a b c : Nat) (h : b = c) :
+    Int.ofNat (Nat.mul a b) = Int.mul (Int.ofNat a) (Int.ofNat c) := by
+  rw [h]; rfl
+
+theorem Int.ofNat_hmul_eq (a b : Nat) :
+    Int.ofNat (a * b) = Int.mul (Int.ofNat a) (Int.ofNat b) := rfl
+
+theorem Int.ofNat_hmul_eq_l (a b c : Nat) (h : a = c) :
+    Int.ofNat (@HMul.hMul Nat Nat Nat instHMulNat a b) = Int.mul (Int.ofNat c) (Int.ofNat b) := by
+  rw [h]; rfl
+
+theorem Int.ofNat_hmul_eq_r (a b c : Nat) (h : b = c) :
+    Int.ofNat (@HMul.hMul Nat Nat Nat instHMulNat a b) = Int.mul (Int.ofNat a) (Int.ofNat c) := by
+  rw [h]; rfl
+
+theorem Int.ofNat_le_of_nat_le {a b : Nat} (h : Nat.le a b) : Int.le (Int.ofNat a) (Int.ofNat b) := h
+
+theorem Int.ofNat_lt_of_nat_lt {a b : Nat} (h : Nat.lt a b) : Int.lt (Int.ofNat a) (Int.ofNat b) := h
+
+theorem TautLin.ofNat_inj {a b : Nat} (h : Int.ofNat a = Int.ofNat b) : a = b :=
+  congrArg Int.posPart h
 
 def TautLin.getAt (i : Nat) (env : List Int) : Int :=
   @Nat.rec (fun _ => List Int -> Int)
@@ -449,3 +473,56 @@ theorem TautLin.or_of_not_em {P Q : Prop} (hp : P ∨ ¬ P) (hq : P → Q) : (¬
   cases hp with
   | inl p => right; exact hq p
   | inr np => left; exact np
+
+theorem Int.sub_self (a : Int) : Int.sub a a = Int.ofNat 0 := Int.add_neg_cancel a
+
+theorem Int.zero_emod (b : Int) : Int.mod (Int.ofNat 0) b = Int.ofNat 0 := by
+  cases b with
+  | ofNat k =>
+    dsimp only [Int.mod, Int.div]
+    rw [Nat.zero_div]; try rfl
+  | negSucc k =>
+    dsimp only [Int.mod, Int.div]
+    rw [Nat.zero_div]; try rfl
+
+theorem Int.emod_self {a : Int} : Int.mod a a = Int.ofNat 0 := by
+  cases a with
+  | ofNat n =>
+    cases n with
+    | zero => exact Int.zero_emod (Int.ofNat 0)
+    | succ k =>
+      dsimp only [Int.mod, Int.div]
+      have h1 : Nat.div (Nat.succ k) (Nat.succ k) = 1 :=
+        Eq.trans (Nat.congr (fun t => Nat.div t (Nat.succ k)) (Eq.symm (Nat.one_mul (Nat.succ k)))) (Nat.mul_div_cancel 1 (rfl : Nat.lt 0 (Nat.succ k)))
+      rw [h1, Int.mul_one, Int.sub_self]
+  | negSucc k =>
+    dsimp only [Int.mod, Int.div]
+    have h0 : Nat.div k (Nat.succ k) = 0 := by
+      have hlt : Nat.lt (Nat.div k (Nat.succ k)) 1 := Nat.div_lt_of_lt_mul (by rw [Nat.mul_one]; exact Nat.lt_succ_self k)
+      exact Nat.le_antisymm (Nat.le_of_succ_le_succ hlt) (Nat.zero_le _)
+    rw [h0]
+    change Int.sub (Int.negSucc k) (Int.mul (Int.negSucc k) (Int.ofNat 1)) = Int.ofNat 0
+    rw [Int.mul_one, Int.sub_self]
+
+theorem Int.neg_emod_self (a : Int) : Int.mod (Int.neg a) a = Int.ofNat 0 := by
+  cases a with
+  | ofNat n =>
+    cases n with
+    | zero => exact Int.zero_emod (Int.ofNat 0)
+    | succ k =>
+      dsimp only [Int.mod, Int.neg, Int.div]
+      have h0 : Nat.div k (Nat.succ k) = 0 := by
+        have hlt : Nat.lt (Nat.div k (Nat.succ k)) 1 := Nat.div_lt_of_lt_mul (by rw [Nat.mul_one]; exact Nat.lt_succ_self k)
+        exact Nat.le_antisymm (Nat.le_of_succ_le_succ hlt) (Nat.zero_le _)
+      rw [h0]
+      change Int.sub (Int.neg (Int.ofNat (Nat.succ k))) (Int.mul (Int.ofNat (Nat.succ k)) (Int.neg (Int.ofNat 1))) = Int.ofNat 0
+      rw [Int.mul_neg, Int.mul_one]
+      dsimp only [Int.sub]
+      rw [Int.neg_neg, Int.add_comm, Int.add_neg_cancel]
+  | negSucc k =>
+    dsimp only [Int.mod, Int.neg, Int.div]
+    have h1 : Nat.div (Nat.succ k) (Nat.succ k) = 1 :=
+      Eq.trans (Nat.congr (fun t => Nat.div t (Nat.succ k)) (Eq.symm (Nat.one_mul (Nat.succ k)))) (Nat.mul_div_cancel 1 (rfl : Nat.lt 0 (Nat.succ k)))
+    rw [h1]
+    change Int.sub (Int.ofNat (Nat.succ k)) (Int.mul (Int.neg (Int.ofNat (Nat.succ k))) (Int.neg (Int.ofNat 1))) = Int.ofNat 0
+    rw [Int.neg_mul, Int.mul_neg, Int.neg_neg, Int.mul_one, Int.sub_self]

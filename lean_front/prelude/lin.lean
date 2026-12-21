@@ -82,22 +82,22 @@ theorem Int.mul_eq_subNatNat (x y : Int) :
     cases y with
     | ofNat b =>
       dsimp only [Int.mul, Int.posPart, Int.negPart]
-      rw [Nat.zero_mul b]
+      rw [Nat.zero_mul b]; try rfl
     | negSucc b =>
       dsimp only [Int.mul, Int.posPart, Int.negPart]
       rw [Int.neg_eq_subNatNat]
       dsimp only [Int.posPart, Int.negPart]
-      rw [Nat.zero_mul (Nat.succ b)]
+      rw [Nat.zero_mul (Nat.succ b)]; try rfl
   | negSucc a =>
     cases y with
     | ofNat b =>
       dsimp only [Int.mul, Int.posPart, Int.negPart]
       rw [Int.neg_eq_subNatNat]
       dsimp only [Int.posPart, Int.negPart]
-      rw [Nat.zero_mul b, Nat.zero_add]
+      rw [Nat.zero_mul b, Nat.zero_add]; try rfl
     | negSucc b =>
       dsimp only [Int.mul, Int.posPart, Int.negPart]
-      rw [Nat.zero_mul (Nat.succ b), Nat.zero_add]
+      rw [Nat.zero_mul (Nat.succ b), Nat.zero_add]; try rfl
 
 theorem Int.le_of_eq {x y : Int} (h : x = y) : Int.le x y := by
   rw [h]; exact Int.le_refl y
@@ -248,7 +248,7 @@ theorem Int.mul_comm (x y : Int) : Int.mul x y = Int.mul y x := by
 theorem Int.mul_zero (x : Int) : Int.mul x (Int.ofNat 0) = Int.ofNat 0 := by
   cases x with
   | ofNat a => dsimp only [Int.mul]; rw [Nat.mul_zero]
-  | negSucc a => dsimp only [Int.mul]; rw [Nat.mul_zero]
+  | negSucc a => dsimp only [Int.mul]; rw [Nat.mul_zero]; try rfl
 
 theorem Int.zero_mul (x : Int) : Int.mul (Int.ofNat 0) x = Int.ofNat 0 := by
   rw [Int.mul_comm]; exact Int.mul_zero x
@@ -256,7 +256,7 @@ theorem Int.zero_mul (x : Int) : Int.mul (Int.ofNat 0) x = Int.ofNat 0 := by
 theorem Int.one_mul (x : Int) : Int.mul (Int.ofNat 1) x = x := by
   cases x with
   | ofNat a => dsimp only [Int.mul]; rw [Nat.one_mul]
-  | negSucc a => dsimp only [Int.mul]; rw [Nat.one_mul]
+  | negSucc a => dsimp only [Int.mul]; rw [Nat.one_mul]; try rfl
 
 theorem Int.mul_one (x : Int) : Int.mul x (Int.ofNat 1) = x := by
   rw [Int.mul_comm]; exact Int.one_mul x
@@ -267,7 +267,7 @@ theorem Int.neg_mul (x y : Int) : Int.mul (Int.neg x) y = Int.neg (Int.mul x y) 
     cases a with
     | zero =>
       change Int.mul (Int.ofNat 0) y = Int.neg (Int.mul (Int.ofNat 0) y)
-      rw [Int.zero_mul]
+      rw [Int.zero_mul]; try rfl
     | succ k =>
       cases y with
       | ofNat b => rfl
