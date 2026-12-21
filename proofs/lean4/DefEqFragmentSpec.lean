@@ -764,4 +764,218 @@ theorem thm_split_arena_rollback_drops_ext {α : Type} (a : SplitArena α) (i : 
   have hnotlt : ¬ (i < a.base.length) := Nat.not_lt.mpr hi
   simp [hnotlt]
 
+/-!
+## IR-1E Extensions: Guarded Symbolic-Nat Unfolding & O(1) Nat Offset Peeling Soundness
+
+Machine-checked formalization of the two Phase `IR-1E` kernel invariants:
+1. **Guarded Delta Unfolding Soundness (`thm_guarded_whnfStep_sound`, `thm_guarded_isDefEqCore_sound`)**:
+   Restricting delta unfolding via an arbitrary boolean guard `allowUnfold` (modeling
+   `reduce_nat_raw == -3` blocking unary `Nat.rec` expansion of large ground literals
+   with symbolic arguments) NEVER introduces false definitional equalities: every `.eqTrue`
+   result remains a valid derivation in `DefEqSpec`.
+2. **Nat Offset Cancellation Soundness (`thm_nat_offset_cancel_sound`)**:
+   Peeling a shared positive successor offset `m` from `Nat.succ^(k1 + m) a` and
+   `Nat.succ^(k2 + m) b` (modeling `peel_nat_offset` in `lean_kernel/def_eq.taut`) is
+   sound by iterated `DefEqSpec.app` congruence on `Nat.succ`.
+-/
+
+/-- Guarded single-step weak-head reduction: may decline to unfold a defined constant
+    when `allowUnfold c = false` (e.g. `reduce_nat_raw` returning `-3` for large `NatVal`). -/
+def whnfStepGuarded (Γ : FEnv) (allowUnfold : String → Bool) : FExpr → Option FExpr
+  | .const c => if allowUnfold c then Γ c else none
+  | .app (.lam _ body) arg => some (body.inst0 arg)
+  | .app f a =>
+    match whnfStepGuarded Γ allowUnfold f with
+    | some f' => some (.app f' a)
+    | none    => none
+  | _ => none
+
+theorem thm_guarded_whnfStep_sound (Γ : FEnv) (allowUnfold : String → Bool) (e e' : FExpr)
+    (h : whnfStepGuarded Γ allowUnfold e = some e') :
+    DefEqSpec Γ e e' := by
+  induction e generalizing e' with
+  | const c =>
+    unfold whnfStepGuarded at h
+    split at h
+    · exact DefEqSpec.delta h
+    · cases h
+  | app f a ihf _ =>
+    cases f with
+    | lam ty body =>
+      unfold whnfStepGuarded at h
+      injection h with heq
+      subst heq
+      exact DefEqSpec.beta ty body a
+    | sort _ => unfold whnfStepGuarded at h; cases h
+    | bvar _ => unfold whnfStepGuarded at h; cases h
+    | fvar _ => unfold whnfStepGuarded at h; cases h
+    | const c =>
+      unfold whnfStepGuarded at h
+      simp only [whnfStepGuarded] at h
+      cases hu : allowUnfold c with
+      | false => simp [hu] at h
+      | true =>
+        simp only [hu, ↓reduceIte] at h
+        cases hstep : Γ c with
+        | none => simp [hstep] at h
+        | some body =>
+          simp only [hstep] at h
+          injection h with heq
+          subst heq
+          exact DefEqSpec.app (DefEqSpec.delta hstep) (DefEqSpec.refl a)
+    | app f1 a1 =>
+      unfold whnfStepGuarded at h
+      cases hstep : whnfStepGuarded Γ allowUnfold (.app f1 a1) with
+      | none => simp [hstep] at h
+      | some f' =>
+        simp only [hstep] at h
+        injection h with heq
+        subst heq
+        exact DefEqSpec.app (ihf f' hstep) (DefEqSpec.refl a)
+    | forallE _ _ => unfold whnfStepGuarded at h; cases h
+    | other _ => unfold whnfStepGuarded at h; cases h
+  | sort _ => unfold whnfStepGuarded at h; cases h
+  | bvar _ => unfold whnfStepGuarded at h; cases h
+  | fvar _ => unfold whnfStepGuarded at h; cases h
+  | lam _ _ => unfold whnfStepGuarded at h; cases h
+  | forallE _ _ => unfold whnfStepGuarded at h; cases h
+  | other _ => unfold whnfStepGuarded at h; cases h
+
+/-- Fuel-bounded core definitional equality checker using guarded weak-head reduction. -/
+def isDefEqCoreGuarded (Γ : FEnv) (allowUnfold : String → Bool) :
+    Nat → FExpr → FExpr → DefEqOutcome
+  | 0, _, _ => .fuelExhausted
+  | fuel + 1, a, b =>
+    if a == b then
+      .eqTrue
+    else if isUnsupported a || isUnsupported b then
+      .unsupported
+    else
+      match whnfStepGuarded Γ allowUnfold a with
+      | some a' => isDefEqCoreGuarded Γ allowUnfold fuel a' b
+      | none =>
+        match whnfStepGuarded Γ allowUnfold b with
+        | some b' => isDefEqCoreGuarded Γ allowUnfold fuel a b'
+        | none =>
+          match a, b with
+          | .app f1 a1, .app f2 a2 =>
+            match isDefEqCoreGuarded Γ allowUnfold fuel f1 f2 with
+            | .eqTrue => isDefEqCoreGuarded Γ allowUnfold fuel a1 a2
+            | other   => other
+          | .lam t1 b1, .lam t2 b2 =>
+            match isDefEqCoreGuarded Γ allowUnfold fuel t1 t2 with
+            | .eqTrue => isDefEqCoreGuarded Γ allowUnfold fuel b1 b2
+            | other   => other
+          | .forallE t1 b1, .forallE t2 b2 =>
+            match isDefEqCoreGuarded Γ allowUnfold fuel t1 t2 with
+            | .eqTrue => isDefEqCoreGuarded Γ allowUnfold fuel b1 b2
+            | other   => other
+          | _, _ => .eqFalse
+
+/-- Guarded Unfolding Soundness (`thm_guarded_isDefEqCore_sound`):
+    blocking delta unfolding of arbitrary constants (such as large-`NatVal` `Nat.*` primitives)
+    ALWAYS remains sound with respect to the declarative `DefEqSpec`. -/
+theorem thm_guarded_isDefEqCore_sound (Γ : FEnv) (allowUnfold : String → Bool)
+    (fuel : Nat) (a b : FExpr)
+    (h : isDefEqCoreGuarded Γ allowUnfold fuel a b = .eqTrue) :
+    DefEqSpec Γ a b := by
+  induction fuel generalizing a b with
+  | zero =>
+    unfold isDefEqCoreGuarded at h
+    cases h
+  | succ f ih =>
+    unfold isDefEqCoreGuarded at h
+    split at h
+    · rename_i heq
+      have hab : a = b := beq_iff_eq.mp heq
+      subst hab
+      exact DefEqSpec.refl a
+    · split at h
+      · cases h
+      · cases ha : whnfStepGuarded Γ allowUnfold a with
+        | some a' =>
+          simp only [ha] at h
+          exact DefEqSpec.trans (thm_guarded_whnfStep_sound Γ allowUnfold a a' ha) (ih a' b h)
+        | none =>
+          simp only [ha] at h
+          cases hb : whnfStepGuarded Γ allowUnfold b with
+          | some b' =>
+            simp only [hb] at h
+            exact DefEqSpec.trans (ih a b' h)
+              (DefEqSpec.symm (thm_guarded_whnfStep_sound Γ allowUnfold b b' hb))
+          | none =>
+            simp only [hb] at h
+            cases a with
+            | app f1 a1 =>
+              cases b with
+              | app f2 a2 =>
+                simp only at h
+                cases h1 : isDefEqCoreGuarded Γ allowUnfold f f1 f2 with
+                | eqTrue =>
+                  rw [h1] at h
+                  exact DefEqSpec.app (ih f1 f2 h1) (ih a1 a2 h)
+                | eqFalse => rw [h1] at h; cases h
+                | fuelExhausted => rw [h1] at h; cases h
+                | unsupported => rw [h1] at h; cases h
+              | _ => cases h
+            | lam t1 b1 =>
+              cases b with
+              | lam t2 b2 =>
+                simp only at h
+                cases h1 : isDefEqCoreGuarded Γ allowUnfold f t1 t2 with
+                | eqTrue =>
+                  rw [h1] at h
+                  exact DefEqSpec.lam (ih t1 t2 h1) (ih b1 b2 h)
+                | eqFalse => rw [h1] at h; cases h
+                | fuelExhausted => rw [h1] at h; cases h
+                | unsupported => rw [h1] at h; cases h
+              | _ => cases h
+            | forallE t1 b1 =>
+              cases b with
+              | forallE t2 b2 =>
+                simp only at h
+                cases h1 : isDefEqCoreGuarded Γ allowUnfold f t1 t2 with
+                | eqTrue =>
+                  rw [h1] at h
+                  exact DefEqSpec.forallE (ih t1 t2 h1) (ih b1 b2 h)
+                | eqFalse => rw [h1] at h; cases h
+                | fuelExhausted => rw [h1] at h; cases h
+                | unsupported => rw [h1] at h; cases h
+              | _ => cases h
+            | _ => cases h
+
+/-- Iterated `Nat.succ` wrapper modeling `Nat.add base k =_def Nat.succ^k base`. -/
+def natSuccN : Nat → FExpr → FExpr
+  | 0, x => x
+  | k + 1, x => .app (.const "Nat.succ") (natSuccN k x)
+
+theorem thm_natSuccN_add (k m : Nat) (x : FExpr) :
+    natSuccN (k + m) x = natSuccN m (natSuccN k x) := by
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    change FExpr.app (FExpr.const "Nat.succ") (natSuccN (k + m) x) =
+      FExpr.app (FExpr.const "Nat.succ") (natSuccN m (natSuccN k x))
+    rw [ih]
+
+theorem thm_natSuccN_congr (Γ : FEnv) (m : Nat) (a b : FExpr)
+    (h : DefEqSpec Γ a b) :
+    DefEqSpec Γ (natSuccN m a) (natSuccN m b) := by
+  induction m with
+  | zero => exact h
+  | succ m ih => exact DefEqSpec.app (DefEqSpec.refl (.const "Nat.succ")) ih
+
+/-- O(1) Nat Offset Cancellation Soundness (`thm_nat_offset_cancel_sound`):
+    whenever `rem_a = k1 - m` and `rem_b = k2 - m` with `m ≤ k1` and `m ≤ k2`
+    (in particular `m = min k1 k2`), proving `DefEqSpec Γ (natSuccN rem_a a) (natSuccN rem_b b)`
+    soundly establishes `DefEqSpec Γ (natSuccN k1 a) (natSuccN k2 b)`. -/
+theorem thm_nat_offset_cancel_sound (Γ : FEnv) (k1 k2 m : Nat) (a b : FExpr)
+    (hm1 : m ≤ k1) (hm2 : m ≤ k2)
+    (hrem : DefEqSpec Γ (natSuccN (k1 - m) a) (natSuccN (k2 - m) b)) :
+    DefEqSpec Γ (natSuccN k1 a) (natSuccN k2 b) := by
+  have hk1 : (k1 - m) + m = k1 := Nat.sub_add_cancel hm1
+  have hk2 : (k2 - m) + m = k2 := Nat.sub_add_cancel hm2
+  rw [← hk1, ← hk2, thm_natSuccN_add, thm_natSuccN_add]
+  exact thm_natSuccN_congr Γ m _ _ hrem
+
 end DefEqFragmentSpec

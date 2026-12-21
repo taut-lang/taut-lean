@@ -1,0 +1,738 @@
+// lean_front/tolean_encode.taut
+// Compact DAG `.tolean` Encoder (`tolean-v1`) & Builtin-Scope Watermark Tracking.
+//   - Exports hash-consed `Name` / `Level` / `Expr` DAGs + `Decl`s (`IndBlock`, `Def`, `Thm`,
+//     `Opaque`, `Axiom`, `Quot`) + `TypeclassEnv` + `PreludeState.struct_maps` + `rec_eq_lemmas`.
+//   - Authenticates cache key (`K`) & payload SHA-256 (`S`) for zero-trust-bypass loading.
+
+import std.text
+import taut_lean.formal_base.{
+    NameId, NameTag, LevelId, ExprId, BigNat, IntCache, fast_sha256_hex,
+    LVL_SUCC, LVL_MAX, LVL_IMAX, LVL_PARAM,
+}
+import taut_lean.lean_kernel.{
+    DeclKind, KernelState,
+    TAG_BVAR, TAG_FVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL, TAG_LET, TAG_PROJ,
+    TAG_NAT_VAL, TAG_STR_VAL,
+}
+
+pub const TOLEAN_FORMAT_VERSION Text = "tolean-v1"
+pub const TOLEAN_KERNEL_VERSION Text = "taut-lean-4.36.0-ir1e-v1"
+pub const TOLEAN_MAGIC_LINE     Text = "TOLEAN1"
+pub const TOLEAN_PAYLOAD_SEP    Text = "---PAYLOAD---\n"
+
+pub record DeclRange {
+    pub start Int
+    pub end   Int
+}
+
+/// Captures a contiguous range of lazily-installed builtin/prelude entries (lin, bv, quot, classical)
+/// so user module `.tolean` exports skip them and instead record prerequisite flags.
+pub record BuiltinRangeMark {
+    pub d_start    Int
+    pub d_end      Int
+    pub cls_start  Int
+    pub cls_end    Int
+    pub inst_start Int
+    pub inst_end   Int
+    pub sm_start   Int
+    pub sm_end     Int
+    pub req_start  Int
+    pub req_end    Int
+}
+
+pub record ToleanExportSlice {
+    pub d_start         Int
+    pub d_end           Int
+    pub skip_marks      List[BuiltinRangeMark]
+    pub cls_start       Int
+    pub cls_end         Int
+    pub inst_start      Int
+    pub inst_end        Int
+    pub sm_start        Int
+    pub sm_end          Int
+    pub req_start       Int
+    pub req_end         Int
+    pub req_lin         Bool
+    pub req_bv          Bool
+    pub req_quot        Bool
+    pub req_classical   Bool
+    pub user_decls      List[Text]
+    pub user_thms       List[Text]
+    pub user_defs       Int
+    pub user_inds       Int
+    pub user_axioms     Int
+    pub certified_count Int
+}
+
+impl Elaborator {
+    pub pure fn mark_builtin_begin(self) BuiltinRangeMark {
+        BuiltinRangeMark {
+            d_start = self.ks.env.decls.len(),
+            d_end = self.ks.env.decls.len(),
+            cls_start = self.tc_env.classes.len(),
+            cls_end = self.tc_env.classes.len(),
+            inst_start = self.tc_env.instances.len(),
+            inst_end = self.tc_env.instances.len(),
+            sm_start = self.prelude.struct_maps.len(),
+            sm_end = self.prelude.struct_maps.len(),
+            req_start = self.rec_eq_lemmas.len(),
+            req_end = self.rec_eq_lemmas.len(),
+        }
+    }
+
+    pub pure fn mark_builtin_end(inout self, start_mark BuiltinRangeMark) {
+        let d_end = self.ks.env.decls.len()
+        let cls_end = self.tc_env.classes.len()
+        let inst_end = self.tc_env.instances.len()
+        let sm_end = self.prelude.struct_maps.len()
+        let req_end = self.rec_eq_lemmas.len()
+        if d_end > start_mark.d_start || cls_end > start_mark.cls_start
+            || inst_end > start_mark.inst_start || sm_end > start_mark.sm_start
+            || req_end > start_mark.req_start
+        {
+            self.builtin_marks.push(BuiltinRangeMark {
+                    d_start = start_mark.d_start, d_end,
+                    cls_start = start_mark.cls_start, cls_end,
+                    inst_start = start_mark.inst_start, inst_end,
+                    sm_start = start_mark.sm_start, sm_end,
+                    req_start = start_mark.req_start, req_end,
+            })
+        }
+    }
+}
+
+record ToleanDeclSpan {
+    is_ind_block Bool
+    decl_idx     Int
+    ind_end      Int
+    ctor_end     Int
+    rec_end      Int
+}
+
+pure fn mark_skips_decl(idx Int, marks List[BuiltinRangeMark]) Bool {
+    for _, m in marks { if idx >= m.d_start && idx < m.d_end { return true } }
+    false
+}
+
+pure fn mark_skips_cls(idx Int, marks List[BuiltinRangeMark]) Bool {
+    for _, m in marks { if idx >= m.cls_start && idx < m.cls_end { return true } }
+    false
+}
+
+pure fn mark_skips_inst(idx Int, marks List[BuiltinRangeMark]) Bool {
+    for _, m in marks { if idx >= m.inst_start && idx < m.inst_end { return true } }
+    false
+}
+
+pure fn mark_skips_sm(idx Int, marks List[BuiltinRangeMark]) Bool {
+    for _, m in marks { if idx >= m.sm_start && idx < m.sm_end { return true } }
+    false
+}
+
+pure fn mark_skips_req(idx Int, marks List[BuiltinRangeMark]) Bool {
+    for _, m in marks { if idx >= m.req_start && idx < m.req_end { return true } }
+    false
+}
+
+pure fn name_in_list(nm NameId, xs List[NameId]) Bool {
+    for _, x in xs { if x == nm { return true } }
+    false
+}
+
+pure fn push_len_text(tb text.TextBuilder, s Text) {
+    tb.push_int(s.len())
+    tb.push_byte(58)
+    tb.push(s)
+}
+
+record ToleanEncoder {
+    name_map    IntCache
+    name_order  List[NameId]
+    level_map   IntCache
+    level_order List[LevelId]
+    expr_map    IntCache
+    expr_order  List[ExprId]
+}
+
+impl ToleanEncoder {
+    pure fn new() ToleanEncoder {
+        ToleanEncoder {
+            name_map = IntCache.with_cap(512, 16777216),
+            name_order = [],
+            level_map = IntCache.with_cap(128, 16777216),
+            level_order = [],
+            expr_map = IntCache.with_cap(2048, 16777216),
+            expr_order = [],
+        }
+    }
+
+    pure fn collect_name(inout self, ks KernelState, root NameId) Int {
+        let hit = self.name_map.get(root.raw())
+        if hit >= 0 { return hit }
+        var chain List[NameId] = []
+        var cur = root
+        while self.name_map.get(cur.raw()) < 0 {
+            chain.push(cur)
+            let nd = ks.names.node(cur)
+            if nd.tag == Anon { break }
+            cur = nd.pre
+        }
+        var k = wrapping { chain.len() - 1 }
+        while k >= 0 {
+            let id = chain[k]
+            if self.name_map.get(id.raw()) < 0 {
+                let lid = self.name_order.len()
+                self.name_map.set(id.raw(), lid)
+                self.name_order.push(id)
+            }
+            k = wrapping { k - 1 }
+        }
+        self.name_map.get(root.raw())
+    }
+
+    pure fn collect_level(inout self, ks KernelState, root LevelId) Int {
+        let hit = self.level_map.get(root.raw())
+        if hit >= 0 { return hit }
+        var stk_id List[LevelId] = [root]
+        var stk_st List[Int] = [0]
+        while stk_id.len() > 0 {
+            let u = stk_id.pop() ?? LevelId.from(0)
+            let st = stk_st.pop() ?? 0
+            if self.level_map.get(u.raw()) >= 0 { continue }
+            let tc = ks.levels.tag_code(u)
+            if st == 0 {
+                stk_id.push(u)
+                stk_st.push(1)
+                if tc == LVL_SUCC {
+                    stk_id.push(LevelId.from(ks.levels.field_a(u)))
+                    stk_st.push(0)
+                } else if tc == LVL_MAX || tc == LVL_IMAX {
+                    stk_id.push(LevelId.from(ks.levels.field_b(u)))
+                    stk_st.push(0)
+                    stk_id.push(LevelId.from(ks.levels.field_a(u)))
+                    stk_st.push(0)
+                }
+            } else {
+                if tc == LVL_PARAM {
+                    discard self.collect_name(ks, NameId.from(ks.levels.field_a(u)))
+                }
+                let lid = self.level_order.len()
+                self.level_map.set(u.raw(), lid)
+                self.level_order.push(u)
+            }
+        }
+        self.level_map.get(root.raw())
+    }
+
+    pure fn collect_expr(inout self, ks KernelState, root ExprId) Result[Int, FrontError] {
+        let hit = self.expr_map.get(root.raw())
+        if hit >= 0 { return Ok(hit) }
+        var stk_id List[ExprId] = [root]
+        var stk_st List[Int] = [0]
+        while stk_id.len() > 0 {
+            let e = stk_id.pop() ?? ExprId.from(0)
+            let st = stk_st.pop() ?? 0
+            if self.expr_map.get(e.raw()) >= 0 { continue }
+            let tc = ks.exprs.tag_code(e)
+            if tc == TAG_FVAR {
+                return Err(FrontError.at0(FrontElabError, "tolean encode: unexpected free variable in closed declaration"))
+            }
+            if st == 0 {
+                stk_id.push(e)
+                stk_st.push(1)
+                if tc.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                    stk_id.push(ExprId.from(ks.exprs.field_b(e)))
+                    stk_st.push(0)
+                    stk_id.push(ExprId.from(ks.exprs.field_a(e)))
+                    stk_st.push(0)
+                } else if tc == TAG_LET {
+                    stk_id.push(ExprId.from(ks.exprs.field_c(e)))
+                    stk_st.push(0)
+                    stk_id.push(ExprId.from(ks.exprs.field_b(e)))
+                    stk_st.push(0)
+                    stk_id.push(ExprId.from(ks.exprs.field_a(e)))
+                    stk_st.push(0)
+                } else if tc == TAG_PROJ {
+                    stk_id.push(ExprId.from(ks.exprs.field_a(e)))
+                    stk_st.push(0)
+                }
+            } else {
+                if tc == TAG_SORT {
+                    discard self.collect_level(ks, LevelId.from(ks.exprs.field_a(e)))
+                } else if tc == TAG_CONST {
+                    discard self.collect_name(ks, NameId.from(ks.exprs.field_a(e)))
+                    let lvs = ks.exprs.const_levels(e)
+                    for _, u in lvs { discard self.collect_level(ks, u) }
+                } else if tc == TAG_LAM || tc == TAG_FORALL {
+                    discard self.collect_name(ks, NameId.from(ks.exprs.field_c(e)))
+                } else if tc == TAG_LET {
+                    discard self.collect_name(ks, NameId.from(ks.exprs.field_d(e)))
+                } else if tc == TAG_PROJ {
+                    discard self.collect_name(ks, NameId.from(ks.exprs.field_b(e)))
+                }
+                let lid = self.expr_order.len()
+                self.expr_map.set(e.raw(), lid)
+                self.expr_order.push(e)
+            }
+        }
+        Ok(self.expr_map.get(root.raw()))
+    }
+
+    pure fn nid(self, nm NameId) Int { self.name_map.get(nm.raw()) }
+    pure fn lid(self, u LevelId) Int { self.level_map.get(u.raw()) }
+    pure fn eid(self, e ExprId) Int { self.expr_map.get(e.raw()) }
+}
+
+pure fn group_export_decls(ks KernelState, slice ToleanExportSlice) Result[List[ToleanDeclSpan], FrontError] {
+    var out List[ToleanDeclSpan] = []
+    var di Int = slice.d_start
+    while di >= 0 && di < slice.d_end && di < ks.env.decls.len() {
+        if mark_skips_decl(di, slice.skip_marks) {
+            di = wrapping { di + 1 }
+            continue
+        }
+        let d = ks.env.get_decl(di)
+        if d.kind == DeclInd {
+            let info = ks.env.ind_infos[d.aux_idx]
+            let all_nms = info.all
+            let n_types = all_nms.len()
+            var cur Int = di
+            while cur < slice.d_end && cur < ks.env.decls.len() && !mark_skips_decl(cur, slice.skip_marks) {
+                let cd = ks.env.get_decl(cur)
+                if cd.kind != DeclInd || !name_in_list(cd.name, all_nms) { break }
+                cur = wrapping { cur + 1 }
+            }
+            let ind_end = cur
+            if wrapping { ind_end - di } != n_types {
+                return Err(FrontError.at0(FrontElabError, "tolean encode: malformed inductive block type count"))
+            }
+            while cur < slice.d_end && cur < ks.env.decls.len() && !mark_skips_decl(cur, slice.skip_marks) {
+                let cd = ks.env.get_decl(cur)
+                if cd.kind != DeclCtor { break }
+                let ci = ks.env.ctor_infos[cd.aux_idx]
+                if !name_in_list(ci.induct, all_nms) { break }
+                cur = wrapping { cur + 1 }
+            }
+            let ctor_end = cur
+            while cur < slice.d_end && cur < ks.env.decls.len() && !mark_skips_decl(cur, slice.skip_marks) {
+                let cd = ks.env.get_decl(cur)
+                if cd.kind != DeclRec { break }
+                let ri = ks.env.rec_infos[cd.aux_idx]
+                if ri.all.len() == 0 || !name_in_list(ri.all[0], all_nms) { break }
+                cur = wrapping { cur + 1 }
+            }
+            let rec_end = cur
+            out.push(ToleanDeclSpan { is_ind_block = true, decl_idx = di, ind_end, ctor_end, rec_end })
+            di = rec_end
+        } else if d.kind == DeclCtor || d.kind == DeclRec {
+            return Err(FrontError.at0(FrontElabError, "tolean encode: orphaned constructor or recursor outside inductive block"))
+        } else {
+            out.push(ToleanDeclSpan { is_ind_block = false, decl_idx = di, ind_end = di, ctor_end = di, rec_end = wrapping { di + 1 } })
+            di = wrapping { di + 1 }
+        }
+    }
+    Ok(out)
+}
+
+pure fn emit_name_list(tb text.TextBuilder, enc ToleanEncoder, nms List[NameId]) {
+    tb.push_byte(32)
+    tb.push_int(nms.len())
+    for _, nm in nms {
+        tb.push_byte(32)
+        tb.push_int(enc.nid(nm))
+    }
+}
+
+pure fn emit_space_int(tb text.TextBuilder, v Int) {
+    tb.push_byte(32)
+    tb.push_int(v)
+}
+
+pure fn emit_bool_int(tb text.TextBuilder, b Bool) {
+    tb.push_byte(32)
+    tb.push_int(if b { 1 } else { 0 })
+}
+
+impl Elaborator {
+    /// Encodes all non-skipped declarations & frontend metadata in `slice` into a signed `TOLEAN1` DAG artifact.
+    pub pure fn tolean_encode_module(
+        self,
+        cache_key Text,
+        slice ToleanExportSlice,
+    ) Result[Text, FrontError] {
+        let elab = self
+        let ks = elab.ks
+        let spans = group_export_decls(ks, slice)?
+        var enc = ToleanEncoder.new()
+
+        for _, sp in spans {
+            if sp.is_ind_block {
+                var i Int = sp.decl_idx
+                while i < sp.ind_end {
+                    let d = ks.env.get_decl(i)
+                    discard enc.collect_name(ks, d.name)
+                    for _, lp in d.level_params { discard enc.collect_name(ks, lp) }
+                    discard enc.collect_expr(ks, d.ty)?
+                    let info = ks.env.ind_infos[d.aux_idx]
+                    for _, cn in info.ctors { discard enc.collect_name(ks, cn) }
+                    for _, an in info.all { discard enc.collect_name(ks, an) }
+                    i = wrapping { i + 1 }
+                }
+                while i < sp.ctor_end {
+                    let d = ks.env.get_decl(i)
+                    discard enc.collect_name(ks, d.name)
+                    for _, lp in d.level_params { discard enc.collect_name(ks, lp) }
+                    discard enc.collect_expr(ks, d.ty)?
+                    discard enc.collect_name(ks, ks.env.ctor_infos[d.aux_idx].induct)
+                    i = wrapping { i + 1 }
+                }
+                while i < sp.rec_end {
+                    let d = ks.env.get_decl(i)
+                    discard enc.collect_name(ks, d.name)
+                    for _, lp in d.level_params { discard enc.collect_name(ks, lp) }
+                    discard enc.collect_expr(ks, d.ty)?
+                    let ri = ks.env.rec_infos[d.aux_idx]
+                    for _, an in ri.all { discard enc.collect_name(ks, an) }
+                    for _, rl in ri.rules {
+                        discard enc.collect_name(ks, rl.ctor)
+                        discard enc.collect_expr(ks, rl.rhs)?
+                    }
+                    i = wrapping { i + 1 }
+                }
+            } else {
+                let d = ks.env.get_decl(sp.decl_idx)
+                discard enc.collect_name(ks, d.name)
+                for _, lp in d.level_params { discard enc.collect_name(ks, lp) }
+                discard enc.collect_expr(ks, d.ty)?
+                if d.has_val { discard enc.collect_expr(ks, d.val)? }
+            }
+        }
+        var cls_idxs List[Int] = []
+        var ci Int = slice.cls_start
+        while ci >= 0 && ci < slice.cls_end && ci < elab.tc_env.classes.len() {
+            if !mark_skips_cls(ci, slice.skip_marks) {
+                discard enc.collect_name(ks, elab.tc_env.classes[ci].class_name)
+                cls_idxs.push(ci)
+            }
+            ci = wrapping { ci + 1 }
+        }
+        var inst_idxs List[Int] = []
+        var ii Int = slice.inst_start
+        while ii >= 0 && ii < slice.inst_end && ii < elab.tc_env.instances.len() {
+            if !mark_skips_inst(ii, slice.skip_marks) {
+                discard enc.collect_name(ks, elab.tc_env.instances[ii].name)
+                inst_idxs.push(ii)
+            }
+            ii = wrapping { ii + 1 }
+        }
+        var sm_idxs List[Int] = []
+        var si Int = slice.sm_start
+        while si >= 0 && si < slice.sm_end && si < elab.prelude.struct_maps.len() {
+            if !mark_skips_sm(si, slice.skip_marks) {
+                let sm = elab.prelude.struct_maps[si]
+                discard enc.collect_name(ks, sm.struct_name)
+                discard enc.collect_name(ks, sm.ctor_name)
+                sm_idxs.push(si)
+            }
+            si = wrapping { si + 1 }
+        }
+        var req_idxs List[Int] = []
+        var ri Int = slice.req_start
+        while ri >= 0 && ri < slice.req_end && ri < elab.rec_eq_lemmas.len() {
+            if !mark_skips_req(ri, slice.skip_marks) {
+                let re = elab.rec_eq_lemmas[ri]
+                discard enc.collect_name(ks, re.fn_nm)
+                for _, eq_nm in re.eq_nms { discard enc.collect_name(ks, eq_nm) }
+                req_idxs.push(ri)
+            }
+            ri = wrapping { ri + 1 }
+        }
+
+        let tb = text.TextBuilder.new()
+        tb.push("M")
+        emit_bool_int(tb, slice.req_lin)
+        emit_bool_int(tb, slice.req_bv)
+        emit_bool_int(tb, slice.req_quot)
+        emit_bool_int(tb, slice.req_classical)
+        emit_space_int(tb, slice.user_defs)
+        emit_space_int(tb, slice.user_inds)
+        emit_space_int(tb, slice.user_axioms)
+        emit_space_int(tb, slice.certified_count)
+        tb.push_byte(10)
+
+        tb.push("N ")
+        tb.push_int(enc.name_order.len())
+        tb.push_byte(10)
+        for _, nm in enc.name_order {
+            let nd = ks.names.node(nm)
+            match nd.tag {
+                Anon => tb.push("0\n")
+                Str => {
+                    tb.push("1 ")
+                    tb.push_int(enc.nid(nd.pre))
+                    tb.push_byte(32)
+                    push_len_text(tb, nd.str_part)
+                    tb.push_byte(10)
+                }
+                Num => {
+                    tb.push("2 ")
+                    tb.push_int(enc.nid(nd.pre))
+                    emit_space_int(tb, nd.num_part)
+                    tb.push_byte(10)
+                }
+            }
+        }
+
+        tb.push("L ")
+        tb.push_int(enc.level_order.len())
+        tb.push_byte(10)
+        for _, u in enc.level_order {
+            let tc = ks.levels.tag_code(u)
+            tb.push_int(tc)
+            if tc == LVL_SUCC {
+                emit_space_int(tb, enc.lid(LevelId.from(ks.levels.field_a(u))))
+            } else if tc == LVL_MAX || tc == LVL_IMAX {
+                emit_space_int(tb, enc.lid(LevelId.from(ks.levels.field_a(u))))
+                emit_space_int(tb, enc.lid(LevelId.from(ks.levels.field_b(u))))
+            } else if tc == LVL_PARAM {
+                emit_space_int(tb, enc.nid(NameId.from(ks.levels.field_a(u))))
+            }
+            tb.push_byte(10)
+        }
+
+        tb.push("E ")
+        tb.push_int(enc.expr_order.len())
+        tb.push_byte(10)
+        for _, e in enc.expr_order {
+            let tc = ks.exprs.tag_code(e)
+            tb.push_int(tc)
+            if tc == TAG_BVAR {
+                emit_space_int(tb, ks.exprs.field_a(e))
+            } else if tc == TAG_SORT {
+                emit_space_int(tb, enc.lid(LevelId.from(ks.exprs.field_a(e))))
+            } else if tc == TAG_CONST {
+                emit_space_int(tb, enc.nid(NameId.from(ks.exprs.field_a(e))))
+                let lvs = ks.exprs.const_levels(e)
+                emit_space_int(tb, lvs.len())
+                for _, u in lvs { emit_space_int(tb, enc.lid(u)) }
+            } else if tc == TAG_APP {
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_a(e))))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_b(e))))
+            } else if tc == TAG_LAM || tc == TAG_FORALL {
+                emit_space_int(tb, ks.exprs.binder_info(e).to_u8().as(Int))
+                emit_space_int(tb, enc.nid(NameId.from(ks.exprs.field_c(e))))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_a(e))))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_b(e))))
+            } else if tc == TAG_LET {
+                emit_bool_int(tb, ks.exprs.is_nondep(e))
+                emit_space_int(tb, enc.nid(NameId.from(ks.exprs.field_d(e))))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_a(e))))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_b(e))))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_c(e))))
+            } else if tc == TAG_PROJ {
+                emit_space_int(tb, enc.nid(NameId.from(ks.exprs.field_b(e))))
+                emit_space_int(tb, ks.exprs.field_c(e))
+                emit_space_int(tb, enc.eid(ExprId.from(ks.exprs.field_a(e))))
+            } else if tc == TAG_NAT_VAL {
+                tb.push_byte(32)
+                tb.push(ks.exprs.nat_val(e).to_decimal())
+            } else if tc == TAG_STR_VAL {
+                tb.push_byte(32)
+                push_len_text(tb, ks.exprs.str_val(e))
+            }
+            tb.push_byte(10)
+        }
+
+        tb.push("D ")
+        tb.push_int(spans.len())
+        tb.push_byte(10)
+        for _, sp in spans {
+            if sp.is_ind_block {
+                tb.push("I")
+                emit_space_int(tb, wrapping { sp.ind_end - sp.decl_idx })
+                emit_space_int(tb, wrapping { sp.ctor_end - sp.ind_end })
+                emit_space_int(tb, wrapping { sp.rec_end - sp.ctor_end })
+                tb.push_byte(10)
+                var i Int = sp.decl_idx
+                while i < sp.ind_end {
+                    let d = ks.env.get_decl(i)
+                    let info = ks.env.ind_infos[d.aux_idx]
+                    tb.push("IT ")
+                    tb.push_int(enc.nid(d.name))
+                    emit_name_list(tb, enc, d.level_params)
+                    emit_space_int(tb, enc.eid(d.ty))
+                    emit_space_int(tb, info.num_params)
+                    emit_space_int(tb, info.num_indices)
+                    emit_space_int(tb, info.num_nested)
+                    emit_bool_int(tb, info.is_rec)
+                    emit_bool_int(tb, info.is_reflexive)
+                    emit_bool_int(tb, d.is_unsafe)
+                    emit_name_list(tb, enc, info.ctors)
+                    emit_name_list(tb, enc, info.all)
+                    tb.push_byte(10)
+                    i = wrapping { i + 1 }
+                }
+                while i < sp.ctor_end {
+                    let d = ks.env.get_decl(i)
+                    let cinfo = ks.env.ctor_infos[d.aux_idx]
+                    tb.push("IC ")
+                    tb.push_int(enc.nid(d.name))
+                    emit_name_list(tb, enc, d.level_params)
+                    emit_space_int(tb, enc.eid(d.ty))
+                    emit_space_int(tb, enc.nid(cinfo.induct))
+                    emit_space_int(tb, cinfo.cidx)
+                    emit_space_int(tb, cinfo.num_params)
+                    emit_space_int(tb, cinfo.num_fields)
+                    emit_bool_int(tb, d.is_unsafe)
+                    tb.push_byte(10)
+                    i = wrapping { i + 1 }
+                }
+                while i < sp.rec_end {
+                    let d = ks.env.get_decl(i)
+                    let rinfo = ks.env.rec_infos[d.aux_idx]
+                    tb.push("IR ")
+                    tb.push_int(enc.nid(d.name))
+                    emit_name_list(tb, enc, d.level_params)
+                    emit_space_int(tb, enc.eid(d.ty))
+                    emit_name_list(tb, enc, rinfo.all)
+                    emit_space_int(tb, rinfo.num_params)
+                    emit_space_int(tb, rinfo.num_indices)
+                    emit_space_int(tb, rinfo.num_motives)
+                    emit_space_int(tb, rinfo.num_minors)
+                    emit_bool_int(tb, rinfo.k)
+                    emit_bool_int(tb, d.is_unsafe)
+                    emit_space_int(tb, rinfo.rules.len())
+                    for _, rl in rinfo.rules {
+                        emit_space_int(tb, enc.nid(rl.ctor))
+                        emit_space_int(tb, rl.nfields)
+                        emit_space_int(tb, enc.eid(rl.rhs))
+                    }
+                    tb.push_byte(10)
+                    i = wrapping { i + 1 }
+                }
+            } else {
+                let d = ks.env.get_decl(sp.decl_idx)
+                match d.kind {
+                    DeclAxiom => {
+                        tb.push("A ")
+                        tb.push_int(enc.nid(d.name))
+                        emit_name_list(tb, enc, d.level_params)
+                        emit_space_int(tb, enc.eid(d.ty))
+                        emit_bool_int(tb, d.is_unsafe)
+                        tb.push_byte(10)
+                    }
+                    DeclDef => {
+                        tb.push("F ")
+                        tb.push_int(enc.nid(d.name))
+                        emit_name_list(tb, enc, d.level_params)
+                        emit_space_int(tb, enc.eid(d.ty))
+                        emit_space_int(tb, enc.eid(d.val))
+                        emit_space_int(tb, d.hint_kind.tag().as(Int))
+                        emit_space_int(tb, d.hint_height)
+                        emit_space_int(tb, d.safety.tag().as(Int))
+                        tb.push_byte(10)
+                    }
+                    DeclThm => {
+                        tb.push("T ")
+                        tb.push_int(enc.nid(d.name))
+                        emit_name_list(tb, enc, d.level_params)
+                        emit_space_int(tb, enc.eid(d.ty))
+                        emit_space_int(tb, enc.eid(d.val))
+                        tb.push_byte(10)
+                    }
+                    DeclOpaque => {
+                        tb.push("O ")
+                        tb.push_int(enc.nid(d.name))
+                        emit_name_list(tb, enc, d.level_params)
+                        emit_space_int(tb, enc.eid(d.ty))
+                        emit_space_int(tb, enc.eid(d.val))
+                        tb.push_byte(10)
+                    }
+                    DeclQuot => {
+                        tb.push("Q ")
+                        tb.push_int(enc.nid(d.name))
+                        emit_name_list(tb, enc, d.level_params)
+                        emit_space_int(tb, enc.eid(d.ty))
+                        emit_space_int(tb, d.quot_kind.tag().as(Int))
+                        tb.push_byte(10)
+                    }
+                    _ => return Err(FrontError.at0(FrontElabError, "tolean encode: unexpected declaration kind"))
+                }
+            }
+        }
+
+        tb.push("C ")
+        tb.push_int(cls_idxs.len())
+        tb.push_byte(10)
+        for _, idx in cls_idxs {
+            let c = elab.tc_env.classes[idx]
+            tb.push_int(enc.nid(c.class_name))
+            emit_space_int(tb, c.out_params.len())
+            for _, op in c.out_params { emit_space_int(tb, op) }
+            tb.push_byte(10)
+        }
+
+        tb.push("J ")
+        tb.push_int(inst_idxs.len())
+        tb.push_byte(10)
+        for _, idx in inst_idxs {
+            let inst = elab.tc_env.instances[idx]
+            tb.push_int(enc.nid(inst.name))
+            emit_space_int(tb, inst.priority)
+            tb.push_byte(10)
+        }
+
+        tb.push("P ")
+        tb.push_int(sm_idxs.len())
+        tb.push_byte(10)
+        for _, idx in sm_idxs {
+            let sm = elab.prelude.struct_maps[idx]
+            tb.push_int(enc.nid(sm.struct_name))
+            emit_space_int(tb, enc.nid(sm.ctor_name))
+            emit_space_int(tb, sm.num_params)
+            emit_space_int(tb, sm.fields.len())
+            for _, f in sm.fields {
+                tb.push_byte(32)
+                push_len_text(tb, f)
+            }
+            tb.push_byte(10)
+        }
+
+        tb.push("R ")
+        tb.push_int(req_idxs.len())
+        tb.push_byte(10)
+        for _, idx in req_idxs {
+            let re = elab.rec_eq_lemmas[idx]
+            tb.push_int(enc.nid(re.fn_nm))
+            emit_name_list(tb, enc, re.eq_nms)
+            tb.push_byte(10)
+        }
+
+        tb.push("U ")
+        tb.push_int(slice.user_decls.len())
+        emit_space_int(tb, slice.user_thms.len())
+        tb.push_byte(10)
+        for _, ud in slice.user_decls {
+            push_len_text(tb, ud)
+            tb.push_byte(10)
+        }
+        for _, ut in slice.user_thms {
+            push_len_text(tb, ut)
+            tb.push_byte(10)
+        }
+        tb.push("END\n")
+
+        let payload = tb.finish()
+        let sha = fast_sha256_hex(payload)
+        let out = text.TextBuilder.new()
+        out.push(TOLEAN_MAGIC_LINE)
+        out.push("\nK ")
+        out.push(cache_key)
+        out.push("\nS ")
+        out.push(sha)
+        out.push("\n")
+        out.push(TOLEAN_PAYLOAD_SEP)
+        out.push(payload)
+        Ok(out.finish())
+    }
+}

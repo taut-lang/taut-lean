@@ -1,0 +1,289 @@
+// lean_front/tolean_cache.taut
+// Cryptographically Keyed Pre-Elaborated Embedded Prelude & Versioned On-Disk `.tolean` Module Cache.
+//   - Keeps `lean_front/prelude/` strictly at its 8 source assets (`embedded_prelude_count() == 8`),
+//     embedding pre-elaborated `.tolean` DAGs separately under `@embed("prelude_pre/")`.
+//   - Cryptographically binds format version, kernel version, all 8 prelude assets' SHA-256,
+//     transitive imports' content hashes, module source SHA-256, and CLI trust policy.
+//   - Zero trust bypass: every cached artifact is SHA-256-authenticated in constant time and
+//     replayed strictly through `lean_kernel` (failing closed on any tampered cache artifact!).
+
+import std.crypto
+import std.mem
+import std.os.env
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{fast_sha256_hex}
+
+@embed("prelude_pre/")
+const PRELUDE_PRE_ASSETS EmbedDir
+
+/// Canonical SHA-256 digest binding ALL 8 embedded prelude source assets in deterministic sorted order.
+pub pure fn prelude_assets_digest() Text {
+    let keys = [
+        "bv.lean",
+        "bv_nat.lean",
+        "int.lean",
+        "lin.lean",
+        "list.sexpr",
+        "nat.sexpr",
+        "std.sexpr",
+        "tautlin.lean",
+    ]
+    let tb = text.TextBuilder.new()
+    tb.push("PRELUDE_DIGEST_V1\n")
+    for _, k in keys {
+        tb.push(k)
+        tb.push("=")
+        match lookup_embedded_prelude(k) {
+            Some(src) => tb.push(fast_sha256_hex(src))
+            None => tb.push("MISSING")
+        }
+        tb.push("\n")
+    }
+    fast_sha256_hex(tb.finish())
+}
+
+/// Cryptographic cache key for embedded pre-elaborated preludes (`"lin"` or `"bv"`).
+pub pure fn tolean_prelude_key(kind Text) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("fmt=")
+    tb.push(TOLEAN_FORMAT_VERSION)
+    tb.push("\nkernel=")
+    tb.push(TOLEAN_KERNEL_VERSION)
+    tb.push("\nprelude_digest=")
+    tb.push(prelude_assets_digest())
+    tb.push("\nkind=")
+    tb.push(kind)
+    tb.push("\npolicy=strict-zero-axiom\n")
+    fast_sha256_hex(tb.finish())
+}
+
+pure fn sort_unique_texts(xs List[Text]) List[Text] {
+    var out List[Text] = []
+    for _, x in xs {
+        var dup = false
+        for _, y in out {
+            if y == x {
+                dup = true
+                break
+            }
+        }
+        if !dup { out.push(x) }
+    }
+    let n = out.len()
+    var i = 1
+    while i < n {
+        let key = out[i]
+        var j = wrapping { i - 1 }
+        while j >= 0 && out[j] > key {
+            out[wrapping { j + 1 }] = out[j]
+            j = wrapping { j - 1 }
+        }
+        out[wrapping { j + 1 }] = key
+        i = wrapping { i + 1 }
+    }
+    out
+}
+
+/// Cryptographic module cache key binding format version, kernel version, full prelude digest,
+/// transitive imports' Merkle hashes, module content SHA-256, and full trust policy / CLI flags.
+pub pure fn tolean_module_cache_key(
+    mod_name Text,
+    src_sha256 Text,
+    dep_keys List[(Text, Text)],
+    opts FrontOptions,
+) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("fmt=")
+    tb.push(TOLEAN_FORMAT_VERSION)
+    tb.push("\nkernel=")
+    tb.push(TOLEAN_KERNEL_VERSION)
+    tb.push("\nprelude=")
+    tb.push(prelude_assets_digest())
+    tb.push("\nmod=")
+    tb.push(mod_name)
+    tb.push("\nsrc=")
+    tb.push(src_sha256)
+    tb.push("\ndeps=")
+    tb.push_int(dep_keys.len())
+    tb.push("\n")
+    for _, dk in dep_keys {
+        let (dn, dh) = dk
+        tb.push("dep:")
+        tb.push(dn)
+        tb.push("=")
+        tb.push(dh)
+        tb.push("\n")
+    }
+    tb.push("strict=")
+    tb.push(if opts.strict_mode { "1" } else { "0" })
+    tb.push("\nallow_certified=")
+    tb.push(if opts.allow_certified { "1" } else { "0" })
+    tb.push("\nallow_sorry=")
+    tb.push(if opts.allow_sorry { "1" } else { "0" })
+    tb.push("\nallow_axioms=")
+    let sorted_axs = sort_unique_texts(opts.allow_axioms)
+    for i, ax in sorted_axs {
+        if i > 0 { tb.push(",") }
+        tb.push(ax)
+    }
+    tb.push("\n")
+    fast_sha256_hex(tb.finish())
+}
+
+/// Looks up an embedded pre-elaborated `.tolean` asset under `lean_front/prelude_pre/`.
+pub pure fn lookup_embedded_prelude_pre(key Text) Option[Text] {
+    match PRELUDE_PRE_ASSETS.get(key) {
+        Some(sp) => Some(span_to_text(sp))
+        None => None
+    }
+}
+
+impl Elaborator {
+    /// Attempts to load a pre-elaborated embedded prelude (`"lin"` or `"bv"`):
+    ///   - If the embedded `.tolean` key matches live `.lean` source SHA-256, replays EVERY
+    ///     declaration through `lean_kernel` (fail-closed on SHA-256 or kernel error!).
+    ///   - If the key mismatches (e.g., `.lean` prelude source was edited before regeneration),
+    ///     returns `Ok(false)` so the caller falls back cleanly to live `.lean` elaboration.
+    pub pure fn try_load_embedded_prelude_tolean(inout self, kind Text) Result[Bool, FrontError] {
+        let asset_name = kind ++ ".tolean"
+        let blob = match lookup_embedded_prelude_pre(asset_name) {
+            Some(b) => b
+            None => return Ok(false)
+        }
+        let expected_key = tolean_prelude_key(kind)
+        let (file_key, _, _) = match tolean_parse_header_only(blob) {
+            Ok(hdr) => hdr
+            Err(_) => return Ok(false)
+        }
+        if !crypto.ct_eq(file_key, expected_key) {
+            return Ok(false)
+        }
+        discard self.tolean_decode_and_check(blob, expected_key, true)?
+        Ok(true)
+    }
+
+    /// Loads a cached `.tolean` module if present on disk.
+    ///   - Missing file -> `Ok(false)` (cache miss).
+    ///   - Present file -> verifies key + SHA-256 + full kernel replay, FAILING CLOSED on any tamper/error!
+    pub fn load_cached_module_file(
+        inout self,
+        cache_dir Text,
+        cache_key Text,
+    ) Result[Bool, FrontError] {
+        let path = cache_dir ++ "/" ++ cache_key ++ ".tolean"
+        if !fs.exists(path) {
+            return Ok(false)
+        }
+        let blob = match fs.read(path) {
+            Ok(s) => s
+            Err(e) => return Err(FrontError.at0(
+                    FrontElabError,
+                    "tolean cache read failed for `" ++ path ++ "`: " ++ e.message(),
+            ))
+        }
+        discard self.tolean_decode_and_check(blob, cache_key, false)?
+        Ok(true)
+    }
+
+    /// Encodes and atomically stores a `.tolean` module artifact on disk (`tmp` + `fs.rename`).
+    /// Gracefully skips persistence if `cache_dir` is read-only / unwritable.
+    pub fn store_cached_module_file(
+        self,
+        cache_dir Text,
+        cache_key Text,
+        slice ToleanExportSlice,
+    ) Result[Bool, FrontError] {
+        let blob = self.tolean_encode_module(cache_key, slice)?
+        if !fs.is_dir(cache_dir) {
+            if !fs.mkdir_all(cache_dir) {
+                return Ok(false)
+            }
+        }
+        let final_path = cache_dir ++ "/" ++ cache_key ++ ".tolean"
+        let tmp_path = cache_dir ++ "/." ++ cache_key ++ ".tmp"
+        match fs.write(tmp_path, blob) {
+            Ok(_) => {}
+            Err(_) => return Ok(false)
+        }
+        if !fs.rename(tmp_path, final_path) {
+            discard fs.remove_file(tmp_path)
+            return Ok(false)
+        }
+        Ok(true)
+    }
+}
+
+/// Deterministically elaborates `"lin"` or `"bv"` from canonical embedded `.lean` sources under
+/// strict zero-axiom policy and exports its kernel-verified `TOLEAN1` DAG artifact.
+pub pure fn generate_embedded_prelude_tolean(kind Text) Result[Text, FrontError] {
+    var elab = Elaborator.new(FrontOptions.strict())?
+    if kind == "lin" {
+        let d0 = elab.ks.env.decls.len()
+        let cls0 = elab.tc_env.classes.len()
+        let inst0 = elab.tc_env.instances.len()
+        let sm0 = elab.prelude.struct_maps.len()
+        let req0 = elab.rec_eq_lemmas.len()
+        elab.lin_prelude_loaded = true
+        elab.bv_prelude_loaded = true
+        discard elab.run_in_prelude_scope(["int.lean", "lin.lean", "tautlin.lean"])?
+        elab.bv_prelude_loaded = false
+        let slice = ToleanExportSlice {
+            d_start = d0, d_end = elab.ks.env.decls.len(), skip_marks = [],
+            cls_start = cls0, cls_end = elab.tc_env.classes.len(),
+            inst_start = inst0, inst_end = elab.tc_env.instances.len(),
+            sm_start = sm0, sm_end = elab.prelude.struct_maps.len(),
+            req_start = req0, req_end = elab.rec_eq_lemmas.len(),
+            req_lin = false, req_bv = false, req_quot = false, req_classical = false,
+            user_decls = [], user_thms = [], user_defs = 0, user_inds = 0, user_axioms = 0,
+            certified_count = 0,
+        }
+        return elab.tolean_encode_module(tolean_prelude_key("lin"), slice)
+    }
+    if kind == "bv" {
+        discard elab.ensure_lin_prelude()?
+        let d0 = elab.ks.env.decls.len()
+        let cls0 = elab.tc_env.classes.len()
+        let inst0 = elab.tc_env.instances.len()
+        let sm0 = elab.prelude.struct_maps.len()
+        let req0 = elab.rec_eq_lemmas.len()
+        elab.bv_prelude_loaded = true
+        discard elab.run_in_prelude_scope(["bv_nat.lean", "bv.lean"])?
+        let slice = ToleanExportSlice {
+            d_start = d0, d_end = elab.ks.env.decls.len(), skip_marks = [],
+            cls_start = cls0, cls_end = elab.tc_env.classes.len(),
+            inst_start = inst0, inst_end = elab.tc_env.instances.len(),
+            sm_start = sm0, sm_end = elab.prelude.struct_maps.len(),
+            req_start = req0, req_end = elab.rec_eq_lemmas.len(),
+            req_lin = true, req_bv = false, req_quot = false, req_classical = false,
+            user_decls = [], user_thms = [], user_defs = 0, user_inds = 0, user_axioms = 0,
+            certified_count = 0,
+        }
+        return elab.tolean_encode_module(tolean_prelude_key("bv"), slice)
+    }
+    Err(FrontError.at0(FrontElabError, "unknown prelude cache kind: `" ++ kind ++ "`"))
+}
+
+// =========================================================================
+// On-Disk Versioned `.tolean` Module Cache Directory Resolution
+// =========================================================================
+
+pub fn resolve_tolean_cache_dir(root_dir Text, opts FrontOptions) Option[Text] {
+    if !opts.use_cache { return None }
+    match env.Env.get("TAUT_LEAN_NO_CACHE") {
+        Some(v) => if v == "1" || v == "true" { return None }
+        None => {}
+    }
+    if opts.cache_dir.len() > 0 {
+        return Some(opts.cache_dir)
+    }
+    match env.Env.get("TAUT_LEAN_CACHE_DIR") {
+        Some(d) => if d.len() > 0 { return Some(d) }
+        None => {}
+    }
+    if root_dir.len() > 0 {
+        let sep = if root_dir == "/" { "" } else { "/" }
+        return Some(root_dir ++ sep ++ ".taut/lean-cache")
+    }
+    None
+}
