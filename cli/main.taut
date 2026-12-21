@@ -19,12 +19,15 @@ import taut_lean.lean_kernel.{
     KernelState, CheckOptions, CheckSummary, CheckStats, BundleStreamLoader, RawDecl, RawIndBlock,
 }
 import taut_lean.lean_front.{
-    FrontOptions, Elaborator, WorkerState, ReleaseAuditMetrics, generate_embedded_prelude_tolean,
+    FrontOptions, Elaborator, WorkerState, ReleaseAuditMetrics,
+    generate_embedded_prelude_tolean, generate_embedded_prelude_bv_from_lin,
+    verify_embedded_prelude_cache,
 }
 
 pub record CliConfig {
     pub subcmd          Text
     pub show_help       Bool
+    pub check_only      Bool
     pub verbose         Bool
     pub json_out        Bool
     pub strict          Bool
@@ -43,7 +46,7 @@ pure fn usage_text() Text {
         ++ "USAGE:\n"
         ++ "  taut-lean check [--strict] [--allow-axiom <name>]... [--roots <file>] [--threads <n>] [--json] [--verbose] <bundle.ndjson>\n"
         ++ "  taut-lean verify-file [--strict] [--allow-axiom <name>]... [--no-cache] [--cache-dir <dir>] [--json] [--verbose] <file.lean>\n"
-        ++ "  taut-lean emit-prelude-cache <out_dir>\n"
+        ++ "  taut-lean emit-prelude-cache [--check | <out_dir>]\n"
         ++ "  taut-lean solve-smt2 [--fuel <n>] [--verbose] <file.smt2>\n"
         ++ "  taut-lean worker\n"
         ++ "  taut-lean --help\n"
@@ -84,6 +87,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
         return Ok(CliConfig {
                 subcmd = "",
                 show_help = true,
+                check_only = false,
                 verbose = false,
                 json_out = false,
                 strict = true,
@@ -99,6 +103,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
     }
     var subcmd = ""
     var show_help = false
+    var check_only = false
     var verbose = false
     var json_out = false
     var strict = true
@@ -121,6 +126,11 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
         if tok == "--strict" {
             strict = true
             explicit_strict = true
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--check" {
+            check_only = true
             i = wrapping { i + 1 }
             continue
         }
@@ -234,6 +244,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
         return Ok(CliConfig {
                 subcmd,
                 show_help = true,
+                check_only,
                 verbose,
                 json_out,
                 strict,
@@ -250,7 +261,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
     if !subcmd.match("check" | "verify-file" | "emit-prelude-cache" | "solve-smt2" | "worker") {
         return Err("expected subcommand `check`, `verify-file`, `emit-prelude-cache`, `solve-smt2`, or `worker`, got `" ++ subcmd ++ "`")
     }
-    if subcmd != "worker" && bundle_path.len() == 0 {
+    if subcmd != "worker" && !(subcmd == "emit-prelude-cache" && check_only) && bundle_path.len() == 0 {
         let label = if subcmd == "verify-file" {
             "<file.lean>"
         } else if subcmd == "emit-prelude-cache" {
@@ -265,6 +276,7 @@ pure fn parse_cli_args(argv List[Text]) Result[CliConfig, Text] {
     Ok(CliConfig {
             subcmd,
             show_help = false,
+            check_only,
             verbose,
             json_out,
             strict,
@@ -528,29 +540,82 @@ fn stream_parse_bundle_file(
     }
 }
 
-fn run_emit_prelude_cache(out_dir Text) Int {
+fn write_prelude_tolean_atomic(out_dir Text, kind Text, blob Text) Result[Bool, Text] {
+    let path = out_dir ++ "/" ++ kind ++ ".tolean"
+    if fs.exists(path) {
+        match fs.read(path) {
+            Ok(existing) => if existing == blob {
+                io.println("UP-TO-DATE " ++ path ++ " (" ++ text.from_int(blob.len()) ++ " bytes)")
+                return Ok(false)
+            }
+            Err(_) => {}
+        }
+    }
+    let tmp_path = out_dir ++ "/." ++ kind ++ ".tolean.tmp"
+    let n = match fs.write(tmp_path, blob) {
+        Ok(sz) => sz
+        Err(e) => return Err("failed to write `" ++ tmp_path ++ "`: " ++ e.message())
+    }
+    if !fs.rename(tmp_path, path) {
+        discard fs.remove_file(tmp_path)
+        match fs.write(path, blob) {
+            Ok(_) => {}
+            Err(e) => return Err("failed to write `" ++ path ++ "`: " ++ e.message())
+        }
+    }
+    io.println("WROTE " ++ path ++ " (" ++ text.from_int(n) ++ " bytes)")
+    Ok(true)
+}
+
+fn run_emit_prelude_cache(out_dir Text, check_only Bool) Int {
+    if check_only {
+        match verify_embedded_prelude_cache() {
+            Ok((lin_sz, bv_sz)) => {
+                io.println(
+                    "VERIFIED [embedded-prelude-cache] lin="
+                    ++ text.from_int(lin_sz) ++ "B bv="
+                    ++ text.from_int(bv_sz) ++ "B axioms=0",
+                )
+                return 0
+            }
+            Err(fe) => {
+                io.eprintln("REJECTED [embedded-prelude-cache] " ++ fe.format())
+                return 1
+            }
+        }
+    }
     if !fs.is_dir(out_dir) {
         if !fs.mkdir_all(out_dir) {
             io.eprintln("error: failed to create prelude cache directory `" ++ out_dir ++ "`")
             return 2
         }
     }
-    let kinds = ["lin", "bv"]
-    for _, kind in kinds {
-        let blob = match generate_embedded_prelude_tolean(kind) {
-            Ok(b) => b
-            Err(fe) => {
-                io.eprintln("error: failed to generate `" ++ kind ++ ".tolean`: " ++ fe.format())
-                return 1
-            }
+    let lin_blob = match generate_embedded_prelude_tolean("lin") {
+        Ok(b) => b
+        Err(fe) => {
+            io.eprintln("error: failed to generate `lin.tolean`: " ++ fe.format())
+            return 1
         }
-        let path = out_dir ++ "/" ++ kind ++ ".tolean"
-        match fs.write(path, blob) {
-            Ok(n) => io.println("WROTE " ++ path ++ " (" ++ text.from_int(n) ++ " bytes)")
-            Err(e) => {
-                io.eprintln("error: failed to write `" ++ path ++ "`: " ++ e.message())
-                return 2
-            }
+    }
+    match write_prelude_tolean_atomic(out_dir, "lin", lin_blob) {
+        Ok(_) => {}
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            return 2
+        }
+    }
+    let bv_blob = match generate_embedded_prelude_bv_from_lin(lin_blob) {
+        Ok(b) => b
+        Err(fe) => {
+            io.eprintln("error: failed to generate `bv.tolean`: " ++ fe.format())
+            return 1
+        }
+    }
+    match write_prelude_tolean_atomic(out_dir, "bv", bv_blob) {
+        Ok(_) => {}
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            return 2
         }
     }
     0
@@ -573,7 +638,7 @@ pub fn run_cli(argv List[Text]) Int {
         return run_verify_file(cfg)
     }
     if cfg.subcmd == "emit-prelude-cache" {
-        return run_emit_prelude_cache(cfg.bundle_path)
+        return run_emit_prelude_cache(cfg.bundle_path, cfg.check_only)
     }
     if cfg.subcmd == "solve-smt2" {
         return run_solve_smt2(cfg)

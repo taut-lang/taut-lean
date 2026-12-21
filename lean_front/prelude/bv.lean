@@ -176,7 +176,7 @@ theorem Int.mul_ediv_add_emod (a b : Int) : Int.add (Int.mul b (Int.div a b)) (I
 private theorem Int.mul_emod_ofNat (a : Int) (n : Nat) :
     Int.mod (Int.mul a (Int.ofNat n)) (Int.ofNat n) = Int.ofNat 0 := by
   cases n with
-  | zero => rw [Int.mul_zero]; exact Int.zero_emod (Int.ofNat 0)
+  | zero => rw [Int.mul_zero]
   | succ k =>
     have hk : Nat.lt 0 (Nat.succ k) := Nat.succ_le_succ (Nat.zero_le k)
     have hdm := Int.ediv_add_emod (Int.mul a (Int.ofNat (Nat.succ k))) (Int.ofNat (Nat.succ k))
@@ -853,6 +853,7 @@ theorem BitVec.getLsbD_truncate {w v : Nat} {x : BitVec w} {i : Nat} :
     (BitVec.truncate v x).getLsbD i = Bool.and (decide (Nat.lt i v)) (x.getLsbD i) := by
   dsimp only [BitVec.truncate]
   rw [BitVec.getLsbD_ofNat]
+  rfl
 
 theorem Nat.testBit_two_pow {n m : Nat} :
     Nat.testBit (Nat.pow 2 n) m = decide (n = m) := by

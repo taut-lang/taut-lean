@@ -56,13 +56,15 @@ Every reasoning engine in `formal_core/` separates **untrusted proof search** fr
 ### Build & Test from Source
 
 ```bash
-# 1. Verify formal contracts & run all 49 unit/solver/meta/frontend/Kernel-Arena tests (live=0 on Kova & LLVM AOT)
+# 1. Generate deterministic build-time `.tolean` prelude caches (gitignored, ~0.6s) & build optimized `taut-lean`
+./scripts/gen_prelude_tolean.sh --build build/taut-lean
+# (Or LLVM -O3: TAUT_BACKEND=llvm TAUT_OPT=O3 ./scripts/gen_prelude_tolean.sh --build build/taut-lean)
+# (Windows PowerShell: `taut build --backend kova --opt O3 cli/main.taut -o build/taut-lean.exe`,
+#  `.\build\taut-lean.exe emit-prelude-cache lean_front/prelude_pre`, then rebuild the same command.)
+
+# 2. Verify formal contracts & run the full unit/solver/meta/frontend/Kernel-Arena test suite (live=0 on Kova & LLVM AOT)
 taut test tests --backend kova
 taut test tests --backend aot
-
-# 2. Build optimized native `taut-lean` binary (Kova -O3 Pure-Taut RT or LLVM -O3)
-taut build --backend kova --opt O3 cli/main.taut -o build/taut-lean
-# or: taut build --backend llvm --opt O3 cli/main.taut -o build/taut-lean
 
 # 3. Verify a native Lean 4.x `.lean` file (strict zero-axiom mode; zero external `lean` binary)
 ./build/taut-lean verify-file --strict my_proofs.lean

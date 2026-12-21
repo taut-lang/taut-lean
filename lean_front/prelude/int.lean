@@ -164,6 +164,7 @@ theorem List.take_add {α : Type} {l : List α} {i j : Nat} :
       rw [Nat.succ_add, List.take_succ_cons, List.take_succ_cons, List.drop_succ_cons]
       dsimp only [List.append]
       rw [ih]
+      rfl
 
 theorem List.mem_append {α : Type} {a : α} {s t : List α} :
     List.mem a (List.append s t) ↔ List.mem a s ∨ List.mem a t := by
@@ -793,6 +794,7 @@ theorem List.append_assoc {α : Type} (l₁ l₂ l₃ : List α) :
   | cons x xs ih =>
     dsimp only [List.append]
     rw [ih]
+    rfl
 
 theorem List.getElem?_append_right {α : Type} {l₁ l₂ : List α} {i : Nat} (h : Nat.le l₁.length i) :
     List.getElem? (List.append l₁ l₂) i = List.getElem? l₂ (Nat.sub i l₁.length) := by
