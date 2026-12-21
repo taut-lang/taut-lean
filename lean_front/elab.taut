@@ -108,6 +108,13 @@ pub record PendingInst {
     pub lctx MetaLocalCtx
 }
 
+pub record PendingTac {
+    pub mvar   MVarId
+    pub lctx   MetaLocalCtx
+    pub locals List[LocalVarEntry]
+    pub tac_id TermId
+}
+
 // =========================================================================
 // 2. `Elaborator` State & Name Resolution
 // =========================================================================
@@ -134,8 +141,12 @@ pub record Elaborator {
     pub active_lparams  List[NameId]
     pub local_vars      List[LocalVarEntry]
     pub pending_insts   List[PendingInst]
+    pub pending_tacs    List[PendingTac]
     pub rec_rules       List[RecCallRule]
     pub rec_eq_lemmas   List[RecEqEntry]
+    pub wf_rec_active   Bool
+    pub wf_rec_name     Text
+    pub wf_rec_ih       ExprId
     // Self-inductive placeholder during `inductive` constructor elaboration
     pub has_self_ind       Bool
     pub self_ind_name      NameId
@@ -143,6 +154,8 @@ pub record Elaborator {
     pub self_ind_lvls      List[LevelId]
     pub self_ind_ty        ExprId
     pub self_ind_res_level LevelId
+    pub self_ind_param_fvs List[FVarId]
+    pub self_ind_param_bis List[BinderInfo]
     pub lin_prelude_loaded Bool
     pub bv_prelude_loaded  Bool
     pub builtin_marks      List[BuiltinRangeMark]
@@ -179,14 +192,20 @@ impl Elaborator {
             active_lparams = [],
             local_vars = [],
             pending_insts = [],
+            pending_tacs = [],
             rec_rules = [],
             rec_eq_lemmas = [],
+            wf_rec_active = false,
+            wf_rec_name = "",
+            wf_rec_ih = ExprId.from(0),
             has_self_ind = false,
             self_ind_name = NameId.from(0),
             self_ind_short = "",
             self_ind_lvls = [],
             self_ind_ty = ExprId.from(0),
             self_ind_res_level = def_lvl,
+            self_ind_param_fvs = [],
+            self_ind_param_bis = [],
             lin_prelude_loaded = false,
             bv_prelude_loaded = false,
             builtin_marks = [],
@@ -240,14 +259,14 @@ impl Elaborator {
         self.active_lparams = []
         self.local_vars = []
         self.pending_insts = []
+        self.pending_tacs = []
         self.rec_rules = []
+        self.wf_rec_active = false
+        self.wf_rec_name = ""
+        self.wf_rec_ih = ExprId.from(0)
         self.has_self_ind = false
         self.ks.lctx.reset()
-        self.ks.infer_cache.clear()
-        self.ks.check_cache.clear()
-        self.ks.whnf_cache.clear()
-        self.ks.whnf_core_cache.clear()
-        self.ks.def_eq_cache.clear()
+        self.ks.clear_kernel_caches()
     }
 
     pub pure fn current_namespace(self) Text {
@@ -363,6 +382,7 @@ impl Elaborator {
             }
             si = wrapping { si - 1 }
         }
+        match self.resolve_lean4_bv_compat(raw, exact_nm) { Some(nm) => return Some(nm) None => {} }
         if exact_idx >= 0 { return Some(exact_nm) }
         // 4. Check export aliases
         var ei = wrapping { self.exports.len() - 1 }
@@ -385,11 +405,18 @@ impl Elaborator {
             "trivial" => "True.intro"
             "min" => "Nat.min"
             "max" => "Nat.max"
+            "xor" => "Bool.xor"
             _ => ""
         }
         if alias.len() > 0 {
             let anm = self.ks.names.intern_dotted(alias)
             if self.ks.env.has_decl(anm) { return Some(anm) }
+        }
+        if raw == "propext" || raw == "funext" || raw.starts_with("Quot.") {
+            match self.ensure_quot_funext() {
+                Ok(_) => if self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
+                Err(_) => {}
+            }
         }
         if raw.starts_with("Classical.") {
             match self.ensure_classical_em() {
@@ -559,38 +586,6 @@ impl Elaborator {
         false
     }
 
-    pub pure fn solve_pending_insts(inout self) Result[Bool, FrontError] {
-        var remaining List[PendingInst] = []
-        for _, pi in self.pending_insts {
-            if self.mctx.is_mvar_assigned(pi.mvar) { continue }
-            let d = match self.mctx.get_decl(pi.mvar) {
-                Some(md) => md
-                None => continue
-            }
-            let goal_ty0 = self.mctx.instantiate_mvars(self.ks, d.ty)
-            let goal_ty = self.unfold_abbrevs(goal_ty0, 0)
-            if !self.inst_goal_inputs_ready(goal_ty) {
-                remaining.push(pi)
-                continue
-            }
-            var synth = InstanceSynth.default()
-            match synth.synth(self.tc_env, self.mctx, self.ks, pi.lctx, goal_ty) {
-                Ok(inst_e) => {
-                    discard self.mctx.assign_mvar(self.ks, pi.mvar, inst_e)
-                }
-                Err(_) => {
-                    // Fallback: check local `DecidableEq K` for `Decidable (Eq K a b)`
-                    match self.try_local_dec_eq(pi.lctx, goal_ty) {
-                        Some(de) => { discard self.mctx.assign_mvar(self.ks, pi.mvar, de) }
-                        None => remaining.push(pi)
-                    }
-                }
-            }
-        }
-        self.pending_insts = remaining
-        Ok(true)
-    }
-
     pure fn try_local_dec_eq(inout self, lctx MetaLocalCtx, goal_ty ExprId) Option[ExprId] {
         let gw = self.mctx.whnf_meta_core(self.ks, goal_ty, 0)
         let (gh, gargs) = self.ks.exprs.unwind_app(gw)
@@ -661,7 +656,7 @@ impl Elaborator {
             if idx >= 0 && idx < self.ks.lctx.types.len() {
                 let cty = self.ks.lctx.types[idx]
                 let ity = self.mctx.instantiate_mvars(self.ks, cty)
-                if ity != cty { self.ks.lctx.types[idx] = ity }
+                if ity != cty { self.ks.lctx.set_type(idx, ity) }
             }
         }
         match self.mctx.infer_type_meta(self.ks, e) {
