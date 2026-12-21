@@ -3,8 +3,8 @@
 
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
-import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{TacticState}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, KernelState}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, InstanceSynth, replace_expr_id}
 
 impl Elaborator {
     /// 0-axiom general `injection h [with h1 h2 ...]` for ANY inductive constructor via `Ind.rec` + `congrArg`.
@@ -229,5 +229,569 @@ impl Elaborator {
             }
         }
         if changed { ts.mctx.decls[gidx] = d }
+    }
+
+    pure fn expr_has_subexpr(ks KernelState, e ExprId, needle ExprId, depth Int) Bool {
+        if depth > 96 { return false }
+        if front_expr_eq(ks, e, needle, 0) { return true }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            App | Lam | ForallE => {
+                Elaborator.expr_has_subexpr(ks, ExprId.from(nd.a.as(Int)), needle, d1)
+                    || Elaborator.expr_has_subexpr(ks, ExprId.from(nd.b.as(Int)), needle, d1)
+            }
+            LetE => {
+                Elaborator.expr_has_subexpr(ks, ExprId.from(nd.a.as(Int)), needle, d1)
+                    || Elaborator.expr_has_subexpr(ks, ExprId.from(nd.b.as(Int)), needle, d1)
+                    || Elaborator.expr_has_subexpr(ks, ExprId.from(nd.c.as(Int)), needle, d1)
+            }
+            Proj => Elaborator.expr_has_subexpr(ks, ExprId.from(nd.a.as(Int)), needle, d1)
+            _ => false
+        }
+    }
+
+    /// 0-axiom LCF `subst`: accepts either an equality hyp `h : x = e` / `e = x` OR a local
+    /// variable `x` (searching `lctx` for `x = e` / `e = x` where `x` does not occur in `e`),
+    /// rewriting BOTH dependent local hypotheses and the goal target via `Eq.rec`.
+    pure fn tac_subst_one(inout self, name Text, inout ts TacticState, line Int, col Int) Result[Bool, FrontError] {
+        let fv = match ts.hyp_fvar(self.ks, name) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
+        let decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
+        let ld = match decl.lctx.find_by_fvar(fv) {
+            Some(d) => d
+            None => return Err(FrontError.new(FrontTacticError, "subst: unknown hyp `" ++ name ++ "`", line, col))
+        }
+        var eq_fv = fv
+        var src = ExprId.from(0)
+        var dst = ExprId.from(0)
+        var alpha = ExprId.from(0)
+        var u = self.ks.levels.mk_nat(1)
+        var lhs_is_src = true
+        var found = false
+        let hty = ts.mctx.whnf_meta(self.ks, ld.ty)
+        let (eh, eargs) = self.ks.exprs.unwind_app(hty)
+        let ehnd = self.ks.exprs.node(eh)
+        if ehnd.tag == Const && NameId.from(ehnd.a.as(Int)) == self.ks.wk.eq_ty && eargs.len() == 3 {
+            let eq_us = self.ks.exprs.const_levels(eh)
+            if eq_us.len() == 1 { u = eq_us[0] }
+            alpha = eargs[0]
+            let lhs = eargs[1]
+            let rhs = eargs[2]
+            let lhs_ok = self.ks.exprs.node(lhs).tag == FVar && !Elaborator.expr_has_subexpr(self.ks, rhs, lhs, 0)
+            let rhs_ok = self.ks.exprs.node(rhs).tag == FVar && !Elaborator.expr_has_subexpr(self.ks, lhs, rhs, 0)
+            var prefer_lhs = false
+            if lhs_ok && rhs_ok {
+                let la = self.ks.exprs.node(lhs).a.as(Int)
+                let ra = self.ks.exprs.node(rhs).a.as(Int)
+                let lfv = FVarId.from(if la >= 0 { la } else { 0 })
+                let rfv = FVarId.from(if ra >= 0 { ra } else { 0 })
+                var lhs_inacc = false
+                var rhs_inacc = false
+                for _, d in decl.lctx.decls {
+                    if d.fvar_id == lfv { lhs_inacc = d.inaccessible }
+                    if d.fvar_id == rfv { rhs_inacc = d.inaccessible }
+                }
+                if lhs_inacc && !rhs_inacc { prefer_lhs = true }
+            }
+            if lhs_ok && (prefer_lhs || !rhs_ok) {
+                src = lhs
+                dst = rhs
+                lhs_is_src = true
+                found = true
+            } else if rhs_ok {
+                src = rhs
+                dst = lhs
+                lhs_is_src = false
+                found = true
+            }
+        } else {
+            let var_e = self.ks.exprs.mk_fvar(fv)
+            for _, cand in decl.lctx.decls {
+                let cty = ts.mctx.whnf_meta(self.ks, cand.ty)
+                let (ch, cargs) = self.ks.exprs.unwind_app(cty)
+                let chnd = self.ks.exprs.node(ch)
+                if chnd.tag == Const && NameId.from(chnd.a.as(Int)) == self.ks.wk.eq_ty && cargs.len() == 3 {
+                    let clhs = cargs[1]
+                    let crhs = cargs[2]
+                    if front_expr_eq(self.ks, clhs, var_e, 0) && !Elaborator.expr_has_subexpr(self.ks, crhs, var_e, 0) {
+                        let cus = self.ks.exprs.const_levels(ch)
+                        if cus.len() == 1 { u = cus[0] }
+                        eq_fv = cand.fvar_id; alpha = cargs[0]; src = clhs; dst = crhs; lhs_is_src = true; found = true
+                        break
+                    }
+                    if front_expr_eq(self.ks, crhs, var_e, 0) && !Elaborator.expr_has_subexpr(self.ks, clhs, var_e, 0) {
+                        let cus = self.ks.exprs.const_levels(ch)
+                        if cus.len() == 1 { u = cus[0] }
+                        eq_fv = cand.fvar_id; alpha = cargs[0]; src = crhs; dst = clhs; lhs_is_src = false; found = true
+                        break
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err(FrontError.new(FrontTacticError, "subst: no defining equality for `" ++ name ++ "`", line, col))
+        }
+        let h_pf = self.ks.exprs.mk_fvar(eq_fv)
+        let symm_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.symm"), [u], self.ks.levels)
+        let pf_src_eq_dst = if lhs_is_src { h_pf } else { self.ks.exprs.mk_apps(symm_c, [alpha, dst, src, h_pf]) }
+        let pf_dst_eq_src = if lhs_is_src { self.ks.exprs.mk_apps(symm_c, [alpha, src, dst, h_pf]) } else { h_pf }
+        let src_a = self.ks.exprs.node(src).a.as(Int)
+        let src_fv = FVarId.from(if src_a >= 0 { src_a } else { 0 })
+        // 1. Revert any hyp that is referenced by the goal OR by another local hyp (dependent telescope)
+        //    or whose let-value mentions `src`; rewrite independent non-dependent hyps in place.
+        let gt_pre = ts.mctx.instantiate_mvars(self.ks, decl.ty)
+        var dep_names List[Text] = []
+        var rev_fvs List[FVarId] = []
+        for ci_d, cand in decl.lctx.decls {
+            if cand.fvar_id != src_fv && cand.fvar_id != eq_fv && cand.user_name != ld.user_name {
+                let cty_inst = ts.mctx.instantiate_mvars(self.ks, cand.ty)
+                let cfve = self.ks.exprs.mk_fvar(cand.fvar_id)
+                let has_in_ty = Elaborator.expr_has_subexpr(self.ks, cty_inst, src, 0)
+                var has_in_val = false
+                if cand.has_val {
+                    let cval = ts.mctx.instantiate_mvars(self.ks, cand.val)
+                    has_in_val = Elaborator.expr_has_subexpr(self.ks, cval, src, 0)
+                }
+                var used_by_other = false
+                if has_in_ty {
+                    used_by_other = Elaborator.expr_has_subexpr(self.ks, gt_pre, cfve, 0)
+                    if !used_by_other {
+                        var oj = wrapping { ci_d + 1 }
+                        while oj < decl.lctx.decls.len() {
+                            let od = decl.lctx.decls[oj]
+                            let oty = ts.mctx.instantiate_mvars(self.ks, od.ty)
+                            if Elaborator.expr_has_subexpr(self.ks, oty, cfve, 0) {
+                                used_by_other = true
+                                break
+                            }
+                            if od.has_val {
+                                let oval = ts.mctx.instantiate_mvars(self.ks, od.val)
+                                if Elaborator.expr_has_subexpr(self.ks, oval, cfve, 0) {
+                                    used_by_other = true
+                                    break
+                                }
+                            }
+                            oj = wrapping { oj + 1 }
+                        }
+                    }
+                }
+                if has_in_val || used_by_other {
+                    rev_fvs.push(cand.fvar_id)
+                } else if has_in_ty {
+                    dep_names.push(self.ks.names.format(cand.user_name))
+                }
+            }
+        }
+        var let_reverted List[Text] = []
+        var rfi = wrapping { rev_fvs.len() - 1 }
+        while rfi >= 0 {
+            self.revert_with_deps(rev_fvs[rfi], ts, let_reverted, 0)
+            rfi = wrapping { rfi - 1 }
+        }
+        // Only rewrite independent hyps that were NOT already reverted into the goal by `revert_with_deps`
+        for _, dnm in dep_names {
+            var was_rev = false
+            for _, lnm in let_reverted {
+                if lnm == dnm {
+                    was_rev = true
+                    break
+                }
+            }
+            if !was_rev { discard self.tac_rw_at_hyp(dnm, pf_src_eq_dst, false, ts) }
+        }
+        // 2. Rewrite the goal target (including all reverted dependent hyps together!) with 0-axiom `Eq.rec`
+        let g = match ts.current_goal() { Ok(v) => v Err(me) => return Err(FrontError.from_meta(me)) }
+        let cur_decl = match ts.goal_decl() { Ok(d) => d Err(me) => return Err(FrontError.from_meta(me)) }
+        let goal_ty = ts.mctx.instantiate_mvars(self.ks, cur_decl.ty)
+        let z_fv = self.ks.lctx.push_decl(alpha)
+        let z_e = self.ks.exprs.mk_fvar(z_fv)
+        var cnt = 0
+        let body_z = replace_expr_id(self.ks, goal_ty, src, z_e, cnt, 0)
+        if cnt > 0 {
+            var cnt2 = 0
+            let new_goal_ty = replace_expr_id(self.ks, goal_ty, src, dst, cnt2, 0)
+            let anon = self.ks.names.anon()
+            let (ng, ng_e) = ts.mctx.mk_mvar(self.ks, anon, cur_decl.lctx, new_goal_ty)
+            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u], self.ks.levels)
+            let eq_dst_z_fv = self.ks.exprs.mk_apps(eq_c, [alpha, dst, z_e])
+            let h_fv = self.ks.lctx.push_decl(eq_dst_z_fv)
+            let eq_dst_z = self.ks.exprs.abstract_fvars(eq_dst_z_fv, [z_fv])
+            let abs_body = self.ks.exprs.abstract_fvars(body_z, [z_fv, h_fv])
+            let inner_lam = self.ks.exprs.mk_lam(anon, eq_dst_z, abs_body, Default)
+            let motive = self.ks.exprs.mk_lam(anon, alpha, inner_lam, Default)
+            let rec_c = self.ks.exprs.mk_const(
+                self.ks.names.intern_dotted("Eq.rec"),
+                [self.ks.levels.zero(), u],
+                self.ks.levels
+            )
+            let proof = self.ks.exprs.mk_apps(rec_c, [alpha, dst, motive, ng_e, src, pf_dst_eq_src])
+            match ts.mctx.assign_mvar(self.ks, g, proof) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
+            ts.replace_head_goal([ng])
+        }
+        for _, lnm in let_reverted {
+            discard ts.intro(self.ks, lnm)
+        }
+        Ok(true)
+    }
+
+    /// 0-axiom `decide` with fallback for `Ne Prop P Q` / `Not (Eq Prop P Q)` when `P` and `Q`
+    /// have opposite `Decidable` truth values (zero `propext` needed!).
+    pub pure fn tac_decide_ext(inout self, inout ts TacticState, line Int, col Int) Result[Bool, FrontError] {
+        let gt = match ts.goal_target(self.ks) {
+            Ok(t) => t
+            Err(me) => return Err(FrontError.from_meta(me))
+        }
+        if self.ks.exprs.has_fvar(gt) && find_ite_subterm(self.ks, gt, 0).is_some() {
+            return Err(FrontError.new(FrontTacticError, "decide: symbolic ite goal", line, col))
+        }
+        let snap = ts.save()
+        match ts.decide(self.ks) {
+            Ok(b) => return Ok(b)
+            Err(me) => {
+                ts.restore(snap)
+                if self.try_decide_prop_ne(ts) { return Ok(true) }
+                Err(FrontError.from_meta(me))
+            }
+        }
+    }
+
+    pure fn try_decide_prop_ne(inout self, inout ts TacticState) Bool {
+        let g = match ts.current_goal() { Ok(v) => v Err(_) => return false }
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return false }
+        let gt = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => return false }
+        let (hd, args) = self.ks.exprs.unwind_app(gt)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag != Const { return false }
+        let hnm = self.ks.names.format(NameId.from(hnd.a.as(Int)))
+        var p = ExprId.from(0)
+        var q = ExprId.from(0)
+        if hnm == "Ne" && args.len() == 3 {
+            let a0 = self.ks.exprs.node(args[0])
+            if a0.tag != Sort { return false }
+            let n0 = self.ks.levels.normalize(LevelId.from(a0.a.as(Int)))
+            if !self.ks.levels.is_zero(n0) { return false }
+            p = args[1]; q = args[2]
+        } else if hnm == "Not" && args.len() == 1 {
+            let (eh, ea) = self.ks.exprs.unwind_app(args[0])
+            let ehnd = self.ks.exprs.node(eh)
+            if ehnd.tag != Const || NameId.from(ehnd.a.as(Int)) != self.ks.wk.eq_ty || ea.len() != 3 { return false }
+            let a0 = self.ks.exprs.node(ea[0])
+            if a0.tag != Sort { return false }
+            let n0 = self.ks.levels.normalize(LevelId.from(a0.a.as(Int)))
+            if !self.ks.levels.is_zero(n0) { return false }
+            p = ea[1]; q = ea[2]
+        } else {
+            return false
+        }
+        let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
+        let dec_p = self.ks.exprs.mk_app(dec_c, p)
+        let dec_q = self.ks.exprs.mk_app(dec_c, q)
+        var synth = InstanceSynth.default()
+        let dp_e = match synth.synth(self.tc_env, ts.mctx, self.ks, lctx, dec_p) {
+            Ok(e) => e
+            Err(_) => return false
+        }
+        let dq_e = match synth.synth(self.tc_env, ts.mctx, self.ks, lctx, dec_q) {
+            Ok(e) => e
+            Err(_) => return false
+        }
+        let dpw = ts.mctx.whnf_meta(self.ks, dp_e)
+        let dqw = ts.mctx.whnf_meta(self.ks, dq_e)
+        let (ph, pa) = self.ks.exprs.unwind_app(dpw)
+        let (qh, qa) = self.ks.exprs.unwind_app(dqw)
+        let phnd = self.ks.exprs.node(ph)
+        let qhnd = self.ks.exprs.node(qh)
+        if phnd.tag != Const || qhnd.tag != Const || pa.len() != 2 || qa.len() != 2 {
+            return false
+        }
+        let pnm = self.ks.names.format(NameId.from(phnd.a.as(Int)))
+        let qnm = self.ks.names.format(NameId.from(qhnd.a.as(Int)))
+        let u0 = self.ks.levels.zero()
+        let u1 = self.ks.levels.mk_nat(1)
+        let prop = self.ks.exprs.mk_sort(u0, self.ks.levels)
+        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u1], self.ks.levels)
+        let eq_pq = self.ks.exprs.mk_apps(eq_c, [prop, p, q])
+        let anon = self.ks.names.anon()
+        let b0 = self.ks.exprs.mk_bvar(0)
+        let b1 = self.ks.exprs.mk_bvar(1)
+        let rec_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.rec"), [u0, u1], self.ks.levels)
+        if pnm == "Decidable.isTrue" && qnm == "Decidable.isFalse" {
+            // `fun (h : p = q) => hnq (Eq.rec Prop p (fun X _ => X) hp q h)`
+            let eq_p_x = self.ks.exprs.mk_apps(eq_c, [prop, p, b0])
+            let inner = self.ks.exprs.mk_lam(anon, eq_p_x, b1, Default)
+            let mot = self.ks.exprs.mk_lam(anon, prop, inner, Default)
+            let q_pf = self.ks.exprs.mk_apps(rec_c, [prop, p, mot, pa[1], q, b0])
+            let body = self.ks.exprs.mk_app(qa[1], q_pf)
+            let pf = self.ks.exprs.mk_lam(anon, eq_pq, body, Default)
+            if ts.mctx.assign_mvar(self.ks, g, pf).is_ok() {
+                ts.replace_head_goal([])
+                return true
+            }
+        } else if pnm == "Decidable.isFalse" && qnm == "Decidable.isTrue" {
+            // `fun (h : p = q) => hnp (Eq.rec Prop q (fun X _ => X) hq p (Eq.symm h))`
+            let eq_q_x = self.ks.exprs.mk_apps(eq_c, [prop, q, b0])
+            let inner = self.ks.exprs.mk_lam(anon, eq_q_x, b1, Default)
+            let mot = self.ks.exprs.mk_lam(anon, prop, inner, Default)
+            let symm_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.symm"), [u1], self.ks.levels)
+            let h_symm = self.ks.exprs.mk_apps(symm_c, [prop, p, q, b0])
+            let p_pf = self.ks.exprs.mk_apps(rec_c, [prop, q, mot, qa[1], p, h_symm])
+            let body = self.ks.exprs.mk_app(pa[1], p_pf)
+            let pf = self.ks.exprs.mk_lam(anon, eq_pq, body, Default)
+            if ts.mctx.assign_mvar(self.ks, g, pf).is_ok() {
+                ts.replace_head_goal([])
+                return true
+            }
+        }
+        false
+    }
+
+    /// Splits goal `ite`s introduced by `Nat.min_def`/`Nat.max_def` (up to `splits_left` deep)
+    /// and discharges every leaf branch with `tac_omega_ext`.
+    pub pure fn tac_omega_split_minmax_ites(
+        inout self,
+        inout ts TacticState,
+        line Int,
+        col Int,
+        splits_left Int,
+    ) Bool {
+        let gt = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => return false }
+        if find_ite_subterm(self.ks, gt, 0).is_none() {
+            return self.tac_omega_ext(ts, line, col, 1).is_ok()
+        }
+        if splits_left <= 0 { return false }
+        let snap = ts.save()
+        if self.tac_split_ite_core(ts, false, None).is_ok() {
+            let next_s = wrapping { splits_left - 1 }
+            if self.tac_omega_split_minmax_ites(ts, line, col, next_s)
+                && self.tac_omega_split_minmax_ites(ts, line, col, next_s)
+            {
+                return true
+            }
+        }
+        ts.restore(snap)
+        false
+    }
+
+    /// Eliminates a goal `ite P a b` inside `omega` ONLY when one branch is already
+    /// provably contradictory (`False` by LIA) under the current hypotheses (e.g. `Int.bmod_def`),
+    /// never case-splitting open satisfiable `if` trees that user scripts `split <;> try omega` on.
+    pub pure fn tac_omega_elim_decided_goal_ite(
+        inout self,
+        inout ts TacticState,
+        line Int,
+        col Int,
+    ) Bool {
+        let snap = ts.save()
+        if self.tac_split_ite_core(ts, false, None).is_err() || ts.goals.len() < 2 {
+            ts.restore(snap)
+            return false
+        }
+        let false_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("False"))
+        let g_pos = ts.goals[0]
+        let g_neg = ts.goals[1]
+        let lc_pos = match ts.mctx.get_decl(g_pos) { Some(d) => d.lctx None => { ts.restore(snap); return false } }
+        let lc_neg = match ts.mctx.get_decl(g_neg) { Some(d) => d.lctx None => { ts.restore(snap); return false } }
+        let dead_pos = OmegaProofSynth.try_prove_goal(ts.mctx, self.ks, lc_pos, false_c).is_some()
+        let dead_neg = if dead_pos { false } else { OmegaProofSynth.try_prove_goal(ts.mctx, self.ks, lc_neg, false_c).is_some() }
+        if !dead_pos && !dead_neg {
+            ts.restore(snap)
+            return false
+        }
+        if self.tac_omega_ext(ts, line, col, 1).is_ok() && self.tac_omega_ext(ts, line, col, 1).is_ok() {
+            return true
+        }
+        ts.restore(snap)
+        false
+    }
+
+    /// 0-axiom `congr` on `decide p ip = decide q iq`: reduces directly to the single subgoal `p = q`
+    /// via `Decidable.rec` + `Eq.mp`/`Eq.mpr`, avoiding ill-typed equality between dependent `Decidable` instances.
+    pub pure fn tac_congr_decide(inout self, inout ts TacticState) Option[Result[Bool, FrontError]] {
+        let g = match ts.current_goal() { Ok(v) => v Err(_) => return None }
+        let decl = match ts.goal_decl() { Ok(d) => d Err(_) => return None }
+        let gt = ts.mctx.whnf_meta(self.ks, decl.ty)
+        let (eh, ea) = self.ks.exprs.unwind_app(gt)
+        let ehnd = self.ks.exprs.node(eh)
+        if ehnd.tag != Const || NameId.from(ehnd.a.as(Int)) != self.ks.wk.eq_ty || ea.len() != 3 { return None }
+        let lhs = ea[1]; let rhs = ea[2]
+        let (hl, al) = self.ks.exprs.unwind_app(lhs)
+        let (hr, ar) = self.ks.exprs.unwind_app(rhs)
+        let hlnd = self.ks.exprs.node(hl)
+        let hrnd = self.ks.exprs.node(hr)
+        if hlnd.tag != Const || hrnd.tag != Const || al.len() != 2 || ar.len() != 2 { return None }
+        if self.ks.names.format(NameId.from(hlnd.a.as(Int))) != "decide"
+            || self.ks.names.format(NameId.from(hrnd.a.as(Int))) != "decide"
+        {
+            return None
+        }
+        let p = al[0]; let ip = al[1]; let q = ar[0]; let iq = ar[1]
+        let u0 = self.ks.levels.zero(); let u1 = self.ks.levels.mk_nat(1)
+        let prop_e = self.ks.exprs.mk_sort(u0, self.ks.levels)
+        let eq_p_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u1], self.ks.levels)
+        let sub_ty = self.ks.exprs.mk_apps(eq_p_c, [prop_e, p, q])
+        let anon = self.ks.names.anon()
+        let (sg, sge) = ts.mctx.mk_mvar(self.ks, anon, decl.lctx, sub_ty)
+        let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+        let bf = self.ks.exprs.mk_const0(self.ks.wk.bool_false)
+        let bt = self.ks.exprs.mk_const0(self.ks.wk.bool_true)
+        let dec_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Decidable"))
+        let dec_rec = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Decidable.rec"), [u0], self.ks.levels)
+        let false_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("False"))
+        let f_rec = self.ks.exprs.mk_const(self.ks.names.intern_dotted("False.rec"), [u0], self.ks.levels)
+        let not_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
+        let eq_rec_p = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.rec"), [u0, u1], self.ks.levels)
+        let eq_symm_p = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.symm"), [u1], self.ks.levels)
+        let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u1], self.ks.levels)
+        let b0 = self.ks.exprs.mk_bvar(0)
+        let b1 = self.ks.exprs.mk_bvar(1)
+        let dec_p = self.ks.exprs.mk_app(dec_c, p)
+        let dec_q = self.ks.exprs.mk_app(dec_c, q)
+        let not_p = self.ks.exprs.mk_app(not_c, p)
+        let not_q = self.ks.exprs.mk_app(not_c, q)
+        let dec_p_b0 = self.ks.exprs.mk_apps(hl, [p, b0])
+        let outer_bod = self.ks.exprs.mk_apps(eq_p_c, [bool_c, dec_p_b0, rhs])
+        let outer_mot = self.ks.exprs.mk_lam(anon, dec_p, outer_bod, Default)
+        let dec_q_b0 = self.ks.exprs.mk_apps(hr, [q, b0])
+        let mot_f_bod = self.ks.exprs.mk_apps(eq_p_c, [bool_c, bf, dec_q_b0])
+        let mot_f = self.ks.exprs.mk_lam(anon, dec_q, mot_f_bod, Default)
+        let mot_t_bod = self.ks.exprs.mk_apps(eq_p_c, [bool_c, bt, dec_q_b0])
+        let mot_t = self.ks.exprs.mk_lam(anon, dec_q, mot_t_bod, Default)
+        let refl_f = self.ks.exprs.mk_apps(refl_c, [bool_c, bf])
+        let refl_t = self.ks.exprs.mk_apps(refl_c, [bool_c, bt])
+        let eq_ft = self.ks.exprs.mk_apps(eq_p_c, [bool_c, bf, bt])
+        let eq_tf = self.ks.exprs.mk_apps(eq_p_c, [bool_c, bt, bf])
+        let eq_p_b0 = self.ks.exprs.mk_apps(eq_p_c, [prop_e, p, b0])
+        let id_mot_p_in = self.ks.exprs.mk_lam(anon, eq_p_b0, b1, Default)
+        let id_mot_p = self.ks.exprs.mk_lam(anon, prop_e, id_mot_p_in, Default)
+        let eq_q_b0 = self.ks.exprs.mk_apps(eq_p_c, [prop_e, q, b0])
+        let id_mot_q_in = self.ks.exprs.mk_lam(anon, eq_q_b0, b1, Default)
+        let id_mot_q = self.ks.exprs.mk_lam(anon, prop_e, id_mot_q_in, Default)
+        let sge_sym = self.ks.exprs.mk_apps(eq_symm_p, [prop_e, p, q, sge])
+        let mpr_hq = self.ks.exprs.mk_apps(eq_rec_p, [prop_e, q, id_mot_q, b0, p, sge_sym])
+        let bot_ft = self.ks.exprs.mk_app(b1, mpr_hq)
+        let f_mot_ft = self.ks.exprs.mk_lam(anon, false_c, eq_ft, Default)
+        let f_elim_ft = self.ks.exprs.mk_apps(f_rec, [f_mot_ft, bot_ft])
+        let case_ft = self.ks.exprs.mk_lam(anon, q, f_elim_ft, Default)
+        let case_ff = self.ks.exprs.mk_lam(anon, not_q, refl_f, Default)
+        let dec_q_f = self.ks.exprs.mk_apps(dec_rec, [q, mot_f, case_ff, case_ft, iq])
+        let br_f = self.ks.exprs.mk_lam(anon, not_p, dec_q_f, Default)
+        let mp_hp = self.ks.exprs.mk_apps(eq_rec_p, [prop_e, p, id_mot_p, b1, q, sge])
+        let bot_tf = self.ks.exprs.mk_app(b0, mp_hp)
+        let f_mot_tf = self.ks.exprs.mk_lam(anon, false_c, eq_tf, Default)
+        let f_elim_tf = self.ks.exprs.mk_apps(f_rec, [f_mot_tf, bot_tf])
+        let case_tf = self.ks.exprs.mk_lam(anon, not_q, f_elim_tf, Default)
+        let case_tt = self.ks.exprs.mk_lam(anon, q, refl_t, Default)
+        let dec_q_t = self.ks.exprs.mk_apps(dec_rec, [q, mot_t, case_tf, case_tt, iq])
+        let br_t = self.ks.exprs.mk_lam(anon, p, dec_q_t, Default)
+        let pf = self.ks.exprs.mk_apps(dec_rec, [p, outer_mot, br_f, br_t, ip])
+        match ts.mctx.assign_mvar(self.ks, g, pf) {
+            Ok(_) => {
+                ts.replace_head_goal([sg])
+                Some(Ok(true))
+            }
+            Err(me) => Some(Err(FrontError.from_meta(me)))
+        }
+    }
+
+    /// Checks Lean 4 `withReducible rfl` eligibility for trailing `rw` auto-`rfl`:
+    /// recursively walks congruent `App`/`Lam` heads and refuses to auto-unfold any non-abbrev
+    /// `DeclDef` (such as user recursive functions under `List.map (fun v => dotInt ...)`).
+    pub pure fn rw_auto_rfl_allowed(self, lhs ExprId, rhs ExprId, is_prim_eq Bool, depth Int) Bool {
+        if front_expr_eq(self.ks, lhs, rhs, 0) { return true }
+        if depth > 16 { return false }
+        let lnd = self.ks.exprs.node(lhs)
+        let rnd = self.ks.exprs.node(rhs)
+        if lnd.tag == Lam && rnd.tag == Lam {
+            return self.rw_auto_rfl_allowed(
+                ExprId.from(lnd.b.as(Int)), ExprId.from(rnd.b.as(Int)), false, wrapping { depth + 1 },
+            )
+        }
+        let (lh, la) = self.ks.exprs.unwind_app(lhs)
+        let (rh, ra) = self.ks.exprs.unwind_app(rhs)
+        let lhnd = self.ks.exprs.node(lh)
+        let rhnd = self.ks.exprs.node(rh)
+        if lhnd.tag == Const && rhnd.tag == Const && lhnd.a == rhnd.a && la.len() == ra.len() {
+            for i, a_i in la {
+                if !self.rw_auto_rfl_allowed(a_i, ra[i], false, wrapping { depth + 1 }) { return false }
+            }
+            return true
+        }
+        if lnd.tag == FVar || rnd.tag == FVar { return true }
+        if !self.ks.exprs.has_fvar(lhs) && !self.ks.exprs.has_fvar(rhs)
+            && (is_prim_eq || (!self.ks.exprs.has_loose_bvars(lhs) && !self.ks.exprs.has_loose_bvars(rhs))) {
+            return true
+        }
+        if lhnd.tag == Const {
+            let lnm_id = NameId.from(lhnd.a.as(Int))
+            let ldidx = self.ks.env.lookup_idx(lnm_id)
+            if ldidx >= 0 {
+                let ld = self.ks.env.get_decl(ldidx)
+                let lnm = self.ks.names.format(lnm_id)
+                let lcore = lnm.starts_with("Nat.") || lnm.starts_with("Option.") || lnm.starts_with("Prod.")
+                if !lcore && ld.kind == DeclDef && ld.hint_kind != HintAbbrev { return false }
+            }
+        }
+        if rhnd.tag == Const {
+            let rnm_id = NameId.from(rhnd.a.as(Int))
+            let rdidx = self.ks.env.lookup_idx(rnm_id)
+            if rdidx >= 0 {
+                let rd = self.ks.env.get_decl(rdidx)
+                let rnm = self.ks.names.format(rnm_id)
+                let rcore = rnm.starts_with("Nat.") || rnm.starts_with("Option.") || rnm.starts_with("Prod.")
+                if !rcore && rd.kind == DeclDef && rd.hint_kind != HintAbbrev { return false }
+            }
+        }
+        true
+    }
+
+    /// For `cases h : p` where `p : Prop` (e.g. `BitVec.slt`), coerces `p` to `decide p : Bool`
+    /// so `cases` splits on `Bool.false` / `Bool.true` instead of failing on `Sort 0`.
+    pub pure fn cases_coerce_prop_to_bool(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        inout ts TacticState,
+        tgt_e ExprId,
+        tgt_ty ExprId,
+    ) (ExprId, ExprId) {
+        let tw_p = ts.mctx.whnf_meta(self.ks, tgt_ty)
+        let tnd_p = self.ks.exprs.node(tw_p)
+        if tnd_p.tag == Sort {
+            let lu_p = self.ks.levels.normalize(LevelId.from(tnd_p.a.as(Int)))
+            if self.ks.levels.is_zero(lu_p) {
+                let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+                match self.elab_term_in_goal(arena, tid, ts, Some(bool_c)) {
+                    Ok((be, bty)) => {
+                        return (ts.mctx.instantiate_mvars(self.ks, be), ts.mctx.instantiate_mvars(self.ks, bty))
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        (tgt_e, tgt_ty)
+    }
+
+    /// Discharges newly appended `rw` side-condition subgoals (e.g. `i < w` for `BitVec.getElem_rotateLeft`)
+    /// whenever an exact local hypothesis proves them via `assumption`, leaving non-trivial side goals untouched.
+    pub pure fn try_close_rw_side_goals_by_assumption(inout self, inout ts TacticState, prev_goals Int) {
+        if ts.goals.len() <= prev_goals || prev_goals <= 0 { return }
+        let main_g = ts.goals[0]
+        var kept List[MVarId] = [main_g]
+        var gi = 1
+        while gi < ts.goals.len() {
+            let sg = ts.goals[gi]
+            if gi < prev_goals {
+                kept.push(sg)
+            } else {
+                let saved = ts.goals
+                ts.goals = [sg]
+                if ts.assumption(self.ks).is_err() || ts.goals.len() > 0 {
+                    kept.push(sg)
+                }
+                ts.goals = saved
+            }
+            gi = wrapping { gi + 1 }
+        }
+        ts.goals = kept
     }
 }

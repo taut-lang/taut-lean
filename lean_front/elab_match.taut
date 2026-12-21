@@ -41,7 +41,7 @@ impl Elaborator {
         }
         let single_rctx = MatchRecCtx {
             fn_name = "", fixed_prefix = 0, fixed_prefix_fvs = [],
-            prefix_rest_count = dep_fvs.len(), rec_arg_idx = 0, rec_slot = 0,
+            prefix_rest_count = dep_fvs.len(), rec_arg_idx = 0, rec_slot = 0, idx_slots = [],
         }
         self.elab_match_on(
             arena,
@@ -166,9 +166,32 @@ impl Elaborator {
         let rdecl = self.ks.env.get_decl(rdidx)
         let ind_us = self.ks.exprs.const_levels(sh)
         var params List[ExprId] = []
+        var idx_exprs List[ExprId] = []
+        var idx_fvs List[FVarId] = []
+        var idx_tys List[ExprId] = []
+        var idx_nms List[NameId] = []
         var pi = 0
-        while pi < iinfo.num_params && pi < sargs.len() {
-            params.push(sargs[pi])
+        while pi < sargs.len() {
+            if pi < iinfo.num_params {
+                params.push(sargs[pi])
+            } else if iinfo.num_indices > 0 {
+                let ia = sargs[pi]
+                let iand = self.ks.exprs.node(ia)
+                if iand.tag == FVar {
+                    let ifv = FVarId.from(iand.a.as(Int))
+                    var inm = self.ks.names.anon()
+                    var ity = ExprId.from(0)
+                    for _, lv in self.local_vars {
+                        if lv.fv == ifv {
+                            inm = self.ks.names.intern_dotted(lv.name)
+                            ity = lv.ty
+                            break
+                        }
+                    }
+                    if ity.raw() == 0 { ity = self.infer_type(ia)? }
+                    idx_exprs.push(ia); idx_fvs.push(ifv); idx_tys.push(ity); idx_nms.push(inm)
+                }
+            }
             pi = wrapping { pi + 1 }
         }
         // Determine result type (using expected type or elaborating first arm in a probe)
@@ -187,14 +210,16 @@ impl Elaborator {
         var rest_bis List[BinderInfo] = []
         for _, rfv in rest_fvs {
             var rnm = self.ks.names.anon()
+            var rbi = Default
             for _, lv in self.local_vars {
                 if lv.fv == rfv {
                     rnm = self.ks.names.intern_dotted(lv.name)
+                    rbi = lv.bi
                     break
                 }
             }
             rest_nms.push(rnm)
-            rest_bis.push(Default)
+            rest_bis.push(rbi)
         }
         let motive_ret = if rest_fvs.len() > 0 {
             IndBuilder.wrap_forall(self.ks, rest_fvs, rest_nms, rest_tys, rest_bis, ret_ty)
@@ -211,12 +236,7 @@ impl Elaborator {
         }
         let anon = self.ks.names.anon()
         let scr_mnd = self.ks.exprs.node(scrut_e)
-        let motive_body = if scr_mnd.tag == FVar {
-            self.ks.exprs.abstract_fvars(motive_ret, [FVarId.from(scr_mnd.a.as(Int))])
-        } else {
-            motive_ret
-        }
-        let motive = self.ks.exprs.mk_lam(anon, scrut_ty, motive_body, Default)
+        let motive = self.wrap_match_motive(scrut_e, scrut_ty, idx_fvs, idx_tys, idx_nms, motive_ret)
 
         // Peel recursor type to obtain exact minor types for every constructor
         var rty = self.ks.expr_subst_lparams(rdecl.ty, rdecl.level_params, rec_lvls)
@@ -262,20 +282,27 @@ impl Elaborator {
                     c_is_wild.push(iw)
                     // Stop collecting if this arm is completely irrefutable across all sub-pats and extra pats
                     let c_ftys_on = self.ctor_field_types(cnm, ind_us, params)
+                    let c_fbis_on = self.ctor_field_bis(cnm, ind_us, params)
                     var all_irref = true
                     if !iw {
-                        for sfi, sp in pat.sub_pats {
-                            let ft_opt = if sfi < c_ftys_on.len() { Some(c_ftys_on[sfi]) } else { None }
-                            if !self.pat_is_simple_var_or_wild(arena.pat(sp), ft_opt) {
-                                all_irref = false
-                                break
+                        var sfi = 0
+                        while sfi < nf {
+                            match Elaborator.pat_sub_for_field(pat, c_fbis_on, sfi) {
+                                Some(sp) => {
+                                    let ft_opt = if sfi < c_ftys_on.len() { Some(c_ftys_on[sfi]) } else { None }
+                                    if !self.pat_is_simple_var_or_wild(arena.pat(sp), ft_opt) {
+                                        all_irref = false; break
+                                    }
+                                }
+                                None => {}
                             }
+                            sfi = wrapping { sfi + 1 }
                         }
                     }
                     if all_irref {
                         var ri_ir = rctx.prefix_rest_count
                         for pi, pp in alt.pats {
-                            if pi == rctx.rec_slot { continue }
+                            if pi == rctx.rec_slot || int_list_has(rctx.idx_slots, pi) { continue }
                             let rt_opt = if ri_ir < rest_tys.len() { Some(rest_tys[ri_ir]) } else { None }
                             if !self.pat_is_simple_var_or_wild(arena.pat(pp), rt_opt) {
                                 all_irref = false; break
@@ -293,6 +320,7 @@ impl Elaborator {
             let is_wild = c_is_wild[0]
             let pat0 = arena.pat(alt.pats[rctx.rec_slot])
             let saved_locals = self.local_vars.len()
+            let saved_rec_snapshot = self.rec_rules
             let saved_recs = self.rec_rules.len()
             var cur_mty = minor_ty
             var mfvs List[FVarId] = []
@@ -304,7 +332,8 @@ impl Elaborator {
             var field_nms_str List[Text] = []
             var rec_field_fvs List[FVarId] = []
             let c_ftys_fast = self.ctor_field_types(cnm, ind_us, params)
-            let fnames = self.pat_field_names(arena, pat0, c_ftys_fast, nf)
+            let c_fbis_fast = self.ctor_field_bis(cnm, ind_us, params)
+            let fnames = self.pat_field_names_bis(arena, pat0, c_ftys_fast, c_fbis_fast, nf)
             var bi_idx = 0
             while bi_idx < nf {
                 cur_mty = self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
@@ -384,16 +413,45 @@ impl Elaborator {
             // Check whether single-arm irrefutable fast path applies
             var use_fast = c_alts.len() == 1
             if use_fast && !is_wild {
-                for fi, sp in pat0.sub_pats {
-                    if fi < field_tys_only.len() && !self.pat_is_irrefutable(arena, sp, field_tys_only[fi], 0) {
-                        use_fast = false; break
+                let rn_anon = pat0.kind == PatAnonCtor && pat0.sub_pats.len() > field_tys_only.len()
+                    && field_tys_only.len() >= 2
+                if rn_anon {
+                    let last = wrapping { field_tys_only.len() - 1 }
+                    var hi = 0
+                    while hi < last {
+                        if !self.pat_is_irrefutable(arena, pat0.sub_pats[hi], field_tys_only[hi], 0) {
+                            use_fast = false; break
+                        }
+                        hi = wrapping { hi + 1 }
+                    }
+                    if use_fast {
+                        var tail_subs List[PatId] = []
+                        var ti = last
+                        while ti < pat0.sub_pats.len() {
+                            tail_subs.push(pat0.sub_pats[ti])
+                            ti = wrapping { ti + 1 }
+                        }
+                        if !self.pat_is_irrefutable_anon_tail(arena, tail_subs, field_tys_only[last], 0) {
+                            use_fast = false
+                        }
+                    }
+                } else {
+                    var fi = 0
+                    while fi < field_tys_only.len() {
+                        match Elaborator.pat_sub_for_field(pat0, c_fbis_fast, fi) {
+                            Some(sp) => if !self.pat_is_irrefutable(arena, sp, field_tys_only[fi], 0) {
+                                use_fast = false; break
+                            }
+                            None => {}
+                        }
+                        fi = wrapping { fi + 1 }
                     }
                 }
             }
             if use_fast {
                 var ri_chk = rctx.prefix_rest_count
                 for pi, pp in alt.pats {
-                    if pi == rctx.rec_slot { continue }
+                    if pi == rctx.rec_slot || int_list_has(rctx.idx_slots, pi) { continue }
                     if ri_chk < rest_tys.len() && !self.pat_is_irrefutable(arena, pp, rest_tys[ri_chk], 0) {
                         use_fast = false; break
                     }
@@ -409,7 +467,9 @@ impl Elaborator {
                 // Preserve Lean lexical scope: outer generalized prefix params (`ri < prefix_rest_count`)
                 // MUST be shadowed by inner constructor pattern fields (`field_fvs_only`) and `pat_lets`!
                 var non_rec_pats List[PatId] = []
-                for pi, pp in alt.pats { if pi != rctx.rec_slot { non_rec_pats.push(pp) } }
+                for pi, pp in alt.pats {
+                    if pi != rctx.rec_slot && !int_list_has(rctx.idx_slots, pi) { non_rec_pats.push(pp) }
+                }
                 var branch_rest_tys List[ExprId] = []
                 var ri = 0
                 while ri < rctx.prefix_rest_count && ri < rest_tys.len() {
@@ -443,10 +503,40 @@ impl Elaborator {
                 // Bind any irrefutable nested sub-patterns (e.g. `(v, addr) :: rest`) via `Expr.proj`
                 var pat_lets List[PatLetBind] = []
                 if !is_wild {
-                    for fi, sp in pat0.sub_pats {
-                        if fi < field_fvs_only.len() && arena.pat(sp).kind.match(PatCtor | PatAnonCtor) {
-                            let fve_fi = self.ks.exprs.mk_fvar(field_fvs_only[fi])
-                            self.elab_bind_irrefutable_pat(arena, sp, fve_fi, field_tys_only[fi], pat_lets, 0)
+                    let rn_anon = pat0.kind == PatAnonCtor && pat0.sub_pats.len() > field_fvs_only.len()
+                        && field_fvs_only.len() >= 2
+                    if rn_anon {
+                        let last = wrapping { field_fvs_only.len() - 1 }
+                        var hi = 0
+                        while hi < last {
+                            let sp = pat0.sub_pats[hi]
+                            if arena.pat(sp).kind.match(PatCtor | PatAnonCtor) {
+                                let fve_hi = self.ks.exprs.mk_fvar(field_fvs_only[hi])
+                                self.elab_bind_irrefutable_pat(arena, sp, fve_hi, field_tys_only[hi], pat_lets, 0)
+                            }
+                            hi = wrapping { hi + 1 }
+                        }
+                        var tail_subs List[PatId] = []
+                        var ti = last
+                        while ti < pat0.sub_pats.len() {
+                            tail_subs.push(pat0.sub_pats[ti])
+                            ti = wrapping { ti + 1 }
+                        }
+                        let fve_last = self.ks.exprs.mk_fvar(field_fvs_only[last])
+                        self.elab_bind_irrefutable_subs(
+                            arena, tail_subs, true, fve_last, field_tys_only[last], pat_lets, 0,
+                        )
+                    } else {
+                        var fi = 0
+                        while fi < field_fvs_only.len() {
+                            match Elaborator.pat_sub_for_field(pat0, c_fbis_fast, fi) {
+                                Some(sp) => if arena.pat(sp).kind.match(PatCtor | PatAnonCtor) {
+                                    let fve_fi = self.ks.exprs.mk_fvar(field_fvs_only[fi])
+                                    self.elab_bind_irrefutable_pat(arena, sp, fve_fi, field_tys_only[fi], pat_lets, 0)
+                                }
+                                None => {}
+                            }
+                            fi = wrapping { fi + 1 }
                         }
                     }
                 }
@@ -516,6 +606,7 @@ impl Elaborator {
                     }
                     ri = wrapping { ri + 1 }
                 }
+                self.refresh_rec_rules_for_rest(rest_fvs, fresh_rest_fvs)
                 let br_ret = if (expected.is_some() || rest_tys.len() > 0) && scr_mnd.tag == FVar {
                     self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
                 } else {
@@ -532,7 +623,7 @@ impl Elaborator {
                 }
                 let minor_e = IndBuilder.wrap_lam(self.ks, mfvs, mnms, mtys, mbis, rhs_wrapped)
                 minors.push(minor_e)
-                while self.rec_rules.len() > saved_recs { discard self.rec_rules.pop() }
+                self.rec_rules = saved_rec_snapshot
                 self.pop_locals(saved_locals)
                 rty = self.ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), minor_e)
                 continue
@@ -567,6 +658,7 @@ impl Elaborator {
                         pat_rest_strs.push(rnm_str)
                     }
                 }
+                self.refresh_rec_rules_for_rest(rest_fvs, fresh_rest_fvs)
                 let br_ret = if (expected.is_some() || rest_tys.len() > 0) && scr_mnd.tag == FVar {
                     self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
                 } else {
@@ -574,6 +666,7 @@ impl Elaborator {
                 }
                 let (re, rt) = self.elab_match_grouped_rhs(
                     arena, c_alts, c_is_wild, ind_nm, cnm, ind_us, params, scrut_ty, rctx.rec_slot,
+                    rctx.idx_slots, c_fbis_fast,
                     field_fvs_only, field_tys_only, field_nms_str, pat_rest_fvs, pat_rest_tys, pat_rest_strs,
                     br_ret, line, col,
                 )?
@@ -586,7 +679,7 @@ impl Elaborator {
                 }
                 let minor_e = IndBuilder.wrap_lam(self.ks, mfvs, mnms, mtys, mbis, rhs_wrapped)
                 minors.push(minor_e)
-                while self.rec_rules.len() > saved_recs { discard self.rec_rules.pop() }
+                self.rec_rules = saved_rec_snapshot
                 self.pop_locals(saved_locals)
                 rty = self.ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), minor_e)
                 continue
@@ -606,12 +699,7 @@ impl Elaborator {
         } else {
             final_lvls = ind_us
         }
-        let final_motive_body = if scr_mnd.tag == FVar {
-            self.ks.exprs.abstract_fvars(final_motive_ret, [FVarId.from(scr_mnd.a.as(Int))])
-        } else {
-            final_motive_ret
-        }
-        let final_motive = self.ks.exprs.mk_lam(anon, scrut_ty, final_motive_body, Default)
+        let final_motive = self.wrap_match_motive(scrut_e, scrut_ty, idx_fvs, idx_tys, idx_nms, final_motive_ret)
         let rec_c = self.ks.exprs.mk_const(rec_nm, final_lvls, self.ks.levels)
         var rec_app = self.ks.exprs.mk_apps(rec_c, params)
         rec_app = self.ks.exprs.mk_app(rec_app, final_motive)
@@ -634,6 +722,7 @@ impl Elaborator {
         } else {
             rec_app = self.ks.exprs.mk_apps(rec_app, minors)
         }
+        if idx_exprs.len() > 0 { rec_app = self.ks.exprs.mk_apps(rec_app, idx_exprs) }
         rec_app = self.ks.exprs.mk_app(rec_app, scrut_e)
         for _, rfv in rest_fvs {
             let rfve = self.ks.exprs.mk_fvar(rfv)

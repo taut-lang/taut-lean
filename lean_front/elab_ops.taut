@@ -32,8 +32,25 @@ impl Elaborator {
         }
         // 2. Self-inductive placeholder during `inductive` ctor elaboration
         if self.has_self_ind && (name == self.self_ind_short || name == self.ks.names.format(self.self_ind_name)) {
-            let c = self.ks.exprs.mk_const(self.self_ind_name, self.self_ind_lvls, self.ks.levels)
-            return self.coerce_to_expected(c, self.self_ind_ty, expected, line, col)
+            var e1 = self.ks.exprs.mk_const(self.self_ind_name, self.self_ind_lvls, self.ks.levels)
+            var t1 = self.self_ind_ty
+            if !explicit_at {
+                for i, pfv in self.self_ind_param_fvs {
+                    if i < self.self_ind_param_bis.len()
+                        && (self.self_ind_param_bis[i] == Implicit || self.self_ind_param_bis[i] == InstImplicit) {
+                        let tw = self.mctx.whnf_meta(self.ks, t1)
+                        let tnd = self.ks.exprs.node(tw)
+                        if tnd.tag == ForallE {
+                            let pfve = self.ks.exprs.mk_fvar(pfv)
+                            e1 = self.ks.exprs.mk_app(e1, pfve)
+                            t1 = self.ks.exprs.instantiate1(ExprId.from(tnd.b.as(Int)), pfve)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            return self.coerce_to_expected(e1, t1, expected, line, col)
         }
         // 3. Global constant
         match self.resolve_const_name(name) {
@@ -132,6 +149,9 @@ impl Elaborator {
         var base_ty = self.mctx.whnf_meta(self.ks, base_ty0)
         if !nd.flag && self.mctx.expr_to_mvar(self.ks, base_ty).is_some() {
             base_ty = self.resolve_mvar_proj_struct(nd.text_val, base_e, base_ty)
+        } else if nd.flag && (nd.int_val == 1 || nd.int_val == 2)
+            && self.mctx.expr_to_mvar(self.ks, base_ty).is_some() {
+            base_ty = self.resolve_mvar_num_proj(base_e, base_ty)
         }
         let (bh, bargs) = self.ks.exprs.unwind_app(base_ty)
         let bnd = self.ks.exprs.node(bh)
@@ -212,6 +232,15 @@ impl Elaborator {
             }
             match self.try_elab_rec_dot_call(arena, hnd, args, expected)? {
                 Some(res_pair) => return Ok(res_pair)
+                None => {}
+            }
+        }
+        if args.len() >= 1 && self.wf_rec_active {
+            match self.try_flatten_dotted(arena, cur) {
+                Some((flat_fn, _)) => match self.try_elab_wf_rec_call(arena, flat_fn, hnd.line, hnd.col, args, expected)? {
+                    Some(res_pair) => return Ok(res_pair)
+                    None => {}
+                }
                 None => {}
             }
         }
@@ -455,7 +484,7 @@ impl Elaborator {
             var ae = ExprId.from(0)
             var defer_arg = false
             let arg_nd = arena.term(arg_tid)
-            if arg_nd.kind == TmBy {
+            if arg_nd.kind.match(TmBy | TmAnonCtor | TmDotIdent | TmStructLit) {
                 defer_arg = true
             } else if arg_nd.kind == TmLam {
                 for _, bid in arg_nd.binders {
@@ -475,6 +504,15 @@ impl Elaborator {
                     self.mctx.mk_mvar(self.ks, self.ks.names.anon(), blctx, dom)
                 }
                 def_by_mids.push(bm); def_by_tids.push(arg_tid); def_by_doms.push(dom)
+                ae = bme
+            } else if arg_nd.kind == TmBy && self.mctx.collect_unassigned_mvars(self.ks, dom).len() > 0 {
+                let blctx = self.build_lctx_named()
+                let (bm, bme) = if use_pre && ai < pre_arg_mids.len() {
+                    (pre_arg_mids[ai], pre_arg_mvs[ai])
+                } else {
+                    self.mctx.mk_mvar(self.ks, self.ks.names.anon(), blctx, dom)
+                }
+                self.pending_tacs.push(PendingTac { mvar = bm, lctx = blctx, locals = self.local_vars, tac_id = arg_tid })
                 ae = bme
             } else if hnd.kind == TmIdent && hnd.text_val == "GetElem.getElem" && ai == 2
                 && arena.term(arg_tid).kind == TmHole
@@ -547,10 +585,13 @@ impl Elaborator {
             cur_ty = ct
         }
         discard self.solve_pending_insts()?
+        discard self.solve_pending_tacs(arena, false)?
+        cur_e = self.mctx.instantiate_mvars(self.ks, cur_e)
         cur_ty = self.mctx.instantiate_mvars(self.ks, cur_ty)
         let res = self.coerce_to_expected(cur_e, cur_ty, expected, hnd.line, hnd.col)?
         discard self.solve_pending_insts()?
-        Ok(res)
+        discard self.solve_pending_tacs(arena, false)?
+        Ok((self.mctx.instantiate_mvars(self.ks, res.0), self.mctx.instantiate_mvars(self.ks, res.1)))
     }
 
     pure fn head_const_name(inout self, ty ExprId) Text {
@@ -636,9 +677,20 @@ impl Elaborator {
             }
             return Err(FrontError.new(FrontTypeMismatch, "`∘` requires function operands", nd.line, nd.col))
         }
-        // List cons `a :: xs`
+        // List cons `a :: xs` (propagate element type from `expected = Some(List α)` for `⟨...⟩ :: xs`)
         if nd.bin_op == OpCons {
-            let (he, hty) = self.elab_term(arena, nd.a, None)?
+            var elem_exp Option[ExprId] = None
+            match expected {
+                Some(exp0) => {
+                    let ew = self.mctx.whnf_meta(self.ks, exp0); let (eh, eargs) = self.ks.exprs.unwind_app(ew)
+                    let ehnd = self.ks.exprs.node(eh)
+                    if ehnd.tag == Const && NameId.from(ehnd.a.as(Int)) == self.ks.wk.list_ty && eargs.len() == 1 {
+                        elem_exp = Some(eargs[0])
+                    }
+                }
+                None => {}
+            }
+            let (he, hty) = self.elab_term(arena, nd.a, elem_exp)?
             let hu = self.ensure_sort_u(hty)?
             let (bu, ku) = self.ks.levels.peel_succ(hu)
             let u = if ku > 0 { self.ks.levels.add_offset(bu, wrapping { ku - 1 }) } else { self.ks.levels.zero() }
@@ -684,8 +736,7 @@ impl Elaborator {
             le = l1; lty = lt1; re = r1
         } else {
             let (l1, lt1) = self.elab_term(arena, nd.a, op_exp)?
-            let (l2, lt2) = self.maybe_coerce_prop_bool_eq_lhs(arena, nd, l1, lt1, bool_c)?
-            let (r1, _) = self.elab_term(arena, nd.b, if nd.bin_op.match(OpShl | OpShr | OpPow) { None } else { Some(lt2) })?
+            let (l2, lt2, r1) = self.elab_eq_prop_rhs(arena, nd, l1, lt1, bool_c)?
             le = l2; lty = lt2; re = r1
         }
         let tname = self.head_const_name(lty)
@@ -822,30 +873,4 @@ impl Elaborator {
         }
         Err(FrontError.new(FrontElabError, "unsupported binary operator on type `" ++ tname ++ "`", nd.line, nd.col))
     }
-
-    pure fn elab_tc_binop(
-        inout self,
-        cls Text,
-        meth Text,
-        ty ExprId,
-        a ExprId,
-        b ExprId,
-        ret_ty ExprId,
-        expected Option[ExprId],
-        line Int,
-        col Int,
-    ) Result[(ExprId, ExprId), FrontError] {
-        let lctx = self.build_lctx_named()
-        let cls_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cls))
-        let goal = self.ks.exprs.mk_app(cls_c, ty)
-        var synth = InstanceSynth.default()
-        let inst = match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
-            Ok(ie) => ie
-            Err(me) => return Err(FrontError.new(FrontElabError, "failed to synthesize `" ++ cls ++ "`: " ++ me.format(), line, col))
-        }
-        let mc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cls ++ "." ++ meth))
-        let app = self.ks.exprs.mk_apps(mc, [ty, inst, a, b])
-        self.coerce_to_expected(app, ret_ty, expected, line, col)
-    }
-
 }

@@ -1074,4 +1074,470 @@ theorem thm_scratch_restore_preserves_prefix (base scratch : List FExpr) (i : Na
     ((base ++ scratch).take base.length)[i]? = base[i]? := by
   rw [thm_scratch_restore_exact]
 
+/-!
+## S-3 Real-Kernel Soundness Binding: Epoch-Bound Production `isDefEq`, Fuel-Exhaustion
+## Immunity, and Zero-Trust-Bypass `.tolean` Loader Soundness
+
+Formalizes the exact production guards statically enforced via `requires`/`ensures` in:
+- `lean_kernel/env.taut` (`Environment.epoch`, `LocalCtx.epoch`, `KernelState.sync_cache_epoch`)
+- `lean_kernel/def_eq.taut` (`expr_in_bounds_and_valid`, `def_eq_cache_record`, `is_def_eq_raw`)
+- `lean_front/tolean_decode.taut` & `lean_front/tolean_cache.taut` (`tolean_decode_and_check`,
+  length-prefixed `tolean_module_cache_key`, zero-axiom prelude guard, atomic rollback).
+-/
+
+/-- Production cache-epoch stamp `(envEpoch, visLimit, lctxEpoch)` mirroring
+    `(self.env.epoch, self.env_visible_limit, self.lctx.epoch)` in `lean_kernel/env.taut`. -/
+structure CacheEpoch where
+  envEpoch  : Nat
+  visLimit  : Int
+  lctxEpoch : Nat
+  deriving DecidableEq
+
+/-- Production epoch-stamped cache mirroring `KernelState.def_eq_cache` + epoch stamps. -/
+structure EpochDefEqCache where
+  entries : DefEqCache
+  stamp   : CacheEpoch
+
+/-- O(1) epoch synchronization mirroring `KernelState.sync_cache_epoch` (`lean_kernel/env.taut`):
+    clears the cache whenever any component of `(envEpoch, visLimit, lctxEpoch)` changed. -/
+def syncCacheEpoch (cur : CacheEpoch) (c : EpochDefEqCache) : EpochDefEqCache :=
+  if c.stamp == cur then c else { entries := [], stamp := cur }
+
+/-- Epoch-scoped cache soundness invariant: whenever `c.stamp = cur`, every cached `.eqTrue`
+    entry witnesses `DefEqSpec Γ (arena k1) (arena k2)`. When `c.stamp ≠ cur`, `c` is stale
+    and will be cleared by `syncCacheEpoch cur c` before any lookup. -/
+def EpochCacheSound (Γ : FEnv) (arena : Nat → FExpr) (cur : CacheEpoch)
+    (c : EpochDefEqCache) : Prop :=
+  c.stamp = cur → CacheSound Γ arena c.entries
+
+theorem thm_syncCacheEpoch_sound (Γ : FEnv) (arena : Nat → FExpr)
+    (cur : CacheEpoch) (c : EpochDefEqCache)
+    (hinv : EpochCacheSound Γ arena cur c) :
+    (syncCacheEpoch cur c).stamp = cur ∧
+    CacheSound Γ arena (syncCacheEpoch cur c).entries := by
+  unfold syncCacheEpoch
+  by_cases heq : (c.stamp == cur) = true
+  · simp only [heq, ↓reduceIte]
+    have hst : c.stamp = cur := beq_iff_eq.mp heq
+    exact ⟨hst, hinv hst⟩
+  · have hne : (c.stamp == cur) = false := Bool.eq_false_iff.mpr heq
+    simp only [hne, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨trivial, ?_⟩
+    intro k1 k2 hget
+    cases hget
+
+/-- Cross-environment / rollback / visibility-cap cache isolation:
+    if a cache was populated at epoch `oldEpoch ≠ newEpoch` (for example, before
+    `Environment.rollback_to`, `Environment.add_entry`, `env_visible_limit` change, or
+    `LocalCtx.reset`), `syncCacheEpoch newEpoch` ALWAYS clears it and produces a sound
+    empty cache under ANY new environment `Γ2`! -/
+theorem thm_epoch_mismatch_invalidates_stale_cache
+    (Γ2 : FEnv) (arena : Nat → FExpr)
+    (oldEpoch newEpoch : CacheEpoch) (entries : DefEqCache)
+    (hne : oldEpoch ≠ newEpoch) :
+    let c' := syncCacheEpoch newEpoch { entries := entries, stamp := oldEpoch }
+    c'.entries = [] ∧ c'.stamp = newEpoch ∧ CacheSound Γ2 arena c'.entries := by
+  have hbeq : (oldEpoch == newEpoch) = false := beq_eq_false_iff_ne.mpr hne
+  dsimp only
+  unfold syncCacheEpoch
+  simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
+  refine ⟨trivial, trivial, ?_⟩
+  intro k1 k2 hget
+  cases hget
+
+/-- Production-bound `isDefEqProd` mirroring `lean_kernel/def_eq.taut::is_def_eq_raw`:
+    1. Synchronizes cache epoch against `cur` (`sync_cache_epoch`).
+    2. Fails closed (`unsupported`) on out-of-bounds `ExprId` (`a ≥ numNodes ∨ b ≥ numNodes`)
+       or out-of-fragment tags (`expr_in_bounds_and_valid`), NEVER returning `eqTrue` or caching.
+    3. Delegates to `isDefEqRaw` (bounded struct-eq, `recDepth > 4096` fuel guard, core check),
+       re-stamping the verified cache with `cur`. -/
+def isDefEqProd (Γ : FEnv) (arena : Nat → FExpr) (numNodes fuel recDepth : Nat)
+    (cur : CacheEpoch) (cache : EpochDefEqCache) (a b : Nat) :
+    DefEqOutcome × EpochDefEqCache :=
+  let sc := syncCacheEpoch cur cache
+  if a ≥ numNodes || b ≥ numNodes || isUnsupported (arena a) || isUnsupported (arena b) then
+    (.unsupported, sc)
+  else
+    let r := isDefEqRaw Γ arena fuel recDepth sc.entries a b
+    (r.1, { entries := r.2, stamp := cur })
+
+/-- Production `accept_implies_derives` (`thm_prod_accept_implies_derives`):
+    whenever `isDefEqProd` accepts (`.eqTrue` / raw code `1`), BOTH:
+    1. `a < numNodes ∧ b < numNodes` (valid in-bounds arena nodes),
+    2. `DefEqSpec Γ (arena a) (arena b)` holds declaratively, AND
+    3. the output `EpochDefEqCache` preserves `EpochCacheSound Γ arena cur`! -/
+theorem thm_prod_accept_implies_derives
+    (Γ : FEnv) (arena : Nat → FExpr) (numNodes fuel recDepth : Nat)
+    (cur : CacheEpoch) (cache : EpochDefEqCache) (a b : Nat)
+    (hinv : EpochCacheSound Γ arena cur cache) :
+    let res := isDefEqProd Γ arena numNodes fuel recDepth cur cache a b
+    EpochCacheSound Γ arena cur res.2 ∧
+    (res.1 = .eqTrue → a < numNodes ∧ b < numNodes ∧ DefEqSpec Γ (arena a) (arena b)) := by
+  dsimp only
+  unfold isDefEqProd
+  have hsync := thm_syncCacheEpoch_sound Γ arena cur cache hinv
+  by_cases hbad : (a ≥ numNodes || b ≥ numNodes || isUnsupported (arena a) || isUnsupported (arena b)) = true
+  · simp only [hbad, ↓reduceIte]
+    exact ⟨fun _ => hsync.2, fun h => by cases h⟩
+  · have hbadf : (a ≥ numNodes || b ≥ numNodes || isUnsupported (arena a) || isUnsupported (arena b)) = false :=
+      Bool.eq_false_iff.mpr hbad
+    simp only [hbadf, Bool.false_eq_true, ↓reduceIte]
+    have hcore := thm_cached_def_eq_sound Γ arena fuel recDepth (syncCacheEpoch cur cache).entries a b hsync.2
+    refine ⟨fun _ => hcore.1, ?_⟩
+    intro heq
+    have ha_lt : a < numNodes := by
+      by_cases hlt : a < numNodes
+      · exact hlt
+      · have hge : a ≥ numNodes := Nat.le_of_not_lt hlt
+        have hdec : decide (a ≥ numNodes) = true := decide_eq_true hge
+        simp [hdec] at hbadf
+    have hb_lt : b < numNodes := by
+      by_cases hlt : b < numNodes
+      · exact hlt
+      · have hge : b ≥ numNodes := Nat.le_of_not_lt hlt
+        have hdec : decide (b ≥ numNodes) = true := decide_eq_true hge
+        simp [hdec] at hbadf
+    exact ⟨ha_lt, hb_lt, hcore.2 heq⟩
+
+/-- Cache-Poisoning Immunity (`thm_prod_fuel_exhaustion_no_poison`):
+    when recursion depth exceeds `MAX_REC_DEPTH`, `isDefEqProd` returns `.fuelExhausted`
+    (never `.eqTrue` or `.eqFalse`), leaves the synchronized cache entries UNCHANGED,
+    and preserves `EpochCacheSound` so subsequent queries at `recDepth = 0` are unaffected. -/
+theorem thm_prod_fuel_exhaustion_no_poison
+    (Γ : FEnv) (arena : Nat → FExpr) (numNodes fuel recDepth : Nat)
+    (cur : CacheEpoch) (cache : EpochDefEqCache) (a b : Nat)
+    (hinv : EpochCacheSound Γ arena cur cache)
+    (ha_lt : a < numNodes) (hb_lt : b < numNodes)
+    (ha_ok : isUnsupported (arena a) = false) (hb_ok : isUnsupported (arena b) = false)
+    (hne : a ≠ b)
+    (hmiss : cacheGet (syncCacheEpoch cur cache).entries (canonKey a b) = none)
+    (hnstruct : structEqBounded 256 (arena a) (arena b) = false)
+    (hdepth : recDepth > MAX_REC_DEPTH) :
+    let sc := syncCacheEpoch cur cache
+    let res := isDefEqProd Γ arena numNodes fuel recDepth cur cache a b
+    res.1 = .fuelExhausted ∧
+    res.1 ≠ .eqTrue ∧
+    res.1 ≠ .eqFalse ∧
+    res.2.entries = sc.entries ∧
+    EpochCacheSound Γ arena cur res.2 := by
+  have hnot_a : decide (a ≥ numNodes) = false := decide_eq_false (Nat.not_le.mpr ha_lt)
+  have hnot_b : decide (b ≥ numNodes) = false := decide_eq_false (Nat.not_le.mpr hb_lt)
+  have hsync := thm_syncCacheEpoch_sound Γ arena cur cache hinv
+  have hraw := thm_rec_depth_exceeded_fuel_exhausted Γ arena fuel recDepth
+    (syncCacheEpoch cur cache).entries a b hne hmiss hnstruct hdepth
+  dsimp only
+  unfold isDefEqProd
+  simp only [hnot_a, hnot_b, ha_ok, hb_ok, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨hraw.1, hraw.2.1, hraw.2.2.1, hraw.2.2.2.2, fun _ => by rw [hraw.2.2.2.2]; exact hsync.2⟩
+
+/-- Out-of-Bounds `ExprId` Isolation (`thm_prod_oob_fails_closed`):
+    any query with `a ≥ numNodes ∨ b ≥ numNodes` (even when `a = b`!) returns `.unsupported`,
+    NEVER `.eqTrue`, and preserves `EpochCacheSound`. -/
+theorem thm_prod_oob_fails_closed
+    (Γ : FEnv) (arena : Nat → FExpr) (numNodes fuel recDepth : Nat)
+    (cur : CacheEpoch) (cache : EpochDefEqCache) (a b : Nat)
+    (hinv : EpochCacheSound Γ arena cur cache)
+    (hoob : a ≥ numNodes ∨ b ≥ numNodes) :
+    let res := isDefEqProd Γ arena numNodes fuel recDepth cur cache a b
+    res.1 = .unsupported ∧ res.1 ≠ .eqTrue ∧ EpochCacheSound Γ arena cur res.2 := by
+  have hsync := thm_syncCacheEpoch_sound Γ arena cur cache hinv
+  have hcond : (a ≥ numNodes || b ≥ numNodes || isUnsupported (arena a) || isUnsupported (arena b)) = true := by
+    cases hoob with
+    | inl ha => simp [decide_eq_true ha]
+    | inr hb => simp [decide_eq_true hb]
+  dsimp only
+  unfold isDefEqProd
+  simp only [hcond, ↓reduceIte]
+  refine ⟨trivial, ?_, fun _ => hsync.2⟩
+  intro h; cases h
+
+-- =========================================================================
+-- `.tolean` Digest, Trust-Policy Binding & Zero-Trust-Bypass Replay Soundness
+-- =========================================================================
+
+/-- Abstract declaration item replayed from a `.tolean` `D` section. -/
+inductive ToleanDecl where
+  | axiomDecl (name : String)
+  | termDecl  (name : String) (valid : Bool) (usedAxioms : List String)
+  deriving DecidableEq
+
+/-- Abstract `.tolean` artifact mirroring `TOLEAN1` header (`K`, `S`) + payload (`M`, `D`). -/
+structure ToleanArtifact where
+  magicOk      : Bool
+  headerKey    : String
+  headerDigest : String
+  payloadId    : String
+  reqQuot      : Bool
+  reqClassical : Bool
+  decls        : List ToleanDecl
+  deriving DecidableEq
+
+/-- Declarative validity of a replayed `.tolean` declaration under `isPrelude` and `permitted`. -/
+def ToleanDeclValid (isPrelude : Bool) (permitted : String → Bool) : ToleanDecl → Prop
+  | .axiomDecl nm => isPrelude = false ∧ permitted nm = true
+  | .termDecl _ valid used =>
+      valid = true ∧ (∀ ax ∈ used, isPrelude = false ∧ permitted ax = true)
+
+def checkAxiomList (isPrelude : Bool) (permitted : String → Bool) : List String → Bool
+  | [] => true
+  | ax :: rest => (!isPrelude) && permitted ax && checkAxiomList isPrelude permitted rest
+
+theorem thm_checkAxiomList_sound (isPrelude : Bool) (permitted : String → Bool)
+    (axs : List String) (h : checkAxiomList isPrelude permitted axs = true) :
+    ∀ ax ∈ axs, isPrelude = false ∧ permitted ax = true := by
+  induction axs with
+  | nil =>
+    intro ax hm
+    cases hm
+  | cons a rest ih =>
+    unfold checkAxiomList at h
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+    intro ax hm
+    cases hm with
+    | head => exact ⟨h.1.1, h.1.2⟩
+    | tail _ hmem => exact ih h.2 ax hmem
+
+/-- Mirrors `Elaborator.tolean_replay_payload` kernel replay + axiom audit with atomic rollback. -/
+def replayToleanDecls (isPrelude : Bool) (permitted : String → Bool)
+    (env : List ToleanDecl) : List ToleanDecl → Option (List ToleanDecl)
+  | [] => some env
+  | d :: rest =>
+    match d with
+    | .axiomDecl nm =>
+      if isPrelude || !permitted nm then none
+      else replayToleanDecls isPrelude permitted (d :: env) rest
+    | .termDecl _ valid used =>
+      if !valid || !checkAxiomList isPrelude permitted used then none
+      else replayToleanDecls isPrelude permitted (d :: env) rest
+
+theorem thm_replayToleanDecls_sound (isPrelude : Bool) (permitted : String → Bool)
+    (env ds env' : List ToleanDecl)
+    (h : replayToleanDecls isPrelude permitted env ds = some env') :
+    ∀ d ∈ ds, ToleanDeclValid isPrelude permitted d := by
+  induction ds generalizing env with
+  | nil =>
+    intro d hm
+    cases hm
+  | cons d rest ih =>
+    unfold replayToleanDecls at h
+    cases d with
+    | axiomDecl nm =>
+      simp only at h
+      by_cases hbad : (isPrelude || !permitted nm) = true
+      · simp [hbad] at h
+      · have hok : (isPrelude || !permitted nm) = false := Bool.eq_false_iff.mpr hbad
+        simp only [hok, Bool.false_eq_true, ↓reduceIte] at h
+        have hpre : isPrelude = false := by
+          cases isPrelude
+          · rfl
+          · simp at hok
+        have hperm : permitted nm = true := by
+          cases hp : permitted nm
+          · simp [hp] at hok
+          · rfl
+        intro x hx
+        cases hx with
+        | head => exact ⟨hpre, hperm⟩
+        | tail _ hmem => exact ih (ToleanDecl.axiomDecl nm :: env) h x hmem
+    | termDecl nm valid used =>
+      simp only at h
+      by_cases hbad : (!valid || !checkAxiomList isPrelude permitted used) = true
+      · simp [hbad] at h
+      · have hok : (!valid || !checkAxiomList isPrelude permitted used) = false :=
+          Bool.eq_false_iff.mpr hbad
+        simp only [hok, Bool.false_eq_true, ↓reduceIte] at h
+        have hval : valid = true := by
+          cases valid
+          · simp at hok
+          · rfl
+        have haxs : checkAxiomList isPrelude permitted used = true := by
+          cases ha : checkAxiomList isPrelude permitted used
+          · simp [ha] at hok
+          · rfl
+        intro x hx
+        cases hx with
+        | head => exact ⟨hval, thm_checkAxiomList_sound isPrelude permitted used haxs⟩
+        | tail _ hmem => exact ih (ToleanDecl.termDecl nm valid used :: env) h x hmem
+
+/-- Mirrors `Elaborator.tolean_decode_and_check` (`lean_front/tolean_decode.taut`):
+    authenticates magic, expected cache key, SHA-256 payload digest, prelude 0-axiom
+    guard (`reqQuot`/`reqClassical` forbidden in preludes), and replays every declaration
+    through `lean_kernel` with atomic rollback to `env` on any rejection. -/
+def toleanDecodeAndCheck (hashFn : String → String)
+    (expectedKey : String) (isPrelude : Bool) (permitted : String → Bool)
+    (env : List ToleanDecl) (art : ToleanArtifact) :
+    Bool × List ToleanDecl :=
+  if !art.magicOk then (false, env)
+  else if art.headerKey != expectedKey then (false, env)
+  else if art.headerDigest != hashFn art.payloadId then (false, env)
+  else if isPrelude && (art.reqQuot || art.reqClassical) then (false, env)
+  else
+    match replayToleanDecls isPrelude permitted env art.decls with
+    | some env' => (true, env')
+    | none      => (false, env)
+
+/-- Zero-Trust-Bypass `.tolean` Acceptance Soundness (`thm_tolean_accept_implies_verified`):
+    if `toleanDecodeAndCheck` returns `true`, then:
+    1. header magic is valid, `art.headerKey = expectedKey`, `art.headerDigest = hashFn art.payloadId`,
+    2. if `isPrelude = true`, neither `Quot` nor `Classical` axioms were requested, AND
+    3. EVERY replayed declaration satisfies `ToleanDeclValid isPrelude permitted` (kernel-checked
+       and axiom-budget compliant; zero trust bypass even on validly re-hashed payloads!). -/
+theorem thm_tolean_accept_implies_verified (hashFn : String → String)
+    (expectedKey : String) (isPrelude : Bool) (permitted : String → Bool)
+    (env : List ToleanDecl) (art : ToleanArtifact)
+    (hacc : (toleanDecodeAndCheck hashFn expectedKey isPrelude permitted env art).1 = true) :
+    art.magicOk = true ∧
+    art.headerKey = expectedKey ∧
+    art.headerDigest = hashFn art.payloadId ∧
+    (isPrelude = true → art.reqQuot = false ∧ art.reqClassical = false) ∧
+    (∀ d ∈ art.decls, ToleanDeclValid isPrelude permitted d) := by
+  unfold toleanDecodeAndCheck at hacc
+  cases hm : art.magicOk
+  · simp [hm] at hacc
+  · simp only [hm, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hacc
+    by_cases hk : (art.headerKey != expectedKey) = true
+    · simp [hk] at hacc
+    · have hkf : (art.headerKey != expectedKey) = false := Bool.eq_false_iff.mpr hk
+      have hkeq : art.headerKey = expectedKey := by
+        unfold bne at hkf
+        cases hbeq : (art.headerKey == expectedKey)
+        · simp [hbeq] at hkf
+        · exact beq_iff_eq.mp hbeq
+      simp only [hkf, Bool.false_eq_true, ↓reduceIte] at hacc
+      by_cases hd : (art.headerDigest != hashFn art.payloadId) = true
+      · simp [hd] at hacc
+      · have hdf : (art.headerDigest != hashFn art.payloadId) = false := Bool.eq_false_iff.mpr hd
+        have hdeq : art.headerDigest = hashFn art.payloadId := by
+          unfold bne at hdf
+          cases hbeq : (art.headerDigest == hashFn art.payloadId)
+          · simp [hbeq] at hdf
+          · exact beq_iff_eq.mp hbeq
+        simp only [hdf, Bool.false_eq_true, ↓reduceIte] at hacc
+        by_cases hp : (isPrelude && (art.reqQuot || art.reqClassical)) = true
+        · simp [hp] at hacc
+        · have hpf : (isPrelude && (art.reqQuot || art.reqClassical)) = false :=
+            Bool.eq_false_iff.mpr hp
+          simp only [hpf, Bool.false_eq_true, ↓reduceIte] at hacc
+          cases hrep : replayToleanDecls isPrelude permitted env art.decls with
+          | none => simp [hrep] at hacc
+          | some env' =>
+            have hpre_ok : isPrelude = true → art.reqQuot = false ∧ art.reqClassical = false := by
+              intro hpt
+              rw [hpt] at hpf
+              cases hq : art.reqQuot <;> cases hc : art.reqClassical
+              · exact ⟨rfl, rfl⟩
+              · simp [hq, hc] at hpf
+              · simp [hq, hc] at hpf
+              · simp [hq, hc] at hpf
+            exact ⟨rfl, hkeq, hdeq, hpre_ok, thm_replayToleanDecls_sound isPrelude permitted env art.decls env' hrep⟩
+
+/-- Atomic Rollback Theorem (`thm_tolean_reject_preserves_env`):
+    whenever `toleanDecodeAndCheck` rejects (`res.1 = false`), the environment is
+    identically unchanged (`res.2 = env`). -/
+theorem thm_tolean_reject_preserves_env (hashFn : String → String)
+    (expectedKey : String) (isPrelude : Bool) (permitted : String → Bool)
+    (env : List ToleanDecl) (art : ToleanArtifact)
+    (hrej : (toleanDecodeAndCheck hashFn expectedKey isPrelude permitted env art).1 = false) :
+    (toleanDecodeAndCheck hashFn expectedKey isPrelude permitted env art).2 = env := by
+  unfold toleanDecodeAndCheck at hrej ⊢
+  cases hm : art.magicOk
+  · simp
+  · simp only [hm, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+    by_cases hk : (art.headerKey != expectedKey) = true
+    · simp [hk]
+    · have hkf : (art.headerKey != expectedKey) = false := Bool.eq_false_iff.mpr hk
+      simp only [hkf, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+      by_cases hd : (art.headerDigest != hashFn art.payloadId) = true
+      · simp [hd]
+      · have hdf : (art.headerDigest != hashFn art.payloadId) = false := Bool.eq_false_iff.mpr hd
+        simp only [hdf, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+        by_cases hp : (isPrelude && (art.reqQuot || art.reqClassical)) = true
+        · simp [hp]
+        · have hpf : (isPrelude && (art.reqQuot || art.reqClassical)) = false :=
+            Bool.eq_false_iff.mpr hp
+          simp only [hpf, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+          cases hrep : replayToleanDecls isPrelude permitted env art.decls with
+          | none => simp
+          | some env' => simp [hrep] at hrej
+
+-- =========================================================================
+-- Executable Differential Cross-Check Vectors (Lean `#eval` <-> `taut-lean`)
+-- =========================================================================
+
+/-- Canonical 10-case executable differential reference shared verbatim with
+    `tests/kernel_soundness_binding_test.taut::test_differential_cross_check_matches_lean4_spec`:
+    every verdict code (`1=eqTrue, 0=eqFalse/reject, -1=fuelExhausted, -2=unsupported/OOB`)
+    is cross-checked identically across official Lean 4.36.0 `#eval` and production `KernelState`. -/
+private def diffEnv1 : FEnv
+  | "idNat" => some (.lam (.const "Nat") (.bvar 0))
+  | "MutC"  => some (.const "One")
+  | _       => none
+
+private def diffEnv2 : FEnv
+  | "idNat" => some (.lam (.const "Nat") (.bvar 0))
+  | "MutC"  => some (.const "Two")
+  | _       => none
+
+private def diffEnvHidden : FEnv
+  | "idNat" => some (.lam (.const "Nat") (.bvar 0))
+  | _       => none
+
+private def diffArena : Nat → FExpr
+  | 0 => .app (.const "idNat") (.fvar 7)
+  | 1 => .fvar 7
+  | 2 => .fvar 8
+  | 3 => .const "MutC"
+  | 4 => .const "One"
+  | 5 => .const "Two"
+  | _ => .other 99
+
+def defEqDiffVerdicts : List (String × Int) :=
+  let ep0 : CacheEpoch := { envEpoch := 1, visLimit := -1, lctxEpoch := 0 }
+  let ep1 : CacheEpoch := { envEpoch := 2, visLimit := -1, lctxEpoch := 0 }
+  let epVis : CacheEpoch := { envEpoch := 2, visLimit := 3, lctxEpoch := 0 }
+  let epLctx : CacheEpoch := { envEpoch := 2, visLimit := -1, lctxEpoch := 1 }
+  let emptyC : EpochDefEqCache := { entries := [], stamp := ep0 }
+  let r1 := isDefEqProd diffEnv1 diffArena 6 8 0 ep0 emptyC 1 1
+  let r2 := isDefEqProd diffEnv1 diffArena 6 8 0 ep0 emptyC 0 1
+  let r3 := isDefEqProd diffEnv1 diffArena 6 8 0 ep0 emptyC 1 2
+  let r4 := isDefEqProd diffEnv1 diffArena 6 8 4097 ep0 emptyC 0 1
+  let r5 := isDefEqProd diffEnv1 diffArena 6 8 0 ep0 r4.2 0 1
+  let r6 := isDefEqProd diffEnv1 diffArena 6 8 0 ep0 emptyC 16 16
+  let rMut1 := isDefEqProd diffEnv1 diffArena 6 8 0 ep0 emptyC 3 4
+  let r7 := isDefEqProd diffEnv2 diffArena 6 8 0 ep1 rMut1.2 3 4
+  let rMut2 := isDefEqProd diffEnv2 diffArena 6 8 0 ep1 r7.2 3 5
+  let r8 := isDefEqProd diffEnvHidden diffArena 6 8 0 epVis rMut2.2 3 5
+  let r9 := isDefEqProd diffEnv2 diffArena 6 8 0 epLctx rMut1.2 3 4
+  let forgedPre : ToleanArtifact := {
+    magicOk := true, headerKey := "PRE:lin", headerDigest := "H:p",
+    payloadId := "p", reqQuot := true, reqClassical := false, decls := []
+  }
+  let r10 := toleanDecodeAndCheck (fun s => "H:" ++ s) "PRE:lin" true (fun _ => false) [] forgedPre
+  [ ("V01_refl_id", r1.1.toRawCode),
+    ("V02_delta_beta_eq", r2.1.toRawCode),
+    ("V03_distinct_fvar_ne", r3.1.toRawCode),
+    ("V04_depth_exhaust_no_poison", r4.1.toRawCode),
+    ("V05_post_exhaust_eq", r5.1.toRawCode),
+    ("V06_oob_same_id", r6.1.toRawCode),
+    ("V07_env_epoch_inval", r7.1.toRawCode),
+    ("V08_vis_limit_inval", r8.1.toRawCode),
+    ("V09_lctx_epoch_inval", r9.1.toRawCode),
+    ("V10_tolean_prelude_axiom_reject", if r10.1 then 1 else 0) ]
+
+theorem thm_diff_verdicts_expected :
+    defEqDiffVerdicts =
+      [ ("V01_refl_id", 1),
+        ("V02_delta_beta_eq", 1),
+        ("V03_distinct_fvar_ne", 0),
+        ("V04_depth_exhaust_no_poison", -1),
+        ("V05_post_exhaust_eq", 1),
+        ("V06_oob_same_id", -2),
+        ("V07_env_epoch_inval", 0),
+        ("V08_vis_limit_inval", 0),
+        ("V09_lctx_epoch_inval", 0),
+        ("V10_tolean_prelude_axiom_reject", 0) ] := by
+  decide
+
+#eval defEqDiffVerdicts
+
 end DefEqFragmentSpec
