@@ -479,7 +479,7 @@ impl Elaborator {
                 CvSimp => {
                     let (rules, unfold_nms) = self.simp_collect_rules(arena, step.is_only, false, false, step.rw_rules, ts)
                     let ridx_cv = SimpRuleIndex.build(self.ks, rules)
-                    var nf_cache = IntCache.new(64)
+                    var nf_cache = SimpCache.new(64)
                     match self.simp_eq_term(
                         arena,
                         ts,
@@ -512,7 +512,7 @@ impl Elaborator {
                             }
                         }
                     }
-                    let next_e = zeta_unfold_rec(ts.mctx, self.ks, cur_e, unfold_nms, 0)
+                    let next_e = zeta_unfold_rec(ts.mctx, self.ks, self.tc_env, cur_e, unfold_nms, 0)
                     if next_e != cur_e {
                         let cur_ty = match ts.mctx.infer_type_meta(self.ks, cur_e) { Ok(t) => t Err(_) => ExprId.from(0) }
                         if cur_ty.raw() > 0 {
@@ -646,5 +646,94 @@ impl Elaborator {
             i = wrapping { i - 1 }
         }
         Ok((cur_end, cur_pf))
+    }
+
+    /// Pre-pass helper for `simp_prop_term`: checks if a root `Iff` rule directly collapses `cur`
+    /// to `True` or `False` before descending into sub-terms.
+    pure fn simp_try_root_to_bool_prop(
+        inout self,
+        arena AstArena,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        ridx SimpRuleIndex,
+        skip_fv Int,
+        p0 ExprId,
+        cur ExprId,
+        pf_opt Option[ExprId],
+        disch_tac Option[TacId],
+    ) Option[(ExprId, ExprId)] {
+        match self.simp_try_rules_at_root(arena, ts, lctx, ridx, true, skip_fv, cur, disch_tac) {
+            Some((next_e, step_pf)) => {
+                let nnd = self.ks.exprs.node(next_e)
+                if nnd.tag == Const && self.ks.names.format(NameId.from(nnd.a.as(Int))).match("True" | "False") {
+                    let pf_f = match pf_opt { Some(pp) => self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf) None => step_pf }
+                    return Some((next_e, pf_f))
+                }
+                None
+            }
+            None => None
+        }
+    }
+
+    /// Recursively reduces `Proj(S, i, f args)` over constructor-returning `DeclDef`s.
+    pure fn simpa_reduce_proj_defs_in_expr(inout self, e ExprId, depth Int) ExprId {
+        if depth > 48 { return e }
+        let nd = self.ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            Proj => {
+                let s_nm = NameId.from(nd.b.as(Int)); let pidx = nd.c.as(Int)
+                let inner = ExprId.from(nd.a.as(Int))
+                let ni = self.simpa_reduce_proj_defs_in_expr(inner, d1)
+                let p1 = if ni == inner { e } else { self.ks.exprs.mk_proj(s_nm, pidx, ni) }
+                let red = self.reduce_proj_def_head(p1)
+                if red != p1 { self.simpa_reduce_proj_defs_in_expr(red, d1) } else { p1 }
+            }
+            App => {
+                let f = ExprId.from(nd.a.as(Int)); let a = ExprId.from(nd.b.as(Int))
+                let nf = self.simpa_reduce_proj_defs_in_expr(f, d1)
+                let na = self.simpa_reduce_proj_defs_in_expr(a, d1)
+                if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
+            }
+            Lam | ForallE => {
+                let dom = ExprId.from(nd.a.as(Int)); let body = ExprId.from(nd.b.as(Int))
+                let ndom = self.simpa_reduce_proj_defs_in_expr(dom, d1)
+                let fv = self.ks.lctx.push_decl(ndom); let fve = self.ks.exprs.mk_fvar(fv)
+                let bo = self.ks.exprs.instantiate1(body, fve)
+                let nbo = self.simpa_reduce_proj_defs_in_expr(bo, d1)
+                if ndom == dom && nbo == bo { return e }
+                let nb = self.ks.exprs.abstract_fvars(nbo, [fv])
+                let bn = NameId.from(nd.c.as(Int)); let bi = self.ks.exprs.binder_info(e)
+                if nd.tag == Lam { self.ks.exprs.mk_lam(bn, ndom, nb, bi) } else { self.ks.exprs.mk_forall(bn, ndom, nb, bi) }
+            }
+            LetE => {
+                let ty = ExprId.from(nd.a.as(Int)); let val = ExprId.from(nd.b.as(Int))
+                let body = ExprId.from(nd.c.as(Int))
+                let nty = self.simpa_reduce_proj_defs_in_expr(ty, d1)
+                let nval = self.simpa_reduce_proj_defs_in_expr(val, d1)
+                let fv = self.ks.lctx.push_decl(nty); let fve = self.ks.exprs.mk_fvar(fv)
+                let bo = self.ks.exprs.instantiate1(body, fve)
+                let nbo = self.simpa_reduce_proj_defs_in_expr(bo, d1)
+                if nty == ty && nval == val && nbo == bo { return e }
+                let nb = self.ks.exprs.abstract_fvars(nbo, [fv])
+                self.ks.exprs.mk_let(NameId.from(nd.d.as(Int)), nty, nval, nb, self.ks.exprs.is_nondep(e))
+            }
+            _ => e
+        }
+    }
+
+    /// Fallback for `simpa using h`: definitionally reduces `Proj(S, i, f args)` over constructor-
+    /// returning `DeclDef`s in `_simpa_h`, re-runs the user `simp` rules on it, and retries `exact`.
+    pub pure fn simpa_retry_proj_def_unfold(inout self, arena AstArena, nd TacNode, inout ts TacticState) Bool {
+        let fv = match ts.hyp_fvar(self.ks, "_simpa_h") { Ok(f) => f Err(_) => return false }
+        let d = match ts.goal_decl() { Ok(v) => v Err(_) => return false }
+        let ld = match d.lctx.find_by_fvar(fv) { Some(v) => v None => return false }
+        let hty1 = self.simpa_reduce_proj_defs_in_expr(ld.ty, 0)
+        if hty1 == ld.ty { return false }
+        if ts.have_stmt(self.ks, "_simpa_h2", hty1).is_err() || ts.exact_name(self.ks, "_simpa_h").is_err() {
+            return false
+        }
+        discard self.tac_simp_core(arena, nd.flag, false, nd.rw_rules, "_simpa_h2", None, false, ts)
+        ts.goals.len() == 0 || (ts.exact_name(self.ks, "_simpa_h2").is_ok() && ts.goals.len() == 0)
     }
 }

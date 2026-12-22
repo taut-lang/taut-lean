@@ -1,0 +1,200 @@
+// lean_front/elab_mutual_ind.taut
+// General 0-Axiom `mutual ... end` Top-Level Dispatcher & `mutual inductive` Elaborator.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag}
+import taut_lean.lean_meta.{Unifier}
+
+impl Elaborator {
+    /// Dispatches `mutual <decls...> end`: routes `mutual inductive` blocks to
+    /// `elab_mutual_inductive` and `mutual def`/`theorem` blocks to `elab_mutual_defs`.
+    pub pure fn elab_mutual_decl(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        if dn.mutual_decls.len() == 0 {
+            return Err(FrontError.new(FrontElabError, "empty `mutual ... end` block", dn.line, dn.col))
+        }
+        var decls List[DeclNode] = []
+        var all_ind = true
+        var all_val = true
+        for _, did in dn.mutual_decls {
+            let sub = arena.decl(did)
+            if sub.kind != DkInductive { all_ind = false }
+            if !sub.kind.match(DkDef | DkAbbrev | DkTheorem) { all_val = false }
+            decls.push(sub)
+        }
+        if all_ind {
+            return self.elab_mutual_inductive(arena, decls)
+        }
+        if all_val {
+            return self.elab_mutual_defs(arena, decls)
+        }
+        Err(FrontError.new(FrontElabError, "`mutual` block cannot mix `inductive` with `def`/`theorem` declarations", dn.line, dn.col))
+    }
+
+    /// Elaborates `mutual inductive T_0 ... inductive T_{N-1} ... end` into a single
+    /// kernel-verified `N`-type `RawIndBlock` with mutual recursors `T_0.rec .. T_{N-1}.rec`.
+    pub pure fn elab_mutual_inductive(
+        inout self,
+        arena AstArena,
+        decls List[DeclNode],
+    ) Result[Bool, FrontError] {
+        if decls.len() == 1 {
+            return self.elab_inductive_decl(arena, decls[0])
+        }
+        self.reset_decl_state()
+        let d0 = decls[0]
+        let lps = self.collect_decl_lparams(d0.level_params)
+        self.active_lparams = lps
+        let ind_lvls = self.ks.make_param_levels(lps)
+
+        // Elaborate shared parameters from the first inductive declaration
+        let (pfvs, pnms, ptys, pbis) = self.elab_binders_push(arena, d0.binders)?
+        var shared_params List[ParamSpec] = []
+        for i, fv in pfvs {
+            shared_params.push(ParamSpec { name = pnms[i], ty = ptys[i], fv, bi = pbis[i] })
+        }
+
+        // First pass: validate matching params and elaborate indices + result sort for every `T_q`
+        var full_names List[Text] = []
+        var ind_names List[NameId] = []
+        var per_indices List[List[ParamSpec]] = []
+        var per_res_levels List[LevelId] = []
+        var per_param_names List[List[Text]] = []
+        var entries List[SelfIndEntry] = []
+
+        for qi, d in decls {
+            let dlps = self.collect_decl_lparams(d.level_params)
+            if dlps.len() != lps.len() {
+                return Err(FrontError.new(FrontElabError, "mutual inductive universe parameter mismatch", d.line, d.col))
+            }
+            // Validate & collect parameter names for `d`, mapping them to shared `pfvs`
+            var q_pnms List[Text] = []
+            if qi == 0 {
+                for _, nm in pnms { q_pnms.push(self.ks.names.format(nm)) }
+            } else {
+                let saved_lv = self.local_vars
+                self.local_vars = []
+                var pi = 0
+                for _, bid in d.binders {
+                    let bn = arena.binder(bid)
+                    let bty = if bn.has_ty {
+                        let (te, tety) = self.elab_term(arena, bn.ty, None)?
+                        self.coerce_bool_to_prop_if_bool(te, tety)
+                    } else {
+                        self.ks.exprs.mk_sort(self.ks.levels.mk_nat(1), self.ks.levels)
+                    }
+                    for _, vnm in bn.names {
+                        if pi >= pfvs.len() {
+                            self.local_vars = saved_lv
+                            return Err(FrontError.new(FrontElabError, "mutual inductive parameter count mismatch", d.line, d.col))
+                        }
+                        var u_chk = Unifier.default()
+                        let same_ty = match u_chk.is_def_eq_meta(self.mctx, self.ks, bty, ptys[pi]) { Ok(b) => b Err(_) => false }
+                        if !same_ty {
+                            self.local_vars = saved_lv
+                            return Err(FrontError.new(FrontTypeMismatch, "mutual inductive parameter type mismatch", d.line, d.col))
+                        }
+                        self.local_vars.push(LocalVarEntry {
+                                name = vnm, fv = pfvs[pi], ty = ptys[pi], bi = pbis[pi], has_val = false, val = ExprId.from(0),
+                        })
+                        q_pnms.push(vnm)
+                        pi = wrapping { pi + 1 }
+                    }
+                }
+                if pi != pfvs.len() {
+                    self.local_vars = saved_lv
+                    return Err(FrontError.new(FrontElabError, "mutual inductive parameter count mismatch", d.line, d.col))
+                }
+                self.local_vars = saved_lv
+            }
+            per_param_names.push(q_pnms)
+
+            // Elaborate indices & result sort under `q_pnms -> pfvs`
+            let saved_hdr = self.local_vars
+            self.local_vars = []
+            for pi, pfv in pfvs {
+                self.local_vars.push(LocalVarEntry {
+                        name = q_pnms[pi], fv = pfv, ty = ptys[pi], bi = pbis[pi], has_val = false, val = ExprId.from(0),
+                })
+            }
+            let full_name = self.qualify_name(d.name)
+            let ind_nm = self.ks.names.intern_dotted(full_name)
+            var res_level = self.ks.levels.mk_nat(1)
+            var indices List[ParamSpec] = []
+            var all_fvs = pfvs; var all_nms = pnms; var all_tys = ptys; var all_bis = pbis
+            if d.has_ty {
+                let (ty_e, _) = self.elab_term(arena, d.ty, None)?
+                var cur_ty = self.finalize_decl_expr(ty_e, d.line, d.col)?
+                var ig = 0
+                while ig < 32 {
+                    cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+                    let tnd = self.ks.exprs.node(cur_ty)
+                    if tnd.tag == ForallE {
+                        let dom = ExprId.from(tnd.a.as(Int))
+                        let inm = NameId.from(tnd.c.as(Int))
+                        let ibi = self.ks.exprs.binder_info(cur_ty)
+                        let ifv = self.ks.lctx.push_decl(dom)
+                        indices.push(ParamSpec { name = inm, ty = dom, fv = ifv, bi = ibi })
+                        all_fvs.push(ifv); all_nms.push(inm); all_tys.push(dom); all_bis.push(ibi)
+                        let ifve = self.ks.exprs.mk_fvar(ifv)
+                        cur_ty = self.ks.exprs.instantiate1(ExprId.from(tnd.b.as(Int)), ifve)
+                        ig = wrapping { ig + 1 }
+                    } else {
+                        if tnd.tag == Sort { res_level = LevelId.from(tnd.a.as(Int)) }
+                        break
+                    }
+                }
+            }
+            self.local_vars = saved_hdr
+            let res_sort_q = self.ks.exprs.mk_sort(res_level, self.ks.levels)
+            let ind_ty = IndBuilder.wrap_forall(
+                self.ks, all_fvs, all_nms, all_tys, all_bis, res_sort_q,
+            )
+            full_names.push(full_name)
+            ind_names.push(ind_nm)
+            per_indices.push(indices)
+            per_res_levels.push(res_level)
+            entries.push(SelfIndEntry {
+                    name = ind_nm, short_name = d.name, lvls = ind_lvls, ty = ind_ty,
+                    res_level, param_fvs = pfvs, param_bis = pbis, num_indices = indices.len(),
+            })
+        }
+
+        // Second pass: elaborate constructors with ALL `N` mutual types visible in `self.self_inds`!
+        self.self_inds = entries
+        var specs List[IndSpec] = []
+        for qi, d in decls {
+            self.local_vars = []
+            for pi, pfv in pfvs {
+                self.local_vars.push(LocalVarEntry {
+                        name = per_param_names[qi][pi], fv = pfv, ty = ptys[pi], bi = pbis[pi],
+                        has_val = false, val = ExprId.from(0),
+                })
+            }
+            var ctors List[CtorSpec] = []
+            for _, c in d.ctors {
+                let cs = self.elab_inductive_ctor(arena, ind_names[qi], full_names[qi], pfvs, per_indices[qi].len(), c)?
+                ctors.push(cs)
+            }
+            specs.push(IndSpec {
+                    name = ind_names[qi],
+                    level_params = lps,
+                    params = shared_params,
+                    indices = per_indices[qi],
+                    res_level = per_res_levels[qi],
+                    ctors,
+            })
+        }
+        self.self_inds = []
+
+        discard IndBuilder.register_mutual_inductive(self.ks, specs)?
+        for qi, d in decls {
+            self.user_inds = wrapping { self.user_inds + 1 }
+            self.user_decls.push(full_names[qi])
+            discard self.apply_deriving_clauses(
+                full_names[qi], shared_params.len(), specs[qi].ctors, d.deriving_cls, d.line, d.col,
+            )?
+        }
+        Ok(true)
+    }
+}

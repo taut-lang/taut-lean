@@ -1,0 +1,574 @@
+// lean_front/elab_mutual_eq.taut
+// Helper structures, AST call-variance analysis, tactic-match desugaring, and
+// 0-axiom `Eq.refl` equational lemma generation for `elab_mutual.taut`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
+import taut_lean.lean_meta.{MVarId, Unifier}
+
+pub record FlatBinder {
+    pub name   Text
+    pub has_ty Bool
+    pub ty_tid TermId
+    pub bi     BinderInfo
+    pub line   Int
+    pub col    Int
+}
+
+pub record MutualFnInfo {
+    pub full_name       Text
+    pub short_name      Text
+    pub decl            DeclNode
+    pub rem_fvs         List[FVarId]
+    pub rem_nms         List[NameId]
+    pub rem_strs        List[Text]
+    pub rem_tys         List[ExprId]
+    pub rem_bis         List[BinderInfo]
+    pub eq_fvs          List[FVarId]
+    pub eq_nms          List[NameId]
+    pub eq_tys          List[ExprId]
+    pub eq_bis          List[BinderInfo]
+    pub ret_ty          ExprId
+    pub scrut_fv        FVarId
+    pub scrut_ty        ExprId
+    pub scrut_in_eq     Bool
+    pub rec_slot        Int
+    pub alts            List[MatchAlt]
+    pub idx_fvs         List[FVarId]
+    pub idx_nms         List[NameId]
+    pub idx_strs        List[Text]
+    pub idx_tys         List[ExprId]
+    pub idx_slots       List[Int]
+    pub gen_fvs         List[FVarId]
+    pub gen_nms         List[NameId]
+    pub gen_strs        List[Text]
+    pub gen_tys         List[ExprId]
+    pub gen_bis         List[BinderInfo]
+    pub pre_gen_count   Int
+    pub fixed_exp_cnt   Int
+    pub rec_exp_arg_idx Int
+}
+
+pub record MutualCtorRecInfo {
+    pub flat_idx  Int
+    pub field_fvs List[FVarId]
+    pub field_nms List[NameId]
+    pub field_tys List[ExprId]
+    pub field_bis List[BinderInfo]
+    pub rec_fvs   List[FVarId]
+    pub rec_tgts  List[Int]
+    pub rec_idxs  List[List[ExprId]]
+    pub ret_idx   List[ExprId]
+}
+
+impl AstArena {
+    pub pure fn flatten_decl_binders(self, binders List[BinderId]) List[FlatBinder] {
+        var out List[FlatBinder] = []
+        for _, bid in binders {
+            let bn = self.binder(bid)
+            for _, nm in bn.names {
+                out.push(FlatBinder {
+                        name = nm, has_ty = bn.has_ty, ty_tid = bn.ty, bi = bn.bi, line = bn.line, col = bn.col,
+                })
+            }
+        }
+        out
+    }
+
+    /// Checks whether any call to `fn_name` inside tactic `tac_id` passes an explicit argument
+    /// at `arg_idx` syntactically different from `var_name`.
+    pub pure fn tac_rec_call_varies_arg(
+        self,
+        tac_id TacId,
+        fn_name Text,
+        arg_idx Int,
+        var_name Text,
+        depth Int,
+    ) Bool {
+        if depth > 48 { return false }
+        let nd = self.tac(tac_id)
+        let d1 = wrapping { depth + 1 }
+        if nd.term.raw() > 0 && Elaborator.term_rec_call_varies_arg(self, nd.term, fn_name, arg_idx, var_name, 0) {
+            return true
+        }
+        if nd.term2.raw() > 0 && Elaborator.term_rec_call_varies_arg(self, nd.term2, fn_name, arg_idx, var_name, 0) {
+            return true
+        }
+        for _, st in nd.sub_tacs {
+            if self.tac_rec_call_varies_arg(st, fn_name, arg_idx, var_name, d1) { return true }
+        }
+        for _, ca in nd.case_alts {
+            if self.tac_rec_call_varies_arg(ca.body, fn_name, arg_idx, var_name, d1) { return true }
+        }
+        for _, ma in nd.match_arms {
+            if self.tac_rec_call_varies_arg(ma.body, fn_name, arg_idx, var_name, d1) { return true }
+        }
+        for _, rr in nd.rw_rules {
+            if Elaborator.term_rec_call_varies_arg(self, rr.term, fn_name, arg_idx, var_name, 0) { return true }
+        }
+        false
+    }
+
+    pub pure fn decl_body_varies_arg(
+        self,
+        d DeclNode,
+        fn_name Text,
+        arg_idx Int,
+        var_name Text,
+    ) Bool {
+        if d.eq_alts.len() > 0 {
+            for _, alt in d.eq_alts {
+                if Elaborator.term_rec_call_varies_arg(self, alt.rhs, fn_name, arg_idx, var_name, 0) { return true }
+                let rnd = self.term(alt.rhs)
+                if rnd.kind == TmBy && self.tac_rec_call_varies_arg(rnd.tac, fn_name, arg_idx, var_name, 0) {
+                    return true
+                }
+            }
+            return false
+        }
+        if d.has_val {
+            if Elaborator.term_rec_call_varies_arg(self, d.val, fn_name, arg_idx, var_name, 0) { return true }
+            let vnd = self.term(d.val)
+            if vnd.kind == TmBy && self.tac_rec_call_varies_arg(vnd.tac, fn_name, arg_idx, var_name, 0) { return true }
+        }
+        false
+    }
+}
+
+impl Elaborator {
+    /// Extracts `(scrut_ident_name, match_alts)` from a `TmMatch` or `TmBy([TcIntro?, TcMatch])` body.
+    pub pure fn extract_mutual_match_body(
+        inout arena AstArena,
+        val_id TermId,
+    ) Option[(Text, List[MatchAlt])] {
+        let vnd = arena.term(val_id)
+        if vnd.kind == TmMatch && vnd.args.len() == 1 {
+            let snd = arena.term(vnd.args[0])
+            if snd.kind == TmIdent { return Some((snd.text_val, vnd.match_alts)) }
+            return None
+        }
+        if vnd.kind == TmBy {
+            let tnd = arena.tac(vnd.tac)
+            var lead_intro Option[TacId] = None
+            var match_tac Option[TacNode] = None
+            if tnd.kind == TcMatch && tnd.scruts.len() == 1 {
+                match_tac = Some(tnd)
+            } else if tnd.kind == TcSeq && tnd.sub_tacs.len() == 2 {
+                let t0 = arena.tac(tnd.sub_tacs[0])
+                let t1 = arena.tac(tnd.sub_tacs[1])
+                if t0.kind == TcIntro && t1.kind == TcMatch && t1.scruts.len() == 1 {
+                    lead_intro = Some(tnd.sub_tacs[0])
+                    match_tac = Some(t1)
+                }
+            }
+            match match_tac {
+                Some(mt) => {
+                    let snd = arena.term(mt.scruts[0])
+                    if snd.kind != TmIdent { return None }
+                    var alts List[MatchAlt] = []
+                    for _, arm in mt.match_arms {
+                        let arm_tac = match lead_intro {
+                            Some(itac) => {
+                                var sq = AstArena.mk_tac_base(TcSeq, arm.line, arm.col)
+                                sq.sub_tacs = [itac, arm.body]
+                                arena.add_tac(sq)
+                            }
+                            None => arm.body
+                        }
+                        var bt = AstArena.mk_term_base(TmBy, arm.line, arm.col)
+                        bt.tac = arm_tac
+                        let rhs_tid = arena.add_term(bt)
+                        for _, prow in arm.pat_rows {
+                            alts.push(MatchAlt { pats = prow, rhs = rhs_tid })
+                        }
+                    }
+                    return Some((snd.text_val, alts))
+                }
+                None => return None
+            }
+        }
+        None
+    }
+
+    /// Computes how many leading declaration binders can be shared as strictly invariant prefix params
+    /// across all `N` declarations in a structural `mutual` block.
+    pub pure fn compute_mutual_shared_prefix(
+        inout self,
+        arena AstArena,
+        decls List[DeclNode],
+        flat_bs List[List[FlatBinder]],
+        scrut_names List[Text],
+    ) Result[(Int, List[FVarId], List[NameId], List[ExprId], List[BinderInfo], List[MVarId]), FrontError] {
+        var min_b Int = flat_bs[0].len()
+        for _, fb in flat_bs { if fb.len() < min_b { min_b = fb.len() } }
+        var max_cand Int = min_b
+        for qi, snm in scrut_names {
+            if snm.len() > 0 {
+                for bi, fb in flat_bs[qi] {
+                    if fb.name == snm {
+                        if bi < max_cand { max_cand = bi }
+                        if fb.has_ty {
+                            var rev_a List[TermId] = []
+                            var cur_t = fb.ty_tid
+                            while arena.term(cur_t).kind == TmApp {
+                                rev_a.push(arena.term(cur_t).b)
+                                cur_t = arena.term(cur_t).a
+                            }
+                            let hnd = arena.term(cur_t)
+                            if hnd.kind == TmIdent {
+                                match self.resolve_const_name(hnd.text_val) {
+                                    Some(inm) => {
+                                        let didx = self.ks.env.lookup_idx(inm)
+                                        if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclInd {
+                                            let iinfo = self.ks.env.ind_infos[self.ks.env.get_decl(didx).aux_idx]
+                                            if iinfo.num_indices > 0 {
+                                                let n_args = rev_a.len()
+                                                var ai Int = iinfo.num_params
+                                                while ai < n_args {
+                                                    let arg_tid = rev_a[wrapping { n_args - 1 - ai }]
+                                                    var k Int = 0
+                                                    while k < max_cand {
+                                                        if arena.term_mentions_ident(arg_tid, flat_bs[qi][k].name, 0) {
+                                                            max_cand = k
+                                                            break
+                                                        }
+                                                        k = wrapping { k + 1 }
+                                                    }
+                                                    ai = wrapping { ai + 1 }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        var exp_pos Int = 0
+        var cand_limit Int = 0
+        while cand_limit < max_cand {
+            let b0 = flat_bs[0][cand_limit]
+            var bi_match = true
+            for qi, fbs in flat_bs {
+                if qi > 0 && fbs[cand_limit].bi != b0.bi {
+                    bi_match = false
+                    break
+                }
+            }
+            if !bi_match { break }
+            if b0.bi == Default {
+                var varies = false
+                for _, d_src in decls {
+                    for qj, d_tgt in decls {
+                        let vnm = flat_bs[qj][cand_limit].name
+                        if arena.decl_body_varies_arg(d_src, d_tgt.name, exp_pos, vnm) {
+                            varies = true; break
+                        }
+                    }
+                    if varies { break }
+                }
+                if varies { break }
+                exp_pos = wrapping { exp_pos + 1 }
+            }
+            cand_limit = wrapping { cand_limit + 1 }
+        }
+        var shared_fvs List[FVarId] = []; var shared_nms List[NameId] = []
+        var shared_tys List[ExprId] = []; var shared_bis List[BinderInfo] = []
+        var unann_mvars List[MVarId] = []
+        var accepted Int = 0
+        while accepted < cand_limit {
+            let b0 = flat_bs[0][accepted]
+            let snap_m = self.mctx.save()
+            let saved_lv = self.local_vars.len()
+            let (one_fv, one_nm, one_ty, one_bi) = self.elab_flat_binders_infer(arena, [b0], unann_mvars)?
+            var all_eq = true
+            for qi, fbs in flat_bs {
+                if qi == 0 { continue }
+                let bq = fbs[accepted]
+                if b0.has_ty != bq.has_ty {
+                    all_eq = false
+                    break
+                }
+                if bq.has_ty {
+                    let saved_q = self.local_vars
+                    self.local_vars = []
+                    var k Int = 0
+                    while k < accepted {
+                        self.local_vars.push(LocalVarEntry {
+                                name = fbs[k].name, fv = shared_fvs[k], ty = shared_tys[k],
+                                bi = shared_bis[k], has_val = false, val = ExprId.from(0),
+                        })
+                        k = wrapping { k + 1 }
+                    }
+                    let q_ty_res = self.elab_term(arena, bq.ty_tid, None)
+                    self.local_vars = saved_q
+                    match q_ty_res {
+                        Ok((qte, qtety)) => {
+                            let qbty = self.coerce_bool_to_prop_if_bool(qte, qtety)
+                            var u_eq = Unifier.default()
+                            let ok = match u_eq.is_def_eq_meta(self.mctx, self.ks, qbty, one_ty[0]) { Ok(b) => b Err(_) => false }
+                            if !ok {
+                                all_eq = false
+                                break
+                            }
+                        }
+                        Err(_) => {
+                            all_eq = false
+                            break
+                        }
+                    }
+                }
+            }
+            if !all_eq {
+                self.pop_locals(saved_lv)
+                self.mctx.restore(snap_m)
+                break
+            }
+            shared_fvs.push(one_fv[0]); shared_nms.push(one_nm[0])
+            shared_tys.push(one_ty[0]); shared_bis.push(one_bi[0])
+            accepted = wrapping { accepted + 1 }
+        }
+        Ok((accepted, shared_fvs, shared_nms, shared_tys, shared_bis, unann_mvars))
+    }
+
+    /// Elaborates a flat list of binders, allocating fresh type metavariables for unannotated binders
+    /// (e.g. `{evalLoop} (hlp : LoopPreservesLocs evalLoop)`) so later binders unify their types!
+    pub pure fn elab_flat_binders_infer(
+        inout self,
+        arena AstArena,
+        fbs List[FlatBinder],
+        inout unann_mvars List[MVarId],
+    ) Result[(List[FVarId], List[NameId], List[ExprId], List[BinderInfo]), FrontError] {
+        var fvs List[FVarId] = []
+        var nms List[NameId] = []
+        var tys List[ExprId] = []
+        var bis List[BinderInfo] = []
+        let anon = self.ks.names.anon()
+        for _, fb in fbs {
+            let bty = if fb.has_ty {
+                let (te, tety) = self.elab_term(arena, fb.ty_tid, None)?
+                self.coerce_bool_to_prop_if_bool(te, tety)
+            } else {
+                let (_, u_id) = self.mctx.mk_lmvar(self.ks)
+                let s_ty = self.ks.exprs.mk_sort(u_id, self.ks.levels)
+                let lc_m = self.build_lctx_named()
+                let (tm_id, tm_e) = self.mctx.mk_mvar(self.ks, anon, lc_m, s_ty)
+                unann_mvars.push(tm_id)
+                tm_e
+            }
+            let fv = self.push_local_bi(fb.name, bty, fb.bi)
+            fvs.push(fv); nms.push(self.ks.names.intern_dotted(fb.name)); tys.push(bty); bis.push(fb.bi)
+        }
+        Ok((fvs, nms, tys, bis))
+    }
+
+    /// Registers 0-axiom `Eq.refl` equational lemmas for every `def`/`abbrev` in a structural `mutual` block,
+    /// replacing raw recursor calls inside each minor with the registered mutual constants `fn_q`.
+    pub pure fn register_mutual_eq_lemmas(
+        inout self,
+        lps List[NameId],
+        shared_fvs List[FVarId],
+        shared_nms List[NameId],
+        shared_tys List[ExprId],
+        shared_bis List[BinderInfo],
+        fns List[MutualFnInfo],
+        fn_nms List[NameId],
+        slot_of_fn List[Int],
+        fn_of_slot List[Int],
+        slot_ctors List[List[NameId]],
+        slot_ind_us List[List[LevelId]],
+        slot_ctor_params List[List[ExprId]],
+        minors List[ExprId],
+        slot_ctor_infos List[List[MutualCtorRecInfo]],
+    ) Result[Bool, FrontError] {
+        let lvls = self.ks.make_param_levels(lps)
+        var fn_cs List[ExprId] = []
+        for _, nm in fn_nms { fn_cs.push(self.ks.exprs.mk_const(nm, lvls, self.ks.levels)) }
+        var shared_fves List[ExprId] = []
+        for _, fv in shared_fvs { shared_fves.push(self.ks.exprs.mk_fvar(fv)) }
+
+        // Pad `self.ks.lctx` strictly above every existing live `FVarId` (since `check_def` just
+        // called `lctx.reset()`), and construct ALL closed `(eq_nm, eq_ty, eq_pf)` candidates
+        // BEFORE calling `check_thm` so fresh `g_fvs`/`tg_fvs`/`beta_reduce_eq_rhs` binders
+        // can NEVER collide with `shared_fvs` or `info.field_fvs`!
+        var max_fv = -1
+        for _, fv in shared_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+        for _, f in fns {
+            if f.scrut_fv.raw() > max_fv { max_fv = f.scrut_fv.raw() }
+            for _, fv in f.rem_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+            for _, fv in f.eq_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+            for _, fv in f.idx_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+            for _, fv in f.gen_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+        }
+        for _, cinfos in slot_ctor_infos {
+            for _, info in cinfos {
+                for _, fv in info.field_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+                for _, fv in info.rec_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+            }
+        }
+        let prop_pad = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        while self.ks.lctx.types.len() <= max_fv {
+            discard self.ks.lctx.push_decl(prop_pad)
+        }
+
+        var cand_qi List[Int] = []
+        var cand_nm List[NameId] = []
+        var cand_ty List[ExprId] = []
+        var cand_pf List[ExprId] = []
+
+        for qi, f in fns {
+            if !f.decl.kind.match(DkDef | DkAbbrev) { continue }
+            let s = slot_of_fn[qi]
+            let ctors = slot_ctors[s]
+            let cinfos = slot_ctor_infos[s]
+            let c_us = slot_ind_us[s]
+            let c_params = slot_ctor_params[s]
+            let u_ret = self.ensure_sort_u(f.ret_ty)?
+            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_ret], self.ks.levels)
+            let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_ret], self.ks.levels)
+
+            for ci, cnm in ctors {
+                let info = cinfos[ci]
+                let ctor_c = self.ks.exprs.mk_const(cnm, c_us, self.ks.levels)
+                var ctor_app = self.ks.exprs.mk_apps(ctor_c, c_params)
+                var field_fves List[ExprId] = []
+                for _, ffv in info.field_fvs {
+                    let fe = self.ks.exprs.mk_fvar(ffv)
+                    field_fves.push(fe)
+                    ctor_app = self.ks.exprs.mk_app(ctor_app, fe)
+                }
+                // Specialize `gen_fvs` types with `scrut := ctor_app` and `idx := ret_idx`
+                var subst_fvs = f.idx_fvs
+                subst_fvs.push(f.scrut_fv)
+                var subst_vals = info.ret_idx
+                subst_vals.push(ctor_app)
+
+                var g_fvs List[FVarId] = []; var g_fves List[ExprId] = []
+                var g_nms List[NameId] = []; var g_tys List[ExprId] = []; var g_bis List[BinderInfo] = []
+                for gi, gty0 in f.gen_tys {
+                    let abs_g = self.ks.exprs.abstract_fvars(gty0, subst_fvs)
+                    let gty = self.ks.exprs.instantiate_rev(abs_g, subst_vals)
+                    let gfv = self.ks.lctx.push_decl(gty)
+                    g_fvs.push(gfv); g_fves.push(self.ks.exprs.mk_fvar(gfv))
+                    g_nms.push(f.gen_nms[gi]); g_tys.push(gty); g_bis.push(f.gen_bis[gi])
+                    subst_fvs.push(f.gen_fvs[gi])
+                    subst_vals.push(self.ks.exprs.mk_fvar(gfv))
+                }
+                let abs_ret = self.ks.exprs.abstract_fvars(f.ret_ty, subst_fvs)
+                let ret_spec = self.ks.exprs.instantiate_rev(abs_ret, subst_vals)
+
+                // Build LHS: `fn_q shared... pre_gen... [ret_idx...] ctor_app post_gen...`
+                var lhs = self.ks.exprs.mk_apps(fn_cs[qi], shared_fves)
+                var g_idx = 0
+                var r_i = 0
+                var e_i = 0
+                // Apply `rem_fvs` and `eq_fvs` in exact declaration binder order!
+                var all_fvs_q = f.rem_fvs
+                for _, efv in f.eq_fvs { all_fvs_q.push(efv) }
+                for _, afv in all_fvs_q {
+                    if afv == f.scrut_fv {
+                        lhs = self.ks.exprs.mk_app(lhs, ctor_app)
+                    } else {
+                        var hit_idx = -1
+                        for ii, ifv in f.idx_fvs { if ifv == afv { hit_idx = ii; break } }
+                        if hit_idx >= 0 && hit_idx < info.ret_idx.len() {
+                            lhs = self.ks.exprs.mk_app(lhs, info.ret_idx[hit_idx])
+                        } else if g_idx < g_fves.len() {
+                            lhs = self.ks.exprs.mk_app(lhs, g_fves[g_idx])
+                            g_idx = wrapping { g_idx + 1 }
+                        }
+                    }
+                    r_i = wrapping { r_i + 1 }
+                }
+                discard e_i; discard r_i
+
+                // Build IH substitutions: for each recursive field `rec_fv` targeting slot `tgt_s`,
+                // `fun tgt_gen... => fn_{tgt_q} shared... tgt_pre_gen... [rec_idx...] rec_fve tgt_post_gen...`
+                var ih_substs List[ExprId] = []
+                for ri, rfv in info.rec_fvs {
+                    let tgt_s = info.rec_tgts[ri]
+                    let tgt_q = fn_of_slot[tgt_s]
+                    let tf = fns[tgt_q]
+                    let rfve = self.ks.exprs.mk_fvar(rfv)
+                    var t_sfvs = tf.idx_fvs
+                    t_sfvs.push(tf.scrut_fv)
+                    var t_svals = info.rec_idxs[ri]
+                    t_svals.push(rfve)
+                    var tg_fvs List[FVarId] = []; var tg_fves List[ExprId] = []
+                    var tg_nms List[NameId] = []; var tg_tys List[ExprId] = []; var tg_bis List[BinderInfo] = []
+                    for tgi, tgty0 in tf.gen_tys {
+                        let abs_t = self.ks.exprs.abstract_fvars(tgty0, t_sfvs)
+                        let tgty = self.ks.exprs.instantiate_rev(abs_t, t_svals)
+                        let tgfv = self.ks.lctx.push_decl(tgty)
+                        tg_fvs.push(tgfv); tg_fves.push(self.ks.exprs.mk_fvar(tgfv))
+                        tg_nms.push(tf.gen_nms[tgi]); tg_tys.push(tgty); tg_bis.push(tf.gen_bis[tgi])
+                        t_sfvs.push(tf.gen_fvs[tgi])
+                        t_svals.push(self.ks.exprs.mk_fvar(tgfv))
+                    }
+                    var tcall = self.ks.exprs.mk_apps(fn_cs[tgt_q], shared_fves)
+                    var tg_i = 0
+                    var tall = tf.rem_fvs
+                    for _, efv in tf.eq_fvs { tall.push(efv) }
+                    for _, afv in tall {
+                        if afv == tf.scrut_fv {
+                            tcall = self.ks.exprs.mk_app(tcall, rfve)
+                        } else {
+                            var hix = -1
+                            for ii, ifv in tf.idx_fvs { if ifv == afv { hix = ii; break } }
+                            if hix >= 0 && hix < info.rec_idxs[ri].len() {
+                                tcall = self.ks.exprs.mk_app(tcall, info.rec_idxs[ri][hix])
+                            } else if tg_i < tg_fves.len() {
+                                tcall = self.ks.exprs.mk_app(tcall, tg_fves[tg_i])
+                                tg_i = wrapping { tg_i + 1 }
+                            }
+                        }
+                    }
+                    ih_substs.push(IndBuilder.wrap_lam(self.ks, tg_fvs, tg_nms, tg_tys, tg_bis, tcall))
+                }
+
+                // Evaluate `minor field_fves... ih_substs... g_fves...` via beta/zeta/proj reduction
+                let min_inst = self.mctx.instantiate_mvars(self.ks, minors[info.flat_idx])
+                var rhs_raw = self.ks.exprs.mk_apps(min_inst, field_fves)
+                rhs_raw = self.ks.exprs.mk_apps(rhs_raw, ih_substs)
+                rhs_raw = self.ks.exprs.mk_apps(rhs_raw, g_fves)
+                let rhs = beta_reduce_eq_rhs(self.ks, self.tc_env, rhs_raw, 0)
+
+                var qfvs = shared_fvs; var qnms = shared_nms; var qtys = shared_tys; var qbis = shared_bis
+                for fi, ffv in info.field_fvs {
+                    qfvs.push(ffv); qnms.push(info.field_nms[fi]); qtys.push(info.field_tys[fi]); qbis.push(Default)
+                }
+                for gi, gfv in g_fvs {
+                    qfvs.push(gfv); qnms.push(g_nms[gi]); qtys.push(g_tys[gi]); qbis.push(g_bis[gi])
+                }
+                let eq_nm = self.ks.names.intern_dotted(f.full_name ++ ".eq_" ++ text.from_int(wrapping { ci + 1 }))
+                let eq_body = self.ks.exprs.mk_apps(eq_c, [ret_spec, lhs, rhs])
+                let pf_body = self.ks.exprs.mk_apps(refl_c, [ret_spec, lhs])
+                let eq_ty = IndBuilder.wrap_forall(self.ks, qfvs, qnms, qtys, qbis, eq_body)
+                let eq_pf = IndBuilder.wrap_lam(self.ks, qfvs, qnms, qtys, qbis, pf_body)
+                cand_qi.push(qi); cand_nm.push(eq_nm); cand_ty.push(eq_ty); cand_pf.push(eq_pf)
+            }
+        }
+        var ok_per_fn List[List[NameId]] = []
+        for _, _ in fns { ok_per_fn.push([]) }
+        for ci, eq_nm in cand_nm {
+            if self.ks.check_thm(RawDecl {
+                    kind = DeclThm, name = eq_nm, level_params = lps, ty = cand_ty[ci], val = cand_pf[ci],
+                    hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
+                    quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+            }).is_ok() {
+                ok_per_fn[cand_qi[ci]].push(eq_nm)
+            }
+        }
+        for qi, ok_eqs in ok_per_fn {
+            if ok_eqs.len() > 0 {
+                self.rec_eq_lemmas.push(RecEqEntry { fn_nm = fn_nms[qi], eq_nms = ok_eqs })
+            }
+        }
+        Ok(true)
+    }
+}

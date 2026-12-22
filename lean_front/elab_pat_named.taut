@@ -1,0 +1,869 @@
+// lean_front/elab_pat_named.taut
+// Constructor Named-Field Pattern Resolution (`(field := pat)`) & Arity Expansion
+// shared by term `match`, equation defs, `mutual` recursion, and tactic `match`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
+import taut_lean.lean_kernel.{ExprTag, DeclKind}
+import taut_lean.lean_meta.{MVarId, MetaError, MetaLocalCtx, MetavarContext, InstanceSynth, TacticState, Unifier}
+
+impl Elaborator {
+    /// Returns binder names for all fields of constructor `cnm` (skipping `params`).
+    pub pure fn ctor_field_names(
+        inout self,
+        cnm NameId,
+        ind_us List[LevelId],
+        params List[ExprId],
+    ) List[Text] {
+        var out List[Text] = []
+        let didx = self.ks.env.lookup_idx(cnm)
+        if didx < 0 || self.ks.env.get_decl(didx).kind != DeclCtor { return out }
+        let cdecl = self.ks.env.get_decl(didx)
+        let cinfo = self.ks.env.ctor_infos[cdecl.aux_idx]
+        var cty = self.ks.expr_subst_lparams(cdecl.ty, cdecl.level_params, ind_us)
+        for _, p in params {
+            let cw = self.mctx.whnf_meta(self.ks, cty)
+            let fnd = self.ks.exprs.node(cw)
+            if fnd.tag != ForallE { return out }
+            cty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), p)
+        }
+        var fi = 0
+        while fi < cinfo.num_fields {
+            let cw = self.mctx.whnf_meta(self.ks, cty)
+            let fnd = self.ks.exprs.node(cw)
+            if fnd.tag != ForallE { break }
+            out.push(self.ks.names.format(NameId.from(fnd.c.as(Int))))
+            let fv = self.ks.lctx.push_decl(ExprId.from(fnd.a.as(Int)))
+            let fve = self.ks.exprs.mk_fvar(fv)
+            cty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+            fi = wrapping { fi + 1 }
+        }
+        out
+    }
+
+    /// Maps constructor field index `fi` to its sub-pattern, supporting `(field := pat)` named
+    /// patterns AND implicit-field omission while aligning positional patterns to remaining `Default` fields.
+    pub pure fn pat_sub_for_field_named(
+        arena AstArena,
+        pat PatNode,
+        field_bis List[BinderInfo],
+        field_nms List[Text],
+        fi Int,
+    ) Option[PatId] {
+        var has_named = false
+        var pos_pats List[PatId] = []
+        for _, sp in pat.sub_pats {
+            let snd = arena.pat(sp)
+            if snd.kind == PatNamedArg {
+                has_named = true
+                if fi < field_nms.len() && snd.name == field_nms[fi] && snd.sub_pats.len() > 0 {
+                    return Some(snd.sub_pats[0])
+                }
+            } else {
+                pos_pats.push(sp)
+            }
+        }
+        if !has_named && (pat.kind == PatAnonCtor || field_bis.len() == 0 || pos_pats.len() >= field_bis.len()) {
+            return if fi < pos_pats.len() { Some(pos_pats[fi]) } else { None }
+        }
+        var has_imp = has_named
+        if !has_imp {
+            for _, bi in field_bis { if bi != Default { has_imp = true; break } }
+        }
+        if !has_imp {
+            return if fi < pos_pats.len() { Some(pos_pats[fi]) } else { None }
+        }
+        if fi >= field_bis.len() || field_bis[fi] != Default { return None }
+        var exp_i = 0
+        var k = 0
+        while k < fi {
+            if field_bis[k] == Default {
+                var matched_named = false
+                if has_named && k < field_nms.len() {
+                    for _, sp in pat.sub_pats {
+                        let snd = arena.pat(sp)
+                        if snd.kind == PatNamedArg && snd.name == field_nms[k] {
+                            matched_named = true
+                            break
+                        }
+                    }
+                }
+                if !matched_named { exp_i = wrapping { exp_i + 1 } }
+            }
+            k = wrapping { k + 1 }
+        }
+        if exp_i < pos_pats.len() { Some(pos_pats[exp_i]) } else { None }
+    }
+
+    /// Expands a constructor pattern (with optional `(name := pat)` and omitted implicit fields)
+    /// into an exact `nf`-element sub-pattern list for `tactic_match`.
+    pub pure fn expand_ctor_sub_pats(
+        inout self,
+        arena AstArena,
+        cnm NameId,
+        ind_us List[LevelId],
+        params List[ExprId],
+        p0 PatNode,
+        nf Int,
+        wild_pid PatId,
+        line Int,
+        col Int,
+    ) Result[List[PatId], FrontError] {
+        let fbis = self.ctor_field_bis(cnm, ind_us, params)
+        let fnms = self.ctor_field_names(cnm, ind_us, params)
+        var pos_cnt = 0
+        var named_default_cnt = 0
+        if p0.kind.match(PatCtor | PatAnonCtor | PatCons | PatSucc) {
+            for _, sp in p0.sub_pats {
+                let snd = arena.pat(sp)
+                if snd.kind == PatNamedArg {
+                    var found_idx = -1
+                    for ni, nm in fnms { if nm == snd.name { found_idx = ni; break } }
+                    if found_idx < 0 {
+                        return Err(FrontError.new(FrontTacticError, "tactic `match`: unknown named field `" ++ snd.name ++ "`", snd.line, snd.col))
+                    }
+                    if found_idx < fbis.len() && fbis[found_idx] == Default {
+                        named_default_cnt = wrapping { named_default_cnt + 1 }
+                    }
+                } else {
+                    pos_cnt = wrapping { pos_cnt + 1 }
+                }
+            }
+        }
+        var def_cnt = 0
+        for _, bi in fbis { if bi == Default { def_cnt = wrapping { def_cnt + 1 } } }
+        let rem_def = wrapping { def_cnt - named_default_cnt }
+        if p0.kind.match(PatCtor | PatAnonCtor | PatCons | PatSucc) {
+            if pos_cnt != nf && pos_cnt != rem_def {
+                return Err(FrontError.new(FrontTacticError, "tactic `match`: constructor pattern arity mismatch", line, col))
+            }
+        } else if rem_def != 0 {
+            return Err(FrontError.new(FrontTacticError, "tactic `match`: constructor expects fields", line, col))
+        }
+        var out List[PatId] = []
+        var fi = 0
+        while fi < nf {
+            match Elaborator.pat_sub_for_field_named(arena, p0, fbis, fnms, fi) {
+                Some(sp) => out.push(sp)
+                None => out.push(wild_pid)
+            }
+            fi = wrapping { fi + 1 }
+        }
+        Ok(out)
+    }
+
+    /// Bidirectional beta-redex elaboration `(fun x => body) arg` / `(arg |> fun x => body)`:
+    /// elaborates arguments first so unannotated lambda binders inherit argument types and
+    /// tactic bodies (`by ...`) inherit the outer expected type.
+    pub pure fn elab_lam_app_beta(
+        inout self,
+        arena AstArena,
+        lam_tid TermId,
+        args List[TermId],
+        expected Option[ExprId],
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        var arg_es List[ExprId] = []
+        var arg_tys List[ExprId] = []
+        for _, atid in args {
+            let (ae, aty) = self.elab_term(arena, atid, None)?
+            arg_es.push(ae)
+            arg_tys.push(aty)
+        }
+        let exp = expected ?? ExprId.from(0)
+        var fn_exp = exp
+        let anon = self.ks.names.anon()
+        var i = wrapping { arg_tys.len() - 1 }
+        while i >= 0 {
+            fn_exp = self.ks.exprs.mk_forall(anon, arg_tys[i], fn_exp, Default)
+            i = wrapping { i - 1 }
+        }
+        let (fe, _) = self.elab_term(arena, lam_tid, Some(fn_exp))?
+        let res = self.ks.exprs.mk_apps(fe, arg_es)
+        let res_ty = self.infer_type(res)?
+        self.coerce_to_expected(res, res_ty, expected, line, col)
+    }
+
+    /// Coerces a `BitVec w'` shift amount on `BitVec.shiftLeft` / `BitVec.ushiftRight`
+    /// to `Nat` via `BitVec.toNat` (matching Lean 4's `HShiftLeft (BitVec w) (BitVec w')`).
+    pub pure fn coerce_bitvec_shift_rhs(inout self, re ExprId) ExprId {
+        match self.infer_type(re) {
+            Ok(rty) => {
+                let rw = self.mctx.whnf_meta(self.ks, rty)
+                let (rh, rargs) = self.ks.exprs.unwind_app(rw)
+                let rnd = self.ks.exprs.node(rh)
+                if rnd.tag == Const && self.ks.names.format(NameId.from(rnd.a.as(Int))) == "BitVec"
+                    && rargs.len() == 1 {
+                    let tn = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.toNat"))
+                    return self.ks.exprs.mk_apps(tn, [rargs[0], re])
+                }
+                re
+            }
+            Err(_) => re
+        }
+    }
+
+    /// When `ensure_sort_meta` fails on a type expression whose inferred type is an unassigned
+    /// type metavariable (e.g. unannotated `{α}` used in `Eq`/`∀`/`match`), assigns `?T := Sort ?u`.
+    pub pure fn ensure_sort_u_mvar_fallback(inout self, ty ExprId, orig_err MetaError) Result[LevelId, FrontError] {
+        match self.mctx.infer_type_meta(self.ks, ty) {
+            Ok(t) => {
+                let w = self.mctx.whnf_meta(self.ks, t)
+                match self.mctx.expr_to_mvar(self.ks, w) {
+                    Some(mid) => if !self.mctx.is_mvar_assigned(mid) {
+                        let (_, u_id) = self.mctx.mk_lmvar(self.ks)
+                        let s_u = self.ks.exprs.mk_sort(u_id, self.ks.levels)
+                        if self.mctx.assign_mvar(self.ks, mid, s_u).is_ok() {
+                            return Ok(u_id)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Err(_) => {}
+        }
+        Err(FrontError.from_meta(orig_err))
+    }
+
+    /// Refreshes local variable & kernel lctx types after binder/signature unification assigns
+    /// metavariables allocated for unannotated binders (e.g. `{cfg entryBb env out1 out2}`).
+    pub pure fn refresh_local_binder_types(inout self, fvs List[FVarId], inout tys List[ExprId]) {
+        for i, fv in fvs {
+            let t_new = self.mctx.instantiate_mvars(self.ks, tys[i])
+            if t_new != tys[i] {
+                tys[i] = t_new
+                self.ks.lctx.set_type(fv.raw(), t_new)
+                for li, lv in self.local_vars {
+                    if lv.fv == fv { self.local_vars[li].ty = t_new }
+                }
+            }
+        }
+    }
+
+    /// Defaults any still-unconstrained unannotated binder type metavariables to `Type 0` (`Sort 1`),
+    /// preserving `Prop` (`Sort 0`) or concrete value types already inferred from the signature/body.
+    pub pure fn default_unann_binder_mvars(inout self, unann_mvars List[MVarId]) {
+        let l1 = self.ks.levels.mk_nat(1)
+        let type0 = self.ks.exprs.mk_sort(l1, self.ks.levels)
+        for _, mid in unann_mvars {
+            if !self.mctx.is_mvar_assigned(mid) {
+                discard self.mctx.assign_mvar(self.ks, mid, type0)
+            } else {
+                let me = MetavarContext.mk_mvar_expr(self.ks, mid)
+                let cur = self.mctx.instantiate_mvars(self.ks, me)
+                let nd = self.ks.exprs.node(cur)
+                if nd.tag == Sort {
+                    let lv = LevelId.from(nd.a.as(Int))
+                    match self.mctx.level_to_lmvar(self.ks, lv) {
+                        Some(lid) => if !self.mctx.is_lmvar_assigned(lid) {
+                            discard self.mctx.assign_lmvar(self.ks, lid, l1)
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Auto-introduces leading implicit / typeclass binders from an expected `ForallE` type
+    /// when elaborating an explicit `fun x => ...` binder (Lean 4 implicit lambda introduction).
+    pub pure fn elab_lam_peel_implicits(
+        inout self,
+        cur_exp0 Option[ExprId],
+        inout fvs List[FVarId],
+        inout nms List[NameId],
+        inout tys List[ExprId],
+        inout bis List[BinderInfo],
+    ) Option[ExprId] {
+        var cur_exp = cur_exp0
+        var guard = 0
+        while guard < 16 {
+            match cur_exp {
+                Some(e0) => {
+                    let ew = self.mctx.whnf_meta(self.ks, e0)
+                    let end_nd = self.ks.exprs.node(ew)
+                    if end_nd.tag == ForallE {
+                        let ebi = self.ks.exprs.binder_info(ew)
+                        if ebi == Implicit || ebi == InstImplicit {
+                            let edom = ExprId.from(end_nd.a.as(Int))
+                            let ebody = ExprId.from(end_nd.b.as(Int))
+                            let enm = NameId.from(end_nd.c.as(Int))
+                            let fv = self.push_local_bi("", edom, ebi)
+                            let fve = self.ks.exprs.mk_fvar(fv)
+                            fvs.push(fv); nms.push(enm); tys.push(edom); bis.push(ebi)
+                            cur_exp = Some(self.ks.exprs.instantiate1(ebody, fve))
+                            guard = wrapping { guard + 1 }
+                            continue
+                        }
+                    }
+                    break
+                }
+                None => break
+            }
+        }
+        cur_exp
+    }
+
+    /// Elaborates an application argument against `dom`; if `dom` still has unassigned metavariables
+    /// (e.g. higher-order `?mk b.nextVid`) and later arguments remain, speculatively defers on failure
+    /// so later arguments can solve the metavariables first (zero overhead on the fast path).
+    pub pure fn elab_arg_or_defer(
+        inout self,
+        arena AstArena,
+        arg_tid TermId,
+        dom ExprId,
+        has_more_args Bool,
+        use_pre Bool,
+        ai Int,
+        pre_arg_mids List[MVarId],
+        pre_arg_mvs List[ExprId],
+        inout def_by_mids List[MVarId],
+        inout def_by_tids List[TermId],
+        inout def_by_doms List[ExprId],
+    ) Result[ExprId, FrontError] {
+        let can_defer = has_more_args && self.mctx.collect_unassigned_mvars(self.ks, dom).len() > 0
+        if !can_defer {
+            let (ae0, _) = self.elab_term(arena, arg_tid, Some(dom))?
+            if use_pre && ai < pre_arg_mvs.len() {
+                var u_sync = Unifier.default()
+                discard u_sync.is_def_eq_meta(self.mctx, self.ks, pre_arg_mvs[ai], ae0)
+            }
+            return Ok(ae0)
+        }
+        let snap = self.mctx.save()
+        let saved_pi = self.pending_insts.len()
+        let saved_pt = self.pending_tacs.len()
+        match self.elab_term(arena, arg_tid, Some(dom)) {
+            Ok((ae0, _)) => {
+                if use_pre && ai < pre_arg_mvs.len() {
+                    var u_sync = Unifier.default()
+                    discard u_sync.is_def_eq_meta(self.mctx, self.ks, pre_arg_mvs[ai], ae0)
+                }
+                Ok(ae0)
+            }
+            Err(_) => {
+                self.mctx.restore(snap)
+                while self.pending_insts.len() > saved_pi { discard self.pending_insts.pop() }
+                while self.pending_tacs.len() > saved_pt { discard self.pending_tacs.pop() }
+                let (bm, bme) = if use_pre && ai < pre_arg_mids.len() {
+                    (pre_arg_mids[ai], pre_arg_mvs[ai])
+                } else {
+                    let blctx = self.build_lctx_named()
+                    self.mctx.mk_mvar(self.ks, self.ks.names.anon(), blctx, dom)
+                }
+                def_by_mids.push(bm); def_by_tids.push(arg_tid); def_by_doms.push(dom)
+                Ok(bme)
+            }
+        }
+    }
+
+    /// If `cur_ty` (after `whnf_meta`) is an unassigned type metavariable `?T` (e.g. an unannotated
+    /// `∀ env, env lhs = ...` binder applied to an argument), assigns `?T := ?dom → ?cod`.
+    pub pure fn expand_mvar_to_arrow(inout self, cur_ty ExprId) ExprId {
+        match self.mctx.expr_to_mvar(self.ks, cur_ty) {
+            Some(mid) => if !self.mctx.is_mvar_assigned(mid) {
+                let mlctx = match self.mctx.get_decl(mid) {
+                    Some(d) => d.lctx
+                    None => self.build_lctx_named()
+                }
+                let anon = self.ks.names.anon()
+                let (_, u1) = self.mctx.mk_lmvar(self.ks)
+                let (_, u2) = self.mctx.mk_lmvar(self.ks)
+                let s1 = self.ks.exprs.mk_sort(u1, self.ks.levels)
+                let s2 = self.ks.exprs.mk_sort(u2, self.ks.levels)
+                let (_, dom_e) = self.mctx.mk_mvar(self.ks, anon, mlctx, s1)
+                let (_, cod_e) = self.mctx.mk_mvar(self.ks, anon, mlctx, s2)
+                let arr = self.ks.exprs.mk_forall(anon, dom_e, cod_e, Default)
+                if self.mctx.assign_mvar(self.ks, mid, arr).is_ok() {
+                    return arr
+                }
+            }
+            None => {}
+        }
+        cur_ty
+    }
+
+    /// Resolves a dot-constructor application head (`.i32 va`) against `expected`:
+    /// - Concrete inductive head -> `<Ind>.<ctor>` directly.
+    /// - Unassigned mvar expected type -> postpones full `tid` into `pending_tacs` until later
+    ///   constraints solve the expected type (falling back to unique `find_ind_by_ctor` when forced).
+    pub pure fn elab_dot_app_head(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        cur TermId,
+        hnd TermNode,
+        expected Option[ExprId],
+        has_named_arg Bool,
+    ) Result[(Bool, ExprId, ExprId), FrontError] {
+        match expected {
+            Some(exp0) => {
+                let ew = self.mctx.whnf_meta(self.ks, exp0)
+                let (eh, _) = self.ks.exprs.unwind_app(ew)
+                let ehnd = self.ks.exprs.node(eh)
+                if ehnd.tag == Const {
+                    let tnm = self.ks.names.format(NameId.from(ehnd.a.as(Int)))
+                    let (e, t) = self.elab_ident(tnm ++ "." ++ hnd.text_val, hnd.level_names, has_named_arg, None, hnd.line, hnd.col)?
+                    return Ok((false, e, t))
+                }
+                if self.mctx.expr_to_mvar(self.ks, ew).is_some() {
+                    if !self.forcing_pending_tacs {
+                        let lctx = self.build_lctx_named()
+                        let (bm, bme) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, exp0)
+                        self.pending_tacs.push(PendingTac { mvar = bm, lctx, locals = self.local_vars, tac_id = tid })
+                        return Ok((true, bme, exp0))
+                    }
+                    match self.prelude.find_ind_by_ctor(self.ks, hnd.text_val, self.current_namespace()) {
+                        Some(tnm) => {
+                            let (e, t) = self.elab_ident(tnm ++ "." ++ hnd.text_val, hnd.level_names, has_named_arg, None, hnd.line, hnd.col)?
+                            return Ok((false, e, t))
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        let (e, t) = self.elab_term(arena, cur, None)?
+        Ok((false, e, t))
+    }
+
+    /// Inserts leading implicit/instance arguments like `insert_implicits`, while recording their
+    /// names/mvars/types so subsequent named arguments `(k := v)` after positional arguments resolve.
+    pub pure fn insert_implicits_record(
+        inout self,
+        inout cur_e ExprId,
+        inout cur_ty ExprId,
+        lctx MetaLocalCtx,
+        inout skipped_nms List[Text],
+        inout skipped_mvs List[ExprId],
+        inout skipped_tys List[ExprId],
+    ) {
+        var guard = 0
+        while guard < 32 {
+            cur_ty = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
+            let nd = self.ks.exprs.node(cur_ty)
+            if nd.tag != ForallE { break }
+            let bi = self.ks.exprs.binder_info(cur_ty)
+            if bi == Default { break }
+            let dom = ExprId.from(nd.a.as(Int))
+            let body = ExprId.from(nd.b.as(Int))
+            let bnm = NameId.from(nd.c.as(Int))
+            let bstr = self.ks.names.format(bnm)
+            let (mid, me) = self.mctx.mk_mvar(self.ks, bnm, lctx, dom)
+            if bi == InstImplicit {
+                self.pending_insts.push(PendingInst { mvar = mid, lctx })
+            }
+            if bstr.len() > 0 && bstr != "_" {
+                skipped_nms.push(bstr); skipped_mvs.push(me); skipped_tys.push(dom)
+            }
+            cur_e = self.ks.exprs.mk_app(cur_e, me)
+            cur_ty = self.ks.exprs.instantiate1(body, me)
+            guard = wrapping { guard + 1 }
+        }
+    }
+
+    /// Resolves a named argument `(name := val)` against either a previously-skipped implicit
+    /// binder (out-of-order Lean 4 named arguments, e.g. `(tBb := _) (tArgs := _) (eBb := _)`)
+    /// or a forward binder in `cur_ty`, recording any newly-skipped implicit binders.
+    pub pure fn elab_named_arg(
+        inout self,
+        arena AstArena,
+        and0 TermNode,
+        is_proj_head Bool,
+        inout cur_e ExprId,
+        inout cur_ty ExprId,
+        inout skipped_nms List[Text],
+        inout skipped_mvs List[ExprId],
+        inout skipped_tys List[ExprId],
+    ) Result[Bool, FrontError] {
+        for si, snm in skipped_nms {
+            if snm == and0.text_val {
+                let sdom = self.mctx.instantiate_mvars(self.ks, skipped_tys[si])
+                let (ae, _) = self.elab_term(arena, and0.a, Some(sdom))?
+                discard self.unify_types(ae, skipped_mvs[si], and0.line, and0.col)?
+                discard self.solve_pending_insts()?
+                cur_ty = self.mctx.instantiate_mvars(self.ks, cur_ty)
+                return Ok(true)
+            }
+        }
+        let lctx = self.build_lctx_named()
+        let saved_e = cur_e
+        let saved_ty = cur_ty
+        let saved_sn = skipped_nms.len()
+        var guard_n = 0
+        while guard_n < 32 {
+            cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+            let ind = self.ks.exprs.node(cur_ty)
+            if ind.tag != ForallE { break }
+            let dom = self.mctx.instantiate_mvars(self.ks, ExprId.from(ind.a.as(Int)))
+            let body = ExprId.from(ind.b.as(Int))
+            let bnm = NameId.from(ind.c.as(Int))
+            let bstr = self.ks.names.format(bnm)
+            let bi = self.ks.exprs.binder_info(cur_ty)
+            if bstr == and0.text_val
+                || (and0.text_val == "motive" && guard_n == 0 && bnm == self.ks.names.anon() && self.ks.exprs.node(dom).tag == ForallE) {
+                let (ae, _) = self.elab_term(arena, and0.a, Some(dom))?
+                let ce_nd = self.ks.exprs.node(cur_e)
+                cur_e = if is_proj_head && ce_nd.tag == Lam {
+                    self.ks.exprs.instantiate1(ExprId.from(ce_nd.b.as(Int)), ae)
+                } else {
+                    self.ks.exprs.mk_app(cur_e, ae)
+                }
+                cur_ty = self.ks.exprs.instantiate1(body, ae)
+                discard self.solve_pending_insts()?
+                cur_ty = self.mctx.instantiate_mvars(self.ks, cur_ty)
+                return Ok(true)
+            }
+            let (mid, me) = self.mctx.mk_mvar(self.ks, bnm, lctx, dom)
+            if bi == InstImplicit { self.pending_insts.push(PendingInst { mvar = mid, lctx }) }
+            if bstr.len() > 0 && bstr != "_" {
+                skipped_nms.push(bstr); skipped_mvs.push(me); skipped_tys.push(dom)
+            }
+            cur_e = self.ks.exprs.mk_app(cur_e, me)
+            cur_ty = self.ks.exprs.instantiate1(body, me)
+            guard_n = wrapping { guard_n + 1 }
+        }
+        cur_e = saved_e
+        cur_ty = saved_ty
+        while skipped_nms.len() > saved_sn {
+            discard skipped_nms.pop(); discard skipped_mvs.pop(); discard skipped_tys.pop()
+        }
+        let cty_s = self.ks.exprs.format_short(cur_ty, self.ks.names, self.ks.levels, 0)
+        Err(FrontError.new(FrontElabError, "unmatched named argument `" ++ and0.text_val ++ "` in type `" ++ cty_s ++ "`", and0.line, and0.col))
+    }
+
+    /// Unfolds a recursive-def-headed type ONE step via its 0-axiom `.eq_i` equational lemma
+    /// (e.g. `StackRel b env (k :: ks) (w :: ws)` -> `k.wf b ∧ k.rel env w ∧ StackRel b env ks ws`)
+    /// so projections like `hstk.2.2` preserve the named recursive predicate instead of leaking `List.rec`.
+    pub pure fn unfold_rec_type_once(inout self, ty0 ExprId) ExprId {
+        let ty_i = self.mctx.instantiate_mvars(self.ks, ty0)
+        let ty = self.mctx.whnf_meta_core(self.ks, ty_i, 0)
+        let (hd, _) = self.ks.exprs.unwind_app(ty)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag != Const { return self.mctx.whnf_meta(self.ks, ty) }
+        let id = NameId.from(hnd.a.as(Int))
+        let eq_ids = self.find_rec_eq_lemmas(id)
+        if eq_ids.len() == 0 { return self.mctx.whnf_meta(self.ks, ty) }
+        let lctx = self.build_lctx_named()
+        for _, eid in eq_ids {
+            let edidx = self.ks.env.lookup_idx(eid)
+            if edidx < 0 { continue }
+            let edecl = self.ks.env.get_decl(edidx)
+            let snap = self.mctx.save()
+            var eus List[LevelId] = []
+            var li = 0
+            while li < edecl.level_params.len() {
+                let (_, lv) = self.mctx.mk_lmvar(self.ks)
+                eus.push(lv); li = wrapping { li + 1 }
+            }
+            var cur = if eus.len() == 0 { edecl.ty } else { self.ks.expr_subst_lparams(edecl.ty, edecl.level_params, eus) }
+            var g = 0
+            while g < 24 {
+                cur = self.mctx.whnf_meta_core(self.ks, cur, 0)
+                let nd = self.ks.exprs.node(cur)
+                if nd.tag != ForallE { break }
+                let (_, me) = self.mctx.mk_mvar(self.ks, NameId.from(nd.c.as(Int)), lctx, ExprId.from(nd.a.as(Int)))
+                cur = self.ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), me)
+                g = wrapping { g + 1 }
+            }
+            let (eh, eargs) = self.ks.exprs.unwind_app(cur)
+            let ehnd = self.ks.exprs.node(eh)
+            if ehnd.tag == Const && NameId.from(ehnd.a.as(Int)) == self.ks.wk.eq_ty && eargs.len() == 3 {
+                var u = Unifier.default()
+                if match u.is_def_eq_meta(self.mctx, self.ks, eargs[1], ty) { Ok(b) => b Err(_) => false } {
+                    let rhs = self.mctx.instantiate_mvars(self.ks, eargs[2])
+                    if self.mctx.collect_unassigned_mvars(self.ks, rhs).len() == 0 {
+                        self.mctx.restore(snap)
+                        let red = zeta_unfold_rec(self.mctx, self.ks, self.tc_env, rhs, [], 0)
+                        return self.mctx.whnf_meta_core(self.ks, red, 0)
+                    }
+                }
+            }
+            self.mctx.restore(snap)
+        }
+        self.mctx.whnf_meta(self.ks, ty)
+    }
+
+    /// Resolves a named argument `(name := val)` inside `elab_rw_rule_deferred` (`rw`/`apply`),
+    /// supporting both previously-skipped implicit binders and forward binders in `cur_ty`.
+    pub pure fn elab_rw_named_arg(
+        inout self,
+        arena AstArena,
+        and0 TermNode,
+        lctx MetaLocalCtx,
+        inout cur_e ExprId,
+        inout cur_ty ExprId,
+        inout deferred List[DeferredRwBy],
+        inout skipped_nms List[Text],
+        inout skipped_mvs List[ExprId],
+        inout skipped_tys List[ExprId],
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        for si, snm in skipped_nms {
+            if snm == and0.text_val {
+                let sdom = ts.mctx.instantiate_mvars(self.ks, skipped_tys[si])
+                let (ae, _) = self.elab_term_in_goal(arena, and0.a, ts, Some(sdom))?
+                var u = Unifier.default()
+                match u.is_def_eq_meta(ts.mctx, self.ks, ae, skipped_mvs[si]) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(FrontError.new(FrontTypeMismatch, "named argument `" ++ snm ++ "` unification failed", and0.line, and0.col))
+                    Err(me) => return Err(FrontError.from_meta(me))
+                }
+                cur_ty = ts.mctx.instantiate_mvars(self.ks, cur_ty)
+                return Ok(true)
+            }
+        }
+        var g = 0
+        while g < 32 {
+            cur_ty = ts.mctx.whnf_meta_core(self.ks, cur_ty, 0)
+            let fnd = self.ks.exprs.node(cur_ty)
+            if fnd.tag != ForallE { break }
+            let dom = ts.mctx.instantiate_mvars(self.ks, ExprId.from(fnd.a.as(Int)))
+            let body = ExprId.from(fnd.b.as(Int))
+            let bnm = NameId.from(fnd.c.as(Int))
+            let bstr = self.ks.names.format(bnm)
+            let bi = self.ks.exprs.binder_info(cur_ty)
+            if bstr == and0.text_val {
+                let (ae, _) = self.elab_term_in_goal(arena, and0.a, ts, Some(dom))?
+                cur_e = self.ks.exprs.mk_app(cur_e, ae)
+                cur_ty = self.ks.exprs.instantiate1(body, ae)
+                return Ok(true)
+            }
+            if bi == Default { break }
+            let (im, me) = ts.mctx.mk_mvar(self.ks, bnm, lctx, dom)
+            if bi == InstImplicit { deferred.push(DeferredRwBy { mvar = im, tac_id = TacId.from(0), is_inst = true }) }
+            if bstr.len() > 0 && bstr != "_" {
+                skipped_nms.push(bstr); skipped_mvs.push(me); skipped_tys.push(dom)
+            }
+            cur_e = self.ks.exprs.mk_app(cur_e, me)
+            cur_ty = self.ks.exprs.instantiate1(body, me)
+            g = wrapping { g + 1 }
+        }
+        Err(FrontError.new(FrontElabError, "unmatched named argument `" ++ and0.text_val ++ "`", and0.line, and0.col))
+    }
+
+    /// Elaborates an `rw`/`apply` term with deferred `(by ...)` tactic arguments into fresh
+    /// metavariables so they run AFTER `rw`/`apply` unifies implicit arguments against the goal.
+    pub pure fn elab_rw_rule_deferred(
+        inout self,
+        arena AstArena,
+        tid TermId,
+        inout ts TacticState,
+    ) Result[(ExprId, List[DeferredRwBy]), FrontError] {
+        var rev_args List[TermId] = []
+        var cur = if arena.term(tid).kind == TmShow { arena.term(tid).b } else { tid }
+        var has_by_arg = false
+        while arena.term(cur).kind == TmApp {
+            let cnd = arena.term(cur)
+            if arena.term(cnd.b).kind == TmBy { has_by_arg = true }
+            rev_args.push(cnd.b)
+            cur = cnd.a
+        }
+        if !has_by_arg {
+            let (le, _) = self.elab_term_in_goal(arena, tid, ts, None)?
+            var inst_def List[DeferredRwBy] = []
+            for _, imv in self.collect_deferred_inst_mvars(le, ts) {
+                inst_def.push(DeferredRwBy { mvar = imv, tac_id = TacId.from(0), is_inst = true })
+            }
+            return Ok((le, inst_def))
+        }
+        var args List[TermId] = []
+        var k = wrapping { rev_args.len() - 1 }
+        while k >= 0 {
+            args.push(rev_args[k])
+            k = wrapping { k - 1 }
+        }
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+        let is_explicit = arena.term(cur).kind == TmExplicit
+        // Resolve head WITHOUT eagerly inserting implicits so `(name := val)` named args match!
+        var he0 = ExprId.from(0)
+        var hty0 = ExprId.from(0)
+        var head_raw = false
+        if !is_explicit {
+            match self.try_flatten_dotted(arena, cur) {
+                Some((cname, clvls)) => match ts.hyp_fvar(self.ks, cname) {
+                    Ok(hfv) => match lctx.find_by_fvar(hfv) {
+                        Some(ld) => {
+                            he0 = self.ks.exprs.mk_fvar(hfv)
+                            hty0 = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+                            head_raw = true
+                        }
+                        None => {}
+                    }
+                    Err(_) => match self.resolve_const_name(cname) {
+                        Some(cnm) => {
+                            let sm = self.mctx
+                            self.mctx = ts.mctx
+                            match self.mk_const_with_levels(cnm, clvls) {
+                                Ok((ce, ct)) => {
+                                    ts.mctx = self.mctx
+                                    self.mctx = sm
+                                    he0 = ce; hty0 = ct; head_raw = true
+                                }
+                                Err(_) => { self.mctx = sm }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        if !head_raw {
+            let (e0, t0) = self.elab_term_in_goal(arena, cur, ts, None)?
+            he0 = e0; hty0 = t0
+        }
+        var cur_e = he0
+        var cur_ty = hty0
+        var deferred List[DeferredRwBy] = []
+        for _, im0 in self.collect_deferred_inst_mvars(he0, ts) {
+            deferred.push(DeferredRwBy { mvar = im0, tac_id = TacId.from(0), is_inst = true })
+        }
+        let anon = self.ks.names.anon()
+        var skipped_nms List[Text] = []
+        var skipped_mvs List[ExprId] = []
+        var skipped_tys List[ExprId] = []
+        for _, atid in args {
+            let andx0 = arena.term(atid)
+            if !is_explicit && andx0.kind == TmAscribe && andx0.flag {
+                discard self.elab_rw_named_arg(
+                    arena, andx0, lctx, cur_e, cur_ty, deferred, skipped_nms, skipped_mvs, skipped_tys, ts,
+                )?
+                continue
+            }
+            if !is_explicit {
+                var g = 0
+                while g < 32 {
+                    cur_ty = ts.mctx.whnf_meta_core(self.ks, cur_ty, 0)
+                    let fnd = self.ks.exprs.node(cur_ty)
+                    if fnd.tag != ForallE { break }
+                    let bi = self.ks.exprs.binder_info(cur_ty)
+                    if bi == Default { break }
+                    let dom = ExprId.from(fnd.a.as(Int))
+                    let body = ExprId.from(fnd.b.as(Int))
+                    let bnm = NameId.from(fnd.c.as(Int))
+                    let bstr = self.ks.names.format(bnm)
+                    let (im, me) = ts.mctx.mk_mvar(self.ks, bnm, lctx, dom)
+                    if bi == InstImplicit {
+                        deferred.push(DeferredRwBy { mvar = im, tac_id = TacId.from(0), is_inst = true })
+                    }
+                    if bstr.len() > 0 && bstr != "_" {
+                        skipped_nms.push(bstr); skipped_mvs.push(me); skipped_tys.push(dom)
+                    }
+                    cur_e = self.ks.exprs.mk_app(cur_e, me)
+                    cur_ty = self.ks.exprs.instantiate1(body, me)
+                    g = wrapping { g + 1 }
+                }
+            }
+            cur_ty = ts.mctx.whnf_meta(self.ks, cur_ty)
+            let fnd = self.ks.exprs.node(cur_ty)
+            if fnd.tag != ForallE {
+                let (le, _) = self.elab_term_in_goal(arena, tid, ts, None)?
+                return Ok((le, []))
+            }
+            let dom = ExprId.from(fnd.a.as(Int))
+            let body = ExprId.from(fnd.b.as(Int))
+            let andx = arena.term(atid)
+            if andx.kind == TmBy {
+                let (bm, bme) = ts.mctx.mk_mvar(self.ks, anon, lctx, dom)
+                deferred.push(DeferredRwBy { mvar = bm, tac_id = andx.tac, is_inst = false })
+                cur_e = self.ks.exprs.mk_app(cur_e, bme)
+                cur_ty = self.ks.exprs.instantiate1(body, bme)
+            } else {
+                let (ae, _) = self.elab_term_in_goal(arena, atid, ts, Some(dom))?
+                cur_e = self.ks.exprs.mk_app(cur_e, ae)
+                cur_ty = self.ks.exprs.instantiate1(body, ae)
+            }
+        }
+        Ok((cur_e, deferred))
+    }
+
+    /// Elaborates fixed-width (`0#64`, `0xff#8`) and variable-width (`0#w`) BitVec literals.
+    pub pure fn elab_bv_lit_impl(
+        inout self,
+        nd TermNode,
+        expected Option[ExprId],
+    ) Result[(ExprId, ExprId), FrontError] {
+        var val_str = nd.text_val
+        var we = ExprId.from(0)
+        if nd.flag {
+            var hi = -1
+            var i = 0
+            while i < nd.text_val.len() {
+                if nd.text_val.byte_at(i) == 35 {
+                    hi = i
+                    break
+                }
+                i = wrapping { i + 1 }
+            }
+            if hi >= 0 {
+                val_str = nd.text_val[0..hi]
+                let w_nm = nd.text_val[wrapping { hi + 1 }..]
+                let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
+                let (w_e, _) = self.elab_ident(w_nm, [], false, Some(nat_c), nd.line, nd.col)?
+                we = w_e
+            }
+        }
+        if we.raw() == 0 {
+            let w = if nd.int_val > 0 { nd.int_val } else { 64 }
+            we = self.ks.exprs.mk_nat_val(BigNat.from_int(w))
+        }
+        let bn = match BigNat.from_decimal(val_str) {
+            Ok(b) => b
+            Err(_) => {
+                let v = parse_small_nat_text(val_str)
+                BigNat.from_int(if v >= 0 { v } else { 0 })
+            }
+        }
+        let ve = self.ks.exprs.mk_nat_val(bn)
+        let c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec.ofNat"))
+        let bve = self.ks.exprs.mk_apps(c, [we, ve])
+        let bvc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BitVec"))
+        let bvty = self.ks.exprs.mk_app(bvc, we)
+        self.coerce_to_expected(bve, bvty, expected, nd.line, nd.col)
+    }
+
+    /// Lifts `h : ¬(a = b)` / `a ≠ b` on any `[BEq α] [LawfulBEq α]` type into 0-axiom
+    /// `(a == b) = false` and `(b == a) = false` `Eq` simp rules via `beq_false_of_ne`.
+    pub pure fn simp_lift_ne_beq_false(
+        inout self,
+        inout ts TacticState,
+        eq_u LevelId,
+        alpha ExprId,
+        lhs ExprId,
+        rhs ExprId,
+        pf_ne ExprId,
+        pf_ne_symm ExprId,
+        sfv Int,
+        inout rules List[SimpRule],
+    ) {
+        let bfn_nm = self.ks.names.intern_dotted("beq_false_of_ne")
+        let (ub, uk) = self.ks.levels.peel_succ(eq_u)
+        if !self.ks.env.has_decl(bfn_nm) || !self.ks.levels.is_zero(ub) || uk != 1 { return }
+        let glctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => MetaLocalCtx.new() }
+        let beq_cls = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BEq"))
+        let beq_ty = self.ks.exprs.mk_app(beq_cls, alpha)
+        var sy1 = InstanceSynth.default()
+        let ibeq = match sy1.synth(self.tc_env, ts.mctx, self.ks, glctx, beq_ty) { Ok(i) => i Err(_) => return }
+        let lbeq_cls = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("LawfulBEq"))
+        let lbeq_ty = self.ks.exprs.mk_apps(lbeq_cls, [alpha, ibeq])
+        var sy2 = InstanceSynth.default()
+        let ilbeq = match sy2.synth(self.tc_env, ts.mctx, self.ks, glctx, lbeq_ty) { Ok(i) => i Err(_) => return }
+        let bfn_c = self.ks.exprs.mk_const0(bfn_nm)
+        let beq_fn = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("BEq.beq"))
+        let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
+        let bf_c = self.ks.exprs.mk_const0(self.ks.wk.bool_false)
+        let l1 = self.ks.levels.mk_nat(1)
+        let eq1_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [l1], self.ks.levels)
+        let beq_ab = self.ks.exprs.mk_apps(beq_fn, [alpha, ibeq, lhs, rhs])
+        let pf_b1 = self.ks.exprs.mk_apps(bfn_c, [alpha, ibeq, ilbeq, lhs, rhs, pf_ne])
+        let ty_b1 = self.ks.exprs.mk_apps(eq1_c, [bool_c, beq_ab, bf_c])
+        match self.simp_classify_rule(ts, pf_b1, ty_b1, false, sfv) { Some(sr) => rules.push(sr) None => {} }
+        let beq_ba = self.ks.exprs.mk_apps(beq_fn, [alpha, ibeq, rhs, lhs])
+        let pf_b2 = self.ks.exprs.mk_apps(bfn_c, [alpha, ibeq, ilbeq, rhs, lhs, pf_ne_symm])
+        let ty_b2 = self.ks.exprs.mk_apps(eq1_c, [bool_c, beq_ba, bf_c])
+        match self.simp_classify_rule(ts, pf_b2, ty_b2, false, sfv) { Some(sr) => rules.push(sr) None => {} }
+    }
+}

@@ -4,7 +4,7 @@
 
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{InstanceSynth, Unifier, MVAR_FVAR_BASE, replace_expr_id}
+import taut_lean.lean_meta.{MetaLocalCtx, InstanceSynth, Unifier, MVAR_FVAR_BASE, replace_expr_id}
 
 impl Elaborator {
     /// Checks whether a pattern is irrefutable for type `ty0` (var/wild, or a single-constructor
@@ -142,7 +142,7 @@ impl Elaborator {
                             bi = Default, has_val = false, val = ExprId.from(0),
                     })
                 } else {
-                    let fv = self.push_local(pat.name, ty0)
+                    let fv = self.push_local_let(pat.name, ty0, val_e)
                     out_lets.push(PatLetBind { fv, nm = self.ks.names.intern_dotted(pat.name), ty = ty0, val = val_e })
                 }
             }
@@ -171,7 +171,7 @@ impl Elaborator {
         let didx = self.ks.env.lookup_idx(ind_nm)
         if didx < 0 || self.ks.env.get_decl(didx).kind != DeclInd { return }
         let iinfo = self.ks.env.ind_infos[self.ks.env.get_decl(didx).aux_idx]
-        if iinfo.ctors.len() != 1 { return }
+        if iinfo.ctors.len() != 1 || iinfo.all.len() != 1 || iinfo.num_indices != 0 { return }
         let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(iinfo.ctors[0]))
         let us = self.ks.exprs.const_levels(sh)
         var cur_ty = self.ks.expr_subst_lparams(cdecl.ty, cdecl.level_params, us)
@@ -231,8 +231,7 @@ impl Elaborator {
         while i >= 0 {
             let lb = lets[i]
             let abs = self.ks.exprs.abstract_fvars(cur, [lb.fv])
-            let lam = self.ks.exprs.mk_lam(lb.nm, lb.ty, abs, Default)
-            cur = self.ks.exprs.mk_app(lam, lb.val)
+            cur = self.ks.exprs.mk_let(lb.nm, lb.ty, lb.val, abs, false)
             i = wrapping { i - 1 }
         }
         cur
@@ -275,12 +274,12 @@ impl Elaborator {
                 continue
             }
             var synth = InstanceSynth.default()
-            match synth.synth(self.tc_env, self.mctx, self.ks, pi.lctx, goal_ty) {
+            match synth.synth(self.tc_env, self.mctx, self.ks, d.lctx, goal_ty) {
                 Ok(inst_e) => {
                     discard self.mctx.assign_mvar(self.ks, pi.mvar, inst_e)
                 }
                 Err(_) => {
-                    match self.try_local_dec_eq(pi.lctx, goal_ty) {
+                    match self.try_local_dec_eq(d.lctx, goal_ty) {
                         Some(de) => { discard self.mctx.assign_mvar(self.ks, pi.mvar, de) }
                         None => remaining.push(pi)
                     }
@@ -313,8 +312,11 @@ impl Elaborator {
                     continue
                 }
                 let saved_lv = self.local_vars
+                let saved_fp = self.forcing_pending_tacs
                 self.local_vars = pt.locals
+                self.forcing_pending_tacs = force
                 let elab_res = self.elab_term(arena, pt.tac_id, Some(goal_ty))
+                self.forcing_pending_tacs = saved_fp
                 self.local_vars = saved_lv
                 match elab_res {
                     Ok((be, _)) => {
@@ -337,6 +339,51 @@ impl Elaborator {
         Ok(true)
     }
 
+    pub pure fn elab_pending_ofnat(inout self, ew ExprId, ne ExprId) Option[(ExprId, ExprId)] {
+        let ofnat_nm = self.ks.names.intern_dotted("OfNat")
+        if !self.ks.env.has_decl(ofnat_nm) { return None }
+        let mid = match self.mctx.expr_to_mvar(self.ks, ew) { Some(m) => m None => return None }
+        if self.mctx.is_mvar_assigned(mid) { return None }
+        let md = match self.mctx.get_decl(mid) { Some(d) => d None => return None }
+        let type0 = self.ks.exprs.mk_sort(self.ks.levels.mk_nat(1), self.ks.levels)
+        if Unifier.unify(self.mctx, self.ks, md.ty, type0).is_err() { return None }
+        let lctx = self.build_lctx_named()
+        let on_c = self.ks.exprs.mk_const0(ofnat_nm)
+        let goal = self.ks.exprs.mk_apps(on_c, [ew, ne])
+        let (im, ime) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, goal)
+        self.pending_insts.push(PendingInst { mvar = im, lctx })
+        let fn_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("OfNat.ofNat"))
+        Some((self.ks.exprs.mk_apps(fn_c, [ew, ne, ime]), ew))
+    }
+
+    pub pure fn default_pending_ofnat_insts(inout self) Result[Bool, FrontError] {
+        discard self.solve_pending_insts()?
+        if self.pending_insts.len() == 0 { return Ok(true) }
+        let ofnat_nm = self.ks.names.intern_dotted("OfNat")
+        let nat_ty = self.ks.exprs.mk_const0(self.ks.wk.nat)
+        var defaulted = false
+        for _, pi in self.pending_insts {
+            if self.mctx.is_mvar_assigned(pi.mvar) { continue }
+            let d = match self.mctx.get_decl(pi.mvar) { Some(md) => md None => continue }
+            let gty = self.mctx.instantiate_mvars(self.ks, d.ty)
+            let (gh, gargs) = self.ks.exprs.unwind_app(gty)
+            let gnd = self.ks.exprs.node(gh)
+            if gnd.tag == Const && NameId.from(gnd.a.as(Int)) == ofnat_nm && gargs.len() == 2 {
+                let aw = self.mctx.whnf_meta(self.ks, gargs[0])
+                match self.mctx.expr_to_mvar(self.ks, aw) {
+                    Some(amid) => if !self.mctx.is_mvar_assigned(amid) {
+                        if Unifier.unify(self.mctx, self.ks, aw, nat_ty).is_ok() {
+                            defaulted = true
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if defaulted { discard self.solve_pending_insts()? }
+        Ok(true)
+    }
+
     pub pure fn finish_elab_term_in_goal(
         inout self,
         arena AstArena,
@@ -346,7 +393,7 @@ impl Elaborator {
             Ok((e, ty)) => {
                 discard self.solve_pending_insts()
                 discard self.solve_pending_tacs(arena, true)?
-                discard self.solve_pending_insts()
+                discard self.default_pending_ofnat_insts()
                 Ok((self.mctx.instantiate_mvars(self.ks, e), self.mctx.instantiate_mvars(self.ks, ty)))
             }
             Err(fe) => Err(fe)
@@ -465,8 +512,21 @@ impl Elaborator {
             let and_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("And"))
             pair_ty = self.ks.exprs.mk_apps(and_c, [a_mv, b_mv])
         } else {
-            let (_, lu) = self.mctx.mk_lmvar(self.ks)
-            let (_, lv) = self.mctx.mk_lmvar(self.ks)
+            var lu = self.ks.levels.zero()
+            var lv = self.ks.levels.zero()
+            let (lb, lk) = if mnd.tag == Sort {
+                self.ks.levels.peel_succ(LevelId.from(mnd.a.as(Int)))
+            } else {
+                (self.ks.levels.zero(), 0)
+            }
+            if mnd.tag == Sort && lk >= 1 {
+                lu = self.ks.levels.add_offset(lb, wrapping { lk - 1 })
+                lv = lu
+            } else {
+                let (_, lu0) = self.mctx.mk_lmvar(self.ks)
+                let (_, lv0) = self.mctx.mk_lmvar(self.ks)
+                lu = lu0; lv = lv0
+            }
             let su = self.ks.levels.mk_succ(lu)
             let sv = self.ks.levels.mk_succ(lv)
             let tu = self.ks.exprs.mk_sort(su, self.ks.levels)
@@ -604,10 +664,26 @@ impl Elaborator {
         let lctx = self.build_lctx_named()
         let cls_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cls))
         let goal = self.ks.exprs.mk_app(cls_c, ty)
-        var synth = InstanceSynth.default()
-        let inst = match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
-            Ok(ie) => ie
-            Err(me) => return Err(FrontError.new(FrontElabError, "failed to synthesize `" ++ cls ++ "`: " ++ me.format(), line, col))
+        var inst = ExprId.from(0)
+        if !self.inst_goal_inputs_ready(goal) {
+            let type0 = self.ks.exprs.mk_sort(self.ks.levels.mk_nat(1), self.ks.levels)
+            let tyw = self.mctx.whnf_meta(self.ks, ty)
+            match self.mctx.expr_to_mvar(self.ks, tyw) {
+                Some(tmid) => match self.mctx.get_decl(tmid) {
+                    Some(tmd) => { discard Unifier.unify(self.mctx, self.ks, tmd.ty, type0) }
+                    None => {}
+                }
+                None => {}
+            }
+            let (im, ime) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, goal)
+            self.pending_insts.push(PendingInst { mvar = im, lctx })
+            inst = ime
+        } else {
+            var synth = InstanceSynth.default()
+            inst = match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+                Ok(ie) => ie
+                Err(me) => return Err(FrontError.new(FrontElabError, "failed to synthesize `" ++ cls ++ "`: " ++ me.format(), line, col))
+            }
         }
         let mc = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(cls ++ "." ++ meth))
         let app = self.ks.exprs.mk_apps(mc, [ty, inst, a, b])
@@ -633,11 +709,97 @@ impl Elaborator {
         let alpha = hargs[0]
         let lhs = hargs[1]
         let rhs = hargs[2]
+        let anon = self.ks.names.anon()
+        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u], self.ks.levels)
+        let z_fv = self.ks.lctx.push_decl(alpha)
+        let z_e = self.ks.exprs.mk_fvar(z_fv)
+        // Expected-type-directed Lean 4 `h ▸ e` (e.g. `h.2 ▸ rfl` where `e` needs the transported expected type).
+        match expected {
+            Some(exp0) => {
+                let exp_ty = self.mctx.instantiate_mvars(self.ks, exp0)
+                if !self.mctx.expr_to_mvar(self.ks, exp_ty).is_some() {
+                    let v_opt = match self.ensure_sort_u(exp_ty) { Ok(lv) => Some(lv) Err(_) => None }
+                    match v_opt {
+                        Some(ve) => {
+                            let eq_rec_e = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Eq.rec"),
+                                [ve, u],
+                                self.ks.levels
+                            )
+                            // Try replacing `rhs` -> `lhs` in `exp_ty` so `he0 : lhs = rhs` transports `exp_ty[rhs:=lhs] -> exp_ty`.
+                            var cnt_er = 0
+                            var mot_er = replace_expr_id(self.ks, exp_ty, rhs, z_e, cnt_er, 0)
+                            if cnt_er == 0 {
+                                match self.mctx.find_matching_subterm(self.ks, exp_ty, rhs, 0) {
+                                    Some(hit) => { mot_er = replace_expr_id(self.ks, exp_ty, hit, z_e, cnt_er, 0) }
+                                    None => {}
+                                }
+                            }
+                            if cnt_er > 0 {
+                                let abs_er = self.ks.exprs.abstract_fvars(mot_er, [z_fv])
+                                let sub_exp = self.ks.exprs.instantiate1(abs_er, lhs)
+                                let snap_m = self.mctx.save()
+                                let saved_pi = self.pending_insts
+                                match self.elab_term(arena, nd.b, Some(sub_exp)) {
+                                    Ok((ee_d, _)) => {
+                                        let eq_lz = self.ks.exprs.mk_apps(eq_c, [alpha, lhs, z_e])
+                                        let inner = self.ks.exprs.mk_lam(anon, eq_lz, mot_er, Default)
+                                        let abs_m = self.ks.exprs.abstract_fvars(inner, [z_fv])
+                                        let motive = self.ks.exprs.mk_lam(anon, alpha, abs_m, Default)
+                                        let res_e = self.ks.exprs.mk_apps(eq_rec_e, [alpha, lhs, motive, ee_d, rhs, he0])
+                                        return Ok((res_e, exp_ty))
+                                    }
+                                    Err(_) => {
+                                        self.mctx.restore(snap_m)
+                                        self.pending_insts = saved_pi
+                                    }
+                                }
+                            }
+                            // Try replacing `lhs` -> `rhs` in `exp_ty` so `he0.symm : rhs = lhs` transports `exp_ty[lhs:=rhs] -> exp_ty`.
+                            var cnt_el = 0
+                            var mot_el = replace_expr_id(self.ks, exp_ty, lhs, z_e, cnt_el, 0)
+                            if cnt_el == 0 {
+                                match self.mctx.find_matching_subterm(self.ks, exp_ty, lhs, 0) {
+                                    Some(hit) => { mot_el = replace_expr_id(self.ks, exp_ty, hit, z_e, cnt_el, 0) }
+                                    None => {}
+                                }
+                            }
+                            if cnt_el > 0 {
+                                let abs_el = self.ks.exprs.abstract_fvars(mot_el, [z_fv])
+                                let sub_exp = self.ks.exprs.instantiate1(abs_el, rhs)
+                                let snap_m = self.mctx.save()
+                                let saved_pi = self.pending_insts
+                                match self.elab_term(arena, nd.b, Some(sub_exp)) {
+                                    Ok((ee_d, _)) => {
+                                        let symm_c = self.ks.exprs.mk_const(
+                                            self.ks.names.intern_dotted("Eq.symm"),
+                                            [u],
+                                            self.ks.levels
+                                        )
+                                        let he_sym = self.ks.exprs.mk_apps(symm_c, [alpha, lhs, rhs, he0])
+                                        let eq_rz = self.ks.exprs.mk_apps(eq_c, [alpha, rhs, z_e])
+                                        let inner = self.ks.exprs.mk_lam(anon, eq_rz, mot_el, Default)
+                                        let abs_m = self.ks.exprs.abstract_fvars(inner, [z_fv])
+                                        let motive = self.ks.exprs.mk_lam(anon, alpha, abs_m, Default)
+                                        let res_e = self.ks.exprs.mk_apps(eq_rec_e, [alpha, rhs, motive, ee_d, lhs, he_sym])
+                                        return Ok((res_e, exp_ty))
+                                    }
+                                    Err(_) => {
+                                        self.mctx.restore(snap_m)
+                                        self.pending_insts = saved_pi
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
         let (ee, ety0) = self.elab_term(arena, nd.b, None)?
         let ety = self.mctx.instantiate_mvars(self.ks, ety0)
         let v = self.ensure_sort_u(ety)?
-        let z_fv = self.ks.lctx.push_decl(alpha)
-        let z_e = self.ks.exprs.mk_fvar(z_fv)
         var cnt_l = 0
         var mot_l = replace_expr_id(self.ks, ety, lhs, z_e, cnt_l, 0)
         if cnt_l == 0 {
@@ -646,8 +808,6 @@ impl Elaborator {
                 None => {}
             }
         }
-        let anon = self.ks.names.anon()
-        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u], self.ks.levels)
         let eq_rec = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.rec"), [v, u], self.ks.levels)
         if cnt_l > 0 {
             let eq_lz = self.ks.exprs.mk_apps(eq_c, [alpha, lhs, z_e])

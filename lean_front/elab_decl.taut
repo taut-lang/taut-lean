@@ -5,7 +5,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, IntCache}
 import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl, KernelState, AxiomAuditReport}
-import taut_lean.lean_meta.{LMVarId, MetaLocalCtx, MetavarContext, InstanceSynth}
+import taut_lean.lean_meta.{MVarId, LMVarId, MetaLocalCtx, MetavarContext, InstanceSynth}
 
 pure fn is_auto_implicit_name(s Text) Bool {
     let n = s.len()
@@ -47,7 +47,7 @@ impl Elaborator {
     // =========================================================================
 
     pure fn finalize_decl_expr(inout self, e ExprId, line Int, col Int) Result[ExprId, FrontError] {
-        discard self.solve_pending_insts()?
+        discard self.default_pending_ofnat_insts()?
         // Default any unconstrained universe metavariables to `Level.zero`
         var i = 0
         while i < self.mctx.lmvar_names.len() {
@@ -74,6 +74,41 @@ impl Elaborator {
             }
         }
         lps
+    }
+
+    pure fn elab_binders_push_infer(
+        inout self,
+        arena AstArena,
+        binders List[BinderId],
+        inout unann_mvars List[MVarId],
+    ) Result[(List[FVarId], List[NameId], List[ExprId], List[BinderInfo]), FrontError] {
+        var fvs List[FVarId] = []
+        var nms List[NameId] = []
+        var tys List[ExprId] = []
+        var bis List[BinderInfo] = []
+        let anon = self.ks.names.anon()
+        for _, bid in binders {
+            let bn = arena.binder(bid)
+            if bn.has_ty {
+                let (te, tety) = self.elab_term(arena, bn.ty, None)?
+                let bty = self.coerce_bool_to_prop_if_bool(te, tety)
+                for _, vnm in bn.names {
+                    let fv = self.push_local_bi(vnm, bty, bn.bi)
+                    fvs.push(fv); nms.push(self.ks.names.intern_dotted(vnm)); tys.push(bty); bis.push(bn.bi)
+                }
+            } else {
+                for _, vnm in bn.names {
+                    let (_, u_id) = self.mctx.mk_lmvar(self.ks)
+                    let s_ty = self.ks.exprs.mk_sort(u_id, self.ks.levels)
+                    let lc_m = self.build_lctx_named()
+                    let (tm_id, tm_e) = self.mctx.mk_mvar(self.ks, anon, lc_m, s_ty)
+                    unann_mvars.push(tm_id)
+                    let fv = self.push_local_bi(vnm, tm_e, bn.bi)
+                    fvs.push(fv); nms.push(self.ks.names.intern_dotted(vnm)); tys.push(tm_e); bis.push(bn.bi)
+                }
+            }
+        }
+        Ok((fvs, nms, tys, bis))
     }
 
     pure fn elab_binders_push(
@@ -147,22 +182,20 @@ impl Elaborator {
         let res_sort = self.ks.exprs.mk_sort(res_level, self.ks.levels)
         let ind_ty = IndBuilder.wrap_forall(self.ks, all_fvs, all_nms, all_tys, all_bis, res_sort)
         let ind_lvls = self.ks.make_param_levels(lps)
-        self.has_self_ind = true
-        self.self_ind_name = ind_nm
-        self.self_ind_short = dn.name
-        self.self_ind_lvls = ind_lvls
-        self.self_ind_ty = ind_ty
-        self.self_ind_res_level = res_level
-        self.self_ind_param_fvs = pfvs
-        self.self_ind_param_bis = pbis
+        self.self_inds = [SelfIndEntry {
+                name = ind_nm, short_name = dn.name, lvls = ind_lvls, ty = ind_ty,
+                res_level, param_fvs = pfvs, param_bis = pbis, num_indices = indices.len(),
+        }]
 
         var ctors List[CtorSpec] = []
         for _, c in dn.ctors {
             let cs = self.elab_inductive_ctor(arena, ind_nm, full_name, pfvs, indices.len(), c)?
             ctors.push(cs)
         }
-        self.has_self_ind = false
-        discard IndBuilder.register_inductive(self.ks, IndSpec { name = ind_nm, level_params = lps, params, indices, res_level, ctors })?
+        self.self_inds = []
+        let ind_spec = IndSpec { name = ind_nm, level_params = lps, params, indices, res_level, ctors }
+        discard IndBuilder.register_inductive(self.ks, ind_spec)?
+        self.register_ctor_inj_theorems(ind_spec)
         self.user_inds = wrapping { self.user_inds + 1 }
         self.user_decls.push(full_name)
         discard self.apply_deriving_clauses(full_name, params.len(), ctors, dn.deriving_cls, dn.line, dn.col)?
@@ -218,7 +251,7 @@ impl Elaborator {
             let fu_n = self.ks.levels.normalize(fu)
             let is_p = self.ks.levels.is_zero(fu_n)
             let fv = self.push_local(fl.name, fty)
-            fields.push(FieldSpec { name = self.ks.names.intern_dotted(fl.name), ty = fty, fv, bi = Default, is_prop = is_p, is_rec = false, rec_idx = [] })
+            fields.push(FieldSpec { name = self.ks.names.intern_dotted(fl.name), ty = fty, fv, bi = Default, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [] })
             field_names.push(fl.name)
         }
         if !dn.has_ty {
@@ -350,19 +383,24 @@ impl Elaborator {
                 fvs.push(fv); nms.push(self.ks.names.intern_dotted(cand)); tys.push(type0_sort); bis.push(Implicit)
             }
         }
-        let (bfvs, bnms, btys, bbis) = self.elab_binders_push(arena, dn.binders)?
+        var unann_mvars List[MVarId] = []
+        let (bfvs, bnms, btys, bbis) = self.elab_binders_push_infer(arena, dn.binders, unann_mvars)?
         for i, fv in bfvs {
             fvs.push(fv); nms.push(bnms[i]); tys.push(btys[i]); bis.push(bbis[i])
         }
+        self.refresh_local_binder_types(fvs, tys)
         var exp_ret Option[ExprId] = None
         if dn.has_ty {
             let (te, _) = self.elab_term(arena, dn.ty, None)?
             discard self.solve_pending_insts()?
             discard self.solve_pending_tacs(arena, true)?
-            discard self.solve_pending_insts()?
+            discard self.default_pending_ofnat_insts()?
             exp_ret = Some(self.mctx.instantiate_mvars(self.ks, te))
+            self.refresh_local_binder_types(fvs, tys)
         }
         if dn.kind == DkAxiom {
+            self.default_unann_binder_mvars(unann_mvars)
+            self.refresh_local_binder_types(fvs, tys)
             let raw_ty = match exp_ret {
                 Some(t) => IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, t)
                 None => return Err(FrontError.new(FrontElabError, "axiom requires type annotation", dn.line, dn.col))
@@ -507,7 +545,8 @@ impl Elaborator {
         }
         discard self.solve_pending_insts()?
         discard self.solve_pending_tacs(arena, true)?
-        discard self.solve_pending_insts()?
+        discard self.default_pending_ofnat_insts()?
+        self.default_unann_binder_mvars(unann_mvars)
         let ret_ty_raw = match exp_ret { Some(t) => t None => body_ty }
         var ret_ty_inst = self.mctx.instantiate_mvars(self.ks, ret_ty_raw)
         if is_inst {
@@ -661,6 +700,7 @@ impl Elaborator {
                 Ok(true)
             }
             DkInductive => self.elab_inductive_decl(arena, dn)
+            DkMutual => self.elab_mutual_decl(arena, dn)
             DkStructure => self.elab_struct_or_class_decl(arena, dn, false)
             DkClass => self.elab_struct_or_class_decl(arena, dn, true)
             DkAxiom | DkDef | DkAbbrev | DkTheorem | DkOpaque | DkInstance => self.elab_value_decl(arena, dn)
