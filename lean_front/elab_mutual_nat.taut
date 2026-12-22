@@ -1,0 +1,475 @@
+// lean_front/elab_mutual_nat.taut
+// General 0-Axiom Fuel-Indexed `Nat` Mutual Recursion Compiler (`mutual def ... end`).
+// Compiles mutual pairs `(F_dec, F_other)` sharing a leading `fuel : Nat` parameter where
+// `F_dec` structurally decrements `fuel` (`0` / `f + 1`) and `F_other` calls `F_dec fuel`:
+//   1. `F_dec` is compiled via `Nat.rec`, binding `let _other_step := body_other[F_dec := ih]`
+//      in the `succ` minor so every call `F_other f` resolves in O(1) without AST duplication.
+//   2. `F_other` is defined non-recursively calling registered `F_dec`.
+//   3. 0-axiom `Eq.refl` equational lemmas (`F_dec.eq_1`, `F_dec.eq_2`) are registered so
+//      `simp [F_dec]` / `unfold F_dec` never expose raw `Nat.rec`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
+
+record NatFuelFnInfo {
+    full_name  Text
+    short_name Text
+    decl       DeclNode
+    arg_fvs    List[FVarId]
+    arg_nms    List[NameId]
+    arg_strs   List[Text]
+    arg_tys    List[ExprId]
+    arg_bis    List[BinderInfo]
+    ret_ty     ExprId
+    is_dec     Bool
+    zero_rhs   TermId
+    succ_var   Text
+    succ_rhs   TermId
+    other_rhs  TermId
+    eq_pat_nms List[Text]
+}
+
+impl Elaborator {
+    pure fn extract_nat_fuel_fn(
+        inout self,
+        arena AstArena,
+        d DeclNode,
+    ) Result[Option[NatFuelFnInfo], FrontError] {
+        if !d.kind.match(DkDef | DkAbbrev) || !d.has_ty { return Ok(None) }
+        let full_name = self.qualify_name(d.name)
+        let saved_lv = self.local_vars.len()
+        let (bfvs, bnms, btys, bbis) = self.elab_binders_push(arena, d.binders)?
+        let (te0, _) = self.elab_term(arena, d.ty, None)?
+        discard self.solve_pending_insts()?
+        let mut_ty = self.mctx.instantiate_mvars(self.ks, te0)
+
+        var arg_fvs = bfvs
+        var arg_nms = bnms
+        var arg_tys = btys
+        var arg_bis = bbis
+        var arg_strs List[Text] = []
+        for _, nm in bnms { arg_strs.push(self.ks.names.format(nm)) }
+        var ret_ty = mut_ty
+
+        var is_dec = false
+        var zero_rhs = TermId.from(0)
+        var succ_var = ""
+        var succ_rhs = TermId.from(0)
+        var other_rhs = TermId.from(0)
+        var eq_pat_nms List[Text] = []
+
+        if d.eq_alts.len() > 0 {
+            let n_pats = d.eq_alts[0].pats.len()
+            var cur_ty = ret_ty
+            var pi = 0
+            while pi < n_pats {
+                cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+                let fnd = self.ks.exprs.node(cur_ty)
+                if fnd.tag != ForallE { break }
+                let dom = ExprId.from(fnd.a.as(Int))
+                let bbi = self.ks.exprs.binder_info(cur_ty)
+                let pnm = self.fresh_internal_name("nf")
+                let fv = self.push_local_bi(pnm, dom, bbi)
+                arg_fvs.push(fv); arg_nms.push(self.ks.names.intern_dotted(pnm)); arg_strs.push(pnm)
+                arg_tys.push(dom); arg_bis.push(bbi)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+                pi = wrapping { pi + 1 }
+            }
+            ret_ty = cur_ty
+            if arg_tys.len() == 0 {
+                self.pop_locals(saved_lv)
+                return Ok(None)
+            }
+            let t0w = self.mctx.whnf_meta(self.ks, arg_tys[0])
+            let t0nd = self.ks.exprs.node(t0w)
+            if t0nd.tag != Const || NameId.from(t0nd.a.as(Int)) != self.ks.wk.nat {
+                self.pop_locals(saved_lv)
+                return Ok(None)
+            }
+            if d.eq_alts.len() == 2 {
+                let p00 = arena.pat(d.eq_alts[0].pats[0])
+                let p10 = arena.pat(d.eq_alts[1].pats[0])
+                let is_z = (p00.kind == PatNatLit && p00.int_val == 0)
+                    || (p00.kind == PatIdent && p00.name.match("zero" | "Nat.zero" | ".zero"))
+                let is_s = p10.kind == PatSucc && p10.sub_pats.len() == 1
+                if is_z && is_s {
+                    let svp = arena.pat(p10.sub_pats[0])
+                    succ_var = if svp.kind == PatIdent { svp.name } else { "_" }
+                    is_dec = true
+                    zero_rhs = d.eq_alts[0].rhs
+                    succ_rhs = d.eq_alts[1].rhs
+                    for k, pid in d.eq_alts[1].pats {
+                        if k == 0 { continue }
+                        let pk = arena.pat(pid)
+                        eq_pat_nms.push(if pk.kind == PatIdent { pk.name } else { "_" })
+                    }
+                }
+            } else if d.eq_alts.len() == 1 {
+                let p00 = arena.pat(d.eq_alts[0].pats[0])
+                if p00.kind.match(PatIdent | PatWild) {
+                    other_rhs = d.eq_alts[0].rhs
+                    for _, pid in d.eq_alts[0].pats {
+                        let pk = arena.pat(pid)
+                        eq_pat_nms.push(if pk.kind == PatIdent { pk.name } else { "_" })
+                    }
+                }
+            }
+        } else if d.has_val {
+            if arg_tys.len() == 0 {
+                self.pop_locals(saved_lv)
+                return Ok(None)
+            }
+            let t0w = self.mctx.whnf_meta(self.ks, arg_tys[0])
+            let t0nd = self.ks.exprs.node(t0w)
+            if t0nd.tag != Const || NameId.from(t0nd.a.as(Int)) != self.ks.wk.nat {
+                self.pop_locals(saved_lv)
+                return Ok(None)
+            }
+            let vnd = arena.term(d.val)
+            if vnd.kind == TmMatch && vnd.args.len() == 1 && vnd.match_alts.len() == 2 {
+                let snd = arena.term(vnd.args[0])
+                if snd.kind == TmIdent && snd.text_val == arg_strs[0] {
+                    let p0 = arena.pat(vnd.match_alts[0].pats[0])
+                    let p1 = arena.pat(vnd.match_alts[1].pats[0])
+                    let is_z = (p0.kind == PatNatLit && p0.int_val == 0)
+                        || (p0.kind == PatIdent && p0.name.match("zero" | "Nat.zero" | ".zero"))
+                    let is_s = p1.kind == PatSucc && p1.sub_pats.len() == 1
+                    if is_z && is_s {
+                        let svp = arena.pat(p1.sub_pats[0])
+                        succ_var = if svp.kind == PatIdent { svp.name } else { "_" }
+                        is_dec = true
+                        zero_rhs = vnd.match_alts[0].rhs
+                        succ_rhs = vnd.match_alts[1].rhs
+                    }
+                }
+            }
+            if !is_dec { other_rhs = d.val }
+        }
+        self.pop_locals(saved_lv)
+        if !is_dec && other_rhs.raw() == 0 { return Ok(None) }
+        Ok(Some(NatFuelFnInfo {
+                    full_name, short_name = d.name, decl = d,
+                    arg_fvs, arg_nms, arg_strs, arg_tys, arg_bis, ret_ty,
+                    is_dec, zero_rhs, succ_var, succ_rhs, other_rhs, eq_pat_nms,
+        }))
+    }
+
+    pure fn bind_nat_fn_rest(
+        inout self,
+        info NatFuelFnInfo,
+        use_eq_offset Int,
+    ) (List[FVarId], List[NameId], List[ExprId], List[BinderInfo]) {
+        var fvs List[FVarId] = []
+        var nms List[NameId] = []
+        var tys List[ExprId] = []
+        var bis List[BinderInfo] = []
+        var i = 1
+        while i < info.arg_fvs.len() {
+            var vnm = info.arg_strs[i]
+            let eq_i = wrapping { i - 1 + use_eq_offset }
+            if info.decl.eq_alts.len() > 0 && eq_i >= 0 && eq_i < info.eq_pat_nms.len() {
+                vnm = info.eq_pat_nms[eq_i]
+            }
+            let fv = self.push_local_bi(vnm, info.arg_tys[i], info.arg_bis[i])
+            fvs.push(fv)
+            nms.push(self.ks.names.intern_dotted(if vnm == "_" { "_a" ++ text.from_int(i) } else { vnm }))
+            tys.push(info.arg_tys[i])
+            bis.push(info.arg_bis[i])
+            i = wrapping { i + 1 }
+        }
+        (fvs, nms, tys, bis)
+    }
+
+    /// Tries compiling a 2-function `mutual def` block via 0-axiom fuel-indexed `Nat.rec`.
+    /// Returns `Ok(Some(true))` if handled, `Ok(None)` if the block is not `Nat`-fuel mutual.
+    pub pure fn try_elab_mutual_nat_fuel(
+        inout self,
+        arena AstArena,
+        decls List[DeclNode],
+    ) Result[Option[Bool], FrontError] {
+        if decls.len() != 2 { return Ok(None) }
+        self.reset_decl_state()
+        let lps = self.collect_decl_lparams(decls[0].level_params)
+        self.active_lparams = lps
+
+        let f0_opt = self.extract_nat_fuel_fn(arena, decls[0])?
+        let f1_opt = self.extract_nat_fuel_fn(arena, decls[1])?
+        let f0 = match f0_opt { Some(v) => v None => return Ok(None) }
+        let f1 = match f1_opt { Some(v) => v None => return Ok(None) }
+        if f0.is_dec == f1.is_dec { return Ok(None) }
+        let dec_fn = if f0.is_dec { f0 } else { f1 }
+        let oth_fn = if f0.is_dec { f1 } else { f0 }
+
+        // Ensure zero arm has no mutual calls (so `Nat.rec` base case is closed)
+        if arena.term_mentions_ident(dec_fn.zero_rhs, dec_fn.short_name, 0)
+            || arena.term_mentions_ident(dec_fn.zero_rhs, oth_fn.short_name, 0)
+        {
+            return Ok(None)
+        }
+
+        let nat_ty = self.ks.exprs.mk_const0(self.ks.wk.nat)
+        let anon = self.ks.names.anon()
+
+        // Motive for `F_dec`: `fun (_ : Nat) => ∀ rest_dec..., ret_dec`
+        var rest_dec_fvs List[FVarId] = []; var rest_dec_nms List[NameId] = []
+        var rest_dec_tys List[ExprId] = []; var rest_dec_bis List[BinderInfo] = []
+        var di = 1
+        while di < dec_fn.arg_fvs.len() {
+            rest_dec_fvs.push(dec_fn.arg_fvs[di]); rest_dec_nms.push(dec_fn.arg_nms[di])
+            rest_dec_tys.push(dec_fn.arg_tys[di]); rest_dec_bis.push(dec_fn.arg_bis[di])
+            di = wrapping { di + 1 }
+        }
+        let motive_ret = IndBuilder.wrap_forall(
+            self.ks,
+            rest_dec_fvs,
+            rest_dec_nms,
+            rest_dec_tys,
+            rest_dec_bis,
+            dec_fn.ret_ty
+        )
+        let u_m = self.ensure_sort_u(motive_ret)?
+        let motive = self.ks.exprs.mk_lam(anon, nat_ty, motive_ret, Default)
+
+        // 1. Base minor (`fuel = 0`): `fun rest_dec... => zero_rhs`
+        let sv0 = self.local_vars.len()
+        let (z_fvs, z_nms, z_tys, z_bis) = self.bind_nat_fn_rest(dec_fn, 0)
+        let (z_body0, _) = self.elab_term(arena, dec_fn.zero_rhs, Some(dec_fn.ret_ty))?
+        discard self.solve_pending_insts()?
+        let z_body = self.mctx.instantiate_mvars(self.ks, z_body0)
+        self.pop_locals(sv0)
+        let minor_zero = IndBuilder.wrap_lam(self.ks, z_fvs, z_nms, z_tys, z_bis, z_body)
+
+        // 2. Step minor (`fuel = f + 1`): bind `f`, `ih_dec`, local `_other_step`, then elaborate `succ_rhs`
+        let sv1 = self.local_vars.len()
+        let f_nm_str = if dec_fn.succ_var.len() > 0 && dec_fn.succ_var != "_" { dec_fn.succ_var } else { "_fuel_p" }
+        let f_fv = self.push_local(f_nm_str, nat_ty)
+        let f_e = self.ks.exprs.mk_fvar(f_fv)
+        let ih_fv = self.push_local("_ih_dec", motive_ret)
+        let ih_e = self.ks.exprs.mk_fvar(ih_fv)
+
+        // Build `_other_step : ∀ rest_oth..., ret_oth := fun rest_oth... => oth_body[F_dec f := ih_dec]`
+        let sv_o = self.local_vars.len()
+        let oth_fuel_nm = if oth_fn.decl.eq_alts.len() > 0 && oth_fn.eq_pat_nms.len() > 0 {
+            oth_fn.eq_pat_nms[0]
+        } else {
+            oth_fn.arg_strs[0]
+        }
+        if oth_fuel_nm != "_" && oth_fuel_nm != f_nm_str {
+            self.local_vars.push(LocalVarEntry {
+                    name = oth_fuel_nm, fv = f_fv, ty = nat_ty, bi = Default, has_val = false, val = ExprId.from(0),
+            })
+        }
+        let (
+            o_fvs,
+            o_nms,
+            o_tys,
+            o_bis
+        ) = self.bind_nat_fn_rest(oth_fn, if oth_fn.decl.eq_alts.len() > 0 { 1 } else { 0 })
+        let saved_rr = self.rec_rules
+        self.rec_rules = [RecCallRule {
+                fn_name = dec_fn.short_name, scrut_fv = f_fv, match_expr = ExprId.from(0),
+                ih_expr = ih_e, fixed_prefix = 0, fixed_prefix_fvs = [], rec_arg_idx = 0,
+        }]
+        let (o_body0, _) = self.elab_term(arena, oth_fn.other_rhs, Some(oth_fn.ret_ty))?
+        discard self.solve_pending_insts()?
+        let o_body = self.mctx.instantiate_mvars(self.ks, o_body0)
+        self.rec_rules = saved_rr
+        self.pop_locals(sv_o)
+        let oth_step_ty = IndBuilder.wrap_forall(self.ks, o_fvs, o_nms, o_tys, o_bis, oth_fn.ret_ty)
+        let oth_step_val = IndBuilder.wrap_lam(self.ks, o_fvs, o_nms, o_tys, o_bis, o_body)
+        let step_fv = self.ks.lctx.push_let(oth_step_ty, oth_step_val)
+        let step_e = self.ks.exprs.mk_fvar(step_fv)
+        self.local_vars.push(LocalVarEntry {
+                name = "_oth_step", fv = step_fv, ty = oth_step_ty, bi = Default, has_val = true, val = oth_step_val,
+        })
+
+        // Elaborate `succ_rhs` with `F_other f -> step_e` and `F_dec f -> ih_e`
+        let (s_fvs, s_nms, s_tys, s_bis) = self.bind_nat_fn_rest(dec_fn, 0)
+        self.rec_rules = [
+            RecCallRule {
+                fn_name = oth_fn.short_name, scrut_fv = f_fv, match_expr = ExprId.from(0),
+                ih_expr = step_e, fixed_prefix = 0, fixed_prefix_fvs = [], rec_arg_idx = 0,
+            },
+            RecCallRule {
+                fn_name = dec_fn.short_name, scrut_fv = f_fv, match_expr = ExprId.from(0),
+                ih_expr = ih_e, fixed_prefix = 0, fixed_prefix_fvs = [], rec_arg_idx = 0,
+            },
+        ]
+        let (s_body0, _) = self.elab_term(arena, dec_fn.succ_rhs, Some(dec_fn.ret_ty))?
+        discard self.solve_pending_insts()?
+        let s_body = self.mctx.instantiate_mvars(self.ks, s_body0)
+        self.rec_rules = saved_rr
+        self.pop_locals(sv1)
+
+        let s_lam = IndBuilder.wrap_lam(self.ks, s_fvs, s_nms, s_tys, s_bis, s_body)
+        let abs_step = self.ks.exprs.abstract_fvars(s_lam, [step_fv])
+        let let_step = self.ks.exprs.mk_let(
+            self.ks.names.intern_dotted("_oth_step"),
+            oth_step_ty,
+            oth_step_val,
+            abs_step,
+            false
+        )
+        let fnm_id = self.ks.names.intern_dotted(f_nm_str)
+        let ih_nm_id = self.ks.names.intern_dotted("_ih_dec")
+        let minor_succ = IndBuilder.wrap_lam(
+            self.ks, [f_fv, ih_fv], [fnm_id, ih_nm_id],
+            [nat_ty, motive_ret], [Default, Default], let_step,
+        )
+
+        // Build & kernel-check `F_dec`
+        let nat_rec_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Nat.rec"), [u_m], self.ks.levels)
+        let fuel0_e = self.ks.exprs.mk_fvar(dec_fn.arg_fvs[0])
+        var rec_app = self.ks.exprs.mk_apps(nat_rec_c, [motive, minor_zero, minor_succ, fuel0_e])
+        for _, rfv in rest_dec_fvs {
+            let rfve = self.ks.exprs.mk_fvar(rfv)
+            rec_app = self.ks.exprs.mk_app(rec_app, rfve)
+        }
+        let dec_ty0 = IndBuilder.wrap_forall(
+            self.ks,
+            dec_fn.arg_fvs,
+            dec_fn.arg_nms,
+            dec_fn.arg_tys,
+            dec_fn.arg_bis,
+            dec_fn.ret_ty
+        )
+        let dec_ty = self.finalize_decl_expr(dec_ty0, dec_fn.decl.line, dec_fn.decl.col)?
+        let dec_val0 = IndBuilder.wrap_lam(
+            self.ks,
+            dec_fn.arg_fvs,
+            dec_fn.arg_nms,
+            dec_fn.arg_tys,
+            dec_fn.arg_bis,
+            rec_app
+        )
+        let dec_val = self.finalize_decl_expr(dec_val0, dec_fn.decl.line, dec_fn.decl.col)?
+        let dec_nm = self.ks.names.intern_dotted(dec_fn.full_name)
+        let dec_h = wrapping { Elaborator.compute_expr_max_height(self.ks, dec_val, 0) + 1 }
+        match self.ks.check_def(RawDecl {
+                kind = DeclDef, name = dec_nm, level_params = lps, ty = dec_ty, val = dec_val,
+                hint_kind = HintRegular, hint_height = dec_h, safety = SafetySafe,
+                quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }) {
+            Ok(_) => {}
+            Err(ke) => return Err(FrontError.new(FrontKernelError, "mutual def `" ++ dec_fn.full_name ++ "`: " ++ ke.format(), dec_fn.decl.line, dec_fn.decl.col))
+        }
+
+        // Now build & kernel-check non-recursive `F_other` calling registered `F_dec`!
+        let sv2 = self.local_vars.len()
+        let of_fv = self.push_local(oth_fuel_nm, nat_ty)
+        let (
+            o2_fvs,
+            o2_nms,
+            o2_tys,
+            o2_bis
+        ) = self.bind_nat_fn_rest(oth_fn, if oth_fn.decl.eq_alts.len() > 0 { 1 } else { 0 })
+        let (o2_body0, _) = self.elab_term(arena, oth_fn.other_rhs, Some(oth_fn.ret_ty))?
+        discard self.solve_pending_insts()?
+        let o2_body = self.mctx.instantiate_mvars(self.ks, o2_body0)
+        self.pop_locals(sv2)
+        var all_ofvs List[FVarId] = [of_fv]; var all_onms List[NameId] = [self.ks.names.intern_dotted(if oth_fuel_nm == "_" { "fuel" } else { oth_fuel_nm })]
+        var all_otys List[ExprId] = [nat_ty]; var all_obis List[BinderInfo] = [Default]
+        for i, fv in o2_fvs {
+            all_ofvs.push(fv)
+            all_onms.push(o2_nms[i])
+            all_otys.push(o2_tys[i])
+            all_obis.push(o2_bis[i])
+        }
+        let oth_ty0 = IndBuilder.wrap_forall(self.ks, all_ofvs, all_onms, all_otys, all_obis, oth_fn.ret_ty)
+        let oth_ty = self.finalize_decl_expr(oth_ty0, oth_fn.decl.line, oth_fn.decl.col)?
+        let oth_val0 = IndBuilder.wrap_lam(self.ks, all_ofvs, all_onms, all_otys, all_obis, o2_body)
+        let oth_val = self.finalize_decl_expr(oth_val0, oth_fn.decl.line, oth_fn.decl.col)?
+        let oth_nm = self.ks.names.intern_dotted(oth_fn.full_name)
+        let oth_h = wrapping { Elaborator.compute_expr_max_height(self.ks, oth_val, 0) + 1 }
+        match self.ks.check_def(RawDecl {
+                kind = DeclDef, name = oth_nm, level_params = lps, ty = oth_ty, val = oth_val,
+                hint_kind = HintRegular, hint_height = oth_h, safety = SafetySafe,
+                quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }) {
+            Ok(_) => {}
+            Err(ke) => return Err(FrontError.new(FrontKernelError, "mutual def `" ++ oth_fn.full_name ++ "`: " ++ ke.format(), oth_fn.decl.line, oth_fn.decl.col))
+        }
+
+        // Register 0-axiom `Eq.refl` equational lemmas `F_dec.eq_1` (0) and `F_dec.eq_2` (f + 1)!
+        let lvls = self.ks.make_param_levels(lps)
+        let dec_c = self.ks.exprs.mk_const(dec_nm, lvls, self.ks.levels)
+        let oth_c = self.ks.exprs.mk_const(oth_nm, lvls, self.ks.levels)
+        let u_ret = self.ensure_sort_u(dec_fn.ret_ty)?
+        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_ret], self.ks.levels)
+        let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_ret], self.ks.levels)
+        let zero_c = self.ks.exprs.mk_const0(self.ks.wk.nat_zero)
+        let succ_c = self.ks.exprs.mk_const0(self.ks.wk.nat_succ)
+
+        // Pad `lctx` strictly above live FVars before `beta_reduce_eq_rhs` and build both closed
+        // `eq_1`/`eq_2` terms BEFORE `check_thm` resets `lctx`!
+        var max_fv = f_fv.raw()
+        if step_fv.raw() > max_fv { max_fv = step_fv.raw() }
+        if ih_fv.raw() > max_fv { max_fv = ih_fv.raw() }
+        for _, fv in z_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+        for _, fv in s_fvs { if fv.raw() > max_fv { max_fv = fv.raw() } }
+        let prop_pad = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+        while self.ks.lctx.types.len() <= max_fv { discard self.ks.lctx.push_decl(prop_pad) }
+
+        var ok_eqs List[NameId] = []
+        // eq_1: `F_dec 0 rest... = zero_rhs`
+        var lhs1 = self.ks.exprs.mk_app(dec_c, zero_c)
+        for _, fv in z_fvs {
+            let fve = self.ks.exprs.mk_fvar(fv)
+            lhs1 = self.ks.exprs.mk_app(lhs1, fve)
+        }
+        let z_body_fin = self.finalize_decl_expr(z_body, dec_fn.decl.line, dec_fn.decl.col)?
+        let rhs1 = beta_reduce_eq_rhs(self.ks, self.tc_env, z_body_fin, 0)
+        let eq1_nm = self.ks.names.intern_dotted(dec_fn.full_name ++ ".eq_1")
+        let eq1_b = self.ks.exprs.mk_apps(eq_c, [dec_fn.ret_ty, lhs1, rhs1])
+        let pf1_b = self.ks.exprs.mk_apps(refl_c, [dec_fn.ret_ty, lhs1])
+        let eq1_ty = IndBuilder.wrap_forall(self.ks, z_fvs, z_nms, z_tys, z_bis, eq1_b)
+        let eq1_pf = IndBuilder.wrap_lam(self.ks, z_fvs, z_nms, z_tys, z_bis, pf1_b)
+
+        // eq_2: `F_dec (Nat.succ f) rest... = succ_rhs[step := F_other f, ih := F_dec f]`
+        let succ_f = self.ks.exprs.mk_app(succ_c, f_e)
+        var lhs2 = self.ks.exprs.mk_app(dec_c, succ_f)
+        for _, fv in s_fvs {
+            let fve = self.ks.exprs.mk_fvar(fv)
+            lhs2 = self.ks.exprs.mk_app(lhs2, fve)
+        }
+        let oth_f = self.ks.exprs.mk_app(oth_c, f_e)
+        let dec_f = self.ks.exprs.mk_app(dec_c, f_e)
+        let s_body_fin = self.finalize_decl_expr(s_body, dec_fn.decl.line, dec_fn.decl.col)?
+        let abs_s2 = self.ks.exprs.abstract_fvars(s_body_fin, [step_fv, ih_fv])
+        let rhs2_raw = self.ks.exprs.instantiate_rev(abs_s2, [oth_f, dec_f])
+        let rhs2 = beta_reduce_eq_rhs(self.ks, self.tc_env, rhs2_raw, 0)
+        var q2_fvs List[FVarId] = [f_fv]; var q2_nms List[NameId] = [self.ks.names.intern_dotted(f_nm_str)]
+        var q2_tys List[ExprId] = [nat_ty]; var q2_bis List[BinderInfo] = [Default]
+        for i, fv in s_fvs {
+            q2_fvs.push(fv)
+            q2_nms.push(s_nms[i])
+            q2_tys.push(s_tys[i])
+            q2_bis.push(s_bis[i])
+        }
+        let eq2_nm = self.ks.names.intern_dotted(dec_fn.full_name ++ ".eq_2")
+        let eq2_b = self.ks.exprs.mk_apps(eq_c, [dec_fn.ret_ty, lhs2, rhs2])
+        let pf2_b = self.ks.exprs.mk_apps(refl_c, [dec_fn.ret_ty, lhs2])
+        let eq2_ty = IndBuilder.wrap_forall(self.ks, q2_fvs, q2_nms, q2_tys, q2_bis, eq2_b)
+        let eq2_pf = IndBuilder.wrap_lam(self.ks, q2_fvs, q2_nms, q2_tys, q2_bis, pf2_b)
+        if self.ks.check_thm(RawDecl {
+                kind = DeclThm, name = eq1_nm, level_params = lps, ty = eq1_ty, val = eq1_pf,
+                hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }).is_ok() { ok_eqs.push(eq1_nm) }
+        if self.ks.check_thm(RawDecl {
+                kind = DeclThm, name = eq2_nm, level_params = lps, ty = eq2_ty, val = eq2_pf,
+                hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe, quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
+        }).is_ok() { ok_eqs.push(eq2_nm) }
+        if ok_eqs.len() > 0 { self.rec_eq_lemmas.push(RecEqEntry { fn_nm = dec_nm, eq_nms = ok_eqs }) }
+        // Also generate 0-axiom equational lemmas for `F_other` when it pattern-matches on an inductive
+        // (e.g. `execKirTerm` matching on `KirTerm`), preventing unwanted unfolding on abstract scrutinees!
+        self.register_rec_eq_lemmas(oth_nm, oth_fn.full_name, lps, oth_val)
+
+        self.user_defs = wrapping { self.user_defs + 2 }
+        self.user_decls.push(dec_fn.full_name)
+        self.user_decls.push(oth_fn.full_name)
+        Ok(Some(true))
+    }
+
+}

@@ -172,6 +172,7 @@ pub record MetaSnapshot {
 
 const TRAIL_MVAR  UInt8 = 0u8
 const TRAIL_LMVAR UInt8 = 1u8
+const TRAIL_LCTX  UInt8 = 2u8
 
 pub record MetavarContext {
     pub decls             List[MetavarDecl]
@@ -185,6 +186,7 @@ pub record MetavarContext {
     name_to_lmvar         IntCache
     trail_kind            List[UInt8]
     trail_id              List[Int]
+    trail_old_lctx        List[MetaLocalCtx]
     mvar_assigned_count   Int
     lmvar_assigned_count  Int
     pub depth             Int
@@ -211,6 +213,7 @@ impl MetavarContext {
             name_to_lmvar = IntCache.new(128),
             trail_kind = [],
             trail_id = [],
+            trail_old_lctx = [],
             mvar_assigned_count = 0,
             lmvar_assigned_count = 0,
             depth = 0,
@@ -239,6 +242,13 @@ impl MetavarContext {
                     self.mvar_val[idx] = ExprId.from(0)
                     self.mvar_delay_fvs[idx] = []
                     self.mvar_delay_pending[idx] = MVarId.from(0)
+                }
+            } else if kind == TRAIL_LCTX {
+                let old_lc = self.trail_old_lctx.pop() ?? MetaLocalCtx.new()
+                if idx >= 0 && idx < self.decls.len() {
+                    var md = self.decls[idx]
+                    md.lctx = old_lc
+                    self.decls[idx] = md
                 }
             } else if idx >= 0 && idx < self.lmvar_assigned.len() {
                 self.lmvar_assigned[idx] = 0u8
@@ -485,77 +495,8 @@ impl MetavarContext {
         self.occurs_rec(ks, target, e, vis, 0)
     }
 
-    pure fn check_scope_rec(
-        self,
-        ks KernelState,
-        allowed MetaLocalCtx,
-        extra List[FVarId],
-        e ExprId,
-        inout vis IntCache,
-        depth Int,
-    ) Result[Bool, MetaError] {
-        if depth > 256 { return Err(MetaError.new(MetaFuelExhausted, "scope check depth exceeded")) }
-        if !ks.exprs.has_fvar(e) || (extra.len() == 0 && vis.get(e.raw()) >= 0) { return Ok(true) }
-        let nd = ks.exprs.node(e)
-        let d1 = wrapping { depth + 1 }
-        match nd.tag {
-            FVar => {
-                let raw = nd.a.as(Int)
-                if raw < MVAR_FVAR_BASE {
-                    let fv = FVarId.from(raw)
-                    if !allowed.contains_fvar(fv) && !list_contains_fvar(extra, fv) {
-                        return Err(MetaError.new(MetaScopeEscape, "fvar " ++ text.from_int(raw) ++ " escapes mvar scope"))
-                    }
-                    return Ok(true)
-                }
-                let mid = match self.expr_to_mvar(ks, e) {
-                    Some(m) => m
-                    None => return Err(MetaError.new(MetaUnassignedMVar, "unknown mvar id in scope check"))
-                }
-                let st = self.mvar_state[mid.raw()]
-                if st == MVarAssigned {
-                    discard self.check_scope_rec(ks, allowed, extra, self.mvar_val[mid.raw()], vis, d1)?
-                } else if st == MVarDelayed {
-                    var ext2 = extra
-                    for _, fv in self.mvar_delay_fvs[mid.raw()] { ext2.push(fv) }
-                    let pend = self.mvar_delay_pending[mid.raw()]
-                    let pst = self.mvar_state[pend.raw()]
-                    if pst == MVarAssigned {
-                        discard self.check_scope_rec(ks, allowed, ext2, self.mvar_val[pend.raw()], vis, d1)?
-                    } else if pst == MVarUnassigned {
-                        for _, pd in self.decls[pend.raw()].lctx.decls {
-                            if !allowed.contains_fvar(pd.fvar_id) && !list_contains_fvar(ext2, pd.fvar_id) {
-                                return Err(MetaError.new(MetaScopeEscape, "delayed mvar context escapes target scope"))
-                            }
-                        }
-                    }
-                } else {
-                    for _, md in self.decls[mid.raw()].lctx.decls {
-                        if !allowed.contains_fvar(md.fvar_id) && !list_contains_fvar(extra, md.fvar_id) {
-                            return Err(MetaError.new(MetaScopeEscape, "mvar ?" ++ text.from_int(mid.raw()) ++ " has larger scope"))
-                        }
-                    }
-                }
-            }
-            App | Lam | ForallE => {
-                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
-                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.b.as(Int)), vis, d1)?
-            }
-            LetE => {
-                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
-                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.b.as(Int)), vis, d1)?
-                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.c.as(Int)), vis, d1)?
-            }
-            Proj => {
-                discard self.check_scope_rec(ks, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
-            }
-            _ => {}
-        }
-        if extra.len() == 0 { vis.set(e.raw(), 1) }
-        Ok(true)
-    }
-
-    /// Assigns `?id := val` after enforcing occurs check and local-context scope containment.
+    /// Assigns `?id := val` after enforcing occurs check and local-context scope containment
+    /// (with atomic trail rollback on failure, and general context restriction of unassigned mvars).
     pub pure fn assign_mvar(inout self, ks KernelState, id MVarId, val ExprId) Result[Bool, MetaError] {
         let idx = id.raw()
         if idx >= self.decls.len() { return Err(MetaError.new(MetaUnassignedMVar, "invalid MVarId")) }
@@ -570,8 +511,16 @@ impl MetavarContext {
             return Err(MetaError.new(MetaOccursCheck, "occurs check failed for ?" ++ text.from_int(idx)))
         }
         if ks.exprs.has_fvar(val) {
+            let snap = self.save()
+            let allowed = self.decls[idx].lctx
             var vis = IntCache.new(64)
-            discard self.check_scope_rec(ks, self.decls[idx].lctx, [], val, vis, 0)?
+            match self.check_scope_rec(ks, id, allowed, [], val, vis, 0) {
+                Ok(_) => {}
+                Err(e) => {
+                    self.restore(snap)
+                    return Err(e)
+                }
+            }
         }
         self.mvar_state[idx] = MVarAssigned
         self.mvar_val[idx] = val

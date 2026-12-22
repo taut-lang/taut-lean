@@ -1,0 +1,441 @@
+// lean_meta/mctx_scope.taut
+// Local-Context Scope Checking & General Metavariable Context Restriction:
+//   - Rejects any escaping local FVar fail-closed (`MetaScopeEscape`).
+//   - When assigning `?target := val` and `val` mentions an unassigned metavariable `?k`
+//     whose local context is larger than `lctx(?target)` (e.g. created under a `fun`/`forall`
+//     or nested tactic binder), narrows `?k.lctx` to the largest valid sub-telescope inside
+//     `allowed ∪ extra` iff `?k.ty` is well-scoped in that restricted context (recorded on
+//     `MetavarContext`'s undo trail for O(1) exact rollback), failing closed otherwise.
+
+import std.text
+import taut_lean.formal_base.{NameId, ExprId, FVarId, IntCache}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, KernelState}
+
+impl MetavarContext {
+    /// Extracts field `pidx` from an already-reduced constructor application `s` of inductive `tn`.
+    pure fn extract_ctor_proj_field(ks KernelState, tn NameId, pidx Int, s ExprId) Option[ExprId] {
+        let (ch, cargs) = ks.exprs.unwind_app(s)
+        let chnd = ks.exprs.node(ch)
+        if chnd.tag != Const { return None }
+        let cnm = NameId.from(chnd.a.as(Int))
+        let didx = ks.env.lookup_idx(cnm)
+        if didx < 0 || ks.env.get_decl(didx).kind != DeclCtor { return None }
+        let cdecl = ks.env.get_decl(didx)
+        let cinfo = ks.env.ctor_infos[cdecl.aux_idx]
+        if cinfo.induct != tn || pidx < 0 || pidx >= cinfo.num_fields { return None }
+        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } { return None }
+        Some(cargs[wrapping { cinfo.num_params + pidx }])
+    }
+
+    /// Core projection reduction without delta-unfolding `HintRegular` defs (preserves structural `Proj` matching).
+    pub pure fn try_meta_proj_core(
+        self,
+        inout ks KernelState,
+        tn NameId,
+        pidx Int,
+        s_expr ExprId,
+        depth Int
+    ) Option[ExprId] {
+        let s = self.whnf_meta_core(ks, s_expr, wrapping { depth + 1 })
+        MetavarContext.extract_ctor_proj_field(ks, tn, pidx, s)
+    }
+
+    /// Full meta-aware projection reduction (`Proj(tn, idx, s_expr)`): reduces `s_expr` via `whnf_meta`
+    /// and extracts field `idx` when the result is a fully-applied constructor of `tn`.
+    pub pure fn try_reduce_proj_expr(self, inout ks KernelState, e ExprId) Option[ExprId] {
+        let (hd, args) = ks.exprs.unwind_app(e)
+        let nd = ks.exprs.node(hd)
+        if nd.tag != Proj { return None }
+        var s = self.whnf_meta(ks, ExprId.from(nd.a.as(Int)))
+        if ks.exprs.node(s).tag == StrVal {
+            let sc = ks.str_lit_to_ctor(s)
+            s = self.whnf_meta(ks, sc)
+        }
+        match MetavarContext.extract_ctor_proj_field(ks, NameId.from(nd.b.as(Int)), nd.c.as(Int), s) {
+            Some(f) => Some(if args.len() == 0 { f } else { ks.exprs.mk_apps(f, args) })
+            None => None
+        }
+    }
+
+    pure fn restrict_mvar_to_scope(
+        inout self,
+        ks KernelState,
+        target_id MVarId,
+        mid MVarId,
+        allowed MetaLocalCtx,
+        extra List[FVarId],
+        depth Int,
+    ) Result[Bool, MetaError] {
+        if depth > 256 {
+            return Err(MetaError.new(MetaFuelExhausted, "scope restriction depth exceeded"))
+        }
+        let mid_idx = mid.raw()
+        let orig_lctx = self.decls[mid_idx].lctx
+        var needs_restrict = false
+        for _, md in orig_lctx.decls {
+            if !allowed.contains_fvar(md.fvar_id) && !list_contains_fvar(extra, md.fvar_id) {
+                needs_restrict = true
+                break
+            }
+        }
+        if !needs_restrict { return Ok(true) }
+        let mty = self.decls[mid_idx].ty
+        if mid == target_id || self.occurs_in_expr(ks, target_id, mty) || self.occurs_in_expr(ks, mid, mty) {
+            return Err(MetaError.new(
+                    MetaOccursCheck,
+                    "occurs check failed during scope restriction for ?" ++ text.from_int(mid_idx),
+            ))
+        }
+        let d1 = wrapping { depth + 1 }
+        var restricted = MetaLocalCtx.new()
+        for _, md in orig_lctx.decls {
+            if !allowed.contains_fvar(md.fvar_id) && !list_contains_fvar(extra, md.fvar_id) {
+                continue
+            }
+            let s_md = self.save()
+            var ok_md = true
+            if ks.exprs.has_fvar(md.ty) {
+                var vis_md = IntCache.new(32)
+                if self.check_scope_rec(ks, target_id, restricted, [], md.ty, vis_md, d1).is_err() {
+                    ok_md = false
+                }
+            }
+            if ok_md && md.has_val && ks.exprs.has_fvar(md.val) {
+                var vis_v = IntCache.new(32)
+                if self.check_scope_rec(ks, target_id, restricted, [], md.val, vis_v, d1).is_err() {
+                    ok_md = false
+                }
+            }
+            if ok_md {
+                restricted.decls.push(md)
+            } else {
+                self.restore(s_md)
+            }
+        }
+        if ks.exprs.has_fvar(mty) {
+            var vis_ty = IntCache.new(32)
+            match self.check_scope_rec(ks, target_id, restricted, [], mty, vis_ty, d1) {
+                Ok(_) => {}
+                Err(_) => return Err(MetaError.new(
+                        MetaScopeEscape,
+                        "mvar ?" ++ text.from_int(mid_idx) ++ " has larger scope",
+                ))
+            }
+        }
+        self.trail_kind.push(TRAIL_LCTX)
+        self.trail_id.push(mid_idx)
+        self.trail_old_lctx.push(orig_lctx)
+        var md_upd = self.decls[mid_idx]
+        md_upd.lctx = restricted
+        self.decls[mid_idx] = md_upd
+        Ok(true)
+    }
+
+    pure fn check_scope_rec(
+        inout self,
+        ks KernelState,
+        target_id MVarId,
+        allowed MetaLocalCtx,
+        extra List[FVarId],
+        e ExprId,
+        inout vis IntCache,
+        depth Int,
+    ) Result[Bool, MetaError] {
+        if depth > 256 { return Err(MetaError.new(MetaFuelExhausted, "scope check depth exceeded")) }
+        if !ks.exprs.has_fvar(e) || (extra.len() == 0 && vis.get(e.raw()) >= 0) { return Ok(true) }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FVar => {
+                let raw = nd.a.as(Int)
+                if raw < MVAR_FVAR_BASE {
+                    let fv = FVarId.from(raw)
+                    if !allowed.contains_fvar(fv) && !list_contains_fvar(extra, fv) {
+                        return Err(MetaError.new(
+                                MetaScopeEscape,
+                                "fvar " ++ text.from_int(raw) ++ " escapes mvar scope",
+                        ))
+                    }
+                    return Ok(true)
+                }
+                let mid = match self.expr_to_mvar(ks, e) {
+                    Some(m) => m
+                    None => return Err(MetaError.new(MetaUnassignedMVar, "unknown mvar id in scope check"))
+                }
+                let st = self.mvar_state[mid.raw()]
+                if st == MVarAssigned {
+                    let mval = self.mvar_val[mid.raw()]
+                    discard self.check_scope_rec(ks, target_id, allowed, extra, mval, vis, d1)?
+                } else if st == MVarDelayed {
+                    var ext2 = extra
+                    for _, fv in self.mvar_delay_fvs[mid.raw()] { ext2.push(fv) }
+                    let pend = self.mvar_delay_pending[mid.raw()]
+                    let pst = self.mvar_state[pend.raw()]
+                    if pst == MVarAssigned {
+                        let pval = self.mvar_val[pend.raw()]
+                        discard self.check_scope_rec(ks, target_id, allowed, ext2, pval, vis, d1)?
+                    } else if pst == MVarUnassigned {
+                        match self.restrict_mvar_to_scope(ks, target_id, pend, allowed, ext2, d1) {
+                            Ok(_) => {}
+                            Err(_) => return Err(MetaError.new(
+                                    MetaScopeEscape,
+                                    "delayed mvar context escapes target scope",
+                            ))
+                        }
+                    }
+                } else {
+                    discard self.restrict_mvar_to_scope(ks, target_id, mid, allowed, extra, d1)?
+                }
+            }
+            App | Lam | ForallE => {
+                discard self.check_scope_rec(ks, target_id, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
+                discard self.check_scope_rec(ks, target_id, allowed, extra, ExprId.from(nd.b.as(Int)), vis, d1)?
+            }
+            LetE => {
+                discard self.check_scope_rec(ks, target_id, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
+                discard self.check_scope_rec(ks, target_id, allowed, extra, ExprId.from(nd.b.as(Int)), vis, d1)?
+                discard self.check_scope_rec(ks, target_id, allowed, extra, ExprId.from(nd.c.as(Int)), vis, d1)?
+            }
+            Proj => {
+                discard self.check_scope_rec(ks, target_id, allowed, extra, ExprId.from(nd.a.as(Int)), vis, d1)?
+            }
+            _ => {}
+        }
+        if extra.len() == 0 { vis.set(e.raw(), 1) }
+        Ok(true)
+    }
+
+    /// Reduces head beta (`(fun x => b) a`), zeta (`let x := v; b`), and constructor `Proj`
+    /// redexes without unfolding regular user definitions (used by `congr` before head matching).
+    pub pure fn head_beta_proj(inout self, inout ks KernelState, e0 ExprId) ExprId {
+        var cur = self.instantiate_mvars(ks, e0)
+        var step = 0
+        while step < 32 {
+            let (hd, args) = ks.exprs.unwind_app(cur)
+            let hnd = ks.exprs.node(hd)
+            if hnd.tag == Lam && args.len() > 0 {
+                var r = ks.exprs.instantiate1(ExprId.from(hnd.b.as(Int)), args[0])
+                var i = 1
+                while i < args.len() {
+                    r = ks.exprs.mk_app(r, args[i])
+                    i = wrapping { i + 1 }
+                }
+                cur = r; step = wrapping { step + 1 }; continue
+            }
+            if hnd.tag == LetE {
+                var r = ks.exprs.instantiate1(ExprId.from(hnd.c.as(Int)), ExprId.from(hnd.b.as(Int)))
+                var i = 0
+                while i < args.len() {
+                    r = ks.exprs.mk_app(r, args[i])
+                    i = wrapping { i + 1 }
+                }
+                cur = r; step = wrapping { step + 1 }; continue
+            }
+            if hnd.tag == Proj {
+                let inner = self.head_beta_proj(ks, ExprId.from(hnd.a.as(Int)))
+                let (ih, ia) = ks.exprs.unwind_app(inner)
+                let ihnd = ks.exprs.node(ih)
+                if ihnd.tag == Const {
+                    let didx = ks.env.lookup_idx(NameId.from(ihnd.a.as(Int)))
+                    if didx >= 0 && ks.env.get_decl(didx).kind == DeclCtor {
+                        let cinfo = ks.env.ctor_infos[ks.env.get_decl(didx).aux_idx]
+                        let fidx = wrapping { cinfo.num_params + hnd.c.as(Int) }
+                        if fidx >= 0 && fidx < ia.len() {
+                            var r = ia[fidx]
+                            var i = 0
+                            while i < args.len() {
+                                r = ks.exprs.mk_app(r, args[i])
+                                i = wrapping { i + 1 }
+                            }
+                            cur = r; step = wrapping { step + 1 }; continue
+                        }
+                    }
+                }
+            }
+            break
+        }
+        cur
+    }
+
+    /// Searches `lctx` (newest first) for a local hypothesis whose type unifies with `target_ty`
+    /// (Lean 4 `congr` closes subgoals via `rfl` / `Subsingleton.elim` / `assumption`).
+    pub pure fn find_local_proof(
+        inout self,
+        inout ks KernelState,
+        lctx MetaLocalCtx,
+        target_ty ExprId,
+    ) Option[ExprId] {
+        var i = wrapping { lctx.decls.len() - 1 }
+        while i >= 0 {
+            let snap = self.save()
+            if Unifier.unify(self, ks, lctx.decls[i].ty, target_ty).is_ok() {
+                return Some(ks.exprs.mk_fvar(lctx.decls[i].fvar_id))
+            }
+            self.restore(snap)
+            i = wrapping { i - 1 }
+        }
+        None
+    }
+
+    /// Splits `lhs0 = rhs0` for `congr`: performs head beta/zeta/proj reduction first, then
+    /// matches either full `unwind_app` heads (peeling common prefix) or unified function prefixes.
+    pub pure fn congr_split_apps(
+        inout self,
+        inout ks KernelState,
+        lhs0 ExprId,
+        rhs0 ExprId,
+    ) Result[(ExprId, List[ExprId], List[ExprId]), MetaError] {
+        let lhs = self.head_beta_proj(ks, lhs0)
+        let rhs = self.head_beta_proj(ks, rhs0)
+        let (hl, al) = ks.exprs.unwind_app(lhs)
+        let (hr, ar) = ks.exprs.unwind_app(rhs)
+        let snap0 = self
+        if al.len() > 0 && al.len() == ar.len() && Unifier.unify(self, ks, hl, hr).is_ok() {
+            var hl_eff = hl
+            var pref = 0
+            while wrapping { pref + 1 } < al.len() {
+                let snap_p = self
+                if al[pref] == ar[pref] || Unifier.unify(self, ks, al[pref], ar[pref]).is_ok() {
+                    hl_eff = ks.exprs.mk_app(hl_eff, al[pref]); pref = wrapping { pref + 1 }
+                } else {
+                    self = snap_p; break
+                }
+            }
+            var al_eff List[ExprId] = []; var ar_eff List[ExprId] = []; var ti = pref
+            while ti < al.len() {
+                al_eff.push(al[ti]); ar_eff.push(ar[ti]); ti = wrapping { ti + 1 }
+            }
+            return Ok((hl_eff, al_eff, ar_eff))
+        }
+        self = snap0
+        let lnd = ks.exprs.node(lhs)
+        let rnd = ks.exprs.node(rhs)
+        if lnd.tag == App && rnd.tag == App {
+            let fl = ExprId.from(lnd.a.as(Int))
+            let fr = ExprId.from(rnd.a.as(Int))
+            if Unifier.unify(self, ks, fl, fr).is_ok() {
+                return Ok((fl, [ExprId.from(lnd.b.as(Int))], [ExprId.from(rnd.b.as(Int))]))
+            }
+            self = snap0
+        }
+        Err(MetaError.new(MetaTacticFailed, "congr: head/arity mismatch"))
+    }
+}
+
+impl Unifier {
+    /// Structure eta unification (`C p... f_0 ... f_{k-1} =?= e` via `f_j =?= e.j`), mirroring
+    /// `lean_kernel/def_eq.taut::try_eta_struct_raw` with full `MetaSnapshot` rollback.
+    pub pure fn try_eta_struct_meta(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        ctor_e ExprId,
+        other_e ExprId,
+        d1 Int,
+    ) Result[Bool, MetaError] {
+        let (ch, cargs) = ks.exprs.unwind_app(ctor_e)
+        let cnd = ks.exprs.node(ch)
+        if cnd.tag != Const { return Ok(false) }
+        let cnm = NameId.from(cnd.a.as(Int))
+        let cdidx = ks.env.lookup_idx(cnm)
+        if cdidx < 0 || ks.env.get_decl(cdidx).kind != DeclCtor { return Ok(false) }
+        let cinfo = ks.env.ctor_infos[ks.env.get_decl(cdidx).aux_idx]
+        let ididx = ks.env.lookup_idx(cinfo.induct)
+        if ididx < 0 { return Ok(false) }
+        let iinfo = ks.env.ind_infos[ks.env.get_decl(ididx).aux_idx]
+        if !iinfo.is_structure_like || cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
+            return Ok(false)
+        }
+        let (och, _) = ks.exprs.unwind_app(other_e)
+        let ocnd = ks.exprs.node(och)
+        if ocnd.tag == Const && NameId.from(ocnd.a.as(Int)) == cnm { return Ok(false) }
+        let oty0 = match mctx.infer_type_meta(ks, other_e) { Ok(t) => t Err(_) => return Ok(false) }
+        let oty = mctx.whnf_meta(ks, oty0)
+        let (oh, _) = ks.exprs.unwind_app(oty)
+        let ohnd = ks.exprs.node(oh)
+        if ohnd.tag != Const || NameId.from(ohnd.a.as(Int)) != cinfo.induct { return Ok(false) }
+        let cty = match mctx.infer_type_meta(ks, ctor_e) { Ok(t) => t Err(_) => return Ok(false) }
+        let snap = mctx.save()
+        let pn = self.postponed.len()
+        if !self.is_def_eq_rec(mctx, ks, cty, oty, d1)? {
+            mctx.restore(snap); self.truncate_postponed(pn); return Ok(false)
+        }
+        var j = 0
+        while j >= 0 && j < cinfo.num_fields {
+            let fval = cargs[wrapping { cinfo.num_params + j }]
+            let proj = ks.exprs.mk_proj(cinfo.induct, j, other_e)
+            if !self.is_def_eq_rec(mctx, ks, fval, proj, d1)? {
+                mctx.restore(snap); self.truncate_postponed(pn); return Ok(false)
+            }
+            j = wrapping { j + 1 }
+        }
+        Ok(true)
+    }
+
+    /// Assigns `mid := lam` and verifies that `typeof(lam)` unifies with `mid`'s declared type,
+    /// rolling back cleanly if the types conflict (prevents ill-typed `Proj` / dependent matches).
+    pub pure fn assign_mvar_checked(
+        inout self,
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        mid MVarId,
+        lam ExprId,
+        d1 Int,
+    ) Result[Bool, MetaError] {
+        let snap = mctx.save()
+        let pn = self.postponed.len()
+        match mctx.assign_mvar(ks, mid, lam) {
+            Ok(_) => {
+                match mctx.get_decl(mid) {
+                    Some(d) => {
+                        let mty = mctx.instantiate_mvars(ks, d.ty)
+                        match mctx.infer_type_meta(ks, lam) {
+                            Ok(vty0) => {
+                                let vty = mctx.instantiate_mvars(ks, vty0)
+                                if mty != vty {
+                                    let ok_ty = match self.is_def_eq_rec(mctx, ks, mty, vty, d1) {
+                                        Ok(b) => b
+                                        Err(_) => false
+                                    }
+                                    if !ok_ty {
+                                        mctx.restore(snap)
+                                        self.truncate_postponed(pn)
+                                        return Ok(false)
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    None => {}
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                mctx.restore(snap)
+                self.truncate_postponed(pn)
+                self.last_error = Some(e)
+                Ok(false)
+            }
+        }
+    }
+
+    /// Convenience top-level unification (rolls back on failure; returns `Err` with exact cause).
+    pub pure fn unify(
+        inout mctx MetavarContext,
+        inout ks KernelState,
+        a ExprId,
+        b ExprId,
+    ) Result[Bool, MetaError] {
+        var u = Unifier.default()
+        let ok = u.is_def_eq_meta(mctx, ks, a, b)?
+        if ok {
+            Ok(true)
+        } else {
+            match u.last_error {
+                Some(e) => Err(e)
+                None => Err(MetaError.new(MetaUnifyFailed, "unification failed"))
+            }
+        }
+    }
+}

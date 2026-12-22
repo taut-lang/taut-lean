@@ -526,3 +526,45 @@ theorem Int.neg_emod_self (a : Int) : Int.mod (Int.neg a) a = Int.ofNat 0 := by
     rw [h1]
     change Int.sub (Int.ofNat (Nat.succ k)) (Int.mul (Int.neg (Int.ofNat (Nat.succ k))) (Int.neg (Int.ofNat 1))) = Int.ofNat 0
     rw [Int.neg_mul, Int.mul_neg, Int.neg_neg, Int.mul_one, Int.sub_self]
+
+theorem Int.ofNat_le {n m : Nat} : Int.le (Int.ofNat n) (Int.ofNat m) ↔ Nat.le n m :=
+  Iff.refl (Nat.le n m)
+
+theorem Int.sub_lt_sub_iff_right {a b c : Int} :
+    Int.lt (Int.sub a c) (Int.sub b c) ↔ Int.lt a b := by
+  constructor
+  · intro h
+    have s := Int.add_le_add h (Int.le_refl c)
+    rw [Int.add_assoc, Int.add_comm (Int.ofNat 1) c, ← Int.add_assoc, Int.sub_add_cancel, Int.sub_add_cancel] at s
+    exact s
+  · intro h
+    have s := Int.add_le_add h (Int.le_refl (Int.neg c))
+    rw [Int.add_assoc, Int.add_comm (Int.ofNat 1) (Int.neg c), ← Int.add_assoc] at s
+    exact s
+
+theorem true_eq_decide_iff {p : Prop} [h : Decidable p] : (true = decide p) ↔ p := by
+  cases h with
+  | isFalse hnp => exact Iff.intro (fun ht => False.elim (Bool.true_ne_false ht)) (fun hp => False.elim (hnp hp))
+  | isTrue hp => exact Iff.intro (fun _ => hp) (fun _ => rfl)
+
+theorem false_eq_decide_iff {p : Prop} [h : Decidable p] : (false = decide p) ↔ ¬ p := by
+  cases h with
+  | isFalse hnp => exact Iff.intro (fun _ => hnp) (fun _ => rfl)
+  | isTrue hp => exact Iff.intro (fun hf _ => Bool.false_ne_true hf) (fun hnp => False.elim (hnp hp))
+
+theorem Bool.bne_true (a : Bool) : (a != true) = !a := by cases a <;> rfl
+theorem Bool.bne_false (a : Bool) : (a != false) = a := by cases a <;> rfl
+theorem Bool.true_bne (a : Bool) : (true != a) = !a := by cases a <;> rfl
+theorem Bool.false_bne (a : Bool) : (false != a) = a := by cases a <;> rfl
+
+theorem Int.ofNat_natAbs_of_nonneg (x : Int) (h : Int.le (Int.ofNat 0) x) :
+    Int.ofNat (Int.natAbs x) = x := by
+  cases x with
+  | ofNat n => rfl
+  | negSucc n => exfalso; exact Bool.false_ne_true h
+
+theorem Int.ofNat_natAbs_of_neg (x : Int) (h : Int.lt x (Int.ofNat 0)) :
+    Int.ofNat (Int.natAbs x) = Int.neg x := by
+  cases x with
+  | ofNat n => exfalso; exact Bool.false_ne_true h
+  | negSucc n => rfl
