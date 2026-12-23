@@ -23,7 +23,7 @@ impl Elaborator {
             PatNil => ctor_short == "nil"
             PatCons => ctor_short == "cons"
             PatCtor => p.name == ctor_short || p.name.ends_with("." ++ ctor_short)
-            PatNatLit | PatSucc | PatAnonCtor | PatStrLit | PatNamedArg => false
+            PatNatLit | PatSucc | PatAnonCtor | PatStrLit | PatNamedArg | PatResName => false
         }
     }
 
@@ -521,15 +521,64 @@ impl Elaborator {
         let lps = self.collect_decl_lparams(dn.level_params)
         self.active_lparams = lps
 
-        let (fvs, nms, tys, bis) = self.elab_binders_push(arena, dn.binders)?
+        let (bfvs, bnms, btys, bbis) = self.elab_binders_push(arena, dn.binders)?
+        var fvs = bfvs
+        var nms = bnms
+        var tys = btys
+        var bis = bbis
         if !dn.has_ty {
             return Err(FrontError.new(FrontElabError, "`termination_by` declaration requires return type annotation", dn.line, dn.col))
         }
         let (ret_ty0, _) = self.elab_term(arena, dn.ty, None)?
         discard self.solve_pending_insts()?
-        let ret_ty = self.mctx.instantiate_mvars(self.ks, ret_ty0)
+        var ret_ty = self.mctx.instantiate_mvars(self.ks, ret_ty0)
+        // Support `termination_by k1 k2 => expr` (peeling extra `ForallE` binders from `ret_ty`)
+        var peeled_nms List[Text] = []
+        if dn.term_by_params.len() > 0 {
+            for _, pnm0 in dn.term_by_params {
+                ret_ty = self.mctx.whnf_meta(self.ks, ret_ty)
+                let fnd = self.ks.exprs.node(ret_ty)
+                if fnd.tag != ForallE { break }
+                let dom = ExprId.from(fnd.a.as(Int))
+                let bbi = self.ks.exprs.binder_info(ret_ty)
+                let pnm = if pnm0 == "_" || pnm0.len() == 0 { self.fresh_internal_name("tb") } else { pnm0 }
+                let fv = self.push_local_bi(pnm, dom, bbi)
+                fvs.push(fv); nms.push(self.ks.names.intern_dotted(pnm)); tys.push(dom); bis.push(bbi)
+                peeled_nms.push(pnm)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                ret_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+            }
+        }
+        var eff_arena = arena
+        var eff_val = dn.val
+        if !dn.has_val && dn.eq_alts.len() > 0 {
+            let n_pats = dn.eq_alts[0].pats.len()
+            while peeled_nms.len() < n_pats {
+                ret_ty = self.mctx.whnf_meta(self.ks, ret_ty)
+                let fnd = self.ks.exprs.node(ret_ty)
+                if fnd.tag != ForallE { break }
+                let dom = ExprId.from(fnd.a.as(Int))
+                let bbi = self.ks.exprs.binder_info(ret_ty)
+                let pnm = self.fresh_internal_name("wp")
+                let fv = self.push_local_bi(pnm, dom, bbi)
+                fvs.push(fv); nms.push(self.ks.names.intern_dotted(pnm)); tys.push(dom); bis.push(bbi)
+                peeled_nms.push(pnm)
+                let fve = self.ks.exprs.mk_fvar(fv)
+                ret_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+            }
+            var scruts List[TermId] = []
+            for _, pnm in peeled_nms {
+                var sn = AstArena.mk_term_base(TmIdent, dn.line, dn.col)
+                sn.text_val = pnm
+                scruts.push(eff_arena.add_term(sn))
+            }
+            var mn = AstArena.mk_term_base(TmMatch, dn.line, dn.col)
+            mn.args = scruts
+            mn.match_alts = dn.eq_alts
+            eff_val = eff_arena.add_term(mn)
+        }
         let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
-        let (meas_e0, _) = self.elab_term(arena, dn.term_by, Some(nat_c))?
+        let (meas_e0, _) = self.elab_term(eff_arena, dn.term_by, Some(nat_c))?
         discard self.solve_pending_insts()?
         let meas_e = self.mctx.instantiate_mvars(self.ks, meas_e0)
 
@@ -583,8 +632,11 @@ impl Elaborator {
         self.wf_rec_active = true
         self.wf_rec_name = dn.name
         self.wf_rec_ih = ih_e
-        let body_res = self.elab_term(arena, dn.val, Some(ret_ty))
+        self.wf_rec_has_dec_by = dn.has_dec_by
+        self.wf_rec_dec_by = dn.dec_by_tac
+        let body_res = self.elab_term(eff_arena, eff_val, Some(ret_ty))
         self.wf_rec_active = false
+        self.wf_rec_has_dec_by = false
         self.local_vars = saved_lv
         let (step_body0, _) = match body_res {
             Ok(p) => p
@@ -641,6 +693,7 @@ impl Elaborator {
                 Ok(_) => {}
                 Err(ke) => return Err(FrontError.new(FrontKernelError, "theorem `" ++ full_name ++ "`: " ++ ke.format(), dn.line, dn.col))
             }
+            if dn.is_simp { self.user_simp_lemmas.push(full_name) }
             self.user_thms.push(full_name)
             self.user_decls.push(full_name)
             return Ok(true)
@@ -654,13 +707,21 @@ impl Elaborator {
             Ok(_) => {}
             Err(ke) => return Err(FrontError.new(FrontKernelError, "def `" ++ full_name ++ "`: " ++ ke.format(), dn.line, dn.col))
         }
+        if dn.is_simp { self.user_simp_lemmas.push(full_name) }
         self.user_defs = wrapping { self.user_defs + 1 }
         self.user_decls.push(full_name)
         Ok(true)
     }
 
-    /// Discharges a `termination_by` decrease obligation (`M[a/p] < k`) using 0-axiom `omega`.
-    pure fn prove_wf_measure_lt(inout self, goal_ty ExprId, line Int, col Int) Result[ExprId, FrontError] {
+    /// Discharges a `termination_by` decrease obligation (`M[a/p] < k`) using user `decreasing_by`
+    /// tactic when present, or 0-axiom `omega` by default; always fails closed if any goal remains!
+    pure fn prove_wf_measure_lt(
+        inout self,
+        arena AstArena,
+        goal_ty ExprId,
+        line Int,
+        col Int
+    ) Result[ExprId, FrontError] {
         discard self.ensure_lin_prelude()?
         let gt = self.mctx.instantiate_mvars(self.ks, goal_ty)
         let lctx = self.build_lctx_named()
@@ -674,7 +735,15 @@ impl Elaborator {
             tc_env = self.tc_env,
             certs = [],
         }
-        discard self.tac_omega_ext(ts, line, col, 0)?
+        if self.wf_rec_has_dec_by {
+            let saved_wf = self.wf_rec_active
+            self.wf_rec_active = false
+            let dec_res = self.exec_tactic(arena, self.wf_rec_dec_by, ts)
+            self.wf_rec_active = saved_wf
+            discard dec_res?
+        } else {
+            discard self.tac_omega_ext(ts, line, col, 0)?
+        }
         if ts.goals.len() > 0 {
             return Err(FrontError.new(FrontTacticError, "failed to prove `termination_by` decrease obligation", line, col))
         }
@@ -724,7 +793,7 @@ impl Elaborator {
         }
         let dec_ty = ExprId.from(dnd.a.as(Int))
         let ret_bod = ExprId.from(dnd.b.as(Int))
-        let dec_pf = self.prove_wf_measure_lt(dec_ty, line, col)?
+        let dec_pf = self.prove_wf_measure_lt(arena, dec_ty, line, col)?
         cur_e = self.ks.exprs.mk_app(cur_e, dec_pf)
         cur_ty = self.ks.exprs.instantiate1(ret_bod, dec_pf)
         let res = self.coerce_to_expected(cur_e, cur_ty, expected, line, col)?

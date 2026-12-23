@@ -1,6 +1,7 @@
 // lean_front/parser_cmd.taut
 // Lean 4.x Top-Level Command & Declaration Parser.
 
+import std.text
 import taut_lean.formal_base.{BinderInfo}
 
 impl Parser {
@@ -16,6 +17,8 @@ impl Parser {
             while !self.at_eof() && self.cur().kind != TokRBrace {
                 if self.cur().kind == TokIdent {
                     lps.push(self.bump().text)
+                } else {
+                    return Err(self.err_here("expected universe parameter in `.{...}`"))
                 }
                 discard self.eat(TokComma)
             }
@@ -26,9 +29,10 @@ impl Parser {
 
     pure fn parse_deriving(inout self) List[Text] {
         var out List[Text] = []
-        if !self.eat(KwDeriving) {
+        if self.cur().kind != KwDeriving || self.peek_at(1).kind == KwInstance {
             return out
         }
+        discard self.bump()
         while !self.at_eof() && !self.is_new_line() && self.cur().kind == TokIdent {
             match self.parse_dotted_name() {
                 Ok(nm) => out.push(nm)
@@ -64,11 +68,38 @@ impl Parser {
                     }))
                 }
             }
-            discard self.expect(TokColonEq, "`:=` in `where` field")?
-            let saved_min = self.min_col
-            self.min_col = ft.col
-            var fval = self.parse_term(0)?
-            self.min_col = saved_min
+            var fval = TermId.from(0)
+            if self.cur().kind == TokPipe {
+                let alts = self.parse_match_alts("`=>` in `where` field match arm")?
+                let n_pats = if alts.len() > 0 { alts[0].pats.len() } else { 1 }
+                var m_binders List[BinderId] = []
+                var m_scruts List[TermId] = []
+                var wi = 0
+                while wi < n_pats {
+                    let wnm = "_wf_" ++ text.from_int(ft.line) ++ "_" ++ text.from_int(wi)
+                    m_binders.push(self.arena.add_binder(BinderNode {
+                                names = [wnm], has_ty = false, ty = TermId.from(0), bi = Default, line = ft.line, col = ft.col,
+                    }))
+                    var sn = AstArena.mk_term_base(TmIdent, ft.line, ft.col)
+                    sn.text_val = wnm
+                    m_scruts.push(self.arena.add_term(sn))
+                    wi = wrapping { wi + 1 }
+                }
+                var mnd = AstArena.mk_term_base(TmMatch, ft.line, ft.col)
+                mnd.args = m_scruts
+                mnd.match_alts = alts
+                let mtid = self.arena.add_term(mnd)
+                var mlnd = AstArena.mk_term_base(TmLam, ft.line, ft.col)
+                mlnd.binders = m_binders
+                mlnd.a = mtid
+                fval = self.arena.add_term(mlnd)
+            } else {
+                discard self.expect(TokColonEq, "`:=` in `where` field")?
+                let saved_min = self.min_col
+                self.min_col = ft.col
+                fval = self.parse_term(0)?
+                self.min_col = saved_min
+            }
             if p_binders.len() > 0 {
                 var lnd = AstArena.mk_term_base(TmLam, self.cur().line, self.cur().col)
                 lnd.binders = p_binders
@@ -136,20 +167,49 @@ impl Parser {
     }
 
     pure fn parse_optional_term_by(inout self, inout d DeclNode, decl_col Int) Result[Bool, FrontError] {
+        var saw_any = false
         if self.cur().kind == TokIdent && self.cur().text == "termination_by" {
             discard self.bump()
-            let saved_min = self.min_col
-            self.min_col = decl_col
-            d.has_term_by = true
-            d.term_by = self.parse_term(0)?
-            self.min_col = saved_min
-            if self.cur().kind == TokIdent && self.cur().text == "decreasing_by" {
+            saw_any = true
+            // `termination_by structural x` -> keep `has_term_by = false` so structural `Ind.rec` checks it!
+            if self.cur().kind == TokIdent && self.cur().text == "structural" {
                 discard self.bump()
-                discard self.parse_tactic_block(decl_col)?
+                while !self.at_eof() && !self.is_new_line()
+                    && self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+                    discard self.bump()
+                }
+                if self.eat(TokFatArrow) {
+                    let saved_min = self.min_col
+                    self.min_col = decl_col
+                    discard self.parse_term(0)?
+                    self.min_col = saved_min
+                }
+            } else {
+                // Check binder-arrow form `termination_by k1 k2 => expr`
+                let saved_tb = self.pos
+                var tb_params List[Text] = []
+                while self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) && !self.is_new_line() {
+                    tb_params.push(self.bump().text)
+                }
+                if tb_params.len() > 0 && self.eat(TokFatArrow) {
+                    d.term_by_params = tb_params
+                } else {
+                    self.pos = saved_tb
+                }
+                let saved_min = self.min_col
+                self.min_col = decl_col
+                d.has_term_by = true
+                d.term_by = self.parse_term(0)?
+                self.min_col = saved_min
             }
-            return Ok(true)
         }
-        Ok(false)
+        if self.cur().kind == TokIdent && self.cur().text == "decreasing_by" {
+            discard self.bump()
+            saw_any = true
+            d.has_dec_by = true
+            d.dec_by_tac = self.parse_tactic_block(decl_col)?
+        }
+        Ok(saw_any)
     }
 
     pure fn wrap_optional_scoped_in(inout self, hdr DeclAstId, line Int, col Int) Result[DeclAstId, FrontError] {
@@ -163,15 +223,51 @@ impl Parser {
         Ok(hdr)
     }
 
+    pure fn parse_decl_binders_and_pats(inout self) Result[(List[BinderId], List[(Text, PatId)]), FrontError] {
+        var out List[BinderId] = []
+        var pats List[(Text, PatId)] = []
+        while !self.at_eof() {
+            let ct = self.cur()
+            if ct.kind.match(TokLParen | TokLBrace | TokLBracket | TokLStrictBrace) {
+                match self.parse_bracketed_binder_impl(true)? {
+                    Some(b) => {
+                        out.push(b)
+                        continue
+                    }
+                    None => {}
+                }
+            }
+            if ct.kind == TokLAngle {
+                let p = self.parse_pattern()?
+                let syn = "_dp_" ++ text.from_int(ct.line) ++ "_" ++ text.from_int(ct.col) ++ "_" ++ text.from_int(pats.len())
+                out.push(self.arena.add_binder(BinderNode {
+                            names = [syn], has_ty = false, ty = TermId.from(0), bi = Default, line = ct.line, col = ct.col,
+                }))
+                pats.push((syn, p))
+                continue
+            }
+            if ct.kind.match(TokIdent | TokEscIdent | TokUnderscore) && !self.is_new_line() {
+                let bt = self.bump()
+                out.push(self.arena.add_binder(BinderNode {
+                            names = [bt.text], has_ty = false, ty = TermId.from(0), bi = Default, line = bt.line, col = bt.col,
+                }))
+                continue
+            }
+            break
+        }
+        Ok((out, pats))
+    }
+
     pure fn parse_decl_body_fields(
         inout self,
         dkind DeclAstKind,
         nm Text,
         t Token,
         decl_col Int,
+        is_simp Bool,
     ) Result[DeclAstId, FrontError] {
         let lps = self.parse_decl_level_params()?
-        let bs = self.parse_decl_binder_list()?
+        let (bs, pat_bs) = self.parse_decl_binders_and_pats()?
         var has_ty = false
         var ty = TermId.from(0)
         if self.eat(TokColon) {
@@ -181,6 +277,8 @@ impl Parser {
         var d = AstArena.mk_decl_base(dkind, nm, t.line, t.col)
         d.level_params = lps
         d.binders = bs
+        d.pat_binders = pat_bs
+        d.is_simp = is_simp
         d.has_ty = has_ty
         d.ty = ty
         if self.eat(TokColonEq) {
@@ -192,6 +290,9 @@ impl Parser {
                 d.where_decls = self.parse_def_where_decls(wt.col)?
             }
             if !d.has_term_by { discard self.parse_optional_term_by(d, decl_col)? }
+            if dkind.match(DkDef | DkAbbrev) && self.cur().kind == KwDeriving && self.peek_at(1).kind != KwInstance {
+                d.deriving_cls = self.parse_deriving()
+            }
         } else if self.eat(KwWhere) {
             d.struct_inits = self.parse_struct_where_inits(decl_col)?
         } else if self.cur().kind == TokPipe {
@@ -202,6 +303,8 @@ impl Parser {
                 d.where_decls = self.parse_def_where_decls(wt.col)?
             }
             if !d.has_term_by { discard self.parse_optional_term_by(d, decl_col)? }
+        } else if dkind == DkOpaque && has_ty {
+            d.has_val = false
         } else {
             return Err(self.err_here("expected `:=`, `where`, or `|` in declaration `" ++ nm ++ "`"))
         }
@@ -210,9 +313,10 @@ impl Parser {
 
     @deny(wildcard_match)
     pure fn parse_decl(inout self) Result[DeclAstId, FrontError] {
-        // Skip optional visibility / modifier prefixes & `@[...]` attributes
+        // Skip optional visibility / modifier prefixes & `@[...]` attributes (tracking `@[simp]`)
         var mod_line = -1
         var mod_col = 0
+        var is_simp = false
         while self.cur().kind.match(KwPrivate | KwProtected | KwNoncomputable | KwPartial | TokAt)
             || (self.cur().kind == TokIdent
             && self.cur().text.match("public" | "meta" | "scoped" | "local" | "unsafe" | "nonrec"))
@@ -224,6 +328,9 @@ impl Parser {
                 while !self.at_eof() && depth > 0 {
                     if self.cur().kind == TokLBracket { depth = wrapping { depth + 1 } }
                     if self.cur().kind == TokRBracket { depth = wrapping { depth - 1 } }
+                    if depth == 1 && self.cur().kind == TokIdent && self.cur().text == "simp" {
+                        is_simp = true
+                    }
                     discard self.bump()
                 }
             } else if self.cur().kind == TokAt {
@@ -402,11 +509,36 @@ impl Parser {
                     DkTheorem
                 }
                 let nm = self.parse_dotted_name()?
-                self.parse_decl_body_fields(dkind, nm, t, decl_col)
+                self.parse_decl_body_fields(dkind, nm, t, decl_col, is_simp)
             }
             KwExample => {
                 discard self.bump()
-                self.parse_decl_body_fields(DkExample, "_example", t, decl_col)
+                self.parse_decl_body_fields(DkExample, "_example", t, decl_col, false)
+            }
+            KwDeriving => {
+                discard self.bump()
+                discard self.expect(KwInstance, "`instance` after standalone `deriving`")?
+                var clss List[Text] = []
+                while !self.at_eof() && !(self.cur().kind == TokIdent && self.cur().text == "for") {
+                    clss.push(self.parse_dotted_name()?)
+                    if !self.eat(TokComma) { break }
+                }
+                if !(self.cur().kind == TokIdent && self.cur().text == "for") {
+                    return Err(self.err_here("expected `for` in `deriving instance ... for ...`"))
+                }
+                discard self.bump()
+                var targets List[Text] = []
+                while !self.at_eof() && !self.is_new_line() && self.cur().kind.match(TokIdent | TokEscIdent) {
+                    targets.push(self.parse_dotted_name()?)
+                    if !self.eat(TokComma) { break }
+                }
+                if clss.len() == 0 || targets.len() == 0 {
+                    return Err(self.err_here("`deriving instance` requires class and target type names"))
+                }
+                var d = AstArena.mk_decl_base(DkDerivingInst, targets[0], t.line, t.col)
+                d.deriving_cls = clss
+                d.names = targets
+                Ok(self.arena.add_decl(d))
             }
             KwMutual => {
                 discard self.bump()
@@ -480,12 +612,22 @@ impl Parser {
                 var ctor_name = ""
                 var fields List[FieldDeclAst] = []
                 if self.eat(KwWhere) || self.eat(TokColonEq) {
+                    let saved_ct = self.pos
+                    while self.cur().kind.match(KwPrivate | KwProtected) { discard self.bump() }
                     if self.cur().kind.match(TokIdent | TokEscIdent) && self.peek_at(1).kind == TokCons {
                         ctor_name = self.bump().text
                         discard self.bump()
+                    } else {
+                        self.pos = saved_ct
                     }
-                    while !self.at_eof() && !self.cur().kind.is_command_start() && self.cur().kind != KwDeriving {
-                        if self.is_new_line() && self.cur().col <= decl_col { break }
+                    while !self.at_eof() && self.cur().kind != KwDeriving {
+                        if self.is_new_line() && self.cur().col <= decl_col && self.cur().kind != TokLParen { break }
+                        let saved_fl = self.pos
+                        while self.cur().kind.match(KwPrivate | KwProtected) { discard self.bump() }
+                        if self.cur().kind.is_command_start() {
+                            self.pos = saved_fl
+                            break
+                        }
                         let ft = self.cur()
                         if ft.kind == TokLParen {
                             // Parenthesized field group `(a b : T)` / `(f (x : A) : B := d)`
@@ -615,11 +757,12 @@ impl Parser {
                 }
                 Err(self.err_here("unexpected top-level token"))
             }
-            TokNatLit | TokStrLit | TokCharLit | TokBvLit | TokEscIdent | KwWhere | KwDeriving
+            TokNatLit | TokStrLit | TokCharLit | TokBvLit | TokEscIdent | TokNameLit | TokResNameLit | KwWhere
                 | KwBy | KwFun | KwForall | KwExists | KwLet | KwIn | KwIf | KwThen
                 | KwElse | KwMatch | KwWith | KwHave | KwShow | KwFrom | KwSorry | KwAt
                 | KwCalc | KwPrivate | KwProtected | KwNoncomputable | KwPartial | KwExtends | TokLParen | TokRParen
-                | TokLBrace | TokRBrace | TokLBracket | TokRBracket | TokLAngle | TokRAngle | TokComma | TokSemi
+                | TokLBrace | TokRBrace | TokLBracket | TokRBracket | TokHashLBracket | TokLAngle | TokRAngle
+                | TokLDBrack | TokRDBrack | TokEmptySet | TokComma | TokSemi
                 | TokColon | TokColonEq | TokDot | TokPipe | TokAt | TokUnderscore | TokBullet | TokQuestion
                 | TokHash | TokDoubleSlash | TokQuote | TokDotDot | TokLGuillemet | TokRGuillemet | TokLStrictBrace | TokRStrictBrace
                 | TokArrow | TokFatArrow
@@ -628,7 +771,9 @@ impl Parser {
                 | TokStar | TokSlash | TokPercent | TokCaret | TokTimes | TokCons | TokAppend | TokBAnd
                 | TokBOr | TokBitAnd | TokBitOr | TokBitXor | TokShl | TokShr | TokTilde | TokSeqAll
                 | TokTurnstile | TokMem | TokDvd | TokSum | TokNotMem | TokComp | TokTriangle | TokDownArrow
-                | TokUpArrow | TokBXor | TokPipeGt | TokLtPipe | TokEof => Err(self.err_here("unexpected top-level token"))
+                | TokUpArrow | TokBXor | TokPipeGt | TokLtPipe | TokFMap | TokFMapRev | TokSeq | TokSeqLeft
+                | TokSeqRight | TokBind | TokAndThen | TokOrElse | TokAtAmp | TokHEq | TokSMul | TokInv
+                | TokSubset | TokSqSubset | TokEquiv | TokUnion | TokInter | TokInf | TokSup | TokEof => Err(self.err_here("unexpected top-level token"))
         }
     }
 
