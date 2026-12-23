@@ -68,6 +68,35 @@ impl Elaborator {
                         }
                     }
                 }
+                // Automatic Lean 4 `T -> Option T` coercion (`Option.some`)
+                let (eh_opt, eargs_opt) = self.ks.exprs.unwind_app(ew)
+                let end_opt = self.ks.exprs.node(eh_opt)
+                if end_opt.tag == Const && self.ks.names.format(NameId.from(end_opt.a.as(Int))) == "Option"
+                    && eargs_opt.len() == 1
+                {
+                    let (th_opt, _) = self.ks.exprs.unwind_app(tw)
+                    let th_nd = self.ks.exprs.node(th_opt)
+                    let th_a = th_nd.a.as(Int)
+                    let th_is_opt = th_nd.tag == Const && th_a >= 0
+                        && self.ks.names.format(NameId.from(th_a)) == "Option"
+                    if !th_is_opt {
+                        let saved_mctx_opt = self.mctx
+                        var u_opt = Unifier.default()
+                        match u_opt.is_def_eq_meta(self.mctx, self.ks, ty_i, eargs_opt[0]) {
+                            Ok(true) => {
+                                let opt_us = self.ks.exprs.const_levels(eh_opt)
+                                let u_o = if opt_us.len() > 0 { opt_us[0] } else { self.ks.levels.zero() }
+                                let some_c = self.ks.exprs.mk_const(
+                                    self.ks.names.intern_dotted("Option.some"),
+                                    [u_o],
+                                    self.ks.levels,
+                                )
+                                return Ok((self.ks.exprs.mk_apps(some_c, [eargs_opt[0], e]), exp))
+                            }
+                            _ => { self.mctx = saved_mctx_opt }
+                        }
+                    }
+                }
                 discard self.unify_types(ty_i, exp, line, col)?
                 Ok((e, exp))
             }
@@ -592,14 +621,18 @@ impl Elaborator {
         let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(smap.ctor_name))
         var cur_e = self.ks.exprs.mk_const(smap.ctor_name, us, self.ks.levels)
         var cur_ty = self.ks.expr_subst_lparams(cdecl.ty, cdecl.level_params, us)
+        var param_vals List[ExprId] = []
         var p = 0
         while p < smap.num_params && p < eargs.len() {
             let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
             let fnd = self.ks.exprs.node(cw)
             cur_e = self.ks.exprs.mk_app(cur_e, eargs[p])
             cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), eargs[p])
+            param_vals.push(eargs[p])
             p = wrapping { p + 1 }
         }
+        let s_full_str = self.ks.names.format(snm)
+        var elab_field_vals List[ExprId] = []
         for _, fname in smap.fields {
             let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
             let fnd = self.ks.exprs.node(cw)
@@ -658,6 +691,45 @@ impl Elaborator {
                         }
                     }
                 }
+                // 1b. Registered kernel-checked structure/class default value `<Struct>._default_<fname>`
+                if !filled {
+                    let def_nm = self.ks.names.intern_dotted(s_full_str ++ "._default_" ++ fname)
+                    let dd_idx = self.ks.env.lookup_idx(def_nm)
+                    if dd_idx >= 0 {
+                        let ddecl = self.ks.env.get_decl(dd_idx)
+                        if ddecl.level_params.len() == us.len() {
+                            let snap_d = self.mctx.save()
+                            var de = self.ks.exprs.mk_const(def_nm, us, self.ks.levels)
+                            var dty = self.ks.expr_subst_lparams(ddecl.ty, ddecl.level_params, us)
+                            var ok_def = true
+                            for _, pv in param_vals {
+                                let dw_p = self.mctx.whnf_meta_core(self.ks, dty, 0)
+                                let dnd_p = self.ks.exprs.node(dw_p)
+                                if dnd_p.tag != ForallE {
+                                    ok_def = false
+                                    break
+                                }
+                                de = self.ks.exprs.mk_app(de, pv)
+                                dty = self.ks.exprs.instantiate1(ExprId.from(dnd_p.b.as(Int)), pv)
+                            }
+                            if ok_def {
+                                for _, fv_prev in elab_field_vals {
+                                    let dw_f = self.mctx.whnf_meta_core(self.ks, dty, 0)
+                                    let dnd_f = self.ks.exprs.node(dw_f)
+                                    if dnd_f.tag != ForallE { break }
+                                    de = self.ks.exprs.mk_app(de, fv_prev)
+                                    dty = self.ks.exprs.instantiate1(ExprId.from(dnd_f.b.as(Int)), fv_prev)
+                                }
+                            }
+                            if ok_def && Unifier.unify(self.mctx, self.ks, dty, dom).is_ok() {
+                                fe = de
+                                filled = true
+                            } else {
+                                self.mctx.restore(snap_d)
+                            }
+                        }
+                    }
+                }
                 // 2. Trailing `..` wildcard fills remaining omitted fields with metavariables (fails closed if unresolved)
                 if !filled && allow_dotdot {
                     let lctx = self.build_lctx_named()
@@ -670,6 +742,7 @@ impl Elaborator {
                     return Err(FrontError.new(FrontElabError, "missing field `" ++ fname ++ "` in structure literal", line, col))
                 }
             }
+            elab_field_vals.push(fe)
             cur_e = self.ks.exprs.mk_app(cur_e, fe)
             cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fe)
         }
@@ -814,7 +887,8 @@ impl Elaborator {
         var field_names List[Text] = []
         for ei, etid in extends_terms {
             let (ety0, _) = self.elab_term(arena, etid, None)?
-            let ety = self.finalize_decl_expr(ety0, line, col)?
+            discard self.solve_pending_insts()?
+            let ety = self.mctx.instantiate_mvars(self.ks, ety0)
             let fu = self.ensure_sort_u(ety)?
             let fu_n = self.ks.levels.normalize(fu)
             let is_p = self.ks.levels.is_zero(fu_n)
@@ -1005,7 +1079,8 @@ impl Elaborator {
         for _, t in tys { itys.push(self.mctx.instantiate_mvars(self.ks, t)) }
         let res = IndBuilder.wrap_forall(self.ks, fvs, nms, itys, bis, body)
         self.pop_locals(saved_len)
-        let rty = self.infer_type(res)?
+        let u_res = self.ensure_sort_u(res)?
+        let rty = self.ks.exprs.mk_sort(u_res, self.ks.levels)
         self.coerce_to_expected(res, rty, expected, nd.line, nd.col)
     }
 }

@@ -1,0 +1,338 @@
+// lean_front/stdlib_imports.taut
+// Pure-Source Transactional `Init.*` / `Std.*` Module Dependency Resolver & Verified Cache.
+//   - Zero trust bypass: every resolved `Init.*` / `Std.*` source module is parsed, elaborated,
+//     and 100% kernel-verified (`lean_kernel`, `axioms=[]` in `--strict`).
+//   - Atomic O(1) CoW rollback: if an imported `Init.*` / `Std.*` module fails (e.g. relies on
+//     unimplemented syntax macros or `grind`), the `Elaborator` rolls back cleanly with ZERO
+//     leaked declarations and falls back to the 0-axiom prelude; downstream files still fail
+//     closed if they reference any missing symbol from that module.
+//   - In-memory `.tolean` cache (`StdlibModCache`) replays already-verified stdlib modules
+//     through `lean_kernel` across multi-file conformance scans without re-elaborating.
+
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{fast_sha256_hex}
+
+pub record StdlibModEntry {
+    pub mod_name Text
+    pub deps     List[Text]
+    pub key      Text
+    pub blob     Text
+}
+
+pub record StdlibFailedEntry {
+    pub mod_name      Text
+    pub verified_deps List[Text]
+}
+
+pub record StdlibModCache {
+    pub entries     List[StdlibModEntry]
+    pub failed_mods List[StdlibFailedEntry]
+}
+
+impl StdlibModCache {
+    pub pure fn new() StdlibModCache {
+        StdlibModCache { entries = [], failed_mods = [] }
+    }
+
+    pure fn find_entry_idx(self, mod_name Text) Int {
+        for i, e in self.entries {
+            if e.mod_name == mod_name { return i }
+        }
+        -1
+    }
+
+    pure fn find_failed_idx(self, mod_name Text) Int {
+        for i, f in self.failed_mods {
+            if f.mod_name == mod_name { return i }
+        }
+        -1
+    }
+}
+
+/// Returns true if `mod_nm` is a bootstrap prelude module already covered by Taut-Lean's
+/// 0-axiom kernel-checked prelude (or a `Lean.*` compiler-meta module).
+pure fn is_bootstrap_or_lean_mod(mod_nm Text) Bool {
+    if mod_nm == "Lean" || mod_nm.starts_with("Lean.") { return true }
+    if mod_nm.match(
+        "Init" | "Init.Prelude" | "Init.Core" | "Init.Notation" | "Init.NotationExtra"
+        | "Init.Tactics" | "Init.TacticsExtra" | "Init.Omega" | "Init.ByCases" | "Init.RCases"
+        | "Init.WFTactics" | "Init.SimpLemmas" | "Init.PropLemmas" | "Init.Classical"
+        | "Init.Coe" | "Init.Grind" | "Init.Grind.Tactics" | "Init.Conv" | "Init.Ext"
+        | "Init.Control.Basic" | "Init.Control.Monad" | "Init.Control.Lawful.Basic"
+        | "Init.Control.State" | "Init.Control.Reader" | "Init.Control.Except" | "Init.Control.EState"
+        | "Init.System.IO" | "Init.System.IOError"
+        | "Init.Data.Nat.Basic" | "Init.Data.Nat.Lemmas" | "Init.Data.Nat.Div.Basic"
+        | "Init.Data.Int.Basic" | "Init.Data.Int.Lemmas" | "Init.Data.Bool"
+        | "Init.Data.Char.Basic" | "Init.Data.String.Basic" | "Init.Data.List.Basic"
+        | "Init.Data.List.Lemmas" | "Init.Data.Array.Basic" | "Init.Data.Array.Lemmas"
+        | "Init.Data.Option.Basic" | "Init.Data.Option.Lemmas" | "Init.Data.Fin.Basic"
+        | "Init.Data.Fin.Lemmas" | "Init.Data.BitVec.Basic" | "Init.Data.BitVec.Lemmas"
+        | "Init.Data.UInt.Basic" | "Init.Data.Ord.Basic" | "Init.Data.Hashable"
+        | "Init.Data.ToString.Basic" | "Init.Data.Range" | "Init.Data.Format.Basic"
+        | "Init.Data.ByteArray.Basic" | "Init.Data.Vector.Basic"
+    ) {
+        return true
+    }
+    false
+}
+
+/// Detects `<stdlib_root>` when `path` lies inside an official Lean 4 stdlib tree
+/// (`<stdlib_root>/Init/...` or `<stdlib_root>/Std/...`).
+pub fn find_stdlib_root_for_path(path Text) Option[Text] {
+    var cur = if fs.is_dir(path) { path } else { parent_dir_of_path(path) }
+    var depth = 0
+    while depth < 12 && cur.len() > 1 {
+        if fs.is_dir(cur ++ "/Init") && fs.is_dir(cur ++ "/Std") {
+            return Some(cur)
+        }
+        let par = parent_dir_of_path(cur)
+        if par == cur || par.len() == 0 { break }
+        cur = par
+        depth = wrapping { depth + 1 }
+    }
+    None
+}
+
+impl Elaborator {
+    fn replay_cached_stdlib_mod(
+        inout self,
+        mod_nm Text,
+        cache StdlibModCache,
+        inout loaded List[Text],
+    ) Bool {
+        if text_list_contains(loaded, mod_nm) { return true }
+        let idx = cache.find_entry_idx(mod_nm)
+        if idx < 0 { return false }
+        let ent = cache.entries[idx]
+        for _, d in ent.deps {
+            if !self.replay_cached_stdlib_mod(d, cache, loaded) { return false }
+        }
+        let ud0 = self.user_decls; let ut0 = self.user_thms
+        let udef0 = self.user_defs; let uind0 = self.user_inds
+        let uax0 = self.user_axioms; let ucert0 = self.certified_count
+        let res = self.tolean_decode_and_check(ent.blob, ent.key, false)
+        self.user_decls = ud0; self.user_thms = ut0
+        self.user_defs = udef0; self.user_inds = uind0
+        self.user_axioms = uax0; self.certified_count = ucert0
+        if res.is_err() { return false }
+        loaded.push(mod_nm)
+        true
+    }
+
+    fn try_load_one_stdlib_mod(
+        inout self,
+        stdlib_root Text,
+        mod_nm Text,
+        inout cache StdlibModCache,
+        inout loaded List[Text],
+        inout in_stack List[Text],
+    ) Bool {
+        if is_bootstrap_or_lean_mod(mod_nm) { return false }
+        if text_list_contains(loaded, mod_nm) { return true }
+        if text_list_contains(in_stack, mod_nm) { return false }
+        let f_idx = cache.find_failed_idx(mod_nm)
+        if f_idx >= 0 {
+            // Replay any 100%-kernel-verified transitive deps re-exported by this failed barrel module
+            let fdeps = cache.failed_mods[f_idx].verified_deps
+            for _, vd in fdeps {
+                if !text_list_contains(loaded, vd) {
+                    let bk = self
+                    if !self.replay_cached_stdlib_mod(vd, cache, loaded) {
+                        self = bk
+                    }
+                }
+            }
+            return false
+        }
+        if cache.find_entry_idx(mod_nm) >= 0 {
+            let backup_r = self
+            if self.replay_cached_stdlib_mod(mod_nm, cache, loaded) {
+                return true
+            }
+            self = backup_r
+            return false
+        }
+        if !validate_import_mod_name(mod_nm) { return false }
+        let raw_p = mod_name_to_lean_path(stdlib_root, mod_nm)
+        let canon_p = match resolve_canonical_path(raw_p) {
+            Ok(p) => p
+            Err(_) => {
+                cache.failed_mods.push(StdlibFailedEntry { mod_name = mod_nm, verified_deps = [] })
+                return false
+            }
+        }
+        let canon_root = match resolve_canonical_path(stdlib_root) {
+            Ok(r) => r
+            Err(_) => stdlib_root
+        }
+        if !is_within_root(canon_root, canon_p) { return false }
+        let imp_src = match fs.read(canon_p) {
+            Ok(s) => s
+            Err(_) => {
+                cache.failed_mods.push(StdlibFailedEntry { mod_name = mod_nm, verified_deps = [] })
+                return false
+            }
+        }
+        let (i_arena, i_decls) = match Parser.parse_source(imp_src) {
+            Ok(p) => p
+            Err(_) => {
+                cache.failed_mods.push(StdlibFailedEntry { mod_name = mod_nm, verified_deps = [] })
+                return false
+            }
+        }
+        // Load & kernel-verify transitive `Init.*`/`Std.*` dependencies FIRST so verified
+        // barrel re-exports remain intact even if `mod_nm`'s own body rolls back.
+        in_stack.push(mod_nm)
+        var verified_deps List[Text] = []
+        let loaded_before = loaded.len()
+        for _, did in i_decls {
+            let dn = i_arena.decl(did)
+            if dn.kind != DkImport { continue }
+            if dn.name.starts_with("Init.") || dn.name.starts_with("Std.") {
+                if self.try_load_one_stdlib_mod(stdlib_root, dn.name, cache, loaded, in_stack) {
+                    if !text_list_contains(verified_deps, dn.name) {
+                        verified_deps.push(dn.name)
+                    }
+                }
+            }
+        }
+        // Collect all newly kernel-verified transitive modules (including sub-deps of failed barrels)
+        var all_verified_subdeps = verified_deps
+        var li Int = loaded_before
+        while li >= 0 && li < loaded.len() {
+            if !text_list_contains(all_verified_subdeps, loaded[li]) {
+                all_verified_subdeps.push(loaded[li])
+            }
+            li = wrapping { li + 1 }
+        }
+        // Atomic O(1) CoW backup for transactional rollback of `mod_nm`'s own declarations
+        let backup = self
+        let d0 = self.ks.env.decls.len()
+        let cls0 = self.tc_env.classes.len()
+        let inst0 = self.tc_env.instances.len()
+        let sm0 = self.prelude.struct_maps.len()
+        let req0 = self.rec_eq_lemmas.len()
+        let ud0 = self.user_decls; let ut0 = self.user_thms
+        let udef0 = self.user_defs; let uind0 = self.user_inds
+        let uax0 = self.user_axioms; let ucert0 = self.certified_count
+        let bm0 = self.builtin_marks.len()
+        let saved = self.save_import_state()
+        self.scopes = [ScopeFrame { is_namespace = false, name = "", opened = [], univs = [], vars = [] }]
+        self.exports = []
+        self.global_univs = []
+        self.reset_decl_state()
+        var ok_mod = true
+        for _, idid in i_decls {
+            if self.elab_decl(i_arena, idid).is_err() {
+                ok_mod = false
+                break
+            }
+        }
+        if ok_mod && self.opts.strict_mode {
+            // Fail closed if any declaration in the imported module introduced an unpermitted axiom
+            var mod_roots List[Text] = []
+            var ri Int = ud0.len()
+            while ri >= 0 && ri < self.user_decls.len() {
+                mod_roots.push(self.user_decls[ri])
+                ri = wrapping { ri + 1 }
+            }
+            if mod_roots.len() > 0 {
+                if self.ks.audit_axioms(mod_roots).is_err() {
+                    ok_mod = false
+                }
+            }
+            if ok_mod {
+                for _, ax_id in self.ks.env.axiom_decls {
+                    if !self.ks.is_axiom_permitted(ax_id) {
+                        ok_mod = false
+                        break
+                    }
+                }
+            }
+        }
+        self.restore_import_state(saved)
+        discard in_stack.pop()
+        if !ok_mod {
+            self = backup
+            cache.failed_mods.push(StdlibFailedEntry { mod_name = mod_nm, verified_deps = all_verified_subdeps })
+            return false
+        }
+        // Encode verified module slice into in-memory `.tolean` cache for instant kernel replay
+        var skip_marks List[BuiltinRangeMark] = []
+        var bi Int = bm0
+        while bi >= 0 && bi < self.builtin_marks.len() {
+            skip_marks.push(self.builtin_marks[bi])
+            bi = wrapping { bi + 1 }
+        }
+        let fn_id = self.ks.names.lookup_dotted("funext")
+        let et_id = self.ks.names.lookup_dotted("eq_true")
+        let pd_id = self.ks.names.lookup_dotted("Classical.propDecidable")
+        let bve_id = self.ks.names.lookup_dotted("BitVec.getElem_signExtend")
+        let bva_id = self.ks.names.lookup_dotted("BitVec.toInt_srem")
+        let has_quot = match fn_id { Some(id) => self.ks.env.has_decl(id) None => false }
+        let has_pe = match et_id { Some(id) => self.ks.env.has_decl(id) None => false }
+        let req_quot_mask = wrapping { (if has_quot { 1 } else { 0 }) + (if has_pe { 2 } else { 0 }) }
+        let req_cl = match pd_id { Some(id) => self.ks.env.has_decl(id) None => false }
+        let has_bve = match bve_id { Some(id) => self.ks.env.has_decl(id) None => false }
+        let has_bva = match bva_id { Some(id) => self.ks.env.has_decl(id) None => false }
+        let req_bv_lvl = if has_bva { 3 } else if has_bve { 2 } else if self.bv_prelude_loaded { 1 } else { 0 }
+        let slice = ToleanExportSlice {
+            d_start = d0, d_end = self.ks.env.decls.len(), skip_marks,
+            cls_start = cls0, cls_end = self.tc_env.classes.len(),
+            inst_start = inst0, inst_end = self.tc_env.instances.len(),
+            sm_start = sm0, sm_end = self.prelude.struct_maps.len(),
+            req_start = req0, req_end = self.rec_eq_lemmas.len(),
+            req_lin = self.lin_prelude_loaded,
+            req_bv_lvl,
+            req_quot_mask,
+            req_classical = req_cl,
+            user_decls = [], user_thms = [], user_defs = 0, user_inds = 0, user_axioms = 0,
+            certified_count = 0,
+        }
+        let mkey = fast_sha256_hex("STDLIB:" ++ mod_nm ++ ":" ++ fast_sha256_hex(imp_src))
+        match self.tolean_encode_module(mkey, slice) {
+            Ok(blob) => cache.entries.push(StdlibModEntry { mod_name = mod_nm, deps = verified_deps, key = mkey, blob })
+            Err(_) => {}
+        }
+        // Preserve target-file-only declaration counts
+        self.user_decls = ud0; self.user_thms = ut0
+        self.user_defs = udef0; self.user_inds = uind0
+        self.user_axioms = uax0; self.certified_count = ucert0
+        loaded.push(mod_nm)
+        true
+    }
+
+    /// Resolves and kernel-verifies sibling `Init.*`/`Std.*` source modules under `stdlib_root`
+    /// using `cache` (transactional CoW rollback on unparsed/unsupported stdlib dependencies).
+    pub fn load_stdlib_imports_with_cache(
+        inout self,
+        stdlib_root Text,
+        arena AstArena,
+        decls List[DeclAstId],
+        inout cache StdlibModCache,
+    ) {
+        var loaded List[Text] = []
+        var in_stack List[Text] = []
+        for _, did in decls {
+            let dn = arena.decl(did)
+            if dn.kind != DkImport { continue }
+            if dn.name.starts_with("Init.") || dn.name.starts_with("Std.") {
+                discard self.try_load_one_stdlib_mod(stdlib_root, dn.name, cache, loaded, in_stack)
+            }
+        }
+    }
+
+    /// Verifies `src` for a file on disk inside `stdlib_root`, resolving & kernel-checking
+    /// sibling `Init.*`/`Std.*` imports with `cache` before elaborating the target module.
+    pub fn verify_stdlib_file_with_cache(
+        inout self,
+        stdlib_root Text,
+        src Text,
+        inout cache StdlibModCache,
+    ) Result[FrontReport, FrontError] {
+        let (arena, decls) = Parser.parse_source(src)?
+        self.load_stdlib_imports_with_cache(stdlib_root, arena, decls, cache)
+        self.elab_file(arena, decls)
+    }
+}

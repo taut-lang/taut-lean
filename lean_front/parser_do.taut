@@ -122,11 +122,19 @@ pure fn do_collect_assigned_muts(
                 }
             }
             DsLet => {
+                if st.has_else {
+                    do_collect_assigned_muts(da, st.else_stmts, scope, out, d1)
+                }
                 if st.is_mut && st.name.len() > 0 && st.name != "_" {
                     // Shadowed inner `let mut` does not mutate outer `in_scope` binding of same name
                     var next_scope List[Text] = []
                     for _, s in scope { if s != st.name { next_scope.push(s) } }
                     scope = next_scope
+                }
+            }
+            DsBind => {
+                if st.has_else {
+                    do_collect_assigned_muts(da, st.else_stmts, scope, out, d1)
                 }
             }
             DsIf | DsIfLet => {
@@ -143,7 +151,7 @@ pure fn do_collect_assigned_muts(
                     do_collect_assigned_muts(da, arm.body, scope, out, d1)
                 }
             }
-            DsExpr | DsBind | DsReturn | DsHave => {}
+            DsExpr | DsReturn | DsHave => {}
         }
     }
 }
@@ -169,7 +177,10 @@ pure fn do_stmts_have_return(da DoArena, stmts List[Int], depth Int) Bool {
                     if do_stmts_have_return(da, arm.body, d1) { return true }
                 }
             }
-            DsExpr | DsBind | DsLet | DsAssign | DsAssignBind | DsHave => {}
+            DsBind | DsLet => {
+                if st.has_else && do_stmts_have_return(da, st.else_stmts, d1) { return true }
+            }
+            DsExpr | DsAssign | DsAssignBind | DsHave => {}
         }
     }
     false
@@ -389,7 +400,7 @@ impl Parser {
         inout out List[Int],
     ) Result[Bool, FrontError] {
         let t = self.cur()
-        // 1. `let [mut] ...` (either `←` monadic bind or `:=` pure let)
+        // 1. `let [mut] ...` (either `←` monadic bind or `:=` pure let, incl. `let pat ←/:= rhs | fallback`)
         if t.kind == KwLet {
             discard self.bump()
             var is_mut = false
@@ -397,7 +408,12 @@ impl Parser {
                 is_mut = true
                 discard self.bump()
             }
-            if self.cur().kind.match(TokLParen | TokLAngle) {
+            // Explicit non-ident pattern start (`(...)`, `⟨...⟩`, `.ctor`, `[...]`, `{...}`, `x :: xs`, `x@p`)
+            let is_direct_pat = !is_mut
+                && (self.cur().kind.match(TokLParen | TokLAngle | TokDot | TokLBracket | TokHashLBracket | TokLBrace | TokNatLit | TokStrLit)
+                || (self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore)
+                    && self.peek_at(1).kind.match(TokCons | TokAt)))
+            if is_direct_pat {
                 let pat = self.parse_pattern()?
                 let is_bind = self.eat(TokLeftArrow)
                 if !is_bind {
@@ -407,13 +423,62 @@ impl Parser {
                 self.min_col = if braced { 0 } else { t.col }
                 let rhs = self.parse_do_expr_with_lifts(da, out)?
                 self.min_col = saved_min
+                var has_fb = false
+                var fb_stmts List[Int] = []
+                if self.eat(TokPipe) {
+                    has_fb = true
+                    fb_stmts = self.parse_do_sub_block(da, t.col)?
+                }
                 var st = DoArena.mk_base(if is_bind { DsBind } else { DsLet }, t.line, t.col)
                 st.is_mut = is_mut
                 st.has_pat = true
                 st.pat = pat
                 st.expr = rhs
+                st.has_else = has_fb
+                st.else_stmts = fb_stmts
                 out.push(da.add(st))
                 return Ok(true)
+            }
+            // Speculatively check `let Ctor x ← rhs [| fb]` or `let Ctor x := rhs | fb`
+            if !is_mut && self.cur().kind.match(TokIdent | TokEscIdent) {
+                let saved_p = self.pos
+                let saved_out_len = out.len()
+                match self.parse_pattern() {
+                    Ok(pat) => {
+                        let pkind = self.arena.pat(pat).kind
+                        if pkind != PatIdent && pkind != PatWild && self.cur().kind.match(TokLeftArrow | TokColonEq) {
+                            let is_bind = self.bump().kind == TokLeftArrow
+                            let saved_min = self.min_col
+                            self.min_col = if braced { 0 } else { t.col }
+                            let rhs_res = self.parse_do_expr_with_lifts(da, out)
+                            self.min_col = saved_min
+                            match rhs_res {
+                                Ok(rhs) => {
+                                    if is_bind || self.cur().kind == TokPipe {
+                                        var has_fb = false
+                                        var fb_stmts List[Int] = []
+                                        if self.eat(TokPipe) {
+                                            has_fb = true
+                                            fb_stmts = self.parse_do_sub_block(da, t.col)?
+                                        }
+                                        var st = DoArena.mk_base(if is_bind { DsBind } else { DsLet }, t.line, t.col)
+                                        st.has_pat = true
+                                        st.pat = pat
+                                        st.expr = rhs
+                                        st.has_else = has_fb
+                                        st.else_stmts = fb_stmts
+                                        out.push(da.add(st))
+                                        return Ok(true)
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                self.pos = saved_p
+                while out.len() > saved_out_len { discard out.pop() }
             }
             let nm = if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
                 self.bump().text
@@ -438,6 +503,19 @@ impl Parser {
             self.min_col = if braced { 0 } else { t.col }
             var rhs = self.parse_do_expr_with_lifts(da, out)?
             self.min_col = saved_min
+            // Handle nullary constructor pattern with fallback: `let true ← cond | fb` / `let none := x | fb`
+            if !is_mut && let_bs.len() == 0 && !has_ty && self.eat(TokPipe) {
+                let fb_stmts = self.parse_do_sub_block(da, t.col)?
+                let pat = self.arena.add_pat(PatNode { kind = PatIdent, name = nm, int_val = 0, sub_pats = [], line = t.line, col = t.col })
+                var st = DoArena.mk_base(if is_bind { DsBind } else { DsLet }, t.line, t.col)
+                st.has_pat = true
+                st.pat = pat
+                st.expr = rhs
+                st.has_else = true
+                st.else_stmts = fb_stmts
+                out.push(da.add(st))
+                return Ok(true)
+            }
             if let_bs.len() > 0 {
                 if has_ty {
                     var ft = AstArena.mk_term_base(TmForall, t.line, t.col)
@@ -508,8 +586,20 @@ impl Parser {
             discard self.bump()
             if self.eat(KwLet) {
                 let pat = self.parse_pattern()?
-                discard self.expect(TokColonEq, "`:=` in `if let`")?
-                let scrut = self.parse_do_expr_with_lifts(da, out)?
+                let is_bind_scrut = self.eat(TokLeftArrow)
+                if !is_bind_scrut {
+                    discard self.expect(TokColonEq, "`:=` or `←` in `if let`")?
+                }
+                var scrut = self.parse_do_expr_with_lifts(da, out)?
+                if is_bind_scrut {
+                    let lnm = "_dlil_" ++ text.from_int(t.line) ++ "_" ++ text.from_int(out.len())
+                    var bs = DoArena.mk_base(DsBind, t.line, t.col)
+                    bs.name = lnm; bs.expr = scrut
+                    out.push(da.add(bs))
+                    var id_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                    id_nd.text_val = lnm
+                    scrut = self.arena.add_term(id_nd)
+                }
                 discard self.expect(KwThen, "`then` in `if let`")?
                 let th_stmts = self.parse_do_sub_block(da, t.col)?
                 var has_else = false
@@ -536,7 +626,19 @@ impl Parser {
                 h_nm = self.bump().text
                 discard self.bump()
             }
-            let cond = self.parse_do_expr_with_lifts(da, out)?
+            var cond = TermId.from(0)
+            if self.eat(TokLeftArrow) {
+                let rhs_c = self.parse_do_expr_with_lifts(da, out)?
+                let lnm = "_dli_" ++ text.from_int(t.line) ++ "_" ++ text.from_int(out.len())
+                var bs = DoArena.mk_base(DsBind, t.line, t.col)
+                bs.name = lnm; bs.expr = rhs_c
+                out.push(da.add(bs))
+                var id_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                id_nd.text_val = lnm
+                cond = self.arena.add_term(id_nd)
+            } else {
+                cond = self.parse_do_expr_with_lifts(da, out)?
+            }
             discard self.expect(KwThen, "`then` in `do` `if`")?
             let th_stmts = self.parse_do_sub_block(da, t.col)?
             var has_else = false
@@ -556,14 +658,24 @@ impl Parser {
             out.push(da.add(st))
             return Ok(true)
         }
-        // 5. `unless cond do do_block`
+        // 5. `unless [←] cond do do_block`
         if t.kind == TokIdent && t.text == "unless" {
             discard self.bump()
             let saved_sdo = self.stop_at_do
             self.stop_at_do = true
+            let is_bind_u = self.eat(TokLeftArrow)
             let cond_res = self.parse_do_expr_with_lifts(da, out)
             self.stop_at_do = saved_sdo
-            let cond = cond_res?
+            var cond = cond_res?
+            if is_bind_u {
+                let lnm = "_dlu_" ++ text.from_int(t.line) ++ "_" ++ text.from_int(out.len())
+                var bs = DoArena.mk_base(DsBind, t.line, t.col)
+                bs.name = lnm; bs.expr = cond
+                out.push(da.add(bs))
+                var id_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                id_nd.text_val = lnm
+                cond = self.arena.add_term(id_nd)
+            }
             if !(self.cur().kind == TokIdent && self.cur().text == "do") {
                 return Err(self.err_here("expected `do` after `unless` condition"))
             }
@@ -575,9 +687,13 @@ impl Parser {
             out.push(da.add(st))
             return Ok(true)
         }
-        // 6. `for pat in col do do_block`
+        // 6. `for [h :] pat in col do do_block`
         if t.kind == TokIdent && t.text == "for" {
             discard self.bump()
+            if self.cur().kind.match(TokIdent | TokEscIdent) && self.peek_at(1).kind == TokColon {
+                discard self.bump()
+                discard self.bump()
+            }
             let pat = self.parse_pattern()?
             discard self.expect(KwIn, "`in` in `for` loop")?
             let saved_sdo = self.stop_at_do
@@ -745,15 +861,29 @@ impl Parser {
                 self.mk_do_bind(st.expr, "_", false, TermId.from(0), rest, st.line, st.col)
             }
             DsBind => {
-                if is_last && join_muts.is_none() && for_yield_muts.is_none() {
+                if !st.has_else && is_last && join_muts.is_none() && for_yield_muts.is_none() {
                     return st.expr
                 }
                 let rest = self.desugar_do_stmts(da, stmts, next_idx, muts, join_muts, for_yield_muts, for_has_ret)
                 if st.has_pat {
                     let tmp = "_db_" ++ text.from_int(st.line) ++ "_" ++ text.from_int(st.col)
+                    var alts List[MatchAlt] = [MatchAlt { pats = [st.pat], rhs = rest }]
+                    if st.has_else {
+                        let else_e = self.desugar_do_stmts(
+                            da,
+                            st.else_stmts,
+                            0,
+                            muts,
+                            join_muts,
+                            for_yield_muts,
+                            for_has_ret
+                        )
+                        let wp = self.arena.add_pat(PatNode { kind = PatWild, name = "_", int_val = 0, sub_pats = [], line = st.line, col = st.col })
+                        alts.push(MatchAlt { pats = [wp], rhs = else_e })
+                    }
                     var mnd = AstArena.mk_term_base(TmMatch, st.line, st.col)
                     mnd.args = [self.mk_do_ident(tmp, st.line, st.col)]
-                    mnd.match_alts = [MatchAlt { pats = [st.pat], rhs = rest }]
+                    mnd.match_alts = alts
                     let mbody = self.arena.add_term(mnd)
                     return self.mk_do_bind(st.expr, tmp, false, TermId.from(0), mbody, st.line, st.col)
                 }
@@ -766,9 +896,23 @@ impl Parser {
                 }
                 let rest = self.desugar_do_stmts(da, stmts, next_idx, next_muts, join_muts, for_yield_muts, for_has_ret)
                 if st.has_pat {
+                    var alts List[MatchAlt] = [MatchAlt { pats = [st.pat], rhs = rest }]
+                    if st.has_else {
+                        let else_e = self.desugar_do_stmts(
+                            da,
+                            st.else_stmts,
+                            0,
+                            muts,
+                            join_muts,
+                            for_yield_muts,
+                            for_has_ret
+                        )
+                        let wp = self.arena.add_pat(PatNode { kind = PatWild, name = "_", int_val = 0, sub_pats = [], line = st.line, col = st.col })
+                        alts.push(MatchAlt { pats = [wp], rhs = else_e })
+                    }
                     var mnd = AstArena.mk_term_base(TmMatch, st.line, st.col)
                     mnd.args = [st.expr]
-                    mnd.match_alts = [MatchAlt { pats = [st.pat], rhs = rest }]
+                    mnd.match_alts = alts
                     return self.arena.add_term(mnd)
                 }
                 var ln = AstArena.mk_term_base(TmLet, st.line, st.col)

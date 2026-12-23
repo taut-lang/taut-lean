@@ -1,0 +1,769 @@
+// lean_front/elab_ind_helpers.taut
+// Spec-faithful Lean 4 `variable` Telescope Scoping, Header `autoImplicit` Inference,
+// Level-Metavariable Finalization, Self-Inductive Level Patching & On-Demand `injEq`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, KernelState}
+import taut_lean.lean_meta.{MVarId, LMVarId}
+
+pure fn expr_mentions_fvar(ks KernelState, e ExprId, target FVarId, depth Int) Bool {
+    if depth > 64 { return false }
+    let nd = ks.exprs.node(e)
+    let d1 = wrapping { depth + 1 }
+    match nd.tag {
+        FVar => FVarId.from(nd.a.as(Int)) == target
+        App | Lam | ForallE =>
+        expr_mentions_fvar(ks, ExprId.from(nd.a.as(Int)), target, d1)
+            || expr_mentions_fvar(ks, ExprId.from(nd.b.as(Int)), target, d1)
+        LetE =>
+        expr_mentions_fvar(ks, ExprId.from(nd.a.as(Int)), target, d1)
+            || expr_mentions_fvar(ks, ExprId.from(nd.b.as(Int)), target, d1)
+            || expr_mentions_fvar(ks, ExprId.from(nd.c.as(Int)), target, d1)
+        Proj => expr_mentions_fvar(ks, ExprId.from(nd.a.as(Int)), target, d1)
+        _ => false
+    }
+}
+
+pure fn patch_const_levels_rec(
+    inout ks KernelState,
+    e ExprId,
+    target_nm NameId,
+    new_lvls List[LevelId],
+    depth Int,
+) ExprId {
+    if depth > 64 { return e }
+    let nd = ks.exprs.node(e)
+    let d1 = wrapping { depth + 1 }
+    match nd.tag {
+        Const => if NameId.from(nd.a.as(Int)) == target_nm {
+            ks.exprs.mk_const(target_nm, new_lvls, ks.levels)
+        } else {
+            e
+        }
+        App => {
+            let f = ExprId.from(nd.a.as(Int))
+            let a = ExprId.from(nd.b.as(Int))
+            let nf = patch_const_levels_rec(ks, f, target_nm, new_lvls, d1)
+            let na = patch_const_levels_rec(ks, a, target_nm, new_lvls, d1)
+            if nf == f && na == a { e } else { ks.exprs.mk_app(nf, na) }
+        }
+        Lam => {
+            let dom = ExprId.from(nd.a.as(Int))
+            let bod = ExprId.from(nd.b.as(Int))
+            let ndom = patch_const_levels_rec(ks, dom, target_nm, new_lvls, d1)
+            let nbod = patch_const_levels_rec(ks, bod, target_nm, new_lvls, d1)
+            if ndom == dom && nbod == bod {
+                e
+            } else {
+                ks.exprs.mk_lam(NameId.from(nd.c.as(Int)), ndom, nbod, ks.exprs.binder_info(e))
+            }
+        }
+        ForallE => {
+            let dom = ExprId.from(nd.a.as(Int))
+            let bod = ExprId.from(nd.b.as(Int))
+            let ndom = patch_const_levels_rec(ks, dom, target_nm, new_lvls, d1)
+            let nbod = patch_const_levels_rec(ks, bod, target_nm, new_lvls, d1)
+            if ndom == dom && nbod == bod {
+                e
+            } else {
+                ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), ndom, nbod, ks.exprs.binder_info(e))
+            }
+        }
+        LetE => {
+            let ty = ExprId.from(nd.a.as(Int))
+            let val = ExprId.from(nd.b.as(Int))
+            let bod = ExprId.from(nd.c.as(Int))
+            let nty = patch_const_levels_rec(ks, ty, target_nm, new_lvls, d1)
+            let nval = patch_const_levels_rec(ks, val, target_nm, new_lvls, d1)
+            let nbod = patch_const_levels_rec(ks, bod, target_nm, new_lvls, d1)
+            let l_nm_i = nd.d.as(Int)
+            if nty == ty && nval == val && nbod == bod {
+                e
+            } else {
+                ks.exprs.mk_let(
+                    NameId.from(if l_nm_i >= 0 { l_nm_i } else { 0 }),
+                    nty,
+                    nval,
+                    nbod,
+                    ks.exprs.is_nondep(e),
+                )
+            }
+        }
+        Proj => {
+            let inner = ExprId.from(nd.a.as(Int))
+            let ninner = patch_const_levels_rec(ks, inner, target_nm, new_lvls, d1)
+            let p_nm_i = nd.b.as(Int)
+            let p_idx = nd.c.as(Int)
+            if ninner == inner {
+                e
+            } else {
+                ks.exprs.mk_proj(
+                    NameId.from(if p_nm_i >= 0 { p_nm_i } else { 0 }),
+                    if p_idx >= 0 { p_idx } else { 0 },
+                    ninner,
+                )
+            }
+        }
+        _ => e
+    }
+}
+
+pure fn decl_mentions_ident(arena AstArena, dn DeclNode, name Text) Bool {
+    if dn.has_ty && arena.term_mentions_ident(dn.ty, name, 0) { return true }
+    if dn.has_val && arena.term_mentions_ident(dn.val, name, 0) { return true }
+    if dn.has_term_by && arena.term_mentions_ident(dn.term_by, name, 0) { return true }
+    for _, bid in dn.binders {
+        let bn = arena.binder(bid)
+        if bn.has_ty && arena.term_mentions_ident(bn.ty, name, 0) { return true }
+    }
+    for _, et in dn.extends_terms {
+        if arena.term_mentions_ident(et, name, 0) { return true }
+    }
+    for _, fl in dn.fields {
+        if arena.term_mentions_ident(fl.ty, name, 0) { return true }
+    }
+    for _, c in dn.ctors {
+        for _, cbid in c.binders {
+            let cbn = arena.binder(cbid)
+            if cbn.has_ty && arena.term_mentions_ident(cbn.ty, name, 0) { return true }
+        }
+        if c.has_ty && arena.term_mentions_ident(c.ty, name, 0) { return true }
+    }
+    for _, si in dn.struct_inits {
+        if arena.term_mentions_ident(si.val, name, 0) { return true }
+    }
+    for _, alt in dn.eq_alts {
+        if arena.term_mentions_ident(alt.rhs, name, 0) { return true }
+    }
+    false
+}
+
+pure fn text_in_list(xs List[Text], target Text) Bool {
+    for _, x in xs { if x == target { return true } }
+    false
+}
+
+impl Elaborator {
+    /// Promotes unconstrained `Sort _`/`Type _` holes to fresh universe parameters and defaults
+    /// any remaining unassigned non-hole universe metavariables to `Level.zero`.
+    pub pure fn finalize_all_lmvars(inout self) {
+        var i = 0
+        while i < self.mctx.lmvar_names.len() {
+            let lid = LMVarId.from(if i >= 0 { i } else { 0 })
+            if !self.mctx.is_lmvar_assigned(lid) {
+                if self.is_hole_lmvar(lid) {
+                    let up = self.alloc_fresh_lparam()
+                    let pl = self.ks.levels.mk_param(up)
+                    discard self.mctx.assign_lmvar(self.ks, lid, pl)
+                } else {
+                    let z = self.ks.levels.zero()
+                    discard self.mctx.assign_lmvar(self.ks, lid, z)
+                }
+            }
+            i = wrapping { i + 1 }
+        }
+    }
+
+    /// Flattens in-scope `VarBinding`s across all active scopes, applying `variable {α}` binder-info
+    /// updates in-place so declaration order is preserved.
+    pure fn collect_active_scope_vars(self) List[VarBinding] {
+        var out List[VarBinding] = []
+        for _, sc in self.scopes {
+            for _, vb in sc.vars {
+                var replaced = false
+                if !vb.name.starts_with("_var_inst_") {
+                    for oi, ex in out {
+                        if ex.name == vb.name {
+                            out[oi] = vb
+                            replaced = true
+                            break
+                        }
+                    }
+                }
+                if !replaced { out.push(vb) }
+            }
+        }
+        out
+    }
+
+    /// Instantiates a `VarBinding.ty` against a table of already-pushed `(name -> fve)` bindings.
+    pure fn instantiate_var_binding_ty(
+        inout self,
+        vb VarBinding,
+        pushed_names List[Text],
+        pushed_fves List[ExprId],
+    ) ExprId {
+        if vb.dep_names.len() == 0 { return vb.ty }
+        var subst List[ExprId] = []
+        for _, dn in vb.dep_names {
+            var found = ExprId.from(0)
+            var idx = wrapping { pushed_names.len() - 1 }
+            while idx >= 0 {
+                if pushed_names[idx] == dn {
+                    found = pushed_fves[idx]
+                    break
+                }
+                idx = wrapping { idx - 1 }
+            }
+            subst.push(found)
+        }
+        self.ks.exprs.instantiate_rev(vb.ty, subst)
+    }
+
+    /// Elaborates `variable ...` sequentially so later binders in the same command (e.g.
+    /// `variable (α : Type u) [LE α] {a b : α}`) and later `variable` commands can depend on
+    /// earlier ones, and `variable {α}` updates binder info without re-declaring `α`.
+    pub pure fn elab_variable_decl(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        self.reset_decl_state()
+        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
+        let existing = self.collect_active_scope_vars()
+        var active_names List[Text] = []
+        var active_fvs List[FVarId] = []
+        var active_fves List[ExprId] = []
+        for _, evb in existing {
+            for _, up in evb.u_params {
+                if !name_in_lps(self.active_lparams, up) { self.active_lparams.push(up) }
+            }
+            let ety = self.instantiate_var_binding_ty(evb, active_names, active_fves)
+            let fv = self.push_local_bi(evb.name, ety, evb.bi)
+            active_names.push(evb.name)
+            active_fvs.push(fv)
+            active_fves.push(self.ks.exprs.mk_fvar(fv))
+        }
+        let top = wrapping { self.scopes.len() - 1 }
+        var anon_inst_idx Int = existing.len()
+        for _, bid in dn.binders {
+            let bn = arena.binder(bid)
+            if !bn.has_ty {
+                for _, vnm in bn.names {
+                    var found_evb Option[VarBinding] = None
+                    for _, evb in existing {
+                        if evb.name == vnm { found_evb = Some(evb) }
+                    }
+                    match found_evb {
+                        Some(prev) => {
+                            self.scopes[top].vars.push(VarBinding {
+                                    name = prev.name, ty = prev.ty, dep_names = prev.dep_names,
+                                    u_params = prev.u_params, bi = bn.bi,
+                            })
+                        }
+                        None => {
+                            let up = self.alloc_fresh_lparam()
+                            let pl = self.ks.levels.mk_param(up)
+                            let su = self.ks.levels.mk_succ(pl)
+                            let s_ty = self.ks.exprs.mk_sort(su, self.ks.levels)
+                            let fv = self.push_local_bi(vnm, s_ty, bn.bi)
+                            active_names.push(vnm); active_fvs.push(fv); active_fves.push(self.ks.exprs.mk_fvar(fv))
+                            self.scopes[top].vars.push(VarBinding {
+                                    name = vnm, ty = s_ty, dep_names = [], u_params = [up], bi = bn.bi,
+                            })
+                        }
+                    }
+                }
+                continue
+            }
+            // Lean 4 `autoImplicit` inside `variable` binders (e.g. `variable [Hashable α] [DecidableEq α]`)
+            var var_auto_cands List[Text] = []
+            arena.collect_free_idents(bn.ty, active_names, var_auto_cands, 0)
+            var auto_nms List[Text] = []
+            var auto_fvs List[FVarId] = []
+            var auto_mvs List[MVarId] = []
+            var auto_ty_es List[ExprId] = []
+            let anon_v = self.ks.names.anon()
+            for _, cand in var_auto_cands {
+                if is_auto_implicit_name(cand)
+                    && self.find_local(cand).is_none()
+                    && self.resolve_const_name(cand).is_none()
+                {
+                    let (_, u_id) = self.mctx.mk_lmvar(self.ks)
+                    let s_ty = self.ks.exprs.mk_sort(u_id, self.ks.levels)
+                    let lc_m = self.build_lctx_named()
+                    let (tm_id, tm_e) = self.mctx.mk_mvar(self.ks, anon_v, lc_m, s_ty)
+                    let afv = self.push_local_bi(cand, tm_e, Implicit)
+                    auto_nms.push(cand); auto_fvs.push(afv); auto_mvs.push(tm_id); auto_ty_es.push(tm_e)
+                    active_names.push(cand); active_fvs.push(afv); active_fves.push(self.ks.exprs.mk_fvar(afv))
+                }
+            }
+            let (te0, _) = self.elab_term(arena, bn.ty, None)?
+            discard self.solve_pending_insts()?
+            discard self.default_pending_ofnat_insts()?
+            // Default any still-unassigned autoImplicit type mvar to `Type u_fresh` before finalizing
+            for _, amv in auto_mvs {
+                if !self.mctx.is_mvar_assigned(amv) {
+                    let up_a = self.alloc_fresh_lparam()
+                    let pl_a = self.ks.levels.mk_param(up_a)
+                    let su_a = self.ks.levels.mk_succ(pl_a)
+                    let sort_a = self.ks.exprs.mk_sort(su_a, self.ks.levels)
+                    discard self.mctx.assign_mvar(self.ks, amv, sort_a)
+                }
+            }
+            let bty = self.finalize_decl_expr(te0, bn.line, bn.col)?
+            for ai, anm in auto_nms {
+                let aty = self.finalize_decl_expr(auto_ty_es[ai], bn.line, bn.col)?
+                var a_ups List[NameId] = []
+                for _, lp in self.active_lparams {
+                    if !self.ks.exprs.all_lparams_defined(aty, a_ups, self.ks.levels) {
+                        a_ups.push(lp)
+                    }
+                }
+                if !self.ks.exprs.all_lparams_defined(aty, a_ups, self.ks.levels) {
+                    a_ups = self.active_lparams
+                }
+                self.scopes[top].vars.push(VarBinding {
+                        name = anm, ty = aty, dep_names = [], u_params = a_ups, bi = Implicit,
+                })
+            }
+            var dep_names List[Text] = []
+            var dep_fvs List[FVarId] = []
+            for ai, afv in active_fvs {
+                if expr_mentions_fvar(self.ks, bty, afv, 0) {
+                    dep_names.push(active_names[ai])
+                    dep_fvs.push(afv)
+                }
+            }
+            let ty_abs = if dep_fvs.len() > 0 { self.ks.exprs.abstract_fvars(bty, dep_fvs) } else { bty }
+            var u_params List[NameId] = []
+            for _, lp in self.active_lparams {
+                if !self.ks.exprs.all_lparams_defined(ty_abs, u_params, self.ks.levels) {
+                    // Add used active_lparams conservatively
+                    u_params.push(lp)
+                }
+            }
+            // Ensure `u_params` contains every level param occurring in `ty_abs`
+            if !self.ks.exprs.all_lparams_defined(ty_abs, u_params, self.ks.levels) {
+                u_params = self.active_lparams
+            }
+            for _, raw_nm in bn.names {
+                let vnm = if raw_nm == "_" || raw_nm == "_inst" || raw_nm.len() == 0 {
+                    anon_inst_idx = wrapping { anon_inst_idx + 1 }
+                    "_var_inst_" ++ text.from_int(anon_inst_idx)
+                } else {
+                    raw_nm
+                }
+                let fv = self.push_local_bi(vnm, bty, bn.bi)
+                active_names.push(vnm); active_fvs.push(fv); active_fves.push(self.ks.exprs.mk_fvar(fv))
+                self.scopes[top].vars.push(VarBinding {
+                        name = vnm, ty = ty_abs, dep_names, u_params, bi = bn.bi,
+                })
+            }
+        }
+        Ok(true)
+    }
+
+    /// Auto-includes in-scope `variable` binders referenced by `dn` (transitively closing over
+    /// dependent types and `[Inst]` typeclass variables whose parameter vars are included).
+    pub pure fn push_scope_vars_for_decl(
+        inout self,
+        arena AstArena,
+        dn DeclNode,
+        inout fvs List[FVarId],
+        inout nms List[NameId],
+        inout tys List[ExprId],
+        inout bis List[BinderInfo],
+    ) {
+        let all_vars = self.collect_active_scope_vars()
+        if all_vars.len() == 0 { return }
+        var shadowed List[Text] = []
+        for _, dbid in dn.binders {
+            for _, dnm in arena.binder(dbid).names { shadowed.push(dnm) }
+        }
+        var inc List[Bool] = []
+        for _, vb in all_vars {
+            let is_sh = text_in_list(shadowed, vb.name)
+            inc.push(!is_sh && !vb.name.starts_with("_var_inst_") && decl_mentions_ident(arena, dn, vb.name))
+        }
+        // Transitive closure over dependent variable types and `[Inst]` binders
+        var changed = true
+        var guard = 0
+        while changed && guard < 32 {
+            changed = false
+            guard = wrapping { guard + 1 }
+            for i, vb in all_vars {
+                if inc[i] {
+                    for _, dep in vb.dep_names {
+                        for j, vb2 in all_vars {
+                            if vb2.name == dep && !inc[j] && !text_in_list(shadowed, vb2.name) {
+                                inc[j] = true
+                                changed = true
+                            }
+                        }
+                    }
+                } else if vb.bi == InstImplicit && vb.dep_names.len() > 0 && !text_in_list(shadowed, vb.name) {
+                    var all_deps = true
+                    for _, dep in vb.dep_names {
+                        var dep_ok = false
+                        for j, vb2 in all_vars {
+                            if vb2.name == dep && inc[j] {
+                                dep_ok = true
+                                break
+                            }
+                        }
+                        if !dep_ok {
+                            all_deps = false
+                            break
+                        }
+                    }
+                    if all_deps {
+                        inc[i] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        var pushed_names List[Text] = []
+        var pushed_fves List[ExprId] = []
+        for i, vb in all_vars {
+            if !inc[i] { continue }
+            for _, up in vb.u_params {
+                if !name_in_lps(self.active_lparams, up) { self.active_lparams.push(up) }
+            }
+            let ty_inst = self.instantiate_var_binding_ty(vb, pushed_names, pushed_fves)
+            let fv = self.push_local_bi(vb.name, ty_inst, vb.bi)
+            let fve = self.ks.exprs.mk_fvar(fv)
+            pushed_names.push(vb.name)
+            pushed_fves.push(fve)
+            fvs.push(fv); nms.push(self.ks.names.intern_dotted(vb.name)); tys.push(ty_inst); bis.push(vb.bi)
+        }
+    }
+
+    /// Lean 4 `autoImplicit`: allocates fresh `?T : Sort ?u` type metavariables (instead of
+    /// hardcoded `Type 0`) for unbound single-letter/Greek variables in declaration headers.
+    pub pure fn push_header_auto_implicits(
+        inout self,
+        arena AstArena,
+        dn DeclNode,
+        extra_bound List[Text],
+        inout unann_mvars List[MVarId],
+        inout fvs List[FVarId],
+        inout nms List[NameId],
+        inout tys List[ExprId],
+        inout bis List[BinderInfo],
+    ) {
+        var sig_bound List[Text] = []
+        for _, lv in self.local_vars { sig_bound.push(lv.name) }
+        for _, eb in extra_bound { sig_bound.push(eb) }
+        var auto_cands List[Text] = []
+        for _, dbid in dn.binders {
+            let dbn = arena.binder(dbid)
+            if dbn.has_ty { arena.collect_free_idents(dbn.ty, sig_bound, auto_cands, 0) }
+            for _, dnm in dbn.names { sig_bound.push(dnm) }
+        }
+        if dn.has_ty { arena.collect_free_idents(dn.ty, sig_bound, auto_cands, 0) }
+        for _, et in dn.extends_terms { arena.collect_free_idents(et, sig_bound, auto_cands, 0) }
+        let anon = self.ks.names.anon()
+        for _, cand in auto_cands {
+            if is_auto_implicit_name(cand)
+                && self.find_local(cand).is_none()
+                && self.resolve_const_name(cand).is_none()
+            {
+                let (_, u_id) = self.mctx.mk_lmvar(self.ks)
+                let s_ty = self.ks.exprs.mk_sort(u_id, self.ks.levels)
+                let lc_m = self.build_lctx_named()
+                let (tm_id, tm_e) = self.mctx.mk_mvar(self.ks, anon, lc_m, s_ty)
+                unann_mvars.push(tm_id)
+                let fv = self.push_local_bi(cand, tm_e, Implicit)
+                fvs.push(fv); nms.push(self.ks.names.intern_dotted(cand)); tys.push(tm_e); bis.push(Implicit)
+            }
+        }
+    }
+
+    /// Patches recursive self-inductive constant applications when constructor elaboration
+    /// promotes additional universe level parameters onto the inductive declaration.
+    pub pure fn patch_ctor_self_ind_levels(
+        inout self,
+        ind_nm NameId,
+        new_lvls List[LevelId],
+        inout ctors List[CtorSpec],
+    ) {
+        for ci, c in ctors {
+            var nflds List[FieldSpec] = []
+            for _, fl in c.fields {
+                let nty = patch_const_levels_rec(self.ks, fl.ty, ind_nm, new_lvls, 0)
+                var nridx List[ExprId] = []
+                for _, ri in fl.rec_idx {
+                    nridx.push(patch_const_levels_rec(self.ks, ri, ind_nm, new_lvls, 0))
+                }
+                nflds.push(FieldSpec {
+                        name = fl.name, ty = nty, fv = fl.fv, bi = fl.bi, is_prop = fl.is_prop,
+                        is_rec = fl.is_rec, rec_target = fl.rec_target, rec_idx = nridx,
+                })
+            }
+            var nret List[ExprId] = []
+            for _, r in c.ret_idx {
+                nret.push(patch_const_levels_rec(self.ks, r, ind_nm, new_lvls, 0))
+            }
+            ctors[ci] = CtorSpec { name = c.name, fields = nflds, ret_idx = nret }
+        }
+    }
+
+    /// Synthesizes `<T>.<ctor>.injEq` (`(ctor a... = ctor b...) = (a_1 = b_1 ∧ ...)`) on demand
+    /// from the already-verified 0-axiom `<T>.<ctor>.inj` theorem via `propext` + `Iff.intro`.
+    pub pure fn try_synth_ctor_inj_eq(inout self, raw Text) Option[NameId] {
+        if !raw.ends_with(".injEq") || raw.len() <= 6 { return None }
+        let base_end = raw.len() - 6
+        let base = raw.slice(0, base_end)
+        let inj_nm = match self.resolve_const_name(base ++ ".inj") {
+            Some(nm) => nm
+            None => return None
+        }
+        let inj_str = self.ks.names.format(inj_nm)
+        if !inj_str.ends_with(".inj") || inj_str.len() <= 4 { return None }
+        let ctor_end = inj_str.len() - 4
+        let ctor_str = inj_str.slice(0, ctor_end)
+        let eq_name_str = ctor_str ++ ".injEq"
+        let eq_nm = self.ks.names.intern_dotted(eq_name_str)
+        if self.ks.env.has_decl(eq_nm) { return Some(eq_nm) }
+        if self.ensure_propext().is_err() { return None }
+        let inj_idx = self.ks.env.lookup_idx(inj_nm)
+        if inj_idx < 0 { return None }
+        let inj_decl = self.ks.env.get_decl(inj_idx)
+        let saved_lctx = self.ks.lctx
+        let saved_lps = self.ks.active_lparams
+        self.ks.reset_per_decl()
+        self.ks.active_lparams = inj_decl.level_params
+        let lvls = self.ks.make_param_levels(inj_decl.level_params)
+        let inj_c = self.ks.exprs.mk_const(inj_nm, lvls, self.ks.levels)
+        // Peel all binders of `inj_decl.ty` up to the final `h : lhs = rhs -> rhs_prop`
+        var cur = inj_decl.ty
+        var fvs List[FVarId] = []; var fves List[ExprId] = []
+        var nms List[NameId] = []; var tys List[ExprId] = []; var bis List[BinderInfo] = []
+        var guard = 0
+        while guard < 64 && self.ks.exprs.node(cur).tag == ForallE {
+            let nd = self.ks.exprs.node(cur)
+            let dom = ExprId.from(nd.a.as(Int))
+            let bod = ExprId.from(nd.b.as(Int))
+            if self.ks.exprs.node(bod).tag != ForallE {
+                // Final arrow `h : (ctor a... = ctor b...) -> conj_eq`
+                let p_lhs = dom
+                let p_rhs = bod
+                let h_fv = self.ks.lctx.push_decl(p_lhs)
+                let h_e = self.ks.exprs.mk_fvar(h_fv)
+                let inj_app = self.ks.exprs.mk_apps(inj_c, fves)
+                let mp_body = self.ks.exprs.mk_app(inj_app, h_e)
+                let mp = IndBuilder.wrap_lam(self.ks, [h_fv], [self.ks.names.anon()], [p_lhs], [Default], mp_body)
+                // Build `mpr : conj_eq -> (ctor a... = ctor b...)` for 1-field constructors cleanly via `Eq.rec`
+                let (lh, largs) = self.ks.exprs.unwind_app(p_lhs)
+                let (rh, rargs) = self.ks.exprs.unwind_app(p_rhs)
+                let lh_nd = self.ks.exprs.node(lh)
+                let rh_nd = self.ks.exprs.node(rh)
+                let lh_a = lh_nd.a.as(Int)
+                let rh_a = rh_nd.a.as(Int)
+                if largs.len() == 3 && rargs.len() == 3
+                    && lh_nd.tag == Const && lh_a >= 0 && NameId.from(lh_a) == self.ks.wk.eq_ty
+                    && rh_nd.tag == Const && rh_a >= 0 && NameId.from(rh_a) == self.ks.wk.eq_ty
+                {
+                    // Single field: `p_lhs` is `Eq T (ctor p... a) (ctor p... b)`, `p_rhs` is `Eq F a b`
+                    let u_t = self.ks.exprs.const_levels(lh)[0]
+                    let u_f = self.ks.exprs.const_levels(rh)[0]
+                    let ctor_nm = self.ks.names.intern_dotted(ctor_str)
+                    let ctor_c = self.ks.exprs.mk_const(ctor_nm, lvls, self.ks.levels)
+                    let (_, c_args_l) = self.ks.exprs.unwind_app(largs[1])
+                    if c_args_l.len() >= 1 {
+                        var pref_args List[ExprId] = []
+                        var k = 0
+                        while k < wrapping { c_args_l.len() - 1 } {
+                            pref_args.push(c_args_l[k])
+                            k = wrapping { k + 1 }
+                        }
+                        let fn_e = self.ks.exprs.mk_apps(ctor_c, pref_args)
+                        let hr_fv = self.ks.lctx.push_decl(p_rhs)
+                        let hr_e = self.ks.exprs.mk_fvar(hr_fv)
+                        let ca_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("congrArg"),
+                            [u_f, u_t],
+                            self.ks.levels
+                        )
+                        let mpr_body = self.ks.exprs.mk_apps(ca_c, [rargs[0], largs[0], rargs[1], rargs[2], fn_e, hr_e])
+                        let mpr = IndBuilder.wrap_lam(
+                            self.ks,
+                            [hr_fv],
+                            [self.ks.names.anon()],
+                            [p_rhs],
+                            [Default],
+                            mpr_body
+                        )
+                        let iff_intro = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.intro"))
+                        let iff_pf = self.ks.exprs.mk_apps(iff_intro, [p_lhs, p_rhs, mp, mpr])
+                        let pext = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("propext"))
+                        let eq_pf = self.ks.exprs.mk_apps(pext, [p_lhs, p_rhs, iff_pf])
+                        let prop_e = self.ks.exprs.mk_sort(self.ks.levels.zero(), self.ks.levels)
+                        let eq_prop = self.ks.exprs.mk_const(
+                            self.ks.wk.eq_ty,
+                            [self.ks.levels.mk_nat(1)],
+                            self.ks.levels
+                        )
+                        let res_ty = self.ks.exprs.mk_apps(eq_prop, [prop_e, p_lhs, p_rhs])
+                        let full_ty = IndBuilder.wrap_forall(self.ks, fvs, nms, tys, bis, res_ty)
+                        let full_val = IndBuilder.wrap_lam(self.ks, fvs, nms, tys, bis, eq_pf)
+                        let reg = IndBuilder.register_thm(
+                            self.ks,
+                            eq_name_str,
+                            inj_decl.level_params,
+                            full_ty,
+                            full_val
+                        )
+                        self.ks.lctx = saved_lctx
+                        self.ks.active_lparams = saved_lps
+                        if reg.is_ok() { return Some(eq_nm) }
+                        return None
+                    }
+                }
+                break
+            }
+            let fv = self.ks.lctx.push_decl(dom); let fve = self.ks.exprs.mk_fvar(fv)
+            fvs.push(fv); fves.push(fve); nms.push(NameId.from(nd.c.as(Int)))
+            tys.push(dom); bis.push(self.ks.exprs.binder_info(cur))
+            cur = self.ks.exprs.instantiate1(bod, fve)
+            guard = wrapping { guard + 1 }
+        }
+        self.ks.lctx = saved_lctx
+        self.ks.active_lparams = saved_lps
+        None
+    }
+
+    /// Returns true if an inductive's explicit result signature ends in `Type _` or `Sort _`,
+    /// meaning Lean 4 infers the result universe from the maximum of its constructor fields.
+    pub pure fn inductive_ty_ends_in_sort_hole(arena AstArena, tid TermId, depth Int) Bool {
+        if depth > 32 { return false }
+        let nd = arena.term(tid)
+        if nd.kind == TmSort {
+            nd.text_val == "_"
+        } else if nd.kind == TmArrow {
+            Elaborator.inductive_ty_ends_in_sort_hole(arena, nd.b, wrapping { depth + 1 })
+        } else if nd.kind == TmForall {
+            Elaborator.inductive_ty_ends_in_sort_hole(arena, nd.a, wrapping { depth + 1 })
+        } else {
+            false
+        }
+    }
+
+    /// Elaborates and kernel-verifies explicit structure/class field default values (`field : T := val`)
+    /// into 0-axiom `<Struct>._default_<field>` definitions. Skips `by ...` autoParam defaults that
+    /// depend on concrete instance sites; never bypasses kernel checking.
+    pub pure fn register_struct_field_defaults(
+        inout self,
+        arena AstArena,
+        full_name Text,
+        struct_lps List[NameId],
+        params List[ParamSpec],
+        fields List[FieldSpec],
+        n_extends Int,
+        decl_fields List[FieldDeclAst],
+    ) {
+        for fi_rel, fl in decl_fields {
+            if !fl.has_default { continue }
+            if arena.term(fl.default_val).kind == TmBy { continue }
+            let abs_fi = wrapping { n_extends + fi_rel }
+            if abs_fi < 0 || abs_fi >= fields.len() { continue }
+            let snap_mctx = self.mctx
+            let snap_lctx = self.ks.lctx
+            let snap_lps = self.active_lparams
+            let snap_locals = self.local_vars
+            let snap_insts = self.pending_insts
+            let snap_tacs = self.pending_tacs
+            let snap_hm = self.hole_lmvars
+            self.reset_decl_state()
+            self.active_lparams = struct_lps
+            self.ks.active_lparams = struct_lps
+            var old_fvs List[FVarId] = []
+            var new_fves List[ExprId] = []
+            var pfvs List[FVarId] = []
+            var pnms List[NameId] = []
+            var ptys List[ExprId] = []
+            var pbis List[BinderInfo] = []
+            var dfvs List[FVarId] = []
+            var dnms List[NameId] = []
+            var dtys List[ExprId] = []
+            var dbis List[BinderInfo] = []
+            var prev_field_fvs List[FVarId] = []
+            for _, p in params {
+                let pty_s = if old_fvs.len() > 0 && self.ks.exprs.has_fvar(p.ty) {
+                    let ab = self.ks.exprs.abstract_fvars(p.ty, old_fvs)
+                    self.ks.exprs.instantiate_rev(ab, new_fves)
+                } else {
+                    p.ty
+                }
+                let pnm_s = self.ks.names.format(p.name)
+                let nfv = self.push_local_bi(pnm_s, pty_s, p.bi)
+                old_fvs.push(p.fv)
+                new_fves.push(self.ks.exprs.mk_fvar(nfv))
+                pfvs.push(nfv); pnms.push(p.name); ptys.push(pty_s); pbis.push(p.bi)
+                dfvs.push(nfv); dnms.push(p.name); dtys.push(pty_s); dbis.push(p.bi)
+            }
+            var prev_i = 0
+            while prev_i < abs_fi {
+                let pf = fields[prev_i]
+                let pfty_s = if old_fvs.len() > 0 && self.ks.exprs.has_fvar(pf.ty) {
+                    let ab = self.ks.exprs.abstract_fvars(pf.ty, old_fvs)
+                    self.ks.exprs.instantiate_rev(ab, new_fves)
+                } else {
+                    pf.ty
+                }
+                let pfnm_s = self.ks.names.format(pf.name)
+                let nfv = self.push_local_bi(pfnm_s, pfty_s, Default)
+                old_fvs.push(pf.fv)
+                new_fves.push(self.ks.exprs.mk_fvar(nfv))
+                prev_field_fvs.push(nfv)
+                dfvs.push(nfv); dnms.push(pf.name); dtys.push(pfty_s); dbis.push(Default)
+                prev_i = wrapping { prev_i + 1 }
+            }
+            let target_ty = if old_fvs.len() > 0 && self.ks.exprs.has_fvar(fields[abs_fi].ty) {
+                let ab = self.ks.exprs.abstract_fvars(fields[abs_fi].ty, old_fvs)
+                self.ks.exprs.instantiate_rev(ab, new_fves)
+            } else {
+                fields[abs_fi].ty
+            }
+            match self.elab_term(arena, fl.default_val, Some(target_ty)) {
+                Ok((val_e, _)) => {
+                    if self.solve_pending_insts().is_ok()
+                        && self.solve_pending_tacs(arena, false).is_ok()
+                        && self.default_pending_ofnat_insts().is_ok()
+                    {
+                        self.finalize_all_lmvars()
+                        if self.active_lparams.len() == struct_lps.len() {
+                            let val_i = self.mctx.instantiate_mvars(self.ks, val_e)
+                            // Avoid O(2^N) DAG blowup on large structs (e.g. `bigctor.lean`): bind
+                            // earlier fields ONLY when `val_i` or `target_ty` actually mentions one!
+                            var uses_prev = false
+                            if prev_field_fvs.len() > 0 {
+                                if self.ks.exprs.has_fvar(val_i)
+                                    && self.ks.exprs.abstract_fvars(val_i, prev_field_fvs) != val_i
+                                {
+                                    uses_prev = true
+                                } else if self.ks.exprs.has_fvar(target_ty)
+                                    && self.ks.exprs.abstract_fvars(target_ty, prev_field_fvs) != target_ty
+                                {
+                                    uses_prev = true
+                                }
+                            }
+                            let wfvs = if uses_prev { dfvs } else { pfvs }
+                            let wnms = if uses_prev { dnms } else { pnms }
+                            let wtys = if uses_prev { dtys } else { ptys }
+                            let wbis = if uses_prev { dbis } else { pbis }
+                            let full_ty0 = IndBuilder.wrap_forall(self.ks, wfvs, wnms, wtys, wbis, target_ty)
+                            let full_val0 = IndBuilder.wrap_lam(self.ks, wfvs, wnms, wtys, wbis, val_i)
+                            let (fty_c, has_u1) = self.mctx.instantiate_mvars_checked(self.ks, full_ty0)
+                            let (fval_c, has_u2) = self.mctx.instantiate_mvars_checked(self.ks, full_val0)
+                            if !has_u1 && !has_u2 {
+                                let def_name = full_name ++ "._default_" ++ fl.name
+                                discard IndBuilder.register_def(
+                                    self.ks, def_name, struct_lps, fty_c, fval_c, HintAbbrev, 1,
+                                )
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            self.mctx = snap_mctx
+            self.ks.lctx = snap_lctx
+            self.active_lparams = snap_lps
+            self.ks.active_lparams = snap_lps
+            self.local_vars = snap_locals
+            self.pending_insts = snap_insts
+            self.pending_tacs = snap_tacs
+            self.hole_lmvars = snap_hm
+        }
+    }
+}

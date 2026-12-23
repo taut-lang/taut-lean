@@ -55,10 +55,14 @@ impl AstArena {
         let p = self.pat(pid)
         match p.kind {
             PatIdent => if p.name != "_" && p.name.len() > 0 { out.push(p.name) }
+            PatAs => {
+                if p.name != "_" && p.name.len() > 0 { out.push(p.name) }
+                for _, sp in p.sub_pats { self.collect_pat_binders(sp, out, wrapping { depth + 1 }) }
+            }
             PatCtor | PatAnonCtor | PatSucc | PatCons | PatNamedArg => {
                 for _, sp in p.sub_pats { self.collect_pat_binders(sp, out, wrapping { depth + 1 }) }
             }
-            PatWild | PatNatLit | PatNil | PatStrLit | PatResName => {}
+            PatWild | PatDotDot | PatNatLit | PatNil | PatStrLit | PatResName => {}
         }
     }
 
@@ -153,7 +157,7 @@ impl AstArena {
 pure fn find_ctor_idx_for_pat(ks KernelState, ind_nm NameId, ctors List[NameId], pat PatNode) Int {
     let ind_str = ks.names.format(ind_nm)
     match pat.kind {
-        PatWild => -2
+        PatWild | PatDotDot => -2
         PatNil => {
             for ci, c in ctors { if c == ks.wk.list_nil { return ci } }
             -1
@@ -173,7 +177,7 @@ pure fn find_ctor_idx_for_pat(ks KernelState, ind_nm NameId, ctors List[NameId],
             -1
         }
         PatAnonCtor => if ctors.len() == 1 { 0 } else { -1 }
-        PatStrLit | PatNamedArg | PatResName => -1
+        PatStrLit | PatNamedArg | PatResName | PatAs => -1
         PatIdent | PatCtor => {
             let pnm = if pat.name.starts_with(".") { ind_str ++ pat.name } else { pat.name }
             for ci, c in ctors {
@@ -263,12 +267,18 @@ impl Elaborator {
         field_nms List[Text],
         nfields Int
     ) List[Text] {
+        var eff_pat = pat
+        var as_g = 0
+        while eff_pat.kind == PatAs && eff_pat.sub_pats.len() > 0 && as_g < 8 {
+            eff_pat = arena.pat(eff_pat.sub_pats[0])
+            as_g = wrapping { as_g + 1 }
+        }
         var out List[Text] = []
-        match pat.kind {
+        match eff_pat.kind {
             PatSucc | PatCons | PatCtor | PatAnonCtor => {
-                let right_nest_anon = pat.kind == PatAnonCtor && pat.sub_pats.len() > nfields && nfields >= 2
+                let right_nest_anon = eff_pat.kind == PatAnonCtor && eff_pat.sub_pats.len() > nfields && nfields >= 2
                 if right_nest_anon {
-                    for sfi, sp in pat.sub_pats {
+                    for sfi, sp in eff_pat.sub_pats {
                         if sfi >= wrapping { nfields - 1 } {
                             if sfi == wrapping { nfields - 1 } { out.push("_") }
                             break
@@ -284,7 +294,7 @@ impl Elaborator {
                 } else {
                     var fi = 0
                     while fi < nfields {
-                        match Elaborator.pat_sub_for_field_named(arena, pat, field_bis, field_nms, fi) {
+                        match Elaborator.pat_sub_for_field_named(arena, eff_pat, field_bis, field_nms, fi) {
                             Some(sp) => {
                                 let sn = arena.pat(sp)
                                 let ft_opt = if fi < field_tys.len() { Some(field_tys[fi]) } else { None }
@@ -300,7 +310,7 @@ impl Elaborator {
                     }
                 }
             }
-            PatWild | PatIdent | PatNatLit | PatNil | PatStrLit | PatNamedArg | PatResName => {}
+            PatWild | PatDotDot | PatIdent | PatNatLit | PatNil | PatStrLit | PatNamedArg | PatResName | PatAs => {}
         }
         while out.len() < nfields {
             out.push("_f" ++ text.from_int(out.len()))
@@ -335,7 +345,7 @@ impl Elaborator {
     /// Type- and environment-aware check for whether `pat` is strictly a variable or wildcard binder
     /// (rejecting nullary constructors like `Nat.zero`, `true`, `false`, `none`, `List.nil`, `.a`).
     pub pure fn pat_is_simple_var_or_wild(inout self, pat PatNode, ty_opt Option[ExprId]) Bool {
-        if pat.kind == PatWild { return true }
+        if pat.kind.match(PatWild | PatDotDot) { return true }
         if pat.kind != PatIdent { return false }
         if pat.name == "_" || pat.name.len() == 0 { return true }
         if pat.name.starts_with(".") { return false }
@@ -406,7 +416,24 @@ impl Elaborator {
         }
         let pn = a2.pat(pid)
         match pn.kind {
-            PatWild => Ok(rhs_tm)
+            PatWild | PatDotDot => Ok(rhs_tm)
+            PatAs => {
+                var cur_rhs = if pn.sub_pats.len() > 0 {
+                    self.wrap_irrefutable_pat_term(
+                        a2, pn.sub_pats[0], scrut_tid, scrut_nm, ty0, rhs_tm, line, col, wrapping { depth + 1 },
+                    )?
+                } else {
+                    rhs_tm
+                }
+                if pn.name != "_" && pn.name.len() > 0 && pn.name != scrut_nm {
+                    var ln = AstArena.mk_term_base(TmLet, line, col)
+                    ln.text_val = pn.name
+                    ln.b = scrut_tid
+                    ln.c = cur_rhs
+                    cur_rhs = a2.add_term(ln)
+                }
+                Ok(cur_rhs)
+            }
             PatIdent => {
                 if self.pat_ident_is_ctor_for(pn, ty0) {
                     let ty = self.mctx.whnf_meta(self.ks, ty0)
@@ -829,6 +856,46 @@ impl Elaborator {
         var a2 = arena0
         let (s0_e, s0_ty0) = self.elab_term(a2, scruts[0], None)?
         let s0_ty = self.mctx.whnf_meta(self.ks, s0_ty0)
+        // Skip column 0 cleanly when every arm has a wildcard/variable pattern (works even on
+        // non-inductive types like `Type → Type` in `@fun | _, _, .a => ...`!)
+        var col0_all_irref = rec_ctx.fn_name.len() == 0 && scruts.len() > 1
+        if col0_all_irref {
+            for _, alt in alts {
+                if alt.pats.len() != scruts.len() {
+                    col0_all_irref = false
+                    break
+                }
+                let p0 = a2.pat(alt.pats[0])
+                if p0.kind == PatWild { continue }
+                if p0.kind == PatIdent && !self.pat_ident_is_ctor_for(p0, s0_ty) { continue }
+                col0_all_irref = false
+                break
+            }
+        }
+        if col0_all_irref {
+            var rest_sc List[TermId] = []
+            for si, st in scruts { if si > 0 { rest_sc.push(st) } }
+            var sub_alts List[MatchAlt] = []
+            for _, alt in alts {
+                let p0 = a2.pat(alt.pats[0])
+                var rhs_tm = alt.rhs
+                if p0.kind == PatIdent && p0.name != "_" && p0.name.len() > 0 {
+                    var ln = AstArena.mk_term_base(TmLet, line, col)
+                    ln.text_val = p0.name
+                    ln.b = scruts[0]
+                    ln.c = rhs_tm
+                    rhs_tm = a2.add_term(ln)
+                }
+                var tpats List[PatId] = []
+                for pi, tp in alt.pats { if pi > 0 { tpats.push(tp) } }
+                sub_alts.push(MatchAlt { pats = tpats, rhs = rhs_tm })
+            }
+            var sub_m = AstArena.mk_term_base(TmMatch, line, col)
+            sub_m.args = rest_sc
+            sub_m.match_alts = sub_alts
+            let sub_tid = a2.add_term(sub_m)
+            return self.elab_match(a2, sub_tid, expected)
+        }
         let (sh, s0_args) = self.ks.exprs.unwind_app(s0_ty)
         let shnd = self.ks.exprs.node(sh)
         if shnd.tag != Const {

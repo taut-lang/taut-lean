@@ -15,11 +15,22 @@ record ConvFrame {
 }
 
 impl Parser {
-    /// Parses `conv [at h] => <steps>`, `conv_lhs [at h] => <steps>`, or `conv_rhs [at h] => <steps>`.
+    /// Parses `conv [in <pat>] [at h] => <steps>`, `conv_lhs [at h] => <steps>`, or `conv_rhs [at h] => <steps>`.
     pub pure fn parse_conv_tactic(inout self, kw Text, t Token) Result[TacId, FrontError] {
+        var in_pat Option[TermId] = None
+        if self.eat(KwIn) {
+            in_pat = Some(self.parse_term(0)?)
+        }
         let at_tgt = self.parse_optional_at()
         discard self.expect(TokFatArrow, "`=>` in `conv`")?
         var steps List[ConvStep] = []
+        match in_pat {
+            Some(ptm) => steps.push(ConvStep {
+                    kind = CvPattern, arg_idx = 0, is_only = false, rw_rules = [], term = ptm,
+                    line = t.line, col = t.col,
+            })
+            None => {}
+        }
         if kw == "conv_lhs" {
             steps.push(ConvStep {
                     kind = CvLhs, arg_idx = 0, is_only = false, rw_rules = [], term = TermId.from(0),
@@ -109,7 +120,11 @@ impl Parser {
                             line = ct.line, col = ct.col,
                     })
                 }
-                "simp" => {
+                "simp" | "simp!" => {
+                    var disch_c List[TacId] = []
+                    var ar_c = false
+                    var dc_c = false
+                    discard self.parse_simp_configs(disch_c, ar_c, dc_c)?
                     var is_only = false
                     if self.cur().kind == TokIdent && self.cur().text == "only" {
                         is_only = true
@@ -121,7 +136,7 @@ impl Parser {
                             line = ct.line, col = ct.col,
                     })
                 }
-                "dsimp" => {
+                "dsimp" | "dsimp!" => {
                     var is_only = false
                     if self.cur().kind == TokIdent && self.cur().text == "only" {
                         is_only = true
@@ -140,6 +155,30 @@ impl Parser {
                             line = ct.line, col = ct.col,
                     })
                 }
+                "congr" => steps.push(ConvStep {
+                        kind = CvCongr, arg_idx = 0, is_only = false, rw_rules = [], term = TermId.from(0),
+                        line = ct.line, col = ct.col,
+                })
+                "intro" | "ext" => {
+                    while !self.at_eof() && !self.is_new_line() && self.cur().kind.match(TokIdent | TokUnderscore) {
+                        discard self.bump()
+                    }
+                    steps.push(ConvStep {
+                            kind = CvIntro, arg_idx = 0, is_only = false, rw_rules = [], term = TermId.from(0),
+                            line = ct.line, col = ct.col,
+                    })
+                }
+                "pattern" => {
+                    let tm = self.parse_term(0)?
+                    steps.push(ConvStep {
+                            kind = CvPattern, arg_idx = 0, is_only = false, rw_rules = [], term = tm,
+                            line = ct.line, col = ct.col,
+                    })
+                }
+                "skip" | "trace_state" => steps.push(ConvStep {
+                        kind = CvSkip, arg_idx = 0, is_only = false, rw_rules = [], term = TermId.from(0),
+                        line = ct.line, col = ct.col,
+                })
                 _ => {
                     self.min_col = saved_min
                     return Err(FrontError.new(FrontParseError, "unknown `conv` tactic `" ++ skw ++ "`", ct.line, ct.col))
@@ -427,7 +466,42 @@ impl Elaborator {
                     cur_e = next_child
                     focus_pf = None
                 }
-                CvRfl => {}
+                CvRfl | CvSkip => {}
+                CvPattern => {
+                    // Locate first subterm matching `step.term` via DFS over `App` and push exact `ConvFrame`s
+                    let (pat_e, _) = match self.elab_term_in_goal(arena, step.term, ts, None) {
+                        Ok(p) => p
+                        Err(fe) => {
+                            ts.restore(snap)
+                            return Err(fe)
+                        }
+                    }
+                    let pat_i = ts.mctx.instantiate_mvars(self.ks, pat_e)
+                    var path_modes List[Int] = []
+                    if !self.conv_find_pattern_path(ts, cur_e, pat_i, path_modes, 0) {
+                        ts.restore(snap)
+                        return Err(FrontError.new(FrontTacticError, "conv pattern: subterm not found", step.line, step.col))
+                    }
+                    for _, pm in path_modes {
+                        let (fr0, next_child) = match self.conv_focus_arg(ts, cur_e, pm, step.line, step.col) {
+                            Ok(p) => p
+                            Err(fe) => {
+                                ts.restore(snap)
+                                return Err(fe)
+                            }
+                        }
+                        frames.push(ConvFrame {
+                                parent_fn = fr0.parent_fn, orig_child = fr0.orig_child,
+                                prefix_pf = focus_pf, prefix_mid = cur_e,
+                        })
+                        cur_e = next_child
+                        focus_pf = None
+                    }
+                }
+                CvCongr | CvIntro => {
+                    ts.restore(snap)
+                    return Err(FrontError.new(FrontTacticError, "conv: unsupported step on current target", step.line, step.col))
+                }
                 CvChange => {
                     let cur_ty = match ts.mctx.infer_type_meta(self.ks, cur_e) {
                         Ok(t) => t
@@ -614,6 +688,39 @@ impl Elaborator {
             discard ts.rfl(self.ks)
             Ok(true)
         }
+    }
+
+    pure fn conv_find_pattern_path(
+        inout self,
+        inout ts TacticState,
+        cur_e ExprId,
+        pat_e ExprId,
+        inout path_out List[Int],
+        depth Int,
+    ) Bool {
+        if depth > 24 { return false }
+        let snap = ts.mctx.save()
+        if Unifier.unify(ts.mctx, self.ks, cur_e, pat_e).is_ok() {
+            ts.mctx.restore(snap)
+            return true
+        }
+        ts.mctx.restore(snap)
+        let target_e = ts.mctx.instantiate_mvars(self.ks, cur_e)
+        let (_, args) = self.ks.exprs.unwind_app(target_e)
+        let n = args.len()
+        if n == 0 { return false }
+        var ai = 0
+        while ai < n {
+            // Focus positional argument `ai` using negative offset `ai - n` (exact index `n + (ai - n) = ai`)
+            let neg_mode = wrapping { ai - n }
+            path_out.push(neg_mode)
+            if self.conv_find_pattern_path(ts, args[ai], pat_e, path_out, wrapping { depth + 1 }) {
+                return true
+            }
+            discard path_out.pop()
+            ai = wrapping { ai + 1 }
+        }
+        false
     }
 
     pure fn conv_unwind_frames(

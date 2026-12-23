@@ -1,0 +1,845 @@
+// lean_front/ind_builder_nested.taut
+// General Canonical Reflexive & Nested Inductive Recursor Builder (`IndBuilder`)
+// plus 0-axiom `<Ind>.casesOn` / `<Ind>.recOn` synthesis.
+// Every emitted inductive, recursor, and eliminator is verified fail-closed by `lean_kernel`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{
+    KernelState, ExprTag, DeclKind, HintKind, RawIndBlock, RawIndType, RawCtor, RawRec, RecRule,
+}
+
+record IbCheckedInd {
+    is_aux       Bool
+    head_name    NameId
+    head_lvls    List[LevelId]
+    fixed_params List[ExprId]
+    num_indices  Int
+    res_level    LevelId
+    is_prop      Bool
+    idx_fvs      List[FVarId]
+    idx_fves     List[ExprId]
+    idx_names    List[NameId]
+    idx_tys      List[ExprId]
+    idx_bis      List[BinderInfo]
+}
+
+record IbPendingAux {
+    aux_type_idx Int
+    outer_ind    NameId
+    outer_us     List[LevelId]
+    outer_params List[ExprId]
+}
+
+record IbCheckedField {
+    fv         FVarId
+    fv_e       ExprId
+    name       NameId
+    ty         ExprId
+    bi         BinderInfo
+    is_prop    Bool
+    rec_ind    Int
+    rec_args   List[ExprId]
+    rec_arg_fv List[FVarId]
+    rec_arg_nm List[NameId]
+    rec_arg_ty List[ExprId]
+    rec_arg_bi List[BinderInfo]
+    rec_idx    List[ExprId]
+}
+
+record IbCheckedCtor {
+    ctor_name    NameId
+    ctor_lvls    List[LevelId]
+    fixed_params List[ExprId]
+    type_idx     Int
+    fields       List[IbCheckedField]
+    ret_idx      List[ExprId]
+}
+
+pure fn ib_is_def_eq_args(inout ks KernelState, a List[ExprId], b List[ExprId]) Bool {
+    if a.len() != b.len() { return false }
+    var i = 0
+    while i < a.len() {
+        match ks.is_def_eq(a[i], b[i]) {
+            Ok(true) => {}
+            _ => return false
+        }
+        i = wrapping { i + 1 }
+    }
+    true
+}
+
+pure fn ib_intern_nested_aux(
+    inout ks KernelState,
+    g_name NameId,
+    g_us List[LevelId],
+    g_params List[ExprId],
+    inout checked_inds List[IbCheckedInd],
+    inout pending List[IbPendingAux],
+) Result[Int, FrontError] {
+    var i = 1
+    while i < checked_inds.len() {
+        let ci = checked_inds[i]
+        if ci.head_name == g_name
+            && ks.levels.is_def_eq_list(ci.head_lvls, g_us)
+            && ib_is_def_eq_args(ks, ci.fixed_params, g_params)
+        {
+            return Ok(i)
+        }
+        i = wrapping { i + 1 }
+    }
+    let gdidx = ks.env.lookup_idx(g_name)
+    if gdidx < 0 || ks.env.get_decl(gdidx).kind != DeclInd {
+        return Err(FrontError.at0(FrontElabError, "nested container `" ++ ks.names.format(g_name) ++ "` is not an inductive"))
+    }
+    let gdecl = ks.env.get_decl(gdidx)
+    let ginfo = ks.env.ind_infos[gdecl.aux_idx]
+    var cur = ks.expr_subst_lparams(gdecl.ty, gdecl.level_params, g_us)
+    var p = 0
+    while p < ginfo.num_params {
+        cur = match ks.whnf(cur) { Ok(w) => w Err(ke) => return Err(FrontError.from_kernel(ke)) }
+        let pnd = ks.exprs.node(cur)
+        if pnd.tag != ForallE {
+            return Err(FrontError.at0(FrontElabError, "malformed nested container param telescope"))
+        }
+        cur = ks.exprs.instantiate1(ExprId.from(pnd.b.as(Int)), g_params[p])
+        p = wrapping { p + 1 }
+    }
+    var idx_fvs List[FVarId] = []
+    var idx_fves List[ExprId] = []
+    var idx_names List[NameId] = []
+    var idx_tys List[ExprId] = []
+    var idx_bis List[BinderInfo] = []
+    var ii = 0
+    while ii < ginfo.num_indices {
+        cur = match ks.whnf(cur) { Ok(w) => w Err(ke) => return Err(FrontError.from_kernel(ke)) }
+        let ind_nd = ks.exprs.node(cur)
+        if ind_nd.tag != ForallE {
+            return Err(FrontError.at0(FrontElabError, "malformed nested container index telescope"))
+        }
+        let dom = ExprId.from(ind_nd.a.as(Int))
+        let fv = ks.lctx.push_decl(dom)
+        let fv_e = ks.exprs.mk_fvar(fv)
+        idx_fvs.push(fv)
+        idx_fves.push(fv_e)
+        idx_names.push(NameId.from(ind_nd.c.as(Int)))
+        idx_tys.push(dom)
+        idx_bis.push(ks.exprs.binder_info(cur))
+        cur = ks.exprs.instantiate1(ExprId.from(ind_nd.b.as(Int)), fv_e)
+        ii = wrapping { ii + 1 }
+    }
+    cur = match ks.whnf(cur) { Ok(w) => w Err(ke) => return Err(FrontError.from_kernel(ke)) }
+    let snd = ks.exprs.node(cur)
+    let res_u = if snd.tag == Sort { ks.levels.normalize(LevelId.from(snd.a.as(Int))) } else { checked_inds[0].res_level }
+    let aux_idx = checked_inds.len()
+    checked_inds.push(IbCheckedInd {
+            is_aux = true,
+            head_name = g_name,
+            head_lvls = g_us,
+            fixed_params = g_params,
+            num_indices = ginfo.num_indices,
+            res_level = res_u,
+            is_prop = ks.levels.is_zero(res_u),
+            idx_fvs,
+            idx_fves,
+            idx_names,
+            idx_tys,
+            idx_bis,
+    })
+    pending.push(IbPendingAux { aux_type_idx = aux_idx, outer_ind = g_name, outer_us = g_us, outer_params = g_params })
+    Ok(aux_idx)
+}
+
+pure fn ib_analyze_field(
+    inout ks KernelState,
+    fty ExprId,
+    ind_nm NameId,
+    num_params Int,
+    num_indices Int,
+    inout checked_inds List[IbCheckedInd],
+    inout pending List[IbPendingAux],
+) Result[(Int, List[FVarId], List[ExprId], List[NameId], List[ExprId], List[BinderInfo], List[ExprId]), FrontError] {
+    let empty_fv List[FVarId] = []
+    let empty_e List[ExprId] = []
+    let empty_n List[NameId] = []
+    let empty_bi List[BinderInfo] = []
+    if !ks.exprs.mentions_any_const(fty, [ind_nm]) {
+        return Ok((-1, empty_fv, empty_e, empty_n, empty_e, empty_bi, empty_e))
+    }
+    var cur = fty
+    var arg_fvs List[FVarId] = []
+    var arg_fves List[ExprId] = []
+    var arg_nms List[NameId] = []
+    var arg_tys List[ExprId] = []
+    var arg_bis List[BinderInfo] = []
+    var guard = 0
+    while guard < 64 {
+        cur = match ks.whnf(cur) { Ok(w) => w Err(_) => cur }
+        let nd = ks.exprs.node(cur)
+        if nd.tag != ForallE { break }
+        let dom = ExprId.from(nd.a.as(Int))
+        let fv = ks.lctx.push_decl(dom)
+        let fv_e = ks.exprs.mk_fvar(fv)
+        arg_fvs.push(fv)
+        arg_fves.push(fv_e)
+        arg_nms.push(NameId.from(nd.c.as(Int)))
+        arg_tys.push(dom)
+        arg_bis.push(ks.exprs.binder_info(cur))
+        cur = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), fv_e)
+        guard = wrapping { guard + 1 }
+    }
+    let (hd, args) = ks.exprs.unwind_app(cur)
+    let hnd = ks.exprs.node(hd)
+    if hnd.tag != Const {
+        return Ok((-1, empty_fv, empty_e, empty_n, empty_e, empty_bi, empty_e))
+    }
+    let target_nm = NameId.from(hnd.a.as(Int))
+    if target_nm == ind_nm {
+        var rec_idx List[ExprId] = []
+        var j = 0
+        while j < num_indices && wrapping { num_params + j } < args.len() {
+            rec_idx.push(args[wrapping { num_params + j }])
+            j = wrapping { j + 1 }
+        }
+        return Ok((0, arg_fvs, arg_fves, arg_nms, arg_tys, arg_bis, rec_idx))
+    }
+    // Nested container inductive `G g_params... g_indices...` where `g_params` mentions `ind_nm`
+    let gdidx = ks.env.lookup_idx(target_nm)
+    if gdidx < 0 || ks.env.get_decl(gdidx).kind != DeclInd {
+        return Ok((-1, empty_fv, empty_e, empty_n, empty_e, empty_bi, empty_e))
+    }
+    let ginfo = ks.env.ind_infos[ks.env.get_decl(gdidx).aux_idx]
+    if args.len() != wrapping { ginfo.num_params + ginfo.num_indices } {
+        return Ok((-1, empty_fv, empty_e, empty_n, empty_e, empty_bi, empty_e))
+    }
+    var g_params List[ExprId] = []
+    var any_param = false
+    var p = 0
+    while p < ginfo.num_params {
+        if ks.exprs.mentions_any_const(args[p], [ind_nm]) { any_param = true }
+        g_params.push(args[p])
+        p = wrapping { p + 1 }
+    }
+    if !any_param {
+        return Ok((-1, empty_fv, empty_e, empty_n, empty_e, empty_bi, empty_e))
+    }
+    var rec_idx List[ExprId] = []
+    var j = 0
+    while j < ginfo.num_indices {
+        rec_idx.push(args[wrapping { ginfo.num_params + j }])
+        j = wrapping { j + 1 }
+    }
+    let g_us = ks.exprs.const_levels(hd)
+    let aux_q = ib_intern_nested_aux(ks, target_nm, g_us, g_params, checked_inds, pending)?
+    Ok((aux_q, arg_fvs, arg_fves, arg_nms, arg_tys, arg_bis, rec_idx))
+}
+
+impl IndBuilder {
+    /// Unified canonical inductive & recursor builder supporting standard, indexed,
+    /// reflexive (`(D -> T) -> T`), and arbitrarily nested (`List`, `Array`, `Sum (Array T) Unit`,
+    /// `plist value args`, ...) inductives, verified fail-closed by `lean_kernel`.
+    pub pure fn register_general_inductive(inout ks KernelState, spec IndSpec) Result[Bool, FrontError] {
+        let anon = ks.names.anon()
+        let motive_nm = ks.names.intern_dotted("motive")
+        let ind_lvls = ks.make_param_levels(spec.level_params)
+        let ind_c = ks.exprs.mk_const(spec.name, ind_lvls, ks.levels)
+
+        var param_fvs List[FVarId] = []
+        var param_fves List[ExprId] = []
+        var param_nms List[NameId] = []
+        var param_tys List[ExprId] = []
+        var param_bis List[BinderInfo] = []
+        var ctor_param_bis List[BinderInfo] = []
+        for _, p in spec.params {
+            param_fvs.push(p.fv)
+            param_fves.push(ks.exprs.mk_fvar(p.fv))
+            param_nms.push(p.name)
+            param_tys.push(p.ty)
+            param_bis.push(p.bi)
+            ctor_param_bis.push(Implicit)
+        }
+
+        var idx_fvs List[FVarId] = []
+        var idx_fves List[ExprId] = []
+        var idx_nms List[NameId] = []
+        var idx_tys List[ExprId] = []
+        var idx_bis List[BinderInfo] = []
+        for _, ix in spec.indices {
+            idx_fvs.push(ix.fv)
+            idx_fves.push(ks.exprs.mk_fvar(ix.fv))
+            idx_nms.push(ix.name)
+            idx_tys.push(ix.ty)
+            idx_bis.push(ix.bi)
+        }
+
+        var hdr_fvs = param_fvs
+        var hdr_nms = param_nms
+        var hdr_tys = param_tys
+        var hdr_bis = param_bis
+        for i, fv in idx_fvs {
+            hdr_fvs.push(fv); hdr_nms.push(idx_nms[i]); hdr_tys.push(idx_tys[i]); hdr_bis.push(idx_bis[i])
+        }
+        let res_sort = ks.exprs.mk_sort(spec.res_level, ks.levels)
+        let ind_ty = IndBuilder.wrap_forall(ks, hdr_fvs, hdr_nms, hdr_tys, hdr_bis, res_sort)
+
+        let res_norm = ks.levels.normalize(spec.res_level)
+        let is_prop_0 = ks.levels.is_zero(res_norm)
+        var checked_inds List[IbCheckedInd] = [IbCheckedInd {
+                is_aux = false,
+                head_name = spec.name,
+                head_lvls = ind_lvls,
+                fixed_params = param_fves,
+                num_indices = spec.indices.len(),
+                res_level = res_norm,
+                is_prop = is_prop_0,
+                idx_fvs,
+                idx_fves,
+                idx_names = idx_nms,
+                idx_tys,
+                idx_bis,
+        }]
+        var pending List[IbPendingAux] = []
+        var checked_ctors List[IbCheckedCtor] = []
+        var raw_ctors List[RawCtor] = []
+        var ctor_names List[NameId] = []
+        var any_rec = false
+        var any_reflexive = false
+
+        // Build constructors and analyze recursive / reflexive / nested fields
+        for cidx, c in spec.ctors {
+            ctor_names.push(c.name)
+            var c_fvs = param_fvs
+            var c_nms = param_nms
+            var c_tys = param_tys
+            var c_bis = ctor_param_bis
+            var c_fields List[IbCheckedField] = []
+            for _, fld in c.fields {
+                c_fvs.push(fld.fv); c_nms.push(fld.name); c_tys.push(fld.ty); c_bis.push(fld.bi)
+                let (rq, rfvs, rfves, rnms, rtys, rbis, ridx) = ib_analyze_field(
+                    ks, fld.ty, spec.name, spec.params.len(), spec.indices.len(), checked_inds, pending,
+                )?
+                if rq >= 0 {
+                    any_rec = true
+                    if rfvs.len() > 0 { any_reflexive = true }
+                }
+                c_fields.push(IbCheckedField {
+                        fv = fld.fv,
+                        fv_e = ks.exprs.mk_fvar(fld.fv),
+                        name = fld.name,
+                        ty = fld.ty,
+                        bi = fld.bi,
+                        is_prop = fld.is_prop,
+                        rec_ind = rq,
+                        rec_args = rfves,
+                        rec_arg_fv = rfvs,
+                        rec_arg_nm = rnms,
+                        rec_arg_ty = rtys,
+                        rec_arg_bi = rbis,
+                        rec_idx = ridx,
+                })
+            }
+            var ret = ks.exprs.mk_apps(ind_c, param_fves)
+            ret = ks.exprs.mk_apps(ret, c.ret_idx)
+            let cty = IndBuilder.wrap_forall(ks, c_fvs, c_nms, c_tys, c_bis, ret)
+            raw_ctors.push(RawCtor {
+                    name = c.name,
+                    level_params = spec.level_params,
+                    ty = cty,
+                    induct = spec.name,
+                    cidx,
+                    num_params = spec.params.len(),
+                    num_fields = c.fields.len(),
+                    is_unsafe = false,
+            })
+            checked_ctors.push(IbCheckedCtor {
+                    ctor_name = c.name,
+                    ctor_lvls = ind_lvls,
+                    fixed_params = param_fves,
+                    type_idx = 0,
+                    fields = c_fields,
+                    ret_idx = c.ret_idx,
+            })
+        }
+
+        // Expand nested auxiliary inductive containers via worklist (matching `lean_kernel/inductive.taut`)
+        var pi = 0
+        while pi < pending.len() {
+            let pa = pending[pi]
+            let gdecl = ks.env.get_decl(ks.env.lookup_idx(pa.outer_ind))
+            let ginfo = ks.env.ind_infos[gdecl.aux_idx]
+            let aux_ni = checked_inds[pa.aux_type_idx].num_indices
+            for _, gc_name in ginfo.ctors {
+                let gc_decl = ks.env.get_decl(ks.env.lookup_idx(gc_name))
+                let gc_info = ks.env.ctor_infos[gc_decl.aux_idx]
+                var cur = ks.expr_subst_lparams(gc_decl.ty, gc_decl.level_params, pa.outer_us)
+                var kp = 0
+                while kp < gc_info.num_params {
+                    cur = match ks.whnf(cur) { Ok(w) => w Err(ke) => return Err(FrontError.from_kernel(ke)) }
+                    let nd = ks.exprs.node(cur)
+                    if nd.tag != ForallE { return Err(FrontError.at0(FrontElabError, "malformed nested ctor params")) }
+                    cur = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), pa.outer_params[kp])
+                    kp = wrapping { kp + 1 }
+                }
+                var aux_fields List[IbCheckedField] = []
+                var fi = 0
+                while fi < gc_info.num_fields {
+                    cur = match ks.whnf(cur) { Ok(w) => w Err(ke) => return Err(FrontError.from_kernel(ke)) }
+                    let nd = ks.exprs.node(cur)
+                    if nd.tag != ForallE { return Err(FrontError.at0(FrontElabError, "malformed nested ctor fields")) }
+                    let dom = ExprId.from(nd.a.as(Int))
+                    let (rq, rfvs, rfves, rnms, rtys, rbis, ridx) = ib_analyze_field(
+                        ks, dom, spec.name, spec.params.len(), spec.indices.len(), checked_inds, pending,
+                    )?
+                    if rq >= 0 && rfvs.len() > 0 { any_reflexive = true }
+                    let fv = ks.lctx.push_decl(dom)
+                    let fv_e = ks.exprs.mk_fvar(fv)
+                    aux_fields.push(IbCheckedField {
+                            fv,
+                            fv_e,
+                            name = NameId.from(nd.c.as(Int)),
+                            ty = dom,
+                            bi = ks.exprs.binder_info(cur),
+                            is_prop = false,
+                            rec_ind = rq,
+                            rec_args = rfves,
+                            rec_arg_fv = rfvs,
+                            rec_arg_nm = rnms,
+                            rec_arg_ty = rtys,
+                            rec_arg_bi = rbis,
+                            rec_idx = ridx,
+                    })
+                    cur = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), fv_e)
+                    fi = wrapping { fi + 1 }
+                }
+                cur = match ks.whnf(cur) { Ok(w) => w Err(ke) => return Err(FrontError.from_kernel(ke)) }
+                let (_, rargs) = ks.exprs.unwind_app(cur)
+                var ret_idx List[ExprId] = []
+                var j = 0
+                while j < aux_ni && wrapping { gc_info.num_params + j } < rargs.len() {
+                    ret_idx.push(rargs[wrapping { gc_info.num_params + j }])
+                    j = wrapping { j + 1 }
+                }
+                checked_ctors.push(IbCheckedCtor {
+                        ctor_name = gc_name,
+                        ctor_lvls = pa.outer_us,
+                        fixed_params = pa.outer_params,
+                        type_idx = pa.aux_type_idx,
+                        fields = aux_fields,
+                        ret_idx,
+                })
+            }
+            pi = wrapping { pi + 1 }
+        }
+
+        // Compute large-elim & K-reduction eligibility identically to `lean_kernel/inductive.taut`
+        let total_types = checked_inds.len()
+        let num_nested = wrapping { total_types - 1 }
+        let is_not_zero = ks.levels.is_not_zero(res_norm)
+        var can_elim = is_not_zero
+        var k_allowed = false
+        if !is_not_zero && total_types == 1 {
+            if checked_ctors.len() == 0 {
+                can_elim = true
+            } else if checked_ctors.len() == 1 {
+                let c0 = checked_ctors[0]
+                if is_prop_0 && c0.fields.len() == 0 { k_allowed = true }
+                var all_ok = true
+                for _, fld in c0.fields {
+                    if !fld.is_prop {
+                        var in_ret = false
+                        for _, ri in c0.ret_idx {
+                            let nd = ks.exprs.node(ri)
+                            if nd.tag == FVar && FVarId.from(nd.a.as(Int)) == fld.fv {
+                                in_ret = true; break
+                            }
+                        }
+                        if !in_ret {
+                            all_ok = false
+                            break
+                        }
+                    }
+                }
+                can_elim = all_ok
+            }
+        }
+
+        var rec_lps List[NameId] = []
+        var elim_u = LevelId.from(0)
+        if can_elim {
+            let ep = IndBuilder.fresh_elim_param(ks, spec.level_params)
+            rec_lps.push(ep)
+            for _, lp in spec.level_params { rec_lps.push(lp) }
+            elim_u = ks.levels.mk_param(ep)
+        } else {
+            rec_lps = spec.level_params
+            elim_u = LevelId.from(0)
+        }
+        let rec_lvls = ks.make_param_levels(rec_lps)
+        let elim_sort = ks.exprs.mk_sort(elim_u, ks.levels)
+
+        var rec_names List[NameId] = []
+        var qi = 0
+        while qi < total_types {
+            let rnm = if qi == 0 {
+                ks.names.mk_str(spec.name, "rec")
+            } else {
+                ks.names.mk_str(spec.name, "rec_" ++ text.from_int(qi))
+            }
+            rec_names.push(rnm)
+            qi = wrapping { qi + 1 }
+        }
+
+        // Build shared motives & minors
+        var motive_fvs List[FVarId] = []
+        var motive_fves List[ExprId] = []
+        var motive_nms List[NameId] = []
+        var motive_tys List[ExprId] = []
+        var motive_bis List[BinderInfo] = []
+        var t = 0
+        while t < total_types {
+            let ci = checked_inds[t]
+            let ic = ks.exprs.mk_const(ci.head_name, ci.head_lvls, ks.levels)
+            var iapp = ks.exprs.mk_apps(ic, ci.fixed_params)
+            iapp = ks.exprs.mk_apps(iapp, ci.idx_fves)
+            let m_maj_fv = ks.lctx.push_decl(iapp)
+            var mfvs = ci.idx_fvs
+            var mnms = ci.idx_names
+            var mtys = ci.idx_tys
+            var mbis = ci.idx_bis
+            mfvs.push(m_maj_fv); mnms.push(anon); mtys.push(iapp); mbis.push(Default)
+            let mty = IndBuilder.wrap_forall(ks, mfvs, mnms, mtys, mbis, elim_sort)
+            let mfv = ks.lctx.push_decl(mty)
+            motive_fvs.push(mfv)
+            motive_fves.push(ks.exprs.mk_fvar(mfv))
+            motive_nms.push(if t == 0 { motive_nm } else { ks.names.intern_dotted("motive_" ++ text.from_int(wrapping { t + 1 })) })
+            motive_tys.push(mty)
+            motive_bis.push(Default)
+            t = wrapping { t + 1 }
+        }
+
+        var minor_fvs List[FVarId] = []
+        var minor_fves List[ExprId] = []
+        var minor_nms List[NameId] = []
+        var minor_tys List[ExprId] = []
+        var minor_bis List[BinderInfo] = []
+        for _, cc in checked_ctors {
+            var all_fvs List[FVarId] = []
+            var all_nms List[NameId] = []
+            var all_tys List[ExprId] = []
+            var all_bis List[BinderInfo] = []
+            var fld_fves List[ExprId] = []
+            for _, fld in cc.fields {
+                all_fvs.push(fld.fv); all_nms.push(fld.name); all_tys.push(fld.ty); all_bis.push(fld.bi)
+                fld_fves.push(fld.fv_e)
+            }
+            for _, fld in cc.fields {
+                if fld.rec_ind >= 0 {
+                    var ih_body = ks.exprs.mk_apps(motive_fves[fld.rec_ind], fld.rec_idx)
+                    let f_app = ks.exprs.mk_apps(fld.fv_e, fld.rec_args)
+                    ih_body = ks.exprs.mk_app(ih_body, f_app)
+                    let ih_ty = IndBuilder.wrap_forall(
+                        ks, fld.rec_arg_fv, fld.rec_arg_nm, fld.rec_arg_ty, fld.rec_arg_bi, ih_body,
+                    )
+                    let ih_fv = ks.lctx.push_decl(ih_ty)
+                    all_fvs.push(ih_fv); all_nms.push(anon); all_tys.push(ih_ty); all_bis.push(Default)
+                }
+            }
+            let ctor_c = ks.exprs.mk_const(cc.ctor_name, cc.ctor_lvls, ks.levels)
+            var ctor_app = ks.exprs.mk_apps(ctor_c, cc.fixed_params)
+            ctor_app = ks.exprs.mk_apps(ctor_app, fld_fves)
+            var target = ks.exprs.mk_apps(motive_fves[cc.type_idx], cc.ret_idx)
+            target = ks.exprs.mk_app(target, ctor_app)
+            let min_ty = IndBuilder.wrap_forall(ks, all_fvs, all_nms, all_tys, all_bis, target)
+            let min_fv = ks.lctx.push_decl(min_ty)
+            minor_fvs.push(min_fv); minor_fves.push(ks.exprs.mk_fvar(min_fv))
+            minor_nms.push(anon); minor_tys.push(min_ty); minor_bis.push(Default)
+        }
+
+        // Common prefix telescope `[params..., motives..., minors...]`
+        var pref_fvs = param_fvs
+        var pref_nms = param_nms
+        var pref_tys = param_tys
+        var pref_bis = param_bis
+        for mi, mfv in motive_fvs {
+            pref_fvs.push(mfv); pref_nms.push(motive_nms[mi]); pref_tys.push(motive_tys[mi]); pref_bis.push(motive_bis[mi])
+        }
+        for mi, mfv in minor_fvs {
+            pref_fvs.push(mfv); pref_nms.push(minor_nms[mi]); pref_tys.push(minor_tys[mi]); pref_bis.push(minor_bis[mi])
+        }
+
+        // Build each `RawRec` for `q in 0..total_types`
+        var raw_recs List[RawRec] = []
+        var q = 0
+        while q < total_types {
+            let ci_q = checked_inds[q]
+            let ind_q_c = ks.exprs.mk_const(ci_q.head_name, ci_q.head_lvls, ks.levels)
+            var maj_ty = ks.exprs.mk_apps(ind_q_c, ci_q.fixed_params)
+            maj_ty = ks.exprs.mk_apps(maj_ty, ci_q.idx_fves)
+            let maj_fv = ks.lctx.push_decl(maj_ty)
+            let maj_fve = ks.exprs.mk_fvar(maj_fv)
+            var rec_res = ks.exprs.mk_apps(motive_fves[q], ci_q.idx_fves)
+            rec_res = ks.exprs.mk_app(rec_res, maj_fve)
+
+            var r_fvs = pref_fvs; var r_nms = pref_nms; var r_tys = pref_tys; var r_bis = pref_bis
+            for ji, jfv in ci_q.idx_fvs {
+                r_fvs.push(jfv); r_nms.push(ci_q.idx_names[ji]); r_tys.push(ci_q.idx_tys[ji]); r_bis.push(ci_q.idx_bis[ji])
+            }
+            r_fvs.push(maj_fv); r_nms.push(anon); r_tys.push(maj_ty); r_bis.push(Default)
+            let rec_ty = IndBuilder.wrap_forall(ks, r_fvs, r_nms, r_tys, r_bis, rec_res)
+
+            var rules List[RecRule] = []
+            for mc_idx, cc in checked_ctors {
+                if cc.type_idx != q { continue }
+                var rhs_body = minor_fves[mc_idx]
+                for _, fld in cc.fields {
+                    rhs_body = ks.exprs.mk_app(rhs_body, fld.fv_e)
+                }
+                for _, fld in cc.fields {
+                    if fld.rec_ind >= 0 {
+                        let rec_s_c = ks.exprs.mk_const(rec_names[fld.rec_ind], rec_lvls, ks.levels)
+                        var call = ks.exprs.mk_apps(rec_s_c, param_fves)
+                        call = ks.exprs.mk_apps(call, motive_fves)
+                        call = ks.exprs.mk_apps(call, minor_fves)
+                        call = ks.exprs.mk_apps(call, fld.rec_idx)
+                        let f_app = ks.exprs.mk_apps(fld.fv_e, fld.rec_args)
+                        call = ks.exprs.mk_app(call, f_app)
+                        let rc = IndBuilder.wrap_lam(
+                            ks, fld.rec_arg_fv, fld.rec_arg_nm, fld.rec_arg_ty, fld.rec_arg_bi, call,
+                        )
+                        rhs_body = ks.exprs.mk_app(rhs_body, rc)
+                    }
+                }
+                var lam_fvs = pref_fvs; var lam_nms = pref_nms; var lam_tys = pref_tys; var lam_bis = pref_bis
+                for _, fld in cc.fields {
+                    lam_fvs.push(fld.fv); lam_nms.push(fld.name); lam_tys.push(fld.ty); lam_bis.push(fld.bi)
+                }
+                let rhs = IndBuilder.wrap_lam(ks, lam_fvs, lam_nms, lam_tys, lam_bis, rhs_body)
+                rules.push(RecRule { ctor = cc.ctor_name, nfields = cc.fields.len(), rhs })
+            }
+            raw_recs.push(RawRec {
+                    name = rec_names[q],
+                    level_params = rec_lps,
+                    ty = rec_ty,
+                    all = [spec.name],
+                    num_params = spec.params.len(),
+                    num_indices = ci_q.num_indices,
+                    num_motives = total_types,
+                    num_minors = checked_ctors.len(),
+                    k = if q == 0 { k_allowed } else { false },
+                    is_unsafe = false,
+                    rules,
+            })
+            q = wrapping { q + 1 }
+        }
+
+        let raw_ind = RawIndType {
+            name = spec.name,
+            level_params = spec.level_params,
+            ty = ind_ty,
+            num_params = spec.params.len(),
+            num_indices = spec.indices.len(),
+            num_nested,
+            is_rec = any_rec,
+            is_reflexive = any_reflexive,
+            is_unsafe = false,
+            ctors = ctor_names,
+            all = [spec.name],
+        }
+        match ks.check_inductive_block(RawIndBlock { types = [raw_ind], ctors = raw_ctors, recs = raw_recs }) {
+            Ok(_) => {}
+            Err(ke) => return Err(FrontError.from_kernel(ke))
+        }
+        if total_types == 1 {
+            IndBuilder.register_cases_on_and_rec_on(ks, spec.name, rec_names[0])
+        }
+        Ok(true)
+    }
+
+    /// Synthesizes 0-axiom `<Ind>.casesOn` and `<Ind>.recOn` wrappers directly from the
+    /// kernel-verified `<Ind>.rec` declaration (`HintAbbrev`, skipped if already defined).
+    pub pure fn register_cases_on_and_rec_on(inout ks KernelState, ind_nm NameId, rec_nm NameId) {
+        let rd_idx = ks.env.lookup_idx(rec_nm)
+        if rd_idx < 0 { return }
+        let rdecl = ks.env.get_decl(rd_idx)
+        let rinfo = ks.env.rec_infos[rdecl.aux_idx]
+        if rinfo.num_motives != 1 { return }
+
+        let full_name = ks.names.format(ind_nm)
+        let cases_name = full_name ++ ".casesOn"
+        let rec_on_name = full_name ++ ".recOn"
+        let need_cases = !ks.env.has_decl(ks.names.intern_dotted(cases_name))
+        let need_rec_on = !ks.env.has_decl(ks.names.intern_dotted(rec_on_name))
+        if !need_cases && !need_rec_on { return }
+
+        ks.reset_per_decl()
+        ks.active_lparams = rdecl.level_params
+        let rec_lvls = ks.make_param_levels(rdecl.level_params)
+        let rec_c = ks.exprs.mk_const(rec_nm, rec_lvls, ks.levels)
+        let motive_nm = ks.names.intern_dotted("motive")
+
+        var cur = rdecl.ty
+        var p_fvs List[FVarId] = []; var p_fves List[ExprId] = []
+        var p_nms List[NameId] = []; var p_tys List[ExprId] = []; var p_bis List[BinderInfo] = []
+        var pi = 0
+        while pi < rinfo.num_params {
+            let nd = ks.exprs.node(cur)
+            if nd.tag != ForallE { return }
+            let dom = ExprId.from(nd.a.as(Int))
+            let fv = ks.lctx.push_decl(dom); let fve = ks.exprs.mk_fvar(fv)
+            let pbi = ks.exprs.binder_info(cur)
+            p_fvs.push(fv); p_fves.push(fve); p_nms.push(NameId.from(nd.c.as(Int))); p_tys.push(dom)
+            p_bis.push(if pbi == InstImplicit { InstImplicit } else { Implicit })
+            cur = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), fve)
+            pi = wrapping { pi + 1 }
+        }
+        // Motive
+        let mnd = ks.exprs.node(cur)
+        if mnd.tag != ForallE { return }
+        let m_ty = ExprId.from(mnd.a.as(Int))
+        let m_fv = ks.lctx.push_decl(m_ty); let m_fve = ks.exprs.mk_fvar(m_fv)
+        cur = ks.exprs.instantiate1(ExprId.from(mnd.b.as(Int)), m_fve)
+
+        // Minors
+        var min_fvs List[FVarId] = []; var min_fves List[ExprId] = []
+        var min_nms List[NameId] = []; var min_tys List[ExprId] = []; var min_bis List[BinderInfo] = []
+        var mi = 0
+        while mi < rinfo.num_minors {
+            let nd = ks.exprs.node(cur)
+            if nd.tag != ForallE { return }
+            let dom = ExprId.from(nd.a.as(Int))
+            let fv = ks.lctx.push_decl(dom); let fve = ks.exprs.mk_fvar(fv)
+            min_fvs.push(fv); min_fves.push(fve); min_nms.push(NameId.from(nd.c.as(Int)))
+            min_tys.push(dom); min_bis.push(Default)
+            cur = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), fve)
+            mi = wrapping { mi + 1 }
+        }
+        // Indices
+        var i_fvs List[FVarId] = []; var i_fves List[ExprId] = []
+        var i_nms List[NameId] = []; var i_tys List[ExprId] = []; var i_bis List[BinderInfo] = []
+        var ii = 0
+        while ii < rinfo.num_indices {
+            let nd = ks.exprs.node(cur)
+            if nd.tag != ForallE { return }
+            let dom = ExprId.from(nd.a.as(Int))
+            let fv = ks.lctx.push_decl(dom); let fve = ks.exprs.mk_fvar(fv)
+            i_fvs.push(fv); i_fves.push(fve); i_nms.push(NameId.from(nd.c.as(Int)))
+            i_tys.push(dom); i_bis.push(Implicit)
+            cur = ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), fve)
+            ii = wrapping { ii + 1 }
+        }
+        // Major
+        let tnd = ks.exprs.node(cur)
+        if tnd.tag != ForallE { return }
+        let t_ty = ExprId.from(tnd.a.as(Int))
+        let t_fv = ks.lctx.push_decl(t_ty); let t_fve = ks.exprs.mk_fvar(t_fv)
+        let ret_ty = ks.exprs.instantiate1(ExprId.from(tnd.b.as(Int)), t_fve)
+        let t_nm = ks.names.intern_dotted("t")
+
+        // Prefix: `[params..., motive, indices..., t]`
+        var hdr_fvs = p_fvs; var hdr_nms = p_nms; var hdr_tys = p_tys; var hdr_bis = p_bis
+        hdr_fvs.push(m_fv); hdr_nms.push(motive_nm); hdr_tys.push(m_ty); hdr_bis.push(Implicit)
+        for j, ifv in i_fvs {
+            hdr_fvs.push(ifv); hdr_nms.push(i_nms[j]); hdr_tys.push(i_tys[j]); hdr_bis.push(i_bis[j])
+        }
+        hdr_fvs.push(t_fv); hdr_nms.push(t_nm); hdr_tys.push(t_ty); hdr_bis.push(Default)
+
+        var has_ro = false
+        var ro_ty = ExprId.from(0)
+        var ro_val = ExprId.from(0)
+        if need_rec_on {
+            var ro_fvs = hdr_fvs; var ro_nms = hdr_nms; var ro_tys = hdr_tys; var ro_bis = hdr_bis
+            for j, mfv in min_fvs {
+                ro_fvs.push(mfv); ro_nms.push(min_nms[j]); ro_tys.push(min_tys[j]); ro_bis.push(min_bis[j])
+            }
+            var body = ks.exprs.mk_apps(rec_c, p_fves)
+            body = ks.exprs.mk_app(body, m_fve)
+            body = ks.exprs.mk_apps(body, min_fves)
+            body = ks.exprs.mk_apps(body, i_fves)
+            body = ks.exprs.mk_app(body, t_fve)
+            ro_ty = IndBuilder.wrap_forall(ks, ro_fvs, ro_nms, ro_tys, ro_bis, ret_ty)
+            ro_val = IndBuilder.wrap_lam(ks, ro_fvs, ro_nms, ro_tys, ro_bis, body)
+            has_ro = true
+        }
+
+        var has_co = false
+        var co_ty = ExprId.from(0)
+        var co_val = ExprId.from(0)
+        if need_cases {
+            var c_fvs List[FVarId] = []; var c_nms List[NameId] = []
+            var c_tys List[ExprId] = []; var c_bis List[BinderInfo] = []
+            var wrap_minors List[ExprId] = []
+            var ok_cases = true
+            var ci = 0
+            while ci < rinfo.num_minors {
+                let nfields = if ci < rinfo.rules.len() { rinfo.rules[ci].nfields } else { 0 }
+                var mcur = min_tys[ci]
+                var ffvs List[FVarId] = []; var ffves List[ExprId] = []
+                var fnms List[NameId] = []; var ftys List[ExprId] = []; var fbis List[BinderInfo] = []
+                var fi = 0
+                while fi < nfields {
+                    let fnd = ks.exprs.node(mcur)
+                    if fnd.tag != ForallE {
+                        ok_cases = false
+                        break
+                    }
+                    let fdom = ExprId.from(fnd.a.as(Int))
+                    let ffv = ks.lctx.push_decl(fdom); let ffve = ks.exprs.mk_fvar(ffv)
+                    ffvs.push(ffv); ffves.push(ffve)
+                    fnms.push(NameId.from(fnd.c.as(Int))); ftys.push(fdom); fbis.push(ks.exprs.binder_info(mcur))
+                    mcur = ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), ffve)
+                    fi = wrapping { fi + 1 }
+                }
+                if !ok_cases { break }
+                var ih_fvs List[FVarId] = []; var ih_nms List[NameId] = []
+                var ih_tys List[ExprId] = []; var ih_bis List[BinderInfo] = []
+                var ig = 0
+                while ig < 64 && ks.exprs.node(mcur).tag == ForallE {
+                    let ind = ks.exprs.node(mcur)
+                    let idom = ExprId.from(ind.a.as(Int))
+                    let ifv = ks.lctx.push_decl(idom); let ifve = ks.exprs.mk_fvar(ifv)
+                    ih_fvs.push(ifv); ih_nms.push(NameId.from(ind.c.as(Int)))
+                    ih_tys.push(idom); ih_bis.push(ks.exprs.binder_info(mcur))
+                    mcur = ks.exprs.instantiate1(ExprId.from(ind.b.as(Int)), ifve)
+                    ig = wrapping { ig + 1 }
+                }
+                if ih_fvs.len() > 0 && ks.exprs.abstract_fvars(mcur, ih_fvs) != mcur {
+                    ok_cases = false; break
+                }
+                let case_ty = IndBuilder.wrap_forall(ks, ffvs, fnms, ftys, fbis, mcur)
+                let case_fv = ks.lctx.push_decl(case_ty)
+                let case_fve = ks.exprs.mk_fvar(case_fv)
+                c_fvs.push(case_fv); c_nms.push(min_nms[ci]); c_tys.push(case_ty); c_bis.push(Default)
+                var w_fvs = ffvs; var w_nms = fnms; var w_tys = ftys; var w_bis = fbis
+                for k, ifv in ih_fvs {
+                    w_fvs.push(ifv); w_nms.push(ih_nms[k]); w_tys.push(ih_tys[k]); w_bis.push(ih_bis[k])
+                }
+                let w_body = ks.exprs.mk_apps(case_fve, ffves)
+                wrap_minors.push(IndBuilder.wrap_lam(ks, w_fvs, w_nms, w_tys, w_bis, w_body))
+                ci = wrapping { ci + 1 }
+            }
+            if ok_cases {
+                var co_fvs = hdr_fvs; var co_nms = hdr_nms; var co_tys = hdr_tys; var co_bis = hdr_bis
+                for j, cfv in c_fvs {
+                    co_fvs.push(cfv); co_nms.push(c_nms[j]); co_tys.push(c_tys[j]); co_bis.push(c_bis[j])
+                }
+                var body = ks.exprs.mk_apps(rec_c, p_fves)
+                body = ks.exprs.mk_app(body, m_fve)
+                body = ks.exprs.mk_apps(body, wrap_minors)
+                body = ks.exprs.mk_apps(body, i_fves)
+                body = ks.exprs.mk_app(body, t_fve)
+                co_ty = IndBuilder.wrap_forall(ks, co_fvs, co_nms, co_tys, co_bis, ret_ty)
+                co_val = IndBuilder.wrap_lam(ks, co_fvs, co_nms, co_tys, co_bis, body)
+                has_co = true
+            }
+        }
+
+        // Register AFTER building both closed terms so `check_def`'s `reset_per_decl()` cannot
+        // recycle `FVarId`s still referenced while constructing `casesOn`.
+        if has_ro {
+            discard IndBuilder.register_def(ks, rec_on_name, rdecl.level_params, ro_ty, ro_val, HintAbbrev, 1)
+        }
+        if has_co {
+            discard IndBuilder.register_def(ks, cases_name, rdecl.level_params, co_ty, co_val, HintAbbrev, 1)
+        }
+    }
+}
