@@ -5,7 +5,7 @@
 
 import std.ffi
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{
     ExprTag, KernelState,
     TAG_FVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL, TAG_LET, TAG_PROJ,
@@ -99,7 +99,13 @@ impl MetavarContext {
             } else {
                 out.push(DiscrKey { tag = KeyFVar, data = nd.a.as(Int), arity = 0 })
             }
-            Const => out.push(DiscrKey { tag = KeyConst, data = nd.a.as(Int), arity = 0 })
+            Const => {
+                if NameId.from(nd.a.as(Int)) == ks.wk.nat_zero {
+                    out.push(DiscrKey { tag = KeyNatLit, data = BigNat.from_int(0).hash_val(), arity = 0 })
+                } else {
+                    out.push(DiscrKey { tag = KeyConst, data = nd.a.as(Int), arity = 0 })
+                }
+            }
             NatVal => out.push(DiscrKey { tag = KeyNatLit, data = ks.exprs.nat_val(e).hash_val(), arity = 0 })
             StrVal => out.push(DiscrKey { tag = KeyStrLit, data = hash_str_simple(ks.exprs.str_val(e)), arity = 0 })
             ForallE => {
@@ -448,6 +454,25 @@ impl InstanceSynth {
         false
     }
 
+    pure fn subgoal_inputs_ready(
+        tc_env TypeclassEnv,
+        mctx MetavarContext,
+        inout ks KernelState,
+        sub_ty ExprId,
+    ) Bool {
+        let sw = mctx.whnf_meta_core(ks, sub_ty, 0)
+        let (hd, args) = ks.exprs.unwind_app(sw)
+        let hnd = ks.exprs.node(hd)
+        if hnd.tag != Const { return true }
+        let out_mask = tc_env.out_params_of(NameId.from(hnd.a.as(Int)))
+        for i, a in args {
+            if int_list_contains(out_mask, i) { continue }
+            let (_, has_u) = mctx.instantiate_mvars_checked(ks, a)
+            if has_u { return false }
+        }
+        true
+    }
+
     pure fn try_candidate(
         inout self,
         tc_env TypeclassEnv,
@@ -489,9 +514,15 @@ impl InstanceSynth {
             mctx.restore(snap)
             return Ok(None)
         }
-        // Recursively synthesize every unassigned `InstImplicit` subgoal!
-        for i, am in arg_mvars {
-            if arg_is_inst[i] != 0u8 && !mctx.is_mvar_assigned(am) {
+        // Recursively synthesize `InstImplicit` subgoals, prioritizing READY subgoals (all non-`outParam`
+        // inputs bound) first so `outParam` classes (e.g. `MulHomClass F ?A ?B`, `D α ?β`) bind `?A`/`?B`
+        // before downstream subgoals (`Mul ?A`, `C ?β`) run!
+        var pass_ok = true
+        while pass_ok {
+            var did_ready = false
+            var first_unready = -1
+            for i, am in arg_mvars {
+                if arg_is_inst[i] == 0u8 || mctx.is_mvar_assigned(am) { continue }
                 let sub_ty0 = match mctx.get_decl(am) {
                     Some(d) => d.ty
                     None => {
@@ -500,20 +531,49 @@ impl InstanceSynth {
                     }
                 }
                 let sub_ty = mctx.instantiate_mvars(ks, sub_ty0)
-                match self.synth_rec(tc_env, mctx, ks, lctx, sub_ty, wrapping { depth + 1 }) {
-                    Ok(sub_term) => match mctx.assign_mvar(ks, am, sub_term) {
-                        Ok(_) => {}
+                if InstanceSynth.subgoal_inputs_ready(tc_env, mctx, ks, sub_ty) {
+                    match self.synth_rec(tc_env, mctx, ks, lctx, sub_ty, wrapping { depth + 1 }) {
+                        Ok(sub_term) => match mctx.assign_mvar(ks, am, sub_term) {
+                            Ok(_) => { did_ready = true }
+                            Err(_) => {
+                                mctx.restore(snap)
+                                return Ok(None)
+                            }
+                        }
                         Err(_) => {
                             mctx.restore(snap)
                             return Ok(None)
                         }
                     }
+                } else if first_unready < 0 {
+                    first_unready = i
+                }
+            }
+            if did_ready { continue }
+            if first_unready < 0 { break }
+            let am_u = arg_mvars[first_unready]
+            let sub_ty_u0 = match mctx.get_decl(am_u) {
+                Some(d) => d.ty
+                None => {
+                    mctx.restore(snap)
+                    return Ok(None)
+                }
+            }
+            let sub_ty_u = mctx.instantiate_mvars(ks, sub_ty_u0)
+            match self.synth_rec(tc_env, mctx, ks, lctx, sub_ty_u, wrapping { depth + 1 }) {
+                Ok(sub_term) => match mctx.assign_mvar(ks, am_u, sub_term) {
+                    Ok(_) => {}
                     Err(_) => {
                         mctx.restore(snap)
                         return Ok(None)
                     }
                 }
+                Err(_) => {
+                    mctx.restore(snap)
+                    return Ok(None)
+                }
             }
+            pass_ok = true
         }
         // Fail closed on this candidate if any argument metavariable remains unassigned.
         for _, am in arg_mvars {
@@ -713,8 +773,10 @@ impl MetavarContext {
                     if st == MVarAssigned { return self.inst_expr_fast(ks, self.mvar_val[mid.raw()], budget) }
                     let pe = MetavarContext.mk_mvar_expr(ks, self.mvar_delay_pending[mid.raw()])
                     let (body, bu) = self.inst_expr_fast(ks, pe, budget)
-                    if bu || budget <= 0 { return (e, true) }
-                    (ks.exprs.abstract_fvars(body, self.mvar_delay_fvs[mid.raw()]), false)
+                    if budget <= 0 || (bu && self.collect_unassigned_mvars(ks, body).len() > 0) {
+                        return (e, true)
+                    }
+                    (ks.exprs.abstract_fvars(body, self.mvar_delay_fvs[mid.raw()]), bu)
                 }
                 None => (e, false)
             }

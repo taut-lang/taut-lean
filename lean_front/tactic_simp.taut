@@ -56,6 +56,16 @@ impl Elaborator {
         }
         // Phase 1: Top-down root Eq rules + 0-axiom iota reduction BEFORE unfolding `unfold_nms`
         //          (matches Lean 4 `simp` pre-pass: `@[simp]` lemmas fire before delta-unfolding!)
+        // First normalize concrete `Nat`/`Int` typeclass ops (`HMul.hMul Nat ...` -> `Nat.mul`, `OfNat.ofNat Nat k ...` -> `k`)
+        // via 0-axiom `Eq.refl` so `Nat.*`/`Int.*` simp & grind rules fire on auto-implicit goals!
+        match self.simp_reduce_concrete_tc_op(ts, cur) {
+            Some((next_tc, tcpf)) => {
+                pf_opt = self.simp_chain_eq(ts, cur, next_tc, pf_opt, tcpf)
+                cur = next_tc
+                changed = true
+            }
+            None => {}
+        }
         var top_step = 0
         while top_step < 32 {
             match self.simp_try_iota_step(ts, cur) {
@@ -315,6 +325,65 @@ impl Elaborator {
             var cur_args = mut_args
             let hd_nd = self.ks.exprs.node(hd_app)
             let hd_nm = if hd_nd.tag == Const { self.ks.names.format(NameId.from(hd_nd.a.as(Int))) } else { "" }
+            // Also try partial-application head rewrites (`@id2 α = id` lifted over trailing args via `congrFun`)!
+            if cur_args.len() >= 1 && depth < 16 {
+                var pfx_cur = hd_app
+                var pi_h = 0
+                while pi_h < cur_args.len() {
+                    match self.simp_try_rules_at_root(arena, ts, lctx, ridx, false, skip_fv, pfx_cur, disch_tac) {
+                        Some((pfx_r, pfx_pf)) => {
+                            var step_h = pfx_pf
+                            var cl_h = pfx_cur
+                            var cr_h = pfx_r
+                            var ok_h = true
+                            var tj = pi_h
+                            while tj < cur_args.len() {
+                                let ta = cur_args[tj]
+                                match self.simp_congr_fun(ts, cl_h, cr_h, ta, step_h) {
+                                    Some(pn) => {
+                                        step_h = pn
+                                        cl_h = self.ks.exprs.mk_app(cl_h, ta)
+                                        cr_h = self.ks.exprs.mk_app(cr_h, ta)
+                                    }
+                                    None => {
+                                        ok_h = false
+                                        break
+                                    }
+                                }
+                                tj = wrapping { tj + 1 }
+                            }
+                            if ok_h && !front_expr_eq(self.ks, cur, cr_h, 0) {
+                                pf_opt = self.simp_chain_eq(ts, cur, cr_h, pf_opt, step_h)
+                                cur = cr_h
+                                changed = true
+                                match self.simp_eq_term(
+                                    arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground,
+                                    disch_tac, nf_cache, wrapping { depth + 1 },
+                                ) {
+                                    Some((fin_e, fin_pf)) => {
+                                        pf_opt = self.simp_chain_eq(ts, cur, fin_e, pf_opt, fin_pf)
+                                        cur = fin_e
+                                    }
+                                    None => {}
+                                }
+                                return match pf_opt {
+                                    Some(p) => {
+                                        nf_cache.store_eq(self.ks, depth, cur0, cur, p)
+                                        Some((cur, p))
+                                    }
+                                    None => {
+                                        nf_cache.set_nf(cur)
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    pfx_cur = self.ks.exprs.mk_app(pfx_cur, cur_args[pi_h])
+                    pi_h = wrapping { pi_h + 1 }
+                }
+            }
             var prefix_f = hd_app
             var cur_fty_opt Option[ExprId] = match ts.mctx.infer_type_meta(self.ks, hd_app) { Ok(t) => Some(t) Err(_) => None }
             var ai = 0
@@ -511,6 +580,23 @@ impl Elaborator {
             }
             bot_step = wrapping { bot_step + 1 }
         }
+        // Phase 4b: When simplifying a `Prop`-typed expression inside `Eq Prop` (e.g. `(p ∧ q ∧ r) = ...`),
+        // lift `Iff` rules (`and_comm`, `and_left_comm`, `and_assoc`, etc.) via standard `propext`!
+        if !changed && (ridx.iff_buckets.len() > 0 || ridx.iff_wild.len() > 0) && self.simp_is_prop(ts, cur) {
+            match self.simp_prop_term(
+                arena, ts, lctx, ridx, unfold_nms, skip_fv, cur, allow_ground, disch_tac, nf_cache,
+                wrapping { depth + 1 },
+            ) {
+                Some((p1, iff_pf)) => if p1 != cur && self.ensure_propext().is_ok() {
+                    let pext_c = self.ks.exprs.mk_const0(self.ks.wk.propext)
+                    let eq_pf = self.ks.exprs.mk_apps(pext_c, [cur, p1, iff_pf])
+                    pf_opt = self.simp_chain_eq(ts, cur, p1, pf_opt, eq_pf)
+                    cur = p1
+                    changed = true
+                }
+                None => {}
+            }
+        }
         if !changed {
             nf_cache.set_nf(cur0)
             nf_cache.set_nf(cur)
@@ -591,7 +677,7 @@ impl Elaborator {
                     changed = true
                 }
                 let cnd2 = self.ks.exprs.node(cur)
-                if depth == 0 && cnd2.tag == ForallE {
+                if (depth == 0 || (self.simp_ctx_mode && depth <= 4)) && cnd2.tag == ForallE {
                     match self.simp_try_imp_ctx_true(
                         arena, ts, lctx, ridx, unfold_nms, skip_fv,
                         ExprId.from(cnd2.a.as(Int)), ExprId.from(cnd2.b.as(Int)), allow_ground, disch_tac, depth,
@@ -688,6 +774,36 @@ impl Elaborator {
                         pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf)) None => Some(step_pf) }
                         cur = next_e
                         changed = true
+                    }
+                    if hstr == "Iff" {
+                        let (_, ca_i) = self.ks.exprs.unwind_app(cur)
+                        if ca_i.len() == 2 {
+                            let b_nd = self.ks.exprs.node(ca_i[1])
+                            if b_nd.tag == Const && self.ks.names.format(NameId.from(b_nd.a.as(Int))) == "True" {
+                                let a_f = ca_i[0]
+                                let tr_f = ca_i[1]
+                                let anon = self.ks.names.anon()
+                                let ti = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True.intro"))
+                                let ii_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.intro"))
+                                let mpr_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.mpr"))
+                                let h1_fv = self.ks.lctx.push_decl(cur)
+                                let h1_e = self.ks.exprs.mk_fvar(h1_fv)
+                                let f1 = self.ks.exprs.mk_apps(mpr_c, [a_f, tr_f, h1_e, ti])
+                                let f1_abs = self.ks.exprs.abstract_fvars(f1, [h1_fv])
+                                let fwd_it = self.ks.exprs.mk_lam(anon, cur, f1_abs, Default)
+                                let ha_fv = self.ks.lctx.push_decl(a_f)
+                                let ha_e = self.ks.exprs.mk_fvar(ha_fv)
+                                let l_tr = self.ks.exprs.mk_lam(anon, a_f, ti, Default)
+                                let l_a = self.ks.exprs.mk_lam(anon, tr_f, ha_e, Default)
+                                let b1 = self.ks.exprs.mk_apps(ii_c, [a_f, tr_f, l_tr, l_a])
+                                let b1_abs = self.ks.exprs.abstract_fvars(b1, [ha_fv])
+                                let bwd_it = self.ks.exprs.mk_lam(anon, a_f, b1_abs, Default)
+                                let it_pf = self.ks.exprs.mk_apps(ii_c, [cur, a_f, fwd_it, bwd_it])
+                                pf_opt = match pf_opt { Some(pp) => Some(self.simp_mk_iff_trans(p0, cur, a_f, pp, it_pf)) None => Some(it_pf) }
+                                cur = a_f
+                                changed = true
+                            }
+                        }
                     }
                 } else if hstr == "Not" && args.len() == 1 {
                     let a0 = args[0]

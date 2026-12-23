@@ -5,7 +5,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigInt}
 import taut_lean.lean_kernel.{ExprTag, KernelState}
-import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, replace_expr_id}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, Unifier, replace_expr_id}
 
 record DeferredRwBy {
     mvar    MVarId
@@ -215,7 +215,7 @@ impl Elaborator {
             None => return Err(FrontError.at0(FrontTacticError, "split at `" ++ at_target ++ "`: unknown hypothesis"))
         }
         let lty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
-        if find_ite_subterm(self.ks, lty, 0).is_none() {
+        if find_ite_subterm(self.ks, lty, 0).is_none() && find_rec_major_subterm(self.ks, lty, true, 0).is_none() {
             return Err(FrontError.at0(FrontTacticError, "split at `" ++ at_target ++ "`: no `if`/`match` to split in hypothesis"))
         }
         self.tac_split_ite_core(ts, true, Some(fv))
@@ -398,10 +398,32 @@ impl Elaborator {
         nd TacNode,
         inout ts TacticState,
     ) Result[Bool, FrontError] {
-        let (he, hty) = self.elab_term_in_goal(arena, nd.term, ts, None)?
-        let hw = ts.mctx.whnf_meta(self.ks, hty)
-        let (hh, hargs) = self.ks.exprs.unwind_app(hw)
-        let hnd = self.ks.exprs.node(hh)
+        let (he0, hty0) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+        var he = he0
+        var hw = ts.mctx.whnf_meta(self.ks, hty0)
+        var (hh, hargs) = self.ks.exprs.unwind_app(hw)
+        var hnd = self.ks.exprs.node(hh)
+        // Homogeneous `HEq α a α b` -> `Eq α a b` via 0-axiom `eq_of_heq`!
+        if hnd.tag == Const && hargs.len() == 4
+            && self.ks.names.format(NameId.from(hnd.a.as(Int))) == "HEq"
+        {
+            let eoh_nm = self.ks.names.intern_dotted("eq_of_heq")
+            if self.ks.env.has_decl(eoh_nm) {
+                var u_h = Unifier.default()
+                if u_h.try_def_eq_meta(ts.mctx, self.ks, hargs[0], hargs[2]) {
+                    let hus = self.ks.exprs.const_levels(hh)
+                    let hu = if hus.len() > 0 { hus[0] } else { self.ks.levels.mk_nat(1) }
+                    let eoh_c = self.ks.exprs.mk_const(eoh_nm, [hu], self.ks.levels)
+                    let eq_pf = self.ks.exprs.mk_apps(eoh_c, [hargs[0], hargs[1], hargs[3], he])
+                    let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [hu], self.ks.levels)
+                    let eq_ty = self.ks.exprs.mk_apps(eq_c, [hargs[0], hargs[1], hargs[3]])
+                    he = eq_pf
+                    hw = eq_ty
+                    let (hh2, hargs2) = self.ks.exprs.unwind_app(hw)
+                    hh = hh2; hargs = hargs2; hnd = self.ks.exprs.node(hh)
+                }
+            }
+        }
         if hnd.tag != Const || NameId.from(hnd.a.as(Int)) != self.ks.wk.eq_ty || hargs.len() != 3 {
             return Err(FrontError.new(FrontTacticError, "injection: hypothesis is not an equality", nd.line, nd.col))
         }
@@ -412,6 +434,12 @@ impl Elaborator {
         let lnd = self.ks.exprs.node(lh)
         let rnd = self.ks.exprs.node(rh)
         if lnd.tag != Const || rnd.tag != Const || NameId.from(lnd.a.as(Int)) != NameId.from(rnd.a.as(Int)) {
+            // Mismatched constructors (`C1 ... = C2 ...`) close the goal directly by 0-axiom contradiction!
+            let snap_mc = ts.save()
+            if ts.have_stmt(self.ks, "_inj_neq", hw).is_ok() && ts.exact(self.ks, he).is_ok() {
+                if self.tac_contradiction_ext(ts, nd.line, nd.col).is_ok() { return Ok(true) }
+            }
+            ts.restore(snap_mc)
             return Err(FrontError.new(FrontTacticError, "injection: mismatched constructors", nd.line, nd.col))
         }
         let cnm = NameId.from(lnd.a.as(Int))
@@ -499,6 +527,74 @@ impl Elaborator {
         Ok(true)
     }
 
+    /// Unfolds ONLY the leftmost occurrence of `target_nm` (`DeclDef`) in `e` with beta-reduction
+    /// of applied arguments, matching Lean 4 `rw [def_name]` single-occurrence unfolding semantics.
+    pure fn rw_unfold_first_const(
+        inout self,
+        e ExprId,
+        target_nm NameId,
+        depth Int,
+    ) Option[ExprId] {
+        if depth > 48 { return None }
+        let d1 = wrapping { depth + 1 }
+        let (hd, args) = self.ks.exprs.unwind_app(e)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag == Const && NameId.from(hnd.a.as(Int)) == target_nm {
+            let didx = self.ks.env.lookup_idx(target_nm)
+            if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclDef {
+                let decl = self.ks.env.get_decl(didx)
+                let us = self.ks.exprs.const_levels(hd)
+                var cur = self.ks.expr_subst_lparams(decl.val, decl.level_params, us)
+                var ai = 0
+                while ai < args.len() {
+                    let cnd = self.ks.exprs.node(cur)
+                    if cnd.tag == Lam {
+                        cur = self.ks.exprs.instantiate1(ExprId.from(cnd.b.as(Int)), args[ai])
+                    } else {
+                        cur = self.ks.exprs.mk_app(cur, args[ai])
+                    }
+                    ai = wrapping { ai + 1 }
+                }
+                if cur != e { return Some(cur) }
+            }
+        }
+        let nd = self.ks.exprs.node(e)
+        match nd.tag {
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                match self.rw_unfold_first_const(f, target_nm, d1) {
+                    Some(f2) => Some(self.ks.exprs.mk_app(f2, a))
+                    None => match self.rw_unfold_first_const(a, target_nm, d1) {
+                        Some(a2) => Some(self.ks.exprs.mk_app(f, a2))
+                        None => None
+                    }
+                }
+            }
+            Lam | ForallE => {
+                let ty = ExprId.from(nd.a.as(Int))
+                let bod = ExprId.from(nd.b.as(Int))
+                let nm = NameId.from(nd.c.as(Int))
+                let bi = self.ks.exprs.binder_info(e)
+                match self.rw_unfold_first_const(ty, target_nm, d1) {
+                    Some(t2) => Some(if nd.tag == Lam { self.ks.exprs.mk_lam(nm, t2, bod, bi) } else { self.ks.exprs.mk_forall(nm, t2, bod, bi) })
+                    None => match self.rw_unfold_first_const(bod, target_nm, d1) {
+                        Some(b2) => Some(if nd.tag == Lam { self.ks.exprs.mk_lam(nm, ty, b2, bi) } else { self.ks.exprs.mk_forall(nm, ty, b2, bi) })
+                        None => None
+                    }
+                }
+            }
+            Proj => {
+                let s = ExprId.from(nd.a.as(Int))
+                match self.rw_unfold_first_const(s, target_nm, d1) {
+                    Some(s2) => Some(self.ks.exprs.mk_proj(NameId.from(nd.b.as(Int)), nd.c.as(Int), s2))
+                    None => None
+                }
+            }
+            BVar | FVar | Sort | Const | LetE | NatVal | StrVal => None
+        }
+    }
+
     pure fn tac_rw_one_rule(
         inout self,
         arena AstArena,
@@ -508,6 +604,35 @@ impl Elaborator {
     ) Result[Bool, FrontError] {
         let snap_r = ts.save()
         let prev_g = ts.goals.len()
+        // Lean 4 `rw [def_name]` unfolds ONLY the leftmost occurrence of a non-Prop `DeclDef`
+        if at_target.len() == 0 && !r.reverse {
+            match self.try_flatten_dotted(arena, r.term) {
+                Some((s, _)) => if ts.hyp_fvar(self.ks, s).is_err() {
+                    match self.resolve_const_name(s) {
+                        Some(id) => {
+                            let didx = self.ks.env.lookup_idx(id)
+                            if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclDef
+                                && self.find_rec_eq_lemmas(id).len() == 0
+                            {
+                                let decl = self.ks.env.get_decl(didx)
+                                let id_c = self.ks.expr_mk_const0(id)
+                                if self.simp_classify_rule(ts, id_c, decl.ty, false, -1).is_none() {
+                                    match ts.goal_target(self.ks) {
+                                        Ok(gt0) => match self.rw_unfold_first_const(gt0, id, 0) {
+                                            Some(gt1) => if ts.change(self.ks, gt1).is_ok() { return Ok(true) }
+                                            None => {}
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
         let (le, deferred) = match self.elab_rw_rule_deferred(arena, r.term, ts) {
             Ok(p) => p
             Err(fe) => {

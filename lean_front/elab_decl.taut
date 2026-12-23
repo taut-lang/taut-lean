@@ -9,28 +9,26 @@ import taut_lean.lean_meta.{MVarId, LMVarId, MetaLocalCtx, MetavarContext, Insta
 
 pure fn is_auto_implicit_name(s Text) Bool {
     let n = s.len()
-    if n == 0 || s.match("_" | "Type" | "Prop" | "Sort") { return false }
+    if n == 0
+        || s.match("_" | "Type" | "Prop" | "Sort" | "true" | "false" | "fun" | "let" | "have" | "match" | "do" | "by" |
+        "if" | "then" | "else") {
+        return false
+    }
     let b0 = s.byte_at(0)
-    // Reject any dotted/qualified identifier
+    // Reject any dotted/qualified identifier or snake_case identifier (contains `.` or `_`)
     var i = 0
     while i < n {
-        if s.byte_at(i) == 46 { return false }
+        let bi = s.byte_at(i)
+        if bi == 46 || bi == 95 { return false }
         i = wrapping { i + 1 }
     }
-    // Single ASCII letter + optional digits/primes (e.g. `K`, `V`, `T`, `E`, `a`, `a1`, `K'`)
-    if (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) {
-        var j = 1
-        while j < n {
-            let b = s.byte_at(j)
-            if !((b >= 48 && b <= 57) || b == 39) { return false }
-            j = wrapping { j + 1 }
-        }
-        return true
+    // Lowercase ASCII identifier (`a`, `xs`, `rel`, `lo`, `hi`, `bs`) or Unicode/Greek identifier (`α`, `σs`, `α₁`)
+    if (b0 >= 97 && b0 <= 122) || b0 >= 128 {
+        return n <= 16
     }
-    // Single Unicode letter (e.g. Greek `α`, `β`, `γ`) + optional digits/primes
-    if b0 >= 128 {
-        let sz = if (b0 & 224) == 192 { 2 } else if (b0 & 240) == 224 { 3 } else { 4 }
-        var j = sz
+    // Single uppercase ASCII letter + optional digits/primes (`K`, `V`, `T`, `E`, `A1`, `K'`) — avoids swallowing unknown PascalCase types!
+    if b0 >= 65 && b0 <= 90 {
+        var j = 1
         while j < n {
             let b = s.byte_at(j)
             if !((b >= 48 && b <= 57) || b == 39) { return false }
@@ -80,7 +78,7 @@ pure fn collect_term_level_params(arena AstArena, tid TermId, inout names List[T
     match nd.kind {
         TmSort => collect_level_str_params(nd.text_val, names)
         TmIdent | TmNatLit | TmStrLit | TmCharLit | TmBvLit | TmNameLit | TmHole | TmSorry | TmDotIdent | TmBy => {}
-        TmUnOp | TmProj | TmExplicit => collect_term_level_params(arena, nd.a, names, d1)
+        TmUnOp | TmProj | TmExplicit | TmOpenIn => collect_term_level_params(arena, nd.a, names, d1)
         TmApp | TmBinOp | TmArrow | TmShow => {
             collect_term_level_params(arena, nd.a, names, d1)
             collect_term_level_params(arena, nd.b, names, d1)
@@ -379,6 +377,7 @@ impl Elaborator {
         let ind_spec = IndSpec { name = ind_nm, level_params = final_ind_lps, params, indices, res_level, ctors }
         discard IndBuilder.register_inductive(self.ks, ind_spec)?
         self.register_ctor_inj_theorems(ind_spec)
+        self.register_user_sizeof_inst(ind_spec)
         self.user_inds = wrapping { self.user_inds + 1 }
         self.user_decls.push(full_name)
         discard self.apply_deriving_clauses(full_name, params.len(), ctors, dn.deriving_cls, dn.line, dn.col)?
@@ -400,13 +399,13 @@ impl Elaborator {
         self.push_scope_vars_for_decl(arena, dn, pfvs, pnms, ptys, pbis)
         var unann_mvars List[MVarId] = []
         self.push_header_auto_implicits(arena, dn, [dn.name, full_name], unann_mvars, pfvs, pnms, ptys, pbis)
-        // Detect `outParam` positions for typeclasses (offset by prepended scope/auto params)
+        // Detect `outParam` & `InstImplicit` (semiOutParam) positions for typeclasses
         var out_params List[Int] = []
         var p_pos Int = pfvs.len()
         for _, bid in dn.binders {
             let bn = arena.binder(bid)
-            var is_out = false
-            if bn.has_ty {
+            var is_out = bn.bi == InstImplicit
+            if !is_out && bn.has_ty {
                 let tnd = arena.term(bn.ty)
                 if tnd.kind == TmApp && arena.term(tnd.a).kind == TmIdent
                     && arena.term(tnd.a).text_val.match("outParam" | "semiOutParam")
@@ -436,9 +435,47 @@ impl Elaborator {
         var raw_fields = ext_fields
         var field_names = ext_names
         for _, fl in dn.fields {
-            let (fty0, _) = self.elab_term(arena, fl.ty, None)?
+            let saved_fl = self.local_vars.len()
+            var fl_bound List[Text] = []
+            for _, lv in self.local_vars { fl_bound.push(lv.name) }
+            var fl_cands List[Text] = []
+            self.collect_free_idents(arena, fl.ty, fl_bound, fl_cands, 0)
+            var fl_auto_fvs List[FVarId] = []
+            var fl_auto_nms List[NameId] = []
+            var fl_auto_tys List[ExprId] = []
+            var fl_auto_bis List[BinderInfo] = []
+            let anon_fl = self.ks.names.anon()
+            for _, cand in fl_cands {
+                if is_auto_implicit_name(cand)
+                    && self.find_local(cand).is_none()
+                    && self.resolve_const_name(cand).is_none()
+                {
+                    let (_, u_id) = self.mctx.mk_lmvar(self.ks)
+                    let s_ty = self.ks.exprs.mk_sort(u_id, self.ks.levels)
+                    let lc_m = self.build_lctx_named()
+                    let (tm_id, tm_e) = self.mctx.mk_mvar(self.ks, anon_fl, lc_m, s_ty)
+                    unann_mvars.push(tm_id)
+                    let afv = self.push_local_bi(cand, tm_e, Implicit)
+                    fl_auto_fvs.push(afv)
+                    fl_auto_nms.push(self.ks.names.intern_dotted(cand))
+                    fl_auto_tys.push(tm_e)
+                    fl_auto_bis.push(Implicit)
+                }
+            }
+            let (fty0, _) = if arena.term(fl.ty).kind == TmHole && fl.has_default {
+                let (_, dty) = self.elab_term(arena, fl.default_val, None)?
+                (dty, dty)
+            } else {
+                self.elab_term(arena, fl.ty, None)?
+            }
             discard self.solve_pending_insts()?
-            let fty = self.mctx.instantiate_mvars(self.ks, fty0)
+            self.pop_locals(saved_fl)
+            var fty = self.mctx.instantiate_mvars(self.ks, fty0)
+            if fl_auto_fvs.len() > 0 {
+                var fl_tys_i List[ExprId] = []
+                for _, aty in fl_auto_tys { fl_tys_i.push(self.mctx.instantiate_mvars(self.ks, aty)) }
+                fty = IndBuilder.wrap_forall(self.ks, fl_auto_fvs, fl_auto_nms, fl_tys_i, fl_auto_bis, fty)
+            }
             let fu = self.ensure_sort_u(fty)?
             let fu_n = self.ks.levels.normalize(fu)
             let is_p = self.ks.levels.is_zero(fu_n)
@@ -555,6 +592,12 @@ impl Elaborator {
         self.register_struct_field_defaults(
             arena, full_name, final_struct_lps, params, fields, n_extends, dn.fields,
         )
+        if !is_class {
+            self.register_user_sizeof_inst(struct_spec)
+            if dn.is_ext {
+                self.register_struct_ext_theorems(struct_spec, field_names)
+            }
+        }
         self.user_inds = wrapping { self.user_inds + 1 }
         self.user_decls.push(full_name)
         discard self.apply_deriving_clauses(
@@ -604,10 +647,14 @@ impl Elaborator {
         self.refresh_local_binder_types(fvs, tys)
         var exp_ret Option[ExprId] = None
         if dn.has_ty {
-            let (te, _) = self.elab_term(arena, dn.ty, None)?
+            let (te0, tety) = self.elab_term(arena, dn.ty, None)?
+            let te = self.coerce_bool_to_prop_if_bool(te0, tety)
             discard self.solve_pending_insts()?
             discard self.solve_pending_tacs(arena, true)?
-            discard self.default_pending_ofnat_insts()?
+            if self.default_pending_ofnat_insts()? {
+                discard self.solve_pending_insts()?
+                if self.default_pending_ofnat_insts()? { discard self.solve_pending_insts()? }
+            }
             exp_ret = Some(self.mctx.instantiate_mvars(self.ks, te))
             self.refresh_local_binder_types(fvs, tys)
         }
@@ -620,7 +667,7 @@ impl Elaborator {
             }
             let final_ty = self.finalize_decl_expr(raw_ty, dn.line, dn.col)?
             match self.ks.check_axiom(RawDecl {
-                    kind = DeclAxiom, name = nm, level_params = lps, ty = final_ty, val = ExprId.from(0),
+                    kind = DeclAxiom, name = nm, level_params = self.active_lparams, ty = final_ty, val = ExprId.from(0),
                     hint_kind = HintOpaque, hint_height = 0, safety = SafetySafe,
                     quot_kind = QuotType, is_unsafe = false, ind_idx = -1,
             }) {
@@ -644,7 +691,7 @@ impl Elaborator {
             let w = self.synth_opaque_witness(target_ty, dn.line, dn.col, 0)?
             body_e = w
             body_ty = target_ty
-        } else if dn.struct_inits.len() > 0 {
+        } else if dn.struct_inits.len() > 0 || (dn.kind == DkInstance && !dn.has_val && dn.eq_alts.len() == 0) {
             let target_ty = match exp_ret {
                 Some(t) => t
                 None => return Err(FrontError.new(FrontElabError, "`where` definition requires target type", dn.line, dn.col))
@@ -769,6 +816,15 @@ impl Elaborator {
                 }
             }
             if !did_rec {
+                if dn.has_ty && vnd.kind == TmBy && unann_mvars.len() > 0 {
+                    self.default_unann_binder_mvars(unann_mvars)
+                    discard self.solve_pending_insts()?
+                    self.refresh_local_binder_types(fvs, tys)
+                    match exp_ret {
+                        Some(et_r) => { exp_ret = Some(self.mctx.instantiate_mvars(self.ks, et_r)) }
+                        None => {}
+                    }
+                }
                 match self.elab_term(eff_arena, eff_val, exp_ret) {
                     Ok((ve, vty)) => {
                         body_e = ve
@@ -851,6 +907,9 @@ impl Elaborator {
                 Err(ke) => return Err(FrontError.new(FrontKernelError, "theorem `" ++ full_name ++ "`: " ++ ke.format(), dn.line, dn.col))
             }
             if dn.is_simp { self.user_simp_lemmas.push(full_name) }
+            if dn.is_grind { self.user_grind_lemmas.push(full_name) }
+            if dn.is_cbv { self.user_cbv_lemmas.push(full_name) }
+            if dn.is_ext { self.user_ext_lemmas.push(full_name) }
             self.user_thms.push(full_name)
             self.user_decls.push(full_name)
             return Ok(true)
@@ -892,6 +951,9 @@ impl Elaborator {
             self.register_rec_eq_lemmas(nm, full_name, final_lps, final_val)
         }
         if dn.is_simp { self.user_simp_lemmas.push(full_name) }
+        if dn.is_grind { self.user_grind_lemmas.push(full_name) }
+        if dn.is_cbv { self.user_cbv_lemmas.push(full_name) }
+        if dn.is_ext { self.user_ext_lemmas.push(full_name) }
         self.user_defs = wrapping { self.user_defs + 1 }
         self.user_decls.push(full_name)
         Ok(true)
@@ -936,41 +998,50 @@ impl Elaborator {
             let abs_w = self.ks.exprs.abstract_fvars(w_bod, [fv])
             return Ok(self.ks.exprs.mk_lam(bnm, dom, abs_w, bi))
         }
+        // 2b. `Prod A B` -> `Prod.mk (synth A) (synth B)`
+        let (ph, pargs) = self.ks.exprs.unwind_app(ty)
+        let phnd = self.ks.exprs.node(ph)
+        if phnd.tag == Const && pargs.len() == 2 && self.ks.names.format(NameId.from(phnd.a.as(Int))) == "Prod" {
+            let pus = self.ks.exprs.const_levels(ph)
+            if pus.len() == 2 {
+                let d1 = wrapping { depth + 1 }
+                let wa = self.synth_opaque_witness(pargs[0], line, col, d1)?
+                let wb = self.synth_opaque_witness(pargs[1], line, col, d1)?
+                let pmk = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Prod.mk"), pus, self.ks.levels)
+                return Ok(self.ks.exprs.mk_apps(pmk, [pargs[0], pargs[1], wa, wb]))
+            }
+        }
         // 3. `True` -> `True.intro`
         if nd.tag == Const && self.ks.names.format(NameId.from(nd.a.as(Int))) == "True" {
             return Ok(self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True.intro")))
         }
-        // 4. `Inhabited ty` typeclass synthesis
+        // 4. `Inhabited.{u}` (`Sort u`) typeclass synthesis
         let ty_u = self.ensure_sort_u(ty)?
-        let (bu, ku) = self.ks.levels.peel_succ(ty_u)
-        if ku >= 1 {
-            let u = self.ks.levels.add_offset(bu, wrapping { ku - 1 })
-            let inh_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Inhabited"), [u], self.ks.levels)
-            let goal = self.ks.exprs.mk_app(inh_c, ty)
-            let lctx = self.build_lctx_named()
-            var synth = InstanceSynth.default()
-            match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
-                Ok(inst_e) => {
-                    let def_c = self.ks.exprs.mk_const(
-                        self.ks.names.intern_dotted("Inhabited.default"),
-                        [u],
-                        self.ks.levels
-                    )
-                    return Ok(self.ks.exprs.mk_apps(def_c, [ty, inst_e]))
-                }
-                Err(_) => {
-                    let goal_u = self.unfold_abbrevs(goal, 0)
-                    match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal_u) {
-                        Ok(inst_e2) => {
-                            let def_c = self.ks.exprs.mk_const(
-                                self.ks.names.intern_dotted("Inhabited.default"),
-                                [u],
-                                self.ks.levels
-                            )
-                            return Ok(self.ks.exprs.mk_apps(def_c, [ty, inst_e2]))
-                        }
-                        Err(_) => {}
+        let inh_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Inhabited"), [ty_u], self.ks.levels)
+        let goal = self.ks.exprs.mk_app(inh_c, ty)
+        let lctx = self.build_lctx_named()
+        var synth = InstanceSynth.default()
+        match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+            Ok(inst_e) => {
+                let def_c = self.ks.exprs.mk_const(
+                    self.ks.names.intern_dotted("Inhabited.default"),
+                    [ty_u],
+                    self.ks.levels
+                )
+                return Ok(self.ks.exprs.mk_apps(def_c, [ty, inst_e]))
+            }
+            Err(_) => {
+                let goal_u = self.unfold_abbrevs(goal, 0)
+                match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal_u) {
+                    Ok(inst_e2) => {
+                        let def_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Inhabited.default"),
+                            [ty_u],
+                            self.ks.levels
+                        )
+                        return Ok(self.ks.exprs.mk_apps(def_c, [ty, inst_e2]))
                     }
+                    Err(_) => {}
                 }
             }
         }
@@ -1077,10 +1148,7 @@ impl Elaborator {
                 Ok(true)
             }
             DkOpen => {
-                let top = wrapping { self.scopes.len() - 1 }
-                for _, nm in dn.names {
-                    self.scopes[top].opened.push(nm)
-                }
+                self.push_open_names(dn.names)
                 Ok(true)
             }
             DkExport => {
@@ -1128,16 +1196,34 @@ impl Elaborator {
                 body_res
             }
             DkAttribute => {
-                if dn.is_simp {
-                    for _, raw_nm in dn.names {
-                        match self.resolve_const_name(raw_nm) {
-                            Some(nm) => self.user_simp_lemmas.push(self.ks.names.format(nm))
-                            None => self.user_simp_lemmas.push(raw_nm)
-                        }
+                for _, raw_nm in dn.names {
+                    let resolved = match self.resolve_const_name(raw_nm) {
+                        Some(nm) => self.ks.names.format(nm)
+                        None => raw_nm
                     }
+                    if dn.is_simp { self.user_simp_lemmas.push(resolved) }
+                    if dn.is_erase_simp { self.erased_simp_lemmas.push(resolved) }
+                    if dn.is_grind { self.user_grind_lemmas.push(resolved) }
+                    if dn.is_cbv { self.user_cbv_lemmas.push(resolved) }
+                    if dn.is_ext { self.user_ext_lemmas.push(resolved) }
                 }
                 Ok(true)
             }
+            DkResetGrindAttrs => {
+                self.user_grind_lemmas = []
+                Ok(true)
+            }
+            DkGrindPattern => {
+                let resolved = match self.resolve_const_name(dn.name) {
+                    Some(nm) => self.ks.names.format(nm)
+                    None => dn.name
+                }
+                self.user_grind_lemmas.push(resolved)
+                Ok(true)
+            }
+            DkHashCheckSimp => self.elab_hash_check_simp(arena, dn)
+            DkHashCheckTactic => self.elab_hash_check_tactic(arena, dn)
+            DkHashCheckFail => self.elab_hash_check_fail(arena, dn)
             DkHashGuard => self.elab_hash_guard(arena, dn)
             DkHashSynth => self.elab_hash_synth(arena, dn)
             DkHashReduce => self.elab_hash_reduce(arena, dn)

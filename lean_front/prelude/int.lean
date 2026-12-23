@@ -1572,3 +1572,199 @@ theorem Nat.add_left_cancel_iff {n m k : Nat} : Nat.add n m = Nat.add n k ↔ m 
   Iff.intro
     (fun h => Nat.add_left_cancel h)
     (fun h => congrArg (Nat.add n) h)
+
+theorem Int.fdiv_zero (x : Int) : Int.fdiv x (Int.ofNat 0) = Int.ofNat 0 := by
+  cases x with
+  | ofNat n =>
+    cases n with
+    | zero => rfl
+    | succ k => dsimp only [Int.fdiv]; exact congrArg Int.ofNat (Nat.div_zero (Nat.succ k))
+  | negSucc n => rfl
+
+theorem Int.tdiv_zero (x : Int) : Int.tdiv x (Int.ofNat 0) = Int.ofNat 0 := by
+  cases x with
+  | ofNat n => dsimp only [Int.tdiv]; exact congrArg Int.ofNat (Nat.div_zero n)
+  | negSucc n => dsimp only [Int.tdiv]; rw [Nat.div_zero]; rfl
+
+theorem Int.fmod_zero (x : Int) : Int.fmod x (Int.ofNat 0) = x := by
+  cases x with
+  | ofNat n =>
+    cases n with
+    | zero => rfl
+    | succ k => dsimp only [Int.fmod]; exact congrArg Int.ofNat (Nat.mod_zero (Nat.succ k))
+  | negSucc n =>
+    dsimp only [Int.fmod]
+    rw [Nat.mod_zero]
+    rfl
+
+theorem Int.fdiv_one (x : Int) : Int.fdiv x (Int.ofNat 1) = x := by
+  have hdiv1 : ∀ n : Nat, Nat.div n 1 = n := fun n => by
+    have hlt : Nat.lt (Nat.mod n 1) 1 := Nat.mod_lt n (by decide)
+    have hmod0 : Nat.mod n 1 = 0 := by
+      cases hm : Nat.mod n 1 with
+      | zero => rfl
+      | succ m => exfalso; rw [hm] at hlt; exact Bool.false_ne_true hlt
+    have hdm : Nat.add (Nat.mul 1 (Nat.div n 1)) (Nat.mod n 1) = n := Nat.div_add_mod n 1
+    rw [Nat.one_mul, hmod0, Nat.add_zero] at hdm
+    exact hdm
+  cases x with
+  | ofNat n =>
+    cases n with
+    | zero => rfl
+    | succ k => dsimp only [Int.fdiv]; exact congrArg Int.ofNat (hdiv1 (Nat.succ k))
+  | negSucc n => dsimp only [Int.fdiv]; exact congrArg Int.negSucc (hdiv1 n)
+
+theorem Int.sign_of_pos {x : Int} (h : Int.lt (Int.ofNat 0) x) : Int.sign x = Int.ofNat 1 := by
+  cases x with
+  | ofNat n =>
+    cases n with
+    | zero => exfalso; exact Bool.false_ne_true h
+    | succ k => rfl
+  | negSucc n => exfalso; exact Bool.false_ne_true h
+
+theorem Int.sign_of_neg {x : Int} (h : Int.lt x (Int.ofNat 0)) : Int.sign x = Int.negSucc 0 := by
+  cases x with
+  | ofNat n => exfalso; exact Bool.false_ne_true h
+  | negSucc n => rfl
+
+theorem Int.eq_zero_of_sign_eq_zero {x : Int} (h : Int.sign x = Int.ofNat 0) : x = Int.ofNat 0 := by
+  cases x with
+  | ofNat n =>
+    cases n with
+    | zero => rfl
+    | succ k => dsimp only [Int.sign] at h; exfalso; exact Nat.succ_ne_zero 0 (congrArg Int.toNat h)
+  | negSucc n => dsimp only [Int.sign] at h; exfalso; cases h
+
+theorem Nat.le_of_not_le_int {a b : Nat} (h : ¬ Nat.le a b) : Nat.le b a :=
+  Nat.le_of_not_lt (fun hlt => h (Nat.le_of_lt hlt))
+
+theorem Nat.max_assoc (a b c : Nat) : Nat.max (Nat.max a b) c = Nat.max a (Nat.max b c) := by
+  by_cases hab : Nat.le a b
+  · have h1 : Nat.max a b = b := by rw [Nat.max_def, if_pos hab]
+    rw [h1]
+    by_cases hbc : Nat.le b c
+    · have h2 : Nat.max b c = c := by rw [Nat.max_def, if_pos hbc]
+      rw [h2, Nat.max_def, if_pos (Nat.le_trans hab hbc)]
+    · have h2 : Nat.max b c = b := by rw [Nat.max_def, if_neg hbc]
+      rw [h2, h1]
+  · have hba : Nat.le b a := Nat.le_of_not_le_int hab
+    have h1 : Nat.max a b = a := by rw [Nat.max_def, if_neg hab]
+    rw [h1]
+    by_cases hbc : Nat.le b c
+    · have h2 : Nat.max b c = c := by rw [Nat.max_def, if_pos hbc]
+      rw [h2]
+    · have hcb : Nat.le c b := Nat.le_of_not_le_int hbc
+      have h2 : Nat.max b c = b := by rw [Nat.max_def, if_neg hbc]
+      rw [h2, h1, Nat.max_def]
+      by_cases hac : Nat.le a c
+      · rw [if_pos hac]; exact Nat.le_antisymm (Nat.le_trans hcb hba) hac
+      · rw [if_neg hac]
+
+theorem Nat.min_assoc (a b c : Nat) : Nat.min (Nat.min a b) c = Nat.min a (Nat.min b c) := by
+  by_cases hab : Nat.le a b
+  · have h1 : Nat.min a b = a := by rw [Nat.min_def, if_pos hab]
+    rw [h1]
+    by_cases hbc : Nat.le b c
+    · have h2 : Nat.min b c = b := by rw [Nat.min_def, if_pos hbc]
+      rw [h2, h1, Nat.min_def, if_pos (Nat.le_trans hab hbc)]
+    · have h2 : Nat.min b c = c := by rw [Nat.min_def, if_neg hbc]
+      rw [h2]
+  · have hba : Nat.le b a := Nat.le_of_not_le_int hab
+    have h1 : Nat.min a b = b := by rw [Nat.min_def, if_neg hab]
+    rw [h1]
+    by_cases hbc : Nat.le b c
+    · have h2 : Nat.min b c = b := by rw [Nat.min_def, if_pos hbc]
+      rw [h2, h1]
+    · have hcb : Nat.le c b := Nat.le_of_not_le_int hbc
+      have h2 : Nat.min b c = c := by rw [Nat.min_def, if_neg hbc]
+      rw [h2, Nat.min_def]
+      by_cases hac : Nat.le a c
+      · rw [if_pos hac]; exact Nat.le_antisymm (Nat.le_trans hcb hba) hac
+      · rw [if_neg hac]
+
+theorem Nat.zero_max (a : Nat) : Nat.max 0 a = a := by
+  rw [Nat.max_def, if_pos (Nat.zero_le a)]
+
+theorem Nat.max_zero (a : Nat) : Nat.max a 0 = a := by
+  cases a with
+  | zero => rfl
+  | succ k => rw [Nat.max_def, if_neg (fun h => Bool.false_ne_true h)]
+
+theorem Nat.max_comm_int (a b : Nat) : Nat.max a b = Nat.max b a := by
+  rw [Nat.max_def, Nat.max_def]
+  by_cases h1 : Nat.le a b
+  · rw [if_pos h1]
+    by_cases h2 : Nat.le b a
+    · rw [if_pos h2]; exact Nat.le_antisymm h2 h1
+    · rw [if_neg h2]
+  · rw [if_neg h1, if_pos (Nat.le_of_not_le_int h1)]
+
+theorem Nat.min_comm_int (a b : Nat) : Nat.min a b = Nat.min b a := by
+  rw [Nat.min_def, Nat.min_def]
+  by_cases h1 : Nat.le a b
+  · rw [if_pos h1]
+    by_cases h2 : Nat.le b a
+    · rw [if_pos h2]; exact Nat.le_antisymm h1 h2
+    · rw [if_neg h2]
+  · rw [if_neg h1, if_pos (Nat.le_of_not_le_int h1)]
+
+instance instAssocNatMax : Std.Associative Nat.max := Std.Associative.mk Nat.max_assoc
+instance instCommNatMax : Std.Commutative Nat.max := Std.Commutative.mk Nat.max_comm_int
+instance instIdemNatMax : Std.IdempotentOp Nat.max := Std.IdempotentOp.mk (fun a => by rw [Nat.max_def, if_pos (Nat.le_refl a)])
+instance instLawfulIdNatMax : Std.LawfulIdentity Nat.max 0 := Std.LawfulIdentity.mk Nat.zero_max Nat.max_zero
+instance instAssocNatMin : Std.Associative Nat.min := Std.Associative.mk Nat.min_assoc
+instance instCommNatMin : Std.Commutative Nat.min := Std.Commutative.mk Nat.min_comm_int
+instance instIdemNatMin : Std.IdempotentOp Nat.min := Std.IdempotentOp.mk (fun a => by rw [Nat.min_def, if_pos (Nat.le_refl a)])
+
+theorem Nat.pow_one (a : Nat) : Nat.pow a 1 = a := Nat.one_mul a
+
+theorem Std.min_lt_iff {a b c : Nat} : Nat.lt (Nat.min a b) c ↔ Nat.lt a c ∨ Nat.lt b c := by
+  rw [Nat.min_def]
+  by_cases h : Nat.le a b
+  · rw [if_pos h]
+    exact Iff.intro (fun ha => Or.inl ha) (fun hor => by
+      cases hor with
+      | inl ha => exact ha
+      | inr hb => exact Nat.le_trans (show Nat.le (Nat.succ a) (Nat.succ b) from h) hb)
+  · rw [if_neg h]
+    exact Iff.intro (fun hb => Or.inr hb) (fun hor => by
+      cases hor with
+      | inl ha => exact Nat.le_trans (show Nat.le (Nat.succ b) (Nat.succ a) from Nat.le_of_not_le_int h) ha
+      | inr hb => exact hb)
+
+theorem Std.max_lt_iff {a b c : Nat} : Nat.lt (Nat.max a b) c ↔ Nat.lt a c ∧ Nat.lt b c := by
+  rw [Nat.max_def]
+  by_cases h : Nat.le a b
+  · rw [if_pos h]
+    exact Iff.intro (fun hb => And.intro (Nat.le_trans (show Nat.le (Nat.succ a) (Nat.succ b) from h) hb) hb) (fun hand => hand.2)
+  · rw [if_neg h]
+    exact Iff.intro (fun ha => And.intro ha (Nat.le_trans (show Nat.le (Nat.succ b) (Nat.succ a) from Nat.le_of_not_le_int h) ha)) (fun hand => hand.1)
+
+theorem Fin.val_zero {n : Nat} [h : NeZero n] : (0 : Fin n).val = 0 := by
+  cases n with
+  | zero => exact False.elim (@NeZero.out 0 h rfl)
+  | succ k =>
+    show (Fin.ofNat k 0).val = 0
+    have hm : Nat.mod 0 (Nat.succ k) = 0 := Nat.zero_mod (Nat.succ k)
+    have hlt : Nat.lt (Nat.mod 0 (Nat.succ k)) (Nat.succ k) := by
+      rw [hm]
+      exact rfl
+    have hd : @dite (Fin (Nat.succ k)) (Nat.lt (Nat.mod 0 (Nat.succ k)) (Nat.succ k)) (Bool.decEq (Nat.ble (Nat.succ (Nat.mod 0 (Nat.succ k))) (Nat.succ k)) Bool.true) (fun hp => Fin.mk (Nat.mod 0 (Nat.succ k)) hp) (fun _ => Fin.mk 0 rfl) = Fin.mk (Nat.mod 0 (Nat.succ k)) hlt :=
+      @dif_pos (Fin (Nat.succ k)) (Nat.lt (Nat.mod 0 (Nat.succ k)) (Nat.succ k)) (Bool.decEq (Nat.ble (Nat.succ (Nat.mod 0 (Nat.succ k))) (Nat.succ k)) Bool.true) (fun hp => Fin.mk (Nat.mod 0 (Nat.succ k)) hp) (fun _ => Fin.mk 0 rfl) hlt
+    exact Eq.trans (congrArg Fin.val hd) hm
+
+theorem Nat.mul_ne_zero_l3 {a b : Nat} (ha : a ≠ 0) (hb : b ≠ 0) : Nat.mul a b ≠ 0 := by
+  cases a with
+  | zero => exact False.elim (ha rfl)
+  | succ k =>
+    cases b with
+    | zero => exact False.elim (hb rfl)
+    | succ m =>
+      intro h0
+      contradiction
+
+instance instNeZeroNatPow {a n : Nat} [h : NeZero a] : NeZero (Nat.pow a n) := by
+  induction n with
+  | zero => exact NeZero.mk (by intro h0; contradiction)
+  | succ k ih =>
+    exact NeZero.mk (Nat.mul_ne_zero_l3 (@NeZero.out (Nat.pow a k) ih) (@NeZero.out a h))

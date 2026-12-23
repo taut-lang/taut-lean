@@ -1652,8 +1652,6 @@ theorem Bool.atLeastTwo_false_right (a b : Bool) : Bool.atLeastTwo a b Bool.fals
 theorem Bool.atLeastTwo_true_right (a b : Bool) : Bool.atLeastTwo a b Bool.true = Bool.or a b := by
   cases a <;> cases b <;> rfl
 
-theorem Nat.pow_one (a : Nat) : Nat.pow a 1 = a := Nat.one_mul a
-
 theorem BitVec.sub_self {w : Nat} (x : BitVec w) : BitVec.sub x x = BitVec.ofNat w 0 := by
   apply BitVec.eq_of_toNat_eq
   rw [BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.zero_mod, Nat.add_comm, Nat.add_sub_cancel]
