@@ -1173,7 +1173,7 @@ theorem List.mem_append_right {α : Type} {a : α} (l₁ : List α) {l₂ : List
     List.mem a (List.append l₁ l₂) :=
   List.mem_append.mpr (Or.inr h)
 
-theorem List.getElem_append_left {α : Type} {i : Nat} {as bs : List α} (h : Nat.lt i as.length)
+theorem List.getElem_append_left {α : Type u} {i : Nat} {as bs : List α} (h : Nat.lt i as.length)
     {h' : Nat.lt i (List.append as bs).length} :
     List.getElem (List.append as bs) i h' = List.getElem as i h := by
   revert i
@@ -1187,7 +1187,7 @@ theorem List.getElem_append_left {α : Type} {i : Nat} {as bs : List α} (h : Na
     | zero => rfl
     | succ k => exact ih (Nat.le_of_succ_le_succ h)
 
-theorem List.getElem_append_right {α : Type} {as bs : List α} {i : Nat} (h1 : Nat.le as.length i)
+theorem List.getElem_append_right {α : Type u} {as bs : List α} {i : Nat} (h1 : Nat.le as.length i)
     {h2 : Nat.lt i (List.append as bs).length} :
     List.getElem (List.append as bs) i h2 =
       List.getElem bs (Nat.sub i as.length) (by
@@ -1768,3 +1768,158 @@ instance instNeZeroNatPow {a n : Nat} [h : NeZero a] : NeZero (Nat.pow a n) := b
   | zero => exact NeZero.mk (by intro h0; contradiction)
   | succ k ih =>
     exact NeZero.mk (Nat.mul_ne_zero_l3 (@NeZero.out (Nat.pow a k) ih) (@NeZero.out a h))
+
+theorem Nat.pow_le_pow_left {n m : Nat} (h : Nat.le n m) (i : Nat) : Nat.le (Nat.pow n i) (Nat.pow m i) := by
+  induction i with
+  | zero => exact Nat.le_refl 1
+  | succ k ih =>
+    rw [Nat.pow_succ, Nat.pow_succ]
+    exact Nat.le_trans (Nat.mul_le_mul_right n ih) (Nat.mul_le_mul_left (Nat.pow m k) h)
+
+theorem Nat.dvd_mul_left_of_dvd {a b : Nat} (h : Nat.dvd a b) (c : Nat) : Nat.dvd a (Nat.mul c b) :=
+  Nat.dvd_trans h (Nat.dvd_mul_left c b)
+
+theorem Nat.dvd_add_right {a b c : Nat} (h : Nat.dvd a b) : Nat.dvd a (Nat.add b c) ↔ Nat.dvd a c := by
+  refine Iff.intro ?_ (fun hc => Nat.dvd_add h hc)
+  intro hbc
+  rcases h with ⟨k1, hk1⟩
+  rcases hbc with ⟨k2, hk2⟩
+  refine ⟨Nat.sub k2 k1, ?_⟩
+  have h1 : Nat.add (Nat.mul a k1) c = Nat.mul a k2 := by
+    rw [← hk1, hk2]
+  cases a with
+  | zero =>
+    rw [Nat.zero_mul, Nat.zero_add, Nat.zero_mul] at h1
+    rw [Nat.zero_mul]
+    exact h1
+  | succ a' =>
+    have hle_or : Nat.le k1 k2 ∨ Nat.lt k2 k1 := Nat.le_or_gt k1 k2
+    have hle : Nat.le k1 k2 := by
+      cases hle_or with
+      | inl ok => exact ok
+      | inr hlt =>
+        have hmul_le : Nat.le (Nat.mul (Nat.succ a') k1) (Nat.mul (Nat.succ a') k2) := by
+          rw [← h1]
+          exact Nat.add_le_add_left (Nat.zero_le c) (Nat.mul (Nat.succ a') k1)
+        have hs : Nat.le (Nat.mul (Nat.succ a') (Nat.succ k2)) (Nat.mul (Nat.succ a') k1) :=
+          Nat.mul_le_mul_left (Nat.succ a') hlt
+        have hgt : Nat.lt (Nat.mul (Nat.succ a') k2) (Nat.mul (Nat.succ a') k1) :=
+          Nat.le_trans (Nat.add_le_add_left (Nat.succ_le_succ (Nat.zero_le a')) (Nat.mul (Nat.succ a') k2)) hs
+        exact False.elim (Nat.not_le_of_gt hgt hmul_le)
+    have hmul_sub : Nat.add (Nat.mul (Nat.succ a') k1) (Nat.mul (Nat.succ a') (Nat.sub k2 k1)) = Nat.mul (Nat.succ a') k2 := by
+      rw [← Nat.mul_add, Nat.add_comm k1, Nat.sub_add_cancel hle]
+    have hEq : Nat.add (Nat.mul (Nat.succ a') k1) c = Nat.add (Nat.mul (Nat.succ a') k1) (Nat.mul (Nat.succ a') (Nat.sub k2 k1)) :=
+      Eq.trans h1 (Eq.symm hmul_sub)
+    rw [Nat.add_comm (Nat.mul (Nat.succ a') k1) c, Nat.add_comm (Nat.mul (Nat.succ a') k1)] at hEq
+    exact Nat.add_right_cancel hEq
+
+theorem Nat.max_le {a b c : Nat} : Nat.le (Nat.max a b) c ↔ Nat.le a c ∧ Nat.le b c := by
+  rw [Nat.max_def]
+  by_cases h : Nat.le a b
+  · rw [if_pos h]
+    exact Iff.intro (fun hbc => And.intro (Nat.le_trans h hbc) hbc) (fun hand => hand.2)
+  · rw [if_neg h]
+    exact Iff.intro (fun hac => And.intro hac (Nat.le_trans (Nat.le_of_not_le_int h) hac)) (fun hand => hand.1)
+
+theorem Bool.ite_eq_true_distrib (p : Prop) [h : Decidable p] (t f : Bool) :
+    ((if p then t else f) = Bool.true) ↔ (if p then t = Bool.true else f = Bool.true) := by
+  cases h with
+  | isTrue hp => rw [if_pos hp, if_pos hp]
+  | isFalse hnp => rw [if_neg hnp, if_neg hnp]
+
+theorem Bool.ite_eq_false_distrib (p : Prop) [h : Decidable p] (t f : Bool) :
+    ((if p then t else f) = Bool.false) ↔ (if p then t = Bool.false else f = Bool.false) := by
+  cases h with
+  | isTrue hp => rw [if_pos hp, if_pos hp]
+  | isFalse hnp => rw [if_neg hnp, if_neg hnp]
+
+theorem ite_false_left {p q : Prop} [h : Decidable p] : (if p then False else q) ↔ (¬p ∧ q) := by
+  cases h with
+  | isTrue hp =>
+    rw [if_pos hp]
+    exact Iff.intro (fun hf => False.elim hf) (fun hand => hand.1 hp)
+  | isFalse hnp =>
+    rw [if_neg hnp]
+    exact Iff.intro (fun hq => And.intro hnp hq) (fun hand => hand.2)
+
+theorem ite_false_right {p q : Prop} [h : Decidable p] : (if p then q else False) ↔ (p ∧ q) := by
+  cases h with
+  | isTrue hp =>
+    rw [if_pos hp]
+    exact Iff.intro (fun hq => And.intro hp hq) (fun hand => hand.2)
+  | isFalse hnp =>
+    rw [if_neg hnp]
+    exact Iff.intro (fun hf => False.elim hf) (fun hand => hnp hand.1)
+
+theorem ite_true_left {p q : Prop} [h : Decidable p] : (if p then True else q) ↔ (¬p → q) := by
+  cases h with
+  | isTrue hp =>
+    rw [if_pos hp]
+    exact Iff.intro (fun _ hnp => False.elim (hnp hp)) (fun _ => True.intro)
+  | isFalse hnp =>
+    rw [if_neg hnp]
+    exact Iff.intro (fun hq _ => hq) (fun f => f hnp)
+
+theorem ite_true_right {p q : Prop} [h : Decidable p] : (if p then q else True) ↔ (p → q) := by
+  cases h with
+  | isTrue hp =>
+    rw [if_pos hp]
+    exact Iff.intro (fun hq _ => hq) (fun f => f hp)
+  | isFalse hnp =>
+    rw [if_neg hnp]
+    exact Iff.intro (fun _ hp => False.elim (hnp hp)) (fun _ => True.intro)
+
+theorem if_false_left {p q : Prop} [h : Decidable p] : (if p then False else q) ↔ (¬p ∧ q) := ite_false_left
+theorem if_false_right {p q : Prop} [h : Decidable p] : (if p then q else False) ↔ (p ∧ q) := ite_false_right
+theorem if_true_left {p q : Prop} [h : Decidable p] : (if p then True else q) ↔ (¬p → q) := ite_true_left
+theorem if_true_right {p q : Prop} [h : Decidable p] : (if p then q else True) ↔ (p → q) := ite_true_right
+
+theorem TautSimp.ite_prop_congr {c : Prop} [h : Decidable c] {t t' e e' : Prop}
+    (ht : t ↔ t') (he : e ↔ e') : (if c then t else e) ↔ (if c then t' else e') := by
+  cases h with
+  | isTrue hc => rw [if_pos hc, if_pos hc]; exact ht
+  | isFalse hnc => rw [if_neg hnc, if_neg hnc]; exact he
+
+theorem Nat.le_mul_self (n : Nat) : Nat.le n (Nat.mul n n) := by
+  cases n with
+  | zero => exact Nat.le_refl 0
+  | succ k =>
+    have h : Nat.le (Nat.mul (Nat.succ k) 1) (Nat.mul (Nat.succ k) (Nat.succ k)) :=
+      Nat.mul_le_mul_left (Nat.succ k) (Nat.succ_le_succ (Nat.zero_le k))
+    rw [Nat.mul_one] at h
+    exact h
+
+theorem Nat.le.refl {n : Nat} : Nat.le n n := Nat.le_refl n
+
+theorem Nat.add_sub_cancel_right (n m : Nat) : Nat.sub (Nat.add n m) m = n :=
+  Nat.add_sub_cancel n m
+
+theorem Bool.bne_not_right (a b : Bool) : (a != !b) = (a == b) := by
+  cases a <;> cases b <;> rfl
+
+theorem not_imp {a b : Prop} [h : Decidable a] : (¬ (a → b)) ↔ (a ∧ ¬ b) := by
+  cases h with
+  | isTrue ha =>
+    exact Iff.intro (fun hnab => And.intro ha (fun hb => hnab (fun _ => hb))) (fun hp hab => hp.2 (hab hp.1))
+  | isFalse hna =>
+    exact Iff.intro (fun hnab => False.elim (hnab (fun ha => False.elim (hna ha)))) (fun hp => False.elim (hna hp.1))
+
+theorem Nat.lt_of_succ_lt {n m : Nat} (h : Nat.lt (Nat.succ n) m) : Nat.lt n m :=
+  Nat.le_trans (Nat.le_succ (Nat.succ n)) h
+
+theorem Nat.sub_lt {n k : Nat} (h₁ : Nat.lt 0 n) (h₂ : Nat.lt 0 k) : Nat.lt (Nat.sub n k) n := by
+  cases n with
+  | zero => exact False.elim (Nat.not_lt_zero 0 h₁)
+  | succ n' =>
+    cases k with
+    | zero => exact False.elim (Nat.not_lt_zero 0 h₂)
+    | succ k' =>
+      have hadd : Nat.le n' (Nat.add n' k') := by
+        have h0 := Nat.add_le_add_left (Nat.zero_le k') n'
+        rw [Nat.add_zero] at h0
+        exact h0
+      exact Nat.succ_le_succ (Nat.sub_le_of_le_add hadd)
+
+theorem Fin.zero_eta {n : Nat} : (Fin.mk 0 (Nat.zero_lt_succ n) : Fin (Nat.succ n)) = (0 : Fin (Nat.succ n)) := by
+  apply Fin.ext
+  exact Eq.symm Fin.val_zero

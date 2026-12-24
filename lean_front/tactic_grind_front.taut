@@ -249,12 +249,12 @@ impl Elaborator {
                     }
                 }
             }
-            // Split `Nat` index scrutinees when goal contains `List.getElem?` / `GetElem?.getElem?`
+            // Split `Nat` index scrutinees when goal contains `getElem?` or `getElem` (`grind_eqc_inv_issue.lean`)
             if !should_split && hnm == "Nat" {
                 match ts.goal_target(self.ks) {
                     Ok(gt_n) => {
                         let gs_n = self.ks.exprs.format_short(gt_n, self.ks.names, self.ks.levels, 0)
-                        if gs_n.contains("getElem?") { should_split = true }
+                        if gs_n.contains("getElem?") || gs_n.contains("getElem") { should_split = true }
                     }
                     Err(_) => {}
                 }
@@ -264,6 +264,17 @@ impl Elaborator {
                     if hnm == cnm || hnm.ends_with("." ++ cnm) {
                         should_split = true
                         break
+                    }
+                }
+            }
+            if !should_split {
+                for _, rr in nd.rw_rules {
+                    if !rr.is_erase {
+                        let r_nd = arena.term(rr.term)
+                        if r_nd.kind == TmIdent && (hnm == r_nd.text_val || hnm.ends_with("." ++ r_nd.text_val)) {
+                            should_split = true
+                            break
+                        }
                     }
                 }
             }
@@ -559,6 +570,35 @@ impl Elaborator {
             if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
         }
 
+        // Phase C2b: 0-axiom `HEq` E-graph promotion/BFS closure + `Dvd.dvd` hyp unpacking + `Int.le_antisymm`
+        if self.grind_heq_bridge(ts, nd.line, nd.col) { return true }
+        if self.grind_unfold_dvd_hyps(ts, nd.line, nd.col) { return true }
+        if self.grind_derive_int_antisymm(ts, nd.line, nd.col) { return true }
+
+        // Phase C2c (root goal): Assert explicit application hint terms (`grind [foo n]`) into `lctx`
+        if depth == 0 && nd.rw_rules.len() > 0 {
+            var hint_added = 0
+            for ri, rr in nd.rw_rules {
+                if rr.is_erase || hint_added >= 4 { continue }
+                let rtnd = arena.term(rr.term)
+                if rtnd.kind == TmApp {
+                    let snap_ht = ts.save()
+                    match self.elab_term_in_goal(arena, rr.term, ts, None) {
+                        Ok((he, hty)) => {
+                            let hnm = "_ghint_" ++ text.from_int(ri)
+                            if ts.have_stmt(self.ks, hnm, hty).is_ok() && ts.exact(self.ks, he).is_ok() {
+                                hint_added = wrapping { hint_added + 1 }
+                            } else {
+                                ts.restore(snap_ht)
+                            }
+                        }
+                        Err(_) => ts.restore(snap_ht)
+                    }
+                }
+            }
+            if hint_added > 0 && self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+        }
+
         // Phase D1 (root and top-level split goals): Bounded 0-axiom forward instantiation (`Injective`, `∀`)
         if depth <= 1 {
             let inst_cnt = ts.grind_instantiate_foralls(self.ks, 6)
@@ -577,6 +617,11 @@ impl Elaborator {
                 discard ts.grind_norm_hyps(self.ks, 12)
                 discard ts.grind_propagate_bool_and_iff(self.ks, 12)
                 if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+                if depth == 0 && ts.goals.len() > 0 {
+                    discard self.tac_simp_main(arena, nd.flag, true, eff_rules, "*", None, nd.line, nd.col, ts)
+                    if ts.goals.len() == 0 { return true }
+                    if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+                }
                 if depth == 0 && ts.grind_instantiate_foralls(self.ks, 4) > 0 {
                     if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
                 }
@@ -635,6 +680,11 @@ impl Elaborator {
                 }
                 Err(_) => {}
             }
+        }
+
+        // Phase E4 (bounded depth <= 1; ring prover root-only): L3-4 0-axiom `grind` extensions
+        if depth <= 1 && self.grind_l3_4_phase(ts, depth, nd.line, nd.col) {
+            return true
         }
 
         // Phase F: Bounded case splitting (`ite`/`dite`, `Or`, `Bool`, `Option`, `Sum`, `[cases Ind]`)
@@ -780,6 +830,22 @@ impl Elaborator {
             ts.tc_env = self.tc_env
         }
         let snap = ts.save()
+        // Lean 4 `grind` ignores implementation-detail (`__`-prefixed) local hypotheses (monotonic weakening, 100% sound)
+        var impl_hyps List[Text] = []
+        match ts.goal_lctx() {
+            Ok(lc_impl) => {
+                var ci = wrapping { lc_impl.decls.len() - 1 }
+                while ci >= 0 {
+                    let hnm_i = self.ks.names.format(lc_impl.decls[ci].user_name)
+                    if hnm_i.starts_with("__") { impl_hyps.push(hnm_i) }
+                    ci = wrapping { ci - 1 }
+                }
+            }
+            Err(_) => {}
+        }
+        for _, hnm_i in impl_hyps {
+            discard self.tac_clear([hnm_i], ts, nd.line, nd.col)
+        }
         let (arena, eff_rules) = self.grind_build_rules(arena0, nd)
         var fuel = 28
         let eff_splits = if nd.grind_splits > 3 { 3 } else { nd.grind_splits }
@@ -1120,8 +1186,17 @@ impl Elaborator {
         nd TacNode,
         inout ts TacticState,
     ) Result[Bool, FrontError] {
-        let (lhs0, _) = self.elab_term_in_goal(arena, nd.term, ts, None)?
-        let (rhs0, _) = self.elab_term_in_goal(arena, nd.term2, ts, None)?
+        let lhs_lit = arena.term(nd.term).kind == TmNatLit
+        let rhs_asc = arena.term(nd.term2).kind == TmAscribe
+        let (lhs0, rhs0) = if lhs_lit && rhs_asc {
+            let (r0, rty0) = self.elab_term_in_goal(arena, nd.term2, ts, None)?
+            let (l0, _) = self.elab_term_in_goal(arena, nd.term, ts, Some(rty0))?
+            (l0, r0)
+        } else {
+            let (l0, lty0) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+            let (r0, _) = self.elab_term_in_goal(arena, nd.term2, ts, Some(lty0))?
+            (l0, r0)
+        }
         let lhs = ts.mctx.instantiate_mvars(self.ks, lhs0)
         let rhs = ts.mctx.instantiate_mvars(self.ks, rhs0)
         if nd.flag {

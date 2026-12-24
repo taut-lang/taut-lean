@@ -122,14 +122,15 @@ pub record PendingTac {
 // =========================================================================
 
 pub record SelfIndEntry {
-    pub name        NameId
-    pub short_name  Text
-    pub lvls        List[LevelId]
-    pub ty          ExprId
-    pub res_level   LevelId
-    pub param_fvs   List[FVarId]
-    pub param_bis   List[BinderInfo]
-    pub num_indices Int
+    pub name           NameId
+    pub short_name     Text
+    pub lvls           List[LevelId]
+    pub ty             ExprId
+    pub res_level      LevelId
+    pub param_fvs      List[FVarId]
+    pub param_bis      List[BinderInfo]
+    pub n_scope_params Int
+    pub num_indices    Int
 }
 
 pub record Elaborator {
@@ -175,7 +176,10 @@ pub record Elaborator {
     pub lin_prelude_loaded    Bool
     pub bv_prelude_loaded     Bool
     pub simp_ctx_mode         Bool
-    pub forcing_pending_tacs  Bool
+    pub simp_allow_large_pow  Bool
+    pub simp_in_omega_discharge Bool
+    pub simp_beta_off           Bool
+    pub forcing_pending_tacs    Bool
     pub builtin_marks         List[BuiltinRangeMark]
 }
 
@@ -230,6 +234,9 @@ impl Elaborator {
             lin_prelude_loaded = false,
             bv_prelude_loaded = false,
             simp_ctx_mode = false,
+            simp_allow_large_pow = false,
+            simp_in_omega_discharge = false,
+            simp_beta_off = false,
             forcing_pending_tacs = false,
             builtin_marks = [],
         }
@@ -452,14 +459,17 @@ impl Elaborator {
                     let cand = sc.opened[oi] ++ "." ++ raw
                     let cnm = self.ks.names.intern_dotted(cand)
                     let cidx = self.ks.env.lookup_idx(cnm)
-                    if cidx >= 0 && (exact_idx < 0 || (exact_is_builtin && !self.is_builtin_decl_idx(cidx))) {
+                    let is_decl_pref = sc.name == "__decl_prefix__"
+                    if cidx >= 0
+                        && (is_decl_pref || exact_idx < 0 || (exact_is_builtin && !self.is_builtin_decl_idx(cidx))) {
                         return Some(cnm)
                     }
                     let ns = self.current_namespace()
                     if ns.len() > 0 {
                         let cnm2 = self.ks.names.intern_dotted(ns ++ "." ++ cand)
                         let cidx2 = self.ks.env.lookup_idx(cnm2)
-                        if cidx2 >= 0 && (exact_idx < 0 || (exact_is_builtin && !self.is_builtin_decl_idx(cidx2))) {
+                        if cidx2 >= 0
+                            && (is_decl_pref || exact_idx < 0 || (exact_is_builtin && !self.is_builtin_decl_idx(cidx2))) {
                             return Some(cnm2)
                         }
                     }
@@ -509,22 +519,26 @@ impl Elaborator {
         if raw.match("propext" | "eq_true" | "eq_false") {
             if self.ensure_propext().is_ok() && self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
         }
-        if raw == "funext" || raw == "Quot" || raw.starts_with("Quot.") {
+        if raw == "funext" || raw == "Quot" || raw.starts_with("Quot.") || raw == "Squash"
+            || raw.starts_with("Squash.") {
             if self.ensure_quot_funext().is_ok() && self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
         }
         if raw.match("Quotient" | "Setoid" | "Equivalence")
             || raw.starts_with("Quotient.") || raw.starts_with("Setoid.") || raw.starts_with("Equivalence.") {
             if self.ensure_quotient_prelude().is_ok() && self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
         }
-        if raw.starts_with("Classical.") {
+        if raw.starts_with("Classical.") || raw.match("Exists.choose" | "Exists.choose_spec") {
             if self.ensure_classical_em().is_ok() && self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
         }
         if !self.lin_prelude_loaded
-            && (raw.starts_with("Nat.") || raw.starts_with("Int.") || raw.starts_with("List.") || raw.starts_with("ite_")) {
+            && (raw.starts_with("Nat.") || raw.starts_with("Int.") || raw.starts_with("List.")
+            || raw.starts_with("Option.noConfusion") || raw.starts_with("Lean.Grind.") || raw.starts_with("ite_")
+            || raw == "List.sizeOf_lt_of_mem") {
             if self.ensure_lin_prelude().is_ok() && self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
         }
         if !self.bv_prelude_loaded
             && (raw.starts_with("BitVec.") || raw.starts_with("Nat.") || raw.starts_with("Int.")
+            || raw.starts_with("UInt") || raw.starts_with("Int8.")
             || raw == "dif_pos") {
             match self.ensure_bv_prelude() {
                 Ok(_) => if self.ks.env.has_decl(exact_nm) { return Some(exact_nm) }
@@ -837,15 +851,57 @@ impl Elaborator {
         ty0 ExprId,
         lctx MetaLocalCtx,
     ) (ExprId, ExprId) {
+        self.insert_implicits_for_expected(e0, ty0, lctx, None)
+    }
+
+    /// Inserts leading `Implicit`/`InstImplicit` arguments, stopping early when `expected`
+    /// already begins with a matching implicit `ForallE` binder (Lean 4 `insertImplicitArgs`).
+    pub pure fn insert_implicits_for_expected(
+        inout self,
+        e0 ExprId,
+        ty0 ExprId,
+        lctx MetaLocalCtx,
+        expected Option[ExprId],
+    ) (ExprId, ExprId) {
         var cur_e = e0
         var cur_ty = ty0
         var guard = 0
         while guard < 32 {
             cur_ty = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
-            let nd = self.ks.exprs.node(cur_ty)
-            if nd.tag != ForallE { break }
+            var nd = self.ks.exprs.node(cur_ty)
+            if nd.tag != ForallE {
+                let w = self.mctx.whnf_meta(self.ks, cur_ty)
+                let wnd = self.ks.exprs.node(w)
+                if wnd.tag == ForallE && !self.ks.exprs.binder_info(w).match(Default | StrictImplicit) {
+                    cur_ty = w
+                    nd = wnd
+                } else {
+                    break
+                }
+            }
             let bi = self.ks.exprs.binder_info(cur_ty)
             if bi.match(Default | StrictImplicit) { break }
+            match expected {
+                Some(exp0) => {
+                    var ew = self.mctx.whnf_meta_core(self.ks, exp0, 0)
+                    var end = self.ks.exprs.node(ew)
+                    if end.tag != ForallE {
+                        let ew2 = self.mctx.whnf_meta(self.ks, exp0)
+                        let end2 = self.ks.exprs.node(ew2)
+                        if end2.tag == ForallE {
+                            ew = ew2
+                            end = end2
+                        }
+                    }
+                    if end.tag == ForallE {
+                        let ebi = self.ks.exprs.binder_info(ew)
+                        if ebi == bi || (ebi.match(Implicit | StrictImplicit) && bi == Implicit) {
+                            break
+                        }
+                    }
+                }
+                None => {}
+            }
             let dom = ExprId.from(nd.a.as(Int))
             let body = ExprId.from(nd.b.as(Int))
             let bnm = NameId.from(nd.c.as(Int))
@@ -1084,7 +1140,21 @@ impl Elaborator {
                                     )
                                     return Ok((self.ks.exprs.mk_apps(fn_c, [ew, ne, inst]), ew))
                                 }
-                                Err(_) => {}
+                                Err(_) => if !self.lin_prelude_loaded {
+                                    discard self.ensure_lin_prelude()
+                                    var synth2 = InstanceSynth.default()
+                                    match synth2.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+                                        Ok(inst2) => {
+                                            let fn_c = self.ks.exprs.mk_const(
+                                                self.ks.names.intern_dotted("OfNat.ofNat"),
+                                                [u_on],
+                                                self.ks.levels,
+                                            )
+                                            return Ok((self.ks.exprs.mk_apps(fn_c, [ew, ne, inst2]), ew))
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                             }
                         }
                         self.coerce_to_expected(ne, nat_ty, expected, nd.line, nd.col)
@@ -1155,6 +1225,23 @@ impl Elaborator {
                 Ok((me, ty))
             }
             TmIdent => {
+                if nd.text_val == "nofun" && expected.is_some() {
+                    var has_nf_local = false
+                    for _, lv in self.local_vars {
+                        if lv.name == "nofun" {
+                            has_nf_local = true
+                            break
+                        }
+                    }
+                    if !has_nf_local {
+                        var nf_a = AstArena.new()
+                        let nf_tac = nf_a.add_tac(AstArena.mk_tac_base(TcNofun, nd.line, nd.col))
+                        var by_nd = AstArena.mk_term_base(TmBy, nd.line, nd.col)
+                        by_nd.tac = nf_tac
+                        let by_tid = nf_a.add_term(by_nd)
+                        return self.elab_by_term(nf_a, by_tid, expected)
+                    }
+                }
                 if nd.text_val == "Unit.unit" {
                     match expected {
                         Some(exp0) => {

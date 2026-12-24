@@ -265,6 +265,13 @@ impl Elaborator {
     }
 
     pure fn elab_inductive_decl(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        let pushed_pref = self.push_decl_prefix_opens(dn.name)
+        let res = self.elab_inductive_decl_inner(arena, dn)
+        if pushed_pref { discard self.scopes.pop() }
+        res
+    }
+
+    pure fn elab_inductive_decl_inner(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
         self.reset_decl_state()
         let full_name = self.qualify_name(dn.name)
         let ind_nm = self.ks.names.intern_dotted(full_name)
@@ -275,6 +282,7 @@ impl Elaborator {
         var ptys List[ExprId] = []
         var pbis List[BinderInfo] = []
         self.push_scope_vars_for_decl(arena, dn, pfvs, pnms, ptys, pbis)
+        let n_scope_params = pfvs.len()
         var unann_mvars List[MVarId] = []
         self.push_header_auto_implicits(arena, dn, [dn.name, full_name], unann_mvars, pfvs, pnms, ptys, pbis)
         let (bfvs, bnms, btys, bbis) = self.elab_binders_push_infer(arena, dn.binders, unann_mvars)?
@@ -341,7 +349,7 @@ impl Elaborator {
         let ind_lvls = self.ks.make_param_levels(ind_lps)
         self.self_inds = [SelfIndEntry {
                 name = ind_nm, short_name = dn.name, lvls = ind_lvls, ty = ind_ty,
-                res_level, param_fvs = pfvs, param_bis = pbis, num_indices = indices.len(),
+                res_level, param_fvs = pfvs, param_bis = pbis, n_scope_params, num_indices = indices.len(),
         }]
 
         var ctors List[CtorSpec] = []
@@ -385,6 +393,18 @@ impl Elaborator {
     }
 
     pure fn elab_struct_or_class_decl(inout self, arena AstArena, dn DeclNode, is_class Bool) Result[Bool, FrontError] {
+        let pushed_pref = self.push_decl_prefix_opens(dn.name)
+        let res = self.elab_struct_or_class_decl_inner(arena, dn, is_class)
+        if pushed_pref { discard self.scopes.pop() }
+        res
+    }
+
+    pure fn elab_struct_or_class_decl_inner(
+        inout self,
+        arena AstArena,
+        dn DeclNode,
+        is_class Bool
+    ) Result[Bool, FrontError] {
         self.reset_decl_state()
         let full_name = self.qualify_name(dn.name)
         let snm = self.ks.names.intern_dotted(full_name)
@@ -430,11 +450,27 @@ impl Elaborator {
             let tnd = self.ks.exprs.node(ty_w)
             if tnd.tag == Sort { res_level = LevelId.from(tnd.a.as(Int)) }
         }
-        let (ext_fields, ext_names) = self.elab_struct_extends(arena, dn.extends_terms, dn.line, dn.col)?
+        let (ext_fields, ext_names) = self.elab_struct_extends(arena, dn.extends_terms, is_class, dn.line, dn.col)?
         let n_extends = ext_fields.len()
         var raw_fields = ext_fields
         var field_names = ext_names
+        // Bring inherited parent fields (`a := toA.a`) into local scope while elaborating child fields
+        var parent_alias_fvs List[FVarId] = []
+        var parent_alias_vals List[ExprId] = []
+        let saved_pre_alias = self.local_vars.len()
+        for _, ef in ext_fields {
+            let ef_e = self.ks.exprs.mk_fvar(ef.fv)
+            self.push_parent_struct_field_aliases(ef_e, ef.ty, parent_alias_fvs, parent_alias_vals, 0)
+        }
+        var override_fields List[FieldDeclAst] = []
+        var own_decl_fields List[FieldDeclAst] = []
         for _, fl in dn.fields {
+            if fl.has_default && arena.term(fl.ty).kind == TmHole
+                && self.struct_has_ancestor_field(ext_fields, fl.name) {
+                override_fields.push(fl)
+                continue
+            }
+            own_decl_fields.push(fl)
             let saved_fl = self.local_vars.len()
             var fl_bound List[Text] = []
             for _, lv in self.local_vars { fl_bound.push(lv.name) }
@@ -471,6 +507,10 @@ impl Elaborator {
             discard self.solve_pending_insts()?
             self.pop_locals(saved_fl)
             var fty = self.mctx.instantiate_mvars(self.ks, fty0)
+            if parent_alias_fvs.len() > 0 && self.ks.exprs.has_fvar(fty) {
+                let ab_pa = self.ks.exprs.abstract_fvars(fty, parent_alias_fvs)
+                fty = self.ks.exprs.instantiate_rev(ab_pa, parent_alias_vals)
+            }
             if fl_auto_fvs.len() > 0 {
                 var fl_tys_i List[ExprId] = []
                 for _, aty in fl_auto_tys { fl_tys_i.push(self.mctx.instantiate_mvars(self.ks, aty)) }
@@ -482,6 +522,16 @@ impl Elaborator {
             let fv = self.push_local(fl.name, fty)
             raw_fields.push(FieldSpec { name = self.ks.names.intern_dotted(fl.name), ty = fty, fv, bi = Default, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [] })
             field_names.push(fl.name)
+        }
+        // Remove temporary parent-field aliases from `local_vars` while keeping real field FVars
+        if parent_alias_fvs.len() > 0 {
+            var kept_lv List[LocalVarEntry] = []
+            for li_lv, lv in self.local_vars {
+                if li_lv < saved_pre_alias || li_lv >= wrapping { saved_pre_alias + parent_alias_fvs.len() } {
+                    kept_lv.push(lv)
+                }
+            }
+            self.local_vars = kept_lv
         }
         discard self.solve_pending_insts()?
         discard self.default_pending_ofnat_insts()?
@@ -590,8 +640,13 @@ impl Elaborator {
             }
         }
         self.register_struct_field_defaults(
-            arena, full_name, final_struct_lps, params, fields, n_extends, dn.fields,
+            arena, full_name, final_struct_lps, params, fields, n_extends, own_decl_fields,
         )
+        if override_fields.len() > 0 {
+            self.register_parent_field_default_overrides(
+                arena, full_name, final_struct_lps, params, ext_fields, override_fields,
+            )
+        }
         if !is_class {
             self.register_user_sizeof_inst(struct_spec)
             if dn.is_ext {
@@ -607,6 +662,24 @@ impl Elaborator {
     }
 
     pure fn elab_value_decl(inout self, arena AstArena, dn0 DeclNode) Result[Bool, FrontError] {
+        let pushed_pref = self.push_decl_prefix_opens(dn0.name)
+        let res = self.elab_value_decl_inner(arena, dn0)
+        if pushed_pref { discard self.scopes.pop() }
+        match res {
+            Ok(ok) => Ok(ok)
+            Err(fe) => {
+                let pushed_wf = self.push_decl_prefix_opens(dn0.name)
+                let wf_res = self.try_elab_auto_wf_nat_decl(arena, dn0)
+                if pushed_wf { discard self.scopes.pop() }
+                match wf_res {
+                    Some(ok) => Ok(ok)
+                    None => Err(fe)
+                }
+            }
+        }
+    }
+
+    pure fn elab_value_decl_inner(inout self, arena AstArena, dn0 DeclNode) Result[Bool, FrontError] {
         var dn = dn0
         let is_example = dn.kind == DkExample
         if is_example {
@@ -638,6 +711,7 @@ impl Elaborator {
         var tys List[ExprId] = []
         var bis List[BinderInfo] = []
         self.push_scope_vars_for_decl(arena, dn, fvs, nms, tys, bis)
+        let n_scope_fvs = fvs.len()
         var unann_mvars List[MVarId] = []
         self.push_header_auto_implicits(arena, dn, [], unann_mvars, fvs, nms, tys, bis)
         let (bfvs, bnms, btys, bbis) = self.elab_binders_push_infer(arena, dn.binders, unann_mvars)?
@@ -708,7 +782,7 @@ impl Elaborator {
             var exp_ptys List[ExprId] = []
             var exp_pnms List[Text] = []
             for fi, bi_p in bis {
-                if bi_p == Default {
+                if fi >= n_scope_fvs && bi_p == Default {
                     exp_pfvs.push(fvs[fi])
                     exp_ptys.push(tys[fi])
                     exp_pnms.push(self.ks.names.format(nms[fi]))
@@ -737,8 +811,10 @@ impl Elaborator {
             // Check structural recursion on `def f (prefix...) (x : Ind) (rest...) : Ret := match x[, y...] with ...`
             let vnd = eff_arena.term(eff_val)
             var did_rec = false
+            let short_dn = short_ctor_name(dn.name)
             if dn.kind.match(DkDef | DkAbbrev) && vnd.kind == TmMatch && vnd.args.len() >= 1
-                && eff_arena.term_mentions_ident(eff_val, dn.name, 0)
+                && (eff_arena.term_mentions_ident(eff_val, dn.name, 0)
+                || (short_dn != dn.name && eff_arena.term_mentions_ident(eff_val, short_dn, 0)))
             {
                 let snd = eff_arena.term(vnd.args[0])
                 if snd.kind == TmIdent {
@@ -756,7 +832,7 @@ impl Elaborator {
                                 } else if found_scrut {
                                     trail_fvs.push(fv)
                                     trail_tys.push(tys[fi])
-                                } else if bis[fi] == Default {
+                                } else if fi >= n_scope_fvs && bis[fi] == Default {
                                     pre_fvs.push(fv)
                                     pre_tys.push(tys[fi])
                                     pre_nms.push(self.ks.names.format(nms[fi]))
@@ -816,7 +892,8 @@ impl Elaborator {
                 }
             }
             if !did_rec {
-                if dn.has_ty && vnd.kind == TmBy && unann_mvars.len() > 0 {
+                if dn.has_ty && (vnd.kind == TmBy || (vnd.kind == TmIdent && vnd.text_val == "nofun"))
+                    && unann_mvars.len() > 0 {
                     self.default_unann_binder_mvars(unann_mvars)
                     discard self.solve_pending_insts()?
                     self.refresh_local_binder_types(fvs, tys)
@@ -927,7 +1004,13 @@ impl Elaborator {
             self.user_decls.push(full_name)
             return Ok(true)
         }
-        let hkind = if dn.kind == DkAbbrev { HintAbbrev } else { HintRegular }
+        let hkind = if dn.kind == DkAbbrev {
+            HintAbbrev
+        } else if dn.is_irreducible {
+            HintOpaque
+        } else {
+            HintRegular
+        }
         let h_height = if hkind == HintRegular {
             wrapping { Elaborator.compute_expr_max_height(self.ks, final_val, 0) + 1 }
         } else {
@@ -947,105 +1030,25 @@ impl Elaborator {
                 Err(me) => return Err(FrontError.from_meta(me))
             }
         }
-        if hkind == HintRegular && !is_inst {
-            self.register_rec_eq_lemmas(nm, full_name, final_lps, final_val)
+        if (hkind == HintRegular || hkind == HintOpaque) && !is_inst {
+            if hkind == HintRegular { self.register_rec_eq_lemmas(nm, full_name, final_lps, final_val) }
+            self.register_def_eq_def(nm, full_name, final_lps, final_ty, final_val)
         }
         if dn.is_simp { self.user_simp_lemmas.push(full_name) }
-        if dn.is_grind { self.user_grind_lemmas.push(full_name) }
+        if dn.is_grind {
+            self.user_grind_lemmas.push(full_name)
+            for _, eq_id in self.find_rec_eq_lemmas(nm) {
+                self.user_grind_lemmas.push(self.ks.names.format(eq_id))
+            }
+        }
         if dn.is_cbv { self.user_cbv_lemmas.push(full_name) }
         if dn.is_ext { self.user_ext_lemmas.push(full_name) }
         self.user_defs = wrapping { self.user_defs + 1 }
         self.user_decls.push(full_name)
+        if dn.deriving_cls.len() > 0 {
+            discard self.apply_delta_deriving(nm, full_name, dn.deriving_cls, dn.line, dn.col)?
+        }
         Ok(true)
-    }
-
-    /// Synthesizes a 0-axiom kernel-verifiable witness for bodyless `opaque foo : T`
-    /// via `Inhabited`, `Sort (u+1) => PUnit`, `True`, or recursive `ForallE` lambda abstraction;
-    /// fails closed on uninhabited types such as `False` or `Empty`.
-    pure fn synth_opaque_witness(
-        inout self,
-        ty0 ExprId,
-        line Int,
-        col Int,
-        depth Int,
-    ) Result[ExprId, FrontError] {
-        if depth > 32 {
-            return Err(FrontError.new(FrontElabError, "opaque witness synthesis exceeded depth limit", line, col))
-        }
-        let ty = self.mctx.whnf_meta(self.ks, ty0)
-        let nd = self.ks.exprs.node(ty)
-        // 1. `Sort u` (`Type v` -> `PUnit.{v+1}`, `Prop` -> `True`)
-        if nd.tag == Sort {
-            let lv = self.ks.levels.normalize(LevelId.from(nd.a.as(Int)))
-            if self.ks.levels.is_zero(lv) {
-                return Ok(self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True")))
-            }
-            return Ok(self.ks.exprs.mk_const(self.ks.names.intern_dotted("PUnit"), [lv], self.ks.levels))
-        }
-        // 2. `ForallE` -> peel binder and synthesize witness in body
-        if nd.tag == ForallE {
-            let dom = ExprId.from(nd.a.as(Int))
-            let body = ExprId.from(nd.b.as(Int))
-            let bnm = NameId.from(nd.c.as(Int))
-            let bi = self.ks.exprs.binder_info(ty)
-            let saved_len = self.local_vars.len()
-            let fv = self.push_local_bi(self.ks.names.format(bnm), dom, bi)
-            let fve = self.ks.exprs.mk_fvar(fv)
-            let body_i = self.ks.exprs.instantiate1(body, fve)
-            let w_res = self.synth_opaque_witness(body_i, line, col, wrapping { depth + 1 })
-            self.pop_locals(saved_len)
-            let w_bod = w_res?
-            let abs_w = self.ks.exprs.abstract_fvars(w_bod, [fv])
-            return Ok(self.ks.exprs.mk_lam(bnm, dom, abs_w, bi))
-        }
-        // 2b. `Prod A B` -> `Prod.mk (synth A) (synth B)`
-        let (ph, pargs) = self.ks.exprs.unwind_app(ty)
-        let phnd = self.ks.exprs.node(ph)
-        if phnd.tag == Const && pargs.len() == 2 && self.ks.names.format(NameId.from(phnd.a.as(Int))) == "Prod" {
-            let pus = self.ks.exprs.const_levels(ph)
-            if pus.len() == 2 {
-                let d1 = wrapping { depth + 1 }
-                let wa = self.synth_opaque_witness(pargs[0], line, col, d1)?
-                let wb = self.synth_opaque_witness(pargs[1], line, col, d1)?
-                let pmk = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Prod.mk"), pus, self.ks.levels)
-                return Ok(self.ks.exprs.mk_apps(pmk, [pargs[0], pargs[1], wa, wb]))
-            }
-        }
-        // 3. `True` -> `True.intro`
-        if nd.tag == Const && self.ks.names.format(NameId.from(nd.a.as(Int))) == "True" {
-            return Ok(self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True.intro")))
-        }
-        // 4. `Inhabited.{u}` (`Sort u`) typeclass synthesis
-        let ty_u = self.ensure_sort_u(ty)?
-        let inh_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Inhabited"), [ty_u], self.ks.levels)
-        let goal = self.ks.exprs.mk_app(inh_c, ty)
-        let lctx = self.build_lctx_named()
-        var synth = InstanceSynth.default()
-        match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
-            Ok(inst_e) => {
-                let def_c = self.ks.exprs.mk_const(
-                    self.ks.names.intern_dotted("Inhabited.default"),
-                    [ty_u],
-                    self.ks.levels
-                )
-                return Ok(self.ks.exprs.mk_apps(def_c, [ty, inst_e]))
-            }
-            Err(_) => {
-                let goal_u = self.unfold_abbrevs(goal, 0)
-                match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal_u) {
-                    Ok(inst_e2) => {
-                        let def_c = self.ks.exprs.mk_const(
-                            self.ks.names.intern_dotted("Inhabited.default"),
-                            [ty_u],
-                            self.ks.levels
-                        )
-                        return Ok(self.ks.exprs.mk_apps(def_c, [ty, inst_e2]))
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        Err(FrontError.new(FrontElabError, "opaque declaration requires value or `Inhabited` instance (uninhabited types fail closed)", line, col))
     }
 
     pure fn elab_deriving_instance_decl(inout self, dn DeclNode) Result[Bool, FrontError] {
@@ -1056,6 +1059,10 @@ impl Elaborator {
                 None => return Err(FrontError.new(FrontUnknownIdent, "deriving instance: unknown type `" ++ raw_tgt ++ "`", dn.line, dn.col))
             }
             let didx = self.ks.env.lookup_idx(tnm)
+            if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclDef {
+                discard self.apply_delta_deriving(tnm, self.ks.names.format(tnm), dn.deriving_cls, dn.line, dn.col)?
+                continue
+            }
             if didx < 0 || self.ks.env.get_decl(didx).kind != DeclInd {
                 return Err(FrontError.new(FrontElabError, "deriving instance: `" ++ raw_tgt ++ "` is not an inductive type", dn.line, dn.col))
             }
@@ -1176,6 +1183,7 @@ impl Elaborator {
             DkDerivingInst => self.elab_deriving_instance_decl(dn)
             DkScopedIn => {
                 self.scopes.push(ScopeFrame { is_namespace = false, name = "", opened = [], univs = [], vars = [] })
+                let saved_tc_env = self.tc_env
                 let saved_inst_len = self.tc_env.instances.len()
                 let saved_simp_len = self.user_simp_lemmas.len()
                 let hdr_res = self.elab_decl(arena, dn.scoped_hdr)
@@ -1183,6 +1191,7 @@ impl Elaborator {
                     Err(fe) => {
                         if self.scopes.len() > 1 { discard self.scopes.pop() }
                         while self.user_simp_lemmas.len() > saved_simp_len { discard self.user_simp_lemmas.pop() }
+                        if self.tc_env.instances.len() > saved_inst_len { self.tc_env = saved_tc_env }
                         return Err(fe)
                     }
                     Ok(_) => {}
@@ -1191,13 +1200,14 @@ impl Elaborator {
                 if self.scopes.len() > 1 { discard self.scopes.pop() }
                 while self.user_simp_lemmas.len() > saved_simp_len { discard self.user_simp_lemmas.pop() }
                 if self.tc_env.instances.len() > saved_inst_len {
-                    while self.tc_env.instances.len() > saved_inst_len { discard self.tc_env.instances.pop() }
+                    self.tc_env = saved_tc_env
                 }
                 body_res
             }
             DkAttribute => {
                 for _, raw_nm in dn.names {
-                    let resolved = match self.resolve_const_name(raw_nm) {
+                    let res_nm_opt = self.resolve_const_name(raw_nm)
+                    let resolved = match res_nm_opt {
                         Some(nm) => self.ks.names.format(nm)
                         None => raw_nm
                     }
@@ -1206,6 +1216,12 @@ impl Elaborator {
                     if dn.is_grind { self.user_grind_lemmas.push(resolved) }
                     if dn.is_cbv { self.user_cbv_lemmas.push(resolved) }
                     if dn.is_ext { self.user_ext_lemmas.push(resolved) }
+                    if dn.is_instance {
+                        match res_nm_opt {
+                            Some(inm) => { discard self.tc_env.add_instance(self.ks, inm, 100) }
+                            None => {}
+                        }
+                    }
                 }
                 Ok(true)
             }

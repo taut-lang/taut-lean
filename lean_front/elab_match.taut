@@ -111,43 +111,28 @@ impl Elaborator {
         line Int,
         col Int,
     ) Result[(ExprId, ExprId), FrontError] {
-        // Single-arm irrefutable variable/wildcard match (`match h with | x => body`) works for ANY type
-        // (including non-inductive types like `Prop`, functions, or stuck recursors like `List.rec`).
-        if alts.len() == 1 && rest_fvs.len() == 0 && rctx.rec_slot == 0 && alts[0].pats.len() == 1 {
-            let p0 = arena.pat(alts[0].pats[0])
-            if p0.kind == PatWild || (p0.kind == PatIdent && !self.pat_ident_is_ctor_for(p0, scrut_ty0)) {
-                let saved_lv = self.local_vars.len()
-                if p0.kind == PatIdent && p0.name != "_" && p0.name.len() > 0 {
-                    let snd_0 = self.ks.exprs.node(scrut_e)
-                    if snd_0.tag == FVar {
-                        self.local_vars.push(LocalVarEntry {
-                                name = p0.name, fv = FVarId.from(snd_0.a.as(Int)), ty = scrut_ty0,
-                                bi = Default, has_val = false, val = ExprId.from(0),
-                        })
-                        let res = self.elab_term(arena, alts[0].rhs, expected)
-                        self.pop_locals(saved_lv)
-                        return res
-                    }
-                    let lfv = self.push_local(p0.name, scrut_ty0)
-                    let (re, rt) = match self.elab_term(arena, alts[0].rhs, expected) {
-                        Ok(p) => p
-                        Err(e) => {
-                            self.pop_locals(saved_lv)
-                            return Err(e)
-                        }
-                    }
-                    self.pop_locals(saved_lv)
-                    let lnm = self.ks.names.intern_dotted(p0.name)
-                    let abs_b = self.ks.exprs.abstract_fvars(re, [lfv])
-                    let le = self.ks.exprs.mk_let(lnm, scrut_ty0, scrut_e, abs_b, false)
-                    return self.coerce_to_expected(le, rt, expected, line, col)
+        // Single-arm irrefutable variable/wildcard match (1-arity or multi-arity) works for ANY types.
+        match self.try_elab_irrefutable_single_arm(
+            arena, scrut_e, scrut_ty0, alts, rctx, rest_fvs, rest_tys, expected, line, col,
+        )? {
+            Some(pair) => return Ok(pair)
+            None => {}
+        }
+        var scrut_ty = self.mctx.whnf_meta(self.ks, scrut_ty0)
+        var (sh, sargs) = self.ks.exprs.unwind_app(scrut_ty)
+        var shnd = self.ks.exprs.node(sh)
+        if shnd.tag != Const {
+            match self.try_infer_scrut_ind_from_pats(arena, alts, rctx.rec_slot, scrut_ty) {
+                Some(inf_ty) => {
+                    scrut_ty = inf_ty
+                    let (sh2, sargs2) = self.ks.exprs.unwind_app(scrut_ty)
+                    sh = sh2
+                    sargs = sargs2
+                    shnd = self.ks.exprs.node(sh)
                 }
-                return self.elab_term(arena, alts[0].rhs, expected)
+                None => {}
             }
         }
-        let scrut_ty = self.mctx.whnf_meta(self.ks, scrut_ty0)
-        let (sh, sargs) = self.ks.exprs.unwind_app(scrut_ty)
-        let shnd = self.ks.exprs.node(sh)
         if shnd.tag != Const {
             return Err(FrontError.new(FrontElabError, "`match` scrutinee is not an inductive type", line, col))
         }
@@ -230,22 +215,27 @@ impl Elaborator {
         // dispatches on `Fin.val n scrut` via `Nat.decEq` + `ite`, verifying exhaustiveness on `0..N-1` when no wildcard!
         if ind_str == "Fin" && sargs.len() == 1 && rctx.idx_slots.len() == 0 {
             var has_fin_lit = false
+            var has_fin_succ = false
             for _, a in alts {
                 if rctx.rec_slot < a.pats.len() {
                     let pk = arena.pat(a.pats[rctx.rec_slot])
-                    if pk.kind == PatNatLit {
+                    if pk.kind == PatSucc {
+                        has_fin_succ = true
+                    } else if pk.kind == PatNatLit {
                         has_fin_lit = true
-                        break
-                    }
-                    if pk.kind == PatAnonCtor && pk.sub_pats.len() == 2
-                        && arena.pat(pk.sub_pats[0]).kind == PatNatLit
-                    {
-                        has_fin_lit = true
-                        break
+                    } else if pk.kind == PatAnonCtor && pk.sub_pats.len() == 2 {
+                        let sp0_p = arena.pat(pk.sub_pats[0])
+                        if sp0_p.kind == PatNatLit {
+                            has_fin_lit = true
+                        } else if sp0_p.kind == PatSucc
+                            || (sp0_p.kind == PatCtor && (sp0_p.name == "succ" || sp0_p.name.ends_with(".succ")))
+                        {
+                            has_fin_succ = true
+                        }
                     }
                 }
             }
-            if has_fin_lit {
+            if has_fin_lit && !has_fin_succ {
                 let fin_n = self.mctx.whnf_meta(self.ks, sargs[0])
                 let fin_n_nd = self.ks.exprs.node(fin_n)
                 var has_wild = false
@@ -363,6 +353,11 @@ impl Elaborator {
         var idx_fvs List[FVarId] = []
         var idx_tys List[ExprId] = []
         var idx_nms List[NameId] = []
+        var idx_eq_fvs List[FVarId] = []
+        var idx_eq_nms List[NameId] = []
+        var idx_eq_tys List[ExprId] = []
+        var idx_eq_bis List[BinderInfo] = []
+        var idx_eq_refls List[ExprId] = []
         var pi = 0
         while pi < sargs.len() {
             if pi < iinfo.num_params {
@@ -383,6 +378,25 @@ impl Elaborator {
                     }
                     if ity.raw() == 0 { ity = self.infer_type(ia)? }
                     idx_exprs.push(ia); idx_fvs.push(ifv); idx_tys.push(ity); idx_nms.push(inm)
+                } else {
+                    let ity = self.infer_type(ia)?
+                    let midx_s = self.fresh_internal_name("midx")
+                    let inm = self.ks.names.intern_dotted(midx_s)
+                    let ifv = self.ks.lctx.push_decl(ity)
+                    let ifve = self.ks.exprs.mk_fvar(ifv)
+                    idx_exprs.push(ia); idx_fvs.push(ifv); idx_tys.push(ity); idx_nms.push(inm)
+                    let iu = self.ensure_sort_u(ity)?
+                    let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [iu], self.ks.levels)
+                    let eq_ty = self.ks.exprs.mk_apps(eq_c, [ity, ifve, ia])
+                    let eq_fv = self.ks.lctx.push_decl(eq_ty)
+                    let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [iu], self.ks.levels)
+                    let refl_e = self.ks.exprs.mk_apps(refl_c, [ity, ia])
+                    let hidx_s = self.fresh_internal_name("hidx")
+                    idx_eq_fvs.push(eq_fv)
+                    idx_eq_nms.push(self.ks.names.intern_dotted(hidx_s))
+                    idx_eq_tys.push(eq_ty)
+                    idx_eq_bis.push(Default)
+                    idx_eq_refls.push(refl_e)
                 }
             }
             pi = wrapping { pi + 1 }
@@ -414,8 +428,18 @@ impl Elaborator {
             rest_nms.push(rnm)
             rest_bis.push(rbi)
         }
-        let motive_ret = if rest_fvs.len() > 0 {
-            IndBuilder.wrap_forall(self.ks, rest_fvs, rest_nms, rest_tys, rest_bis, ret_ty)
+        var mot_rest_fvs = rest_fvs
+        var mot_rest_nms = rest_nms
+        var mot_rest_tys = rest_tys
+        var mot_rest_bis = rest_bis
+        for iei, iefv in idx_eq_fvs {
+            mot_rest_fvs.push(iefv)
+            mot_rest_nms.push(idx_eq_nms[iei])
+            mot_rest_tys.push(idx_eq_tys[iei])
+            mot_rest_bis.push(idx_eq_bis[iei])
+        }
+        let motive_ret = if mot_rest_fvs.len() > 0 {
+            IndBuilder.wrap_forall(self.ks, mot_rest_fvs, mot_rest_nms, mot_rest_tys, mot_rest_bis, ret_ty)
         } else {
             ret_ty
         }
@@ -513,6 +537,14 @@ impl Elaborator {
                 }
             }
             if c_alts.len() == 0 {
+                match self.try_refute_missing_match_minor(minor_ty, line, col) {
+                    Some(minor_pf) => {
+                        minors.push(minor_pf)
+                        rty = self.ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), minor_pf)
+                        continue
+                    }
+                    None => {}
+                }
                 return Err(FrontError.new(FrontElabError, "non-exhaustive `match`: missing case `" ++ self.ks.names.format(cnm) ++ "`", line, col))
             }
             let alt = c_alts[0]
@@ -566,6 +598,24 @@ impl Elaborator {
                 } else if rinfo.num_motives == 2 && dnd.tag == Const && NameId.from(dnd.a.as(Int)) == self.ks.wk.list_ty
                     && dargs.len() == 1 && front_expr_eq(self.ks, dargs[0], scrut_ty, 0) {
                     rec_field_fvs.push(fv)
+                } else if dnd.tag == ForallE {
+                    // Strictly-positive higher-order inductive field (`f : A → ... → Ind params...`)
+                    var ho_cur = dw
+                    var ho_g = 0
+                    while ho_g < 8 {
+                        let ho_nd = self.ks.exprs.node(ho_cur)
+                        if ho_nd.tag != ForallE { break }
+                        let ho_bod = ExprId.from(ho_nd.b.as(Int))
+                        ho_cur = self.mctx.whnf_meta(self.ks, ho_bod)
+                        ho_g = wrapping { ho_g + 1 }
+                    }
+                    let (hoh, _) = self.ks.exprs.unwind_app(ho_cur)
+                    let hond = self.ks.exprs.node(hoh)
+                    if hond.tag == Const && NameId.from(hond.a.as(Int)) == ind_nm
+                        && (iinfo.num_indices > 0 || front_expr_eq(self.ks, ho_cur, scrut_ty, 0))
+                    {
+                        rec_field_fvs.push(fv)
+                    }
                 }
                 mfvs.push(fv); mnms.push(self.ks.names.intern_dotted(vnm)); mtys.push(dom); mbis.push(bbi)
                 field_fvs_only.push(fv); field_tys_only.push(dom); field_nms_str.push(vnm)
@@ -829,6 +879,24 @@ impl Elaborator {
                     }
                     ri = wrapping { ri + 1 }
                 }
+                var br_idx_fvs List[FVarId] = []
+                var br_idx_nms List[NameId] = []
+                var br_idx_tys List[ExprId] = []
+                var br_idx_bis List[BinderInfo] = []
+                var iei_s = 0
+                while iei_s < idx_eq_fvs.len() {
+                    cur_mty = self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
+                    let mnd_ie = self.ks.exprs.node(cur_mty)
+                    if mnd_ie.tag != ForallE { break }
+                    let iety = ExprId.from(mnd_ie.a.as(Int))
+                    let ienm = self.fresh_internal_name("hidx")
+                    let iefv = self.push_local(ienm, iety)
+                    let iefve = self.ks.exprs.mk_fvar(iefv)
+                    cur_mty = self.ks.exprs.instantiate1(ExprId.from(mnd_ie.b.as(Int)), iefve)
+                    br_idx_fvs.push(iefv); br_idx_nms.push(self.ks.names.intern_dotted(ienm))
+                    br_idx_tys.push(iety); br_idx_bis.push(Default)
+                    iei_s = wrapping { iei_s + 1 }
+                }
                 self.refresh_rec_rules_for_rest(rest_fvs, fresh_rest_fvs)
                 let br_ret = if (expected.is_some() || rest_tys.len() > 0) && scr_mnd.tag == FVar {
                     self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
@@ -839,10 +907,15 @@ impl Elaborator {
                 let rhs_raw = self.wrap_pat_lets(pat_lets, re)
                 rhs0 = self.mctx.instantiate_mvars(self.ks, rhs_raw); rhs_ty = rt
                 if expected.is_none() { ret_ty = self.mctx.instantiate_mvars(self.ks, rhs_ty) }
-                let rhs_wrapped = if fresh_rest_fvs.len() > 0 {
-                    IndBuilder.wrap_lam(self.ks, fresh_rest_fvs, fresh_rest_nms, branch_rest_tys, rest_bis, rhs0)
+                let rhs_ie = if br_idx_fvs.len() > 0 {
+                    IndBuilder.wrap_lam(self.ks, br_idx_fvs, br_idx_nms, br_idx_tys, br_idx_bis, rhs0)
                 } else {
                     rhs0
+                }
+                let rhs_wrapped = if fresh_rest_fvs.len() > 0 {
+                    IndBuilder.wrap_lam(self.ks, fresh_rest_fvs, fresh_rest_nms, branch_rest_tys, rest_bis, rhs_ie)
+                } else {
+                    rhs_ie
                 }
                 let minor_e = IndBuilder.wrap_lam(self.ks, mfvs, mnms, mtys, mbis, rhs_wrapped)
                 minors.push(minor_e)
@@ -883,6 +956,24 @@ impl Elaborator {
                         pat_rest_fvs.push(rfv); pat_rest_tys.push(rty_spec); pat_rest_strs.push(rnm_str)
                     }
                 }
+                var br_idx_fvs2 List[FVarId] = []
+                var br_idx_nms2 List[NameId] = []
+                var br_idx_tys2 List[ExprId] = []
+                var br_idx_bis2 List[BinderInfo] = []
+                var iei_m = 0
+                while iei_m < idx_eq_fvs.len() {
+                    cur_mty = self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
+                    let mnd_ie = self.ks.exprs.node(cur_mty)
+                    if mnd_ie.tag != ForallE { break }
+                    let iety = ExprId.from(mnd_ie.a.as(Int))
+                    let ienm = self.fresh_internal_name("hidx")
+                    let iefv = self.push_local(ienm, iety)
+                    let iefve = self.ks.exprs.mk_fvar(iefv)
+                    cur_mty = self.ks.exprs.instantiate1(ExprId.from(mnd_ie.b.as(Int)), iefve)
+                    br_idx_fvs2.push(iefv); br_idx_nms2.push(self.ks.names.intern_dotted(ienm))
+                    br_idx_tys2.push(iety); br_idx_bis2.push(Default)
+                    iei_m = wrapping { iei_m + 1 }
+                }
                 self.refresh_rec_rules_for_rest(rest_fvs, fresh_rest_fvs)
                 let br_ret = if (expected.is_some() || rest_tys.len() > 0) && scr_mnd.tag == FVar {
                     self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
@@ -897,10 +988,15 @@ impl Elaborator {
                 )?
                 rhs0 = self.mctx.instantiate_mvars(self.ks, re); rhs_ty = rt
                 if expected.is_none() { ret_ty = self.mctx.instantiate_mvars(self.ks, rhs_ty) }
-                let rhs_wrapped = if fresh_rest_fvs.len() > 0 {
-                    IndBuilder.wrap_lam(self.ks, fresh_rest_fvs, fresh_rest_nms, branch_rest_tys, rest_bis, rhs0)
+                let rhs_ie2 = if br_idx_fvs2.len() > 0 {
+                    IndBuilder.wrap_lam(self.ks, br_idx_fvs2, br_idx_nms2, br_idx_tys2, br_idx_bis2, rhs0)
                 } else {
                     rhs0
+                }
+                let rhs_wrapped = if fresh_rest_fvs.len() > 0 {
+                    IndBuilder.wrap_lam(self.ks, fresh_rest_fvs, fresh_rest_nms, branch_rest_tys, rest_bis, rhs_ie2)
+                } else {
+                    rhs_ie2
                 }
                 let minor_e = IndBuilder.wrap_lam(self.ks, mfvs, mnms, mtys, mbis, rhs_wrapped)
                 minors.push(minor_e)
@@ -911,8 +1007,8 @@ impl Elaborator {
             }
         }
         // Rebuild motive with resolved `ret_ty` and apply `Ind.rec`
-        let final_motive_ret = if rest_fvs.len() > 0 {
-            IndBuilder.wrap_forall(self.ks, rest_fvs, rest_nms, rest_tys, rest_bis, ret_ty)
+        let final_motive_ret = if mot_rest_fvs.len() > 0 {
+            IndBuilder.wrap_forall(self.ks, mot_rest_fvs, mot_rest_nms, mot_rest_tys, mot_rest_bis, ret_ty)
         } else {
             ret_ty
         }
@@ -953,6 +1049,9 @@ impl Elaborator {
             let rfve = self.ks.exprs.mk_fvar(rfv)
             rec_app = self.ks.exprs.mk_app(rec_app, rfve)
         }
+        for _, rfl_e in idx_eq_refls {
+            rec_app = self.ks.exprs.mk_app(rec_app, rfl_e)
+        }
         self.coerce_to_expected(rec_app, ret_ty, expected, line, col)
     }
 
@@ -980,7 +1079,7 @@ impl Elaborator {
             if !bi.match(Implicit | InstImplicit) { break }
             let dom = ExprId.from(nd.a.as(Int))
             let body = ExprId.from(nd.b.as(Int))
-            if bi == Implicit {
+            if bi.match(Implicit | InstImplicit) {
                 let snap = self.mctx.save()
                 let dw = self.mctx.whnf_meta(self.ks, dom)
                 let (dh, _) = self.ks.exprs.unwind_app(dw)

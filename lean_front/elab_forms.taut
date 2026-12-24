@@ -234,6 +234,15 @@ impl Elaborator {
                         }
                     }
                 }
+                // L3-4 coercions: implicit/instance binder auto-intro, fixed-width ints, CoeSort & MonadLiftT
+                match self.try_coerce_l3_4(e, ty_i, tw, exp, ew) {
+                    Some(res_l34) => return Ok(res_l34)
+                    None => {}
+                }
+                match self.try_coerce_sort_or_monad_lift(e, ty_i, tw, exp, ew) {
+                    Some(res_sm) => return Ok(res_sm)
+                    None => {}
+                }
                 // General Lean 4 `Coe` / `CoeOut` / `CoeTail` / `CoeHead` / `CoeTC` synthesis
                 match self.try_synth_coe(e, tw, ew) {
                     Some(res_c) => return Ok(res_c)
@@ -260,8 +269,15 @@ impl Elaborator {
             let bn = arena.binder(bid)
             var shared_ty = ExprId.from(0)
             if bn.has_ty {
-                let (te, _) = self.elab_term(arena, bn.ty, None)?
-                shared_ty = te
+                let (te, tty) = self.elab_term(arena, bn.ty, None)?
+                let tty_w = self.mctx.whnf_meta(self.ks, tty)
+                let tty_nd = self.ks.exprs.node(tty_w)
+                if tty_nd.tag == Const && NameId.from(tty_nd.a.as(Int)) == self.ks.wk.bool_ty {
+                    let (ce, _) = self.coerce_to_expected(te, tty, Some(prop), nd.line, nd.col)?
+                    shared_ty = ce
+                } else {
+                    shared_ty = te
+                }
             }
             for _, vnm in bn.names {
                 let vty = if bn.has_ty {
@@ -727,75 +743,9 @@ impl Elaborator {
                 None => bw
             }
             let ew = self.mctx.whnf_meta(self.ks, target_ty)
-            let (eh, eargs) = self.ks.exprs.unwind_app(ew)
-            let end_nd = self.ks.exprs.node(eh)
-            if end_nd.tag != Const {
-                return Err(FrontError.new(FrontElabError, "struct update base is not a structure", nd.line, nd.col))
-            }
-            let snm = NameId.from(end_nd.a.as(Int))
-            let smap = match self.prelude.find_struct(snm) {
-                Some(m) => m
-                None => return Err(FrontError.new(FrontElabError, "unknown structure `" ++ self.ks.names.format(snm) ++ "`", nd.line, nd.col))
-            }
-            let us = self.ks.exprs.const_levels(eh)
-            let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(smap.ctor_name))
-            var cur_e = self.ks.exprs.mk_const(smap.ctor_name, us, self.ks.levels)
-            var cur_ty = self.ks.expr_subst_lparams(cdecl.ty, cdecl.level_params, us)
-            var p = 0
-            while p < smap.num_params && p < eargs.len() {
-                let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
-                let fnd = self.ks.exprs.node(cw)
-                cur_e = self.ks.exprs.mk_app(cur_e, eargs[p])
-                cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), eargs[p])
-                p = wrapping { p + 1 }
-            }
-            for fi, fname in smap.fields {
-                let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
-                let fnd = self.ks.exprs.node(cw)
-                if fnd.tag != ForallE {
-                    return Err(FrontError.new(FrontElabError, "malformed struct constructor for field `" ++ fname ++ "`", nd.line, nd.col))
-                }
-                let dom = ExprId.from(fnd.a.as(Int))
-                var found = false
-                var fval_tid = TermId.from(0)
-                for _, ini in nd.struct_inits {
-                    if ini.name == fname {
-                        found = true
-                        fval_tid = ini.val
-                        break
-                    }
-                }
-                var fe = ExprId.from(0)
-                if found {
-                    let (v_e, _) = self.elab_term(arena, fval_tid, Some(dom))?
-                    fe = v_e
-                } else {
-                    var found_src = false
-                    for si, se in src_es {
-                        let sbw = src_bws[si]
-                        let (bh_b, _) = self.ks.exprs.unwind_app(sbw)
-                        let bhnd_b = self.ks.exprs.node(bh_b)
-                        if bhnd_b.tag == Const && NameId.from(bhnd_b.a.as(Int)) == snm {
-                            fe = self.ks.exprs.mk_proj(snm, fi, se)
-                            found_src = true
-                            break
-                        }
-                        match self.find_struct_base_field(se, sbw, fname, dom, 0) {
-                            Some(pe) => {
-                                fe = pe
-                                found_src = true
-                                break
-                            }
-                            None => {}
-                        }
-                    }
-                    if !found_src {
-                        return Err(FrontError.new(FrontElabError, "struct update missing field `" ++ fname ++ "`", nd.line, nd.col))
-                    }
-                }
-                cur_e = self.ks.exprs.mk_app(cur_e, fe)
-                cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fe)
-            }
+            let cur_e = self.elab_struct_update_fields(
+                arena, ew, src_es, src_bws, nd.struct_inits, nd.line, nd.col, 0,
+            )?
             return self.coerce_to_expected(cur_e, ew, expected, nd.line, nd.col)
         }
         let exp0 = match expected {
@@ -827,6 +777,21 @@ impl Elaborator {
         inits List[StructFieldInit],
         exp0 ExprId,
         allow_dotdot Bool,
+        line Int,
+        col Int,
+        depth Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        self.elab_struct_inits_scoped(arena, inits, exp0, allow_dotdot, [], [], line, col, depth)
+    }
+
+    pure fn elab_struct_inits_scoped(
+        inout self,
+        arena AstArena,
+        inits List[StructFieldInit],
+        exp0 ExprId,
+        allow_dotdot Bool,
+        ov_scopes List[StructDefaultScope],
+        fb_scopes List[StructDefaultScope],
         line Int,
         col Int,
         depth Int,
@@ -913,6 +878,46 @@ impl Elaborator {
             p = wrapping { p + 1 }
         }
         let s_full_str = self.ks.names.format(snm)
+        var child_ov_scopes = ov_scopes
+        child_ov_scopes.push(StructDefaultScope { name = s_full_str, us, params = param_vals })
+        // Collect sibling parent structs for diamond default inheritance (`structure C extends A, B`)
+        var child_fb_scopes = fb_scopes
+        {
+            var scan_ty = cur_ty
+            for _, sf_s in smap.fields {
+                let sw = self.mctx.whnf_meta_core(self.ks, scan_ty, 0)
+                let snd = self.ks.exprs.node(sw)
+                if snd.tag != ForallE { break }
+                let sdom = ExprId.from(snd.a.as(Int))
+                if sf_s.starts_with("to") {
+                    let sdw = self.mctx.whnf_meta(self.ks, sdom)
+                    let (sdh, sda) = self.ks.exprs.unwind_app(sdw)
+                    let sdhnd = self.ks.exprs.node(sdh)
+                    if sdhnd.tag == Const {
+                        let spnm = NameId.from(sdhnd.a.as(Int))
+                        match self.prelude.find_struct(spnm) {
+                            Some(spmap) => {
+                                var sp_pvs List[ExprId] = []
+                                var spi = 0
+                                while spi < spmap.num_params && spi < sda.len() {
+                                    sp_pvs.push(sda[spi])
+                                    spi = wrapping { spi + 1 }
+                                }
+                                child_fb_scopes.push(StructDefaultScope {
+                                        name = self.ks.names.format(spnm),
+                                        us = self.ks.exprs.const_levels(sdh),
+                                        params = sp_pvs,
+                                })
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let sfv = self.ks.lctx.push_decl(sdom)
+                let sfve = self.ks.exprs.mk_fvar(sfv)
+                scan_ty = self.ks.exprs.instantiate1(ExprId.from(snd.b.as(Int)), sfve)
+            }
+        }
         var elab_field_vals List[ExprId] = []
         for _, fname in smap.fields {
             let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
@@ -944,11 +949,13 @@ impl Elaborator {
                     let pnm = NameId.from(dhnd.a.as(Int))
                     if self.prelude.find_struct(pnm).is_some() {
                         let snap_p = self.mctx.save()
-                        match self.elab_struct_inits_ext(
+                        match self.elab_struct_inits_scoped(
                             arena,
                             inits,
                             dw,
                             allow_dotdot,
+                            child_ov_scopes,
+                            child_fb_scopes,
                             line,
                             col,
                             wrapping { depth + 1 }
@@ -960,7 +967,7 @@ impl Elaborator {
                             Err(_) => { self.mctx.restore(snap_p) }
                         }
                     }
-                    if !filled && self.tc_env.is_class(pnm) {
+                    if !filled && (self.tc_env.is_class(pnm) || self.ks.exprs.node(dw).tag == ForallE) {
                         let lctx = self.build_lctx_named()
                         var synth = InstanceSynth.default()
                         match synth.synth(self.tc_env, self.mctx, self.ks, lctx, dw) {
@@ -971,43 +978,63 @@ impl Elaborator {
                             Err(_) => {}
                         }
                     }
+                } else if !filled && fname.starts_with("to") && self.ks.exprs.node(dw).tag == ForallE {
+                    let lctx = self.build_lctx_named()
+                    var synth = InstanceSynth.default()
+                    match synth.synth(self.tc_env, self.mctx, self.ks, lctx, dw) {
+                        Ok(ie) => {
+                            fe = ie
+                            filled = true
+                        }
+                        Err(_) => {}
+                    }
                 }
-                // 1b. Registered kernel-checked structure/class default value `<Struct>._default_<fname>`
+                // 1b. Registered kernel-checked default values: child overrides -> own default -> diamond sibling defaults
                 if !filled {
-                    let def_nm = self.ks.names.intern_dotted(s_full_str ++ "._default_" ++ fname)
-                    let dd_idx = self.ks.env.lookup_idx(def_nm)
-                    if dd_idx >= 0 {
-                        let ddecl = self.ks.env.get_decl(dd_idx)
-                        if ddecl.level_params.len() == us.len() {
-                            let snap_d = self.mctx.save()
-                            var de = self.ks.exprs.mk_const(def_nm, us, self.ks.levels)
-                            var dty = self.ks.expr_subst_lparams(ddecl.ty, ddecl.level_params, us)
-                            var ok_def = true
-                            for _, pv in param_vals {
-                                let dw_p = self.mctx.whnf_meta_core(self.ks, dty, 0)
-                                let dnd_p = self.ks.exprs.node(dw_p)
-                                if dnd_p.tag != ForallE {
-                                    ok_def = false
-                                    break
-                                }
-                                de = self.ks.exprs.mk_app(de, pv)
-                                dty = self.ks.exprs.instantiate1(ExprId.from(dnd_p.b.as(Int)), pv)
-                            }
-                            if ok_def {
-                                for _, fv_prev in elab_field_vals {
-                                    let dw_f = self.mctx.whnf_meta_core(self.ks, dty, 0)
-                                    let dnd_f = self.ks.exprs.node(dw_f)
-                                    if dnd_f.tag != ForallE { break }
-                                    de = self.ks.exprs.mk_app(de, fv_prev)
-                                    dty = self.ks.exprs.instantiate1(ExprId.from(dnd_f.b.as(Int)), fv_prev)
-                                }
-                            }
-                            if ok_def && Unifier.unify(self.mctx, self.ks, dty, dom).is_ok() {
+                    for _, ovs in ov_scopes {
+                        match self.try_apply_struct_default_from(
+                            ovs.name,
+                            ovs.us,
+                            ovs.params,
+                            elab_field_vals,
+                            fname,
+                            dom
+                        ) {
+                            Some(de) => {
                                 fe = de
                                 filled = true
-                            } else {
-                                self.mctx.restore(snap_d)
+                                break
                             }
+                            None => {}
+                        }
+                    }
+                }
+                if !filled {
+                    match self.try_apply_struct_default_from(s_full_str, us, param_vals, elab_field_vals, fname, dom) {
+                        Some(de) => {
+                            fe = de
+                            filled = true
+                        }
+                        None => {}
+                    }
+                }
+                if !filled {
+                    for _, fbs in fb_scopes {
+                        if fbs.name == s_full_str { continue }
+                        match self.try_apply_struct_default_from(
+                            fbs.name,
+                            fbs.us,
+                            fbs.params,
+                            elab_field_vals,
+                            fname,
+                            dom
+                        ) {
+                            Some(de) => {
+                                fe = de
+                                filled = true
+                                break
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -1166,6 +1193,7 @@ impl Elaborator {
         inout self,
         arena AstArena,
         extends_terms List[TermId],
+        is_class Bool,
         line Int,
         col Int,
     ) Result[(List[FieldSpec], List[Text]), FrontError] {
@@ -1193,10 +1221,12 @@ impl Elaborator {
             var dup = false
             for _, existing in field_names { if existing == pfnm0 { dup = true; break } }
             let pfnm = if dup { pfnm0 ++ "_" ++ text.from_int(ei) } else { pfnm0 }
-            let fv = self.push_local(pfnm, ety)
+            let parent_is_cls = is_class && hstr.len() > 0 && self.tc_env.is_class(self.ks.names.intern_dotted(hstr))
+            let pbi = if parent_is_cls { InstImplicit } else { Default }
+            let fv = self.push_local_bi(pfnm, ety, pbi)
             fields.push(FieldSpec {
                     name = self.ks.names.intern_dotted(pfnm),
-                    ty = ety, fv, bi = Default, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [],
+                    ty = ety, fv, bi = pbi, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [],
             })
             field_names.push(pfnm)
         }
@@ -1220,8 +1250,8 @@ impl Elaborator {
             let bn = arena.binder(bid)
             var explicit_ty Option[ExprId] = None
             if bn.has_ty {
-                let (te, _) = self.elab_term(arena, bn.ty, None)?
-                explicit_ty = Some(te)
+                let (te, tety) = self.elab_term(arena, bn.ty, None)?
+                explicit_ty = Some(self.coerce_bool_to_prop_if_bool(te, tety))
             }
             for _, vnm in bn.names {
                 if bn.bi == Default { cur_exp = self.elab_lam_peel_implicits(cur_exp, fvs, nms, tys, bis) }

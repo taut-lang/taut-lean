@@ -58,6 +58,10 @@ impl Elaborator {
             discard self.ensure_bv_prelude()
         }
         if !self.ks.env.has_decl(method_nm) {
+            match self.try_elab_inherited_dot_method(arena, nd, tstr, base_e, expected, 0)? {
+                Some(pair) => return Ok(pair)
+                None => {}
+            }
             return Err(FrontError.new(FrontUnknownIdent, "unknown field/method `" ++ nd.text_val ++ "` on `" ++ tstr ++ "`", nd.line, nd.col))
         }
         let (mc, mty0) = self.mk_const_with_levels(method_nm, nd.level_names)?
@@ -103,7 +107,54 @@ impl Elaborator {
             if matches {
                 let app_e = self.ks.exprs.mk_app(cur_e, base_e)
                 let res_ty = self.ks.exprs.instantiate1(body, base_e)
-                let (e2, t2) = self.insert_implicits(app_e, res_ty, lctx)
+                let (e2_0, t2_0) = self.insert_implicits(app_e, res_ty, lctx)
+                var e2 = e2_0
+                var t2 = t2_0
+                // Auto-discharge trailing bounds-proof parameter (`xs.back`, `xs.set i v`) on container methods
+                // when not expecting a function (never discharge `Iff.mpr` / `Prop`-valued theorems!).
+                if lead_fvs.len() == 0
+                    && tstr.match("Array" | "List" | "ByteArray" | "Subarray" | "Vector" | "String")
+                {
+                    let exp_wants_fn = match expected {
+                        Some(et) => {
+                            let et_w = self.mctx.whnf_meta(self.ks, et)
+                            self.ks.exprs.node(et_w).tag == ForallE
+                        }
+                        None => false
+                    }
+                    if !exp_wants_fn {
+                        let t2w = self.mctx.whnf_meta_core(self.ks, t2, 0)
+                        let t2nd = self.ks.exprs.node(t2w)
+                        if t2nd.tag == ForallE {
+                            let dom_b = ExprId.from(t2nd.a.as(Int))
+                            let cod_b = ExprId.from(t2nd.b.as(Int))
+                            let (dh_b, _) = self.ks.exprs.unwind_app(dom_b)
+                            let dhnd_b = self.ks.exprs.node(dh_b)
+                            let is_bnd = dhnd_b.tag == Const
+                                && self.ks.names.format(NameId.from(dhnd_b.a.as(Int))).match("Nat.lt" | "LT.lt" | "Nat.le" |
+                                "LE.le")
+                            if is_bnd && !self.ks.exprs.has_loose_bvars(cod_b) {
+                                let is_p = match self.ensure_sort_u(dom_b) {
+                                    Ok(du) => {
+                                        let du_n = self.ks.levels.normalize(du)
+                                        self.ks.levels.is_zero(du_n)
+                                    }
+                                    // @allow(silent_err_swallow: speculative bound-proof insertion skips non-Prop domain on sort failure)
+                                    Err(_) => false
+                                }
+                                if is_p {
+                                    match self.try_solve_get_elem_proof(dom_b, nd.line, nd.col) {
+                                        Some(pf_b) => {
+                                            e2 = self.ks.exprs.mk_app(e2, pf_b)
+                                            t2 = cod_b
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if lead_fvs.len() == 0 {
                     return self.coerce_to_expected(e2, t2, expected, nd.line, nd.col)
                 }
@@ -379,6 +430,27 @@ impl Elaborator {
             Some(s) => Some(s)
             None => self.prelude.find_struct_by_method(self.ks, field, ns_pfx)
         }
+        // Prefer `Nat` over `Fin` when projecting `succ`/`pred` on an unconstrained metavariable
+        if field.match("succ" | "pred") {
+            let prefer_nat = match smap_opt {
+                Some(s) => self.ks.names.format(s.struct_name) == "Fin"
+                None => true
+            }
+            if prefer_nat && self.ks.env.has_decl(self.ks.names.intern_dotted("Nat." ++ field)) {
+                let nat_ty = self.ks.exprs.mk_const0(self.ks.wk.nat)
+                if Unifier.unify(self.mctx, self.ks, base_ty, nat_ty).is_ok() {
+                    let resolved = self.mctx.whnf_meta(self.ks, base_ty)
+                    let bend = self.ks.exprs.node(base_e)
+                    if bend.tag == FVar {
+                        let fv_i = bend.a.as(Int)
+                        if fv_i >= 0 && fv_i < self.ks.lctx.types.len() {
+                            self.ks.lctx.set_type(fv_i, resolved)
+                        }
+                    }
+                    return resolved
+                }
+            }
+        }
         match smap_opt {
             Some(smap) => {
                 let s_nm = smap.struct_name
@@ -472,7 +544,7 @@ impl Elaborator {
                     ri = wrapping { ri - 1 }
                 }
                 let hnd = arena.term(cur)
-                if hnd.kind == TmIdent && hnd.text_val == fn_name {
+                if hnd.kind == TmIdent && Elaborator.rec_fn_name_matches(fn_name, hnd.text_val) {
                     if arg_pos >= args.len() { return true }
                     let and_p = arena.term(args[arg_pos])
                     if param_name.len() == 0 || and_p.kind != TmIdent || and_p.text_val != param_name {
@@ -576,19 +648,50 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[Option[(ExprId, ExprId)], FrontError] {
         for _, rr in self.rec_rules {
-            if rr.fn_name != fn_name_str || rr.rec_arg_idx >= args.len() { continue }
             let is_imp_rec = rr.rec_arg_idx < 0
+            let can_where_omit = !is_imp_rec && rr.fixed_prefix > 0 && rr.rec_arg_idx == rr.fixed_prefix
+                && args.len() >= 1
+            if !Elaborator.rec_fn_name_matches(rr.fn_name, fn_name_str)
+                || (rr.rec_arg_idx >= args.len() && !can_where_omit)
+            {
+                continue
+            }
             let snap_imp = self.mctx.save()
             var matched_rec = is_imp_rec
-            if !is_imp_rec && rr.match_expr.raw() == 0 {
+            var omit_fixed = false
+            var ho_rec_args List[TermId] = []
+            if !is_imp_rec && rr.rec_arg_idx < args.len() && rr.match_expr.raw() == 0 {
                 let rec_nd = arena.term(args[rr.rec_arg_idx])
                 if rec_nd.kind == TmIdent {
                     match self.find_local(rec_nd.text_val) {
                         Some(lv) => if lv.fv == rr.scrut_fv { matched_rec = true }
                         None => {}
                     }
+                } else if rec_nd.kind == TmApp {
+                    // Higher-order inductive recursion (`inc (f n)`, `elim (bar ())`): unwind `f a₁ ... aₖ`
+                    var rev_ho List[TermId] = []
+                    var hcur = args[rr.rec_arg_idx]
+                    while arena.term(hcur).kind == TmApp {
+                        let hnd2 = arena.term(hcur)
+                        rev_ho.push(hnd2.b)
+                        hcur = hnd2.a
+                    }
+                    let head_ho = arena.term(hcur)
+                    if head_ho.kind == TmIdent {
+                        match self.find_local(head_ho.text_val) {
+                            Some(lv) => if lv.fv == rr.scrut_fv {
+                                matched_rec = true
+                                var hk = wrapping { rev_ho.len() - 1 }
+                                while hk >= 0 {
+                                    ho_rec_args.push(rev_ho[hk])
+                                    hk = wrapping { hk - 1 }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                 }
-            } else if !is_imp_rec {
+            } else if !is_imp_rec && rr.rec_arg_idx < args.len() {
                 let snap_r = self.mctx.save()
                 match self.elab_term(arena, args[rr.rec_arg_idx], None) {
                     Ok((ae_r, _)) => {
@@ -605,10 +708,23 @@ impl Elaborator {
                     Err(_) => { self.mctx.restore(snap_r) }
                 }
             }
+            // Support `where` helpers with captured parent params (`go t d` where `forInStep.go` has captured `f`)
+            if !matched_rec && can_where_omit && rr.match_expr.raw() == 0 {
+                let rec_nd0 = arena.term(args[0])
+                if rec_nd0.kind == TmIdent {
+                    match self.find_local(rec_nd0.text_val) {
+                        Some(lv0) => if lv0.fv == rr.scrut_fv {
+                            matched_rec = true
+                            omit_fixed = true
+                        }
+                        None => {}
+                    }
+                }
+            }
             if matched_rec {
                 var fp_i = 0
                 var imp_ok = true
-                while fp_i < rr.fixed_prefix && fp_i < rr.fixed_prefix_fvs.len() && fp_i < args.len() {
+                while !omit_fixed && fp_i < rr.fixed_prefix && fp_i < rr.fixed_prefix_fvs.len() && fp_i < args.len() {
                     let exp_fv = rr.fixed_prefix_fvs[fp_i]
                     let exp_fve = self.ks.exprs.mk_fvar(exp_fv)
                     let exp_ty = self.infer_type(exp_fve)?
@@ -636,9 +752,29 @@ impl Elaborator {
                 }
                 var cur_e = rr.ih_expr
                 var cur_ty = self.infer_type(cur_e)?
-                var ai = rr.fixed_prefix
+                for _, ho_arg_tid in ho_rec_args {
+                    let lctx_h = self.build_lctx_named()
+                    let (ce_h, ct_h) = self.insert_implicits(cur_e, cur_ty, lctx_h)
+                    cur_e = ce_h
+                    cur_ty = self.mctx.whnf_meta(self.ks, ct_h)
+                    let fnd_h = self.ks.exprs.node(cur_ty)
+                    if fnd_h.tag != ForallE {
+                        imp_ok = false
+                        break
+                    }
+                    let dom_h = ExprId.from(fnd_h.a.as(Int))
+                    let body_h = ExprId.from(fnd_h.b.as(Int))
+                    let (ae_h, _) = self.elab_term(arena, ho_arg_tid, Some(dom_h))?
+                    cur_e = self.ks.exprs.mk_app(cur_e, ae_h)
+                    cur_ty = self.ks.exprs.instantiate1(body_h, ae_h)
+                }
+                if !imp_ok {
+                    self.mctx.restore(snap_imp)
+                    continue
+                }
+                var ai = if omit_fixed { 1 } else { rr.fixed_prefix }
                 while ai < args.len() {
-                    if !is_imp_rec && ai == rr.rec_arg_idx {
+                    if !omit_fixed && !is_imp_rec && ai == rr.rec_arg_idx {
                         ai = wrapping { ai + 1 }
                         continue
                     }

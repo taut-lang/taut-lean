@@ -24,7 +24,7 @@ impl Elaborator {
                     (fve, lv.ty)
                 } else {
                     let lctx = self.build_lctx_named()
-                    self.insert_implicits(fve, lv.ty, lctx)
+                    self.insert_implicits_for_expected(fve, lv.ty, lctx, expected)
                 }
                 return self.coerce_to_expected(e1, t1, expected, line, col)
             }
@@ -37,8 +37,9 @@ impl Elaborator {
                 var t1 = si.ty
                 if !explicit_at {
                     for i, pfv in si.param_fvs {
-                        if i < si.param_bis.len()
-                            && (si.param_bis[i] == Implicit || si.param_bis[i] == InstImplicit) {
+                        if i < si.n_scope_params
+                            || (i < si.param_bis.len()
+                            && (si.param_bis[i] == Implicit || si.param_bis[i] == InstImplicit)) {
                             let tw = self.mctx.whnf_meta(self.ks, t1)
                             let tnd = self.ks.exprs.node(tw)
                             if tnd.tag == ForallE {
@@ -62,7 +63,7 @@ impl Elaborator {
                     (c, ty)
                 } else {
                     let lctx = self.build_lctx_named()
-                    self.insert_implicits(c, ty, lctx)
+                    self.insert_implicits_for_expected(c, ty, lctx, expected)
                 }
                 self.coerce_to_expected(e1, t1, expected, line, col)
             }
@@ -77,30 +78,40 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
-        // First check if the entire dotted path is a constant (e.g. `Nat.add`, `SuspendEffect.Plain`, `Eq.refl`)
+        // First check if the entire dotted path is a constant (e.g. `Nat.add`, `SuspendEffect.Plain`, `Eq.refl`, `f.eq_def`)
         if !nd.flag {
             match self.try_flatten_dotted(arena, tid) {
-                Some((full, lvls)) => match self.resolve_const_name(full) {
-                    Some(nm) => {
-                        let (c, ty) = self.mk_const_with_levels(nm, lvls)?
-                        let lctx = self.build_lctx_named()
-                        let (e1, t1) = self.insert_implicits(c, ty, lctx)
-                        return self.coerce_to_expected(e1, t1, expected, nd.line, nd.col)
+                Some((full, lvls)) => {
+                    let r_opt = match self.resolve_const_name(full) {
+                        Some(nm) => Some(nm)
+                        None => self.try_ensure_def_eq_def(full)
                     }
-                    None => {}
+                    match r_opt {
+                        Some(nm) => {
+                            let (c, ty) = self.mk_const_with_levels(nm, lvls)?
+                            let lctx = self.build_lctx_named()
+                            let (e1, t1) = self.insert_implicits_for_expected(c, ty, lctx, expected)
+                            return self.coerce_to_expected(e1, t1, expected, nd.line, nd.col)
+                        }
+                        None => {}
+                    }
                 }
                 None => {}
             }
         }
         // Otherwise elaborate base expression and project field / dot-method
-        let (base_e, base_ty0) = self.elab_term(arena, nd.a, None)?
-        // Check dot-notation on the non-delta-unfolded head FIRST (preserves `Ne.symm`, `Nat.Coprime.*`, etc.)
+        let (base_e0, base_ty0) = self.elab_term(arena, nd.a, None)?
+        var base_e = base_e0
+        // Check dot-notation step-by-step across `abbrev`/`def` heads BEFORE full WHNF
+        // (preserves `Ne.symm`, `Nat.Coprime.*`, `StateM -> StateT.run'`, etc.)
         if !nd.flag {
-            let base_inst = self.mctx.instantiate_mvars(self.ks, base_ty0)
-            let base_core = self.mctx.whnf_meta_core(self.ks, base_inst, 0)
-            let (ch, _) = self.ks.exprs.unwind_app(base_core)
-            let cnd = self.ks.exprs.node(ch)
-            if cnd.tag == Const {
+            var cur_step = self.mctx.instantiate_mvars(self.ks, base_ty0)
+            var s_i = 0
+            while s_i < 6 {
+                let base_core = self.mctx.whnf_meta_core(self.ks, cur_step, 0)
+                let (ch, _) = self.ks.exprs.unwind_app(base_core)
+                let cnd = self.ks.exprs.node(ch)
+                if cnd.tag != Const { break }
                 let cnm = NameId.from(cnd.a.as(Int))
                 let cstr = self.ks.names.format(cnm)
                 var is_struct_field = false
@@ -118,9 +129,56 @@ impl Elaborator {
                 if !is_struct_field && self.resolve_const_name(cstr ++ "." ++ nd.text_val).is_some() {
                     return self.elab_proj_dot_method(arena, nd, cstr, base_e, base_core, expected)
                 }
+                if is_struct_field { break }
+                match self.ks.unfold_definition_step(base_core) {
+                    Some(next_s) => { cur_step = next_s }
+                    None => break
+                }
+                s_i = wrapping { s_i + 1 }
             }
         }
         var base_ty = self.unfold_rec_type_once(base_ty0)
+        // Auto-discharge trailing bounds-proof parameter on receiver (`(as.set i v).size`)
+        {
+            let bnd_ap = self.ks.exprs.node(base_ty)
+            if bnd_ap.tag == ForallE {
+                let dom_ap = ExprId.from(bnd_ap.a.as(Int))
+                let cod_ap = ExprId.from(bnd_ap.b.as(Int))
+                let (dh_ap, _) = self.ks.exprs.unwind_app(dom_ap)
+                let dhnd_ap = self.ks.exprs.node(dh_ap)
+                let is_bound_dom = dhnd_ap.tag == Const
+                    && self.ks.names.format(NameId.from(dhnd_ap.a.as(Int))).match("Nat.lt" | "LT.lt" | "Nat.le" | "LE.le")
+                if is_bound_dom && !self.ks.exprs.has_loose_bvars(cod_ap) {
+                    let is_prop_ap = match self.ensure_sort_u(dom_ap) {
+                        Ok(du) => {
+                            let du_n = self.ks.levels.normalize(du)
+                            self.ks.levels.is_zero(du_n)
+                        }
+                        // @allow(silent_err_swallow: speculative bound-proof insertion skips non-Prop domain on sort failure)
+                        Err(_) => false
+                    }
+                    if is_prop_ap {
+                        let cod_is_prop = match self.ensure_sort_u(cod_ap) {
+                            Ok(cu) => {
+                                let cu_n = self.ks.levels.normalize(cu)
+                                self.ks.levels.is_zero(cu_n)
+                            }
+                            // @allow(silent_err_swallow: speculative codomain sort check skips non-sort codomain)
+                            Err(_) => false
+                        }
+                        if !cod_is_prop {
+                            match self.try_solve_get_elem_proof(dom_ap, nd.line, nd.col) {
+                                Some(pf_ap) => {
+                                    base_e = self.ks.exprs.mk_app(base_e, pf_ap)
+                                    base_ty = self.unfold_rec_type_once(cod_ap)
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !nd.flag && self.mctx.expr_to_mvar(self.ks, base_ty).is_some() {
             base_ty = self.resolve_mvar_proj_struct(nd.text_val, base_e, base_ty)
         } else if nd.flag && (nd.int_val == 1 || nd.int_val == 2)
@@ -150,16 +208,11 @@ impl Elaborator {
             let pty = self.infer_type(pe)?
             return self.coerce_to_expected(pe, pty, expected, nd.line, nd.col)
         }
-        // Check registered struct field map first
-        match self.prelude.find_struct(tnm) {
-            Some(smap) => {
-                for fi, fname in smap.fields {
-                    if fname == nd.text_val {
-                        let pe = self.ks.exprs.mk_proj(tnm, fi, base_e)
-                        let pty = self.infer_type(pe)?
-                        return self.coerce_to_expected(pe, pty, expected, nd.line, nd.col)
-                    }
-                }
+        // Check registered struct field map (including inherited `extends` parent fields `to*`)
+        match self.try_proj_struct_field(tnm, base_e, nd.text_val, 0) {
+            Some(pe) => {
+                let pty = self.infer_type(pe)?
+                return self.coerce_to_expected(pe, pty, expected, nd.line, nd.col)
             }
             None => {}
         }
@@ -279,12 +332,15 @@ impl Elaborator {
                 }
             }
         }
-        // Polymorphic `max a b` / `min a b` over `Int` and `Nat` (only when not shadowed by local, active rec, or user decl!)
+        // Polymorphic `max a b` / `min a b` over `Int`, `Nat`, and any `[Max α]` / `[Min α]` typeclass
         let poly_mm_ok = hnd.kind == TmIdent && (hnd.text_val == "max" || hnd.text_val == "min") && args.len() == 2
             && !is_active_rec
             && self.find_local(hnd.text_val).is_none()
             && match self.resolve_const_name(hnd.text_val) {
-            Some(rnm) => self.ks.names.format(rnm) == "Nat." ++ hnd.text_val
+            Some(rnm) => {
+                let rn = self.ks.names.format(rnm)
+                rn == "Nat." ++ hnd.text_val || rn.match("Max.max" | "Min.min")
+            }
             None => true
         }
         if poly_mm_ok {
@@ -298,6 +354,26 @@ impl Elaborator {
                     let fn_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(anm ++ "." ++ hnd.text_val))
                     let res = self.ks.exprs.mk_apps(fn_c, [ae, be])
                     return self.coerce_to_expected(res, aty, expected, hnd.line, hnd.col)
+                }
+            }
+            let mm_cls = if hnd.text_val == "max" { "Max" } else { "Min" }
+            let mm_meth = mm_cls ++ "." ++ hnd.text_val
+            if self.ks.env.has_decl(self.ks.names.intern_dotted(mm_cls)) {
+                let u_a = self.ensure_sort_u(aty)?
+                let u_a_n = self.ks.levels.normalize(u_a)
+                let (bu, ku) = self.ks.levels.peel_succ(u_a_n)
+                let u_lvl = if ku > 0 { self.ks.levels.add_offset(bu, wrapping { ku - 1 }) } else { self.ks.levels.zero() }
+                let cls_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted(mm_cls), [u_lvl], self.ks.levels)
+                let goal = self.ks.exprs.mk_app(cls_c, aty)
+                let lctx = self.build_lctx_named()
+                var synth = InstanceSynth.default()
+                match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+                    Ok(inst_e) => {
+                        let op_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted(mm_meth), [u_lvl], self.ks.levels)
+                        let res = self.ks.exprs.mk_apps(op_c, [aty, inst_e, ae, be])
+                        return self.coerce_to_expected(res, aty, expected, hnd.line, hnd.col)
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -787,7 +863,16 @@ impl Elaborator {
             le = l1; lty = lt1; re = r1; rty = rt1
         } else if is_het_op {
             let (l1, lt1) = self.elab_term(arena, nd.a, op_exp)?
-            let (r1, rt1) = self.elab_term(arena, nd.b, None)?
+            let lt1_i = self.mctx.instantiate_mvars(self.ks, lt1)
+            let lt1_nm = self.head_const_name(lt1_i)
+            let rhs_exp = if nd.bin_op.match(OpShl | OpShr) && rhs_is_lit
+                && lt1_nm.match("UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize")
+            {
+                Some(lt1)
+            } else {
+                None
+            }
+            let (r1, rt1) = self.elab_term(arena, nd.b, rhs_exp)?
             le = l1; lty = lt1; re = r1; rty = rt1; is_het_pair = true
         } else {
             let (l1, lt1) = self.elab_term(arena, nd.a, op_exp)?
@@ -799,18 +884,42 @@ impl Elaborator {
                     le = l2; lty = lt2; re = r1; rty = lt2
                 }
                 Err(fe) => {
-                    let (hcls, hmeth) = nd.bin_op.h_tc_op_info()
-                    if hcls.len() > 0 {
+                    let lt1_i2 = self.mctx.instantiate_mvars(self.ks, lt1)
+                    let lt1_nm = self.head_const_name(lt1_i2)
+                    var promoted_nat_int = false
+                    if lt1_nm == "Nat" && nd.bin_op.match(
+                        OpAdd | OpSub | OpMul | OpDiv | OpMod | OpEq | OpNe | OpLt | OpLe | OpGt | OpGe | OpBeq | OpBne
+                    ) {
                         self.mctx.restore(snap_rhs)
                         while self.pending_insts.len() > saved_pi_r { discard self.pending_insts.pop() }
                         while self.pending_tacs.len() > saved_pt_r { discard self.pending_tacs.pop() }
-                        let (r1, rt1) = self.elab_term(arena, nd.b, None)?
-                        match self.try_elab_tc_hbinop(hcls, hmeth, lt1, rt1, l1, r1, expected, nd.line, nd.col) {
-                            Some(hr) => return hr
-                            None => return Err(fe)
+                        match self.elab_term(arena, nd.b, None) {
+                            Ok((r_int, rt_int)) => {
+                                let rt_i2 = self.mctx.instantiate_mvars(self.ks, rt_int)
+                                if self.head_const_name(rt_i2) == "Int" {
+                                    let ofnat = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.ofNat"))
+                                    le = self.ks.exprs.mk_app(ofnat, l1)
+                                    lty = rt_int; re = r_int; rty = rt_int
+                                    promoted_nat_int = true
+                                }
+                            }
+                            Err(_) => {}
                         }
                     }
-                    return Err(fe)
+                    if !promoted_nat_int {
+                        let (hcls, hmeth) = nd.bin_op.h_tc_op_info()
+                        if hcls.len() > 0 {
+                            self.mctx.restore(snap_rhs)
+                            while self.pending_insts.len() > saved_pi_r { discard self.pending_insts.pop() }
+                            while self.pending_tacs.len() > saved_pt_r { discard self.pending_tacs.pop() }
+                            let (r1, rt1) = self.elab_term(arena, nd.b, None)?
+                            match self.try_elab_tc_hbinop(hcls, hmeth, lt1, rt1, l1, r1, expected, nd.line, nd.col) {
+                                Some(hr) => return hr
+                                None => return Err(fe)
+                            }
+                        }
+                        return Err(fe)
+                    }
                 }
             }
         }
