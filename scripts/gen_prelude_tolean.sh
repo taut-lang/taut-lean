@@ -12,6 +12,7 @@
 # Usage:
 #   ./scripts/gen_prelude_tolean.sh
 #   ./scripts/gen_prelude_tolean.sh --build build/taut-lean
+#   ./scripts/gen_prelude_tolean.sh --reuse-existing --build build/taut-lean
 #   TAUT_BACKEND=llvm TAUT_OPT=O3 ./scripts/gen_prelude_tolean.sh --build build/taut-lean
 
 set -euo pipefail
@@ -24,6 +25,7 @@ TAUT_BACKEND="${TAUT_BACKEND:-kova}"
 TAUT_OPT="${TAUT_OPT:-O3}"
 OUT_DIR="lean_front/prelude_pre"
 BUILD_OUT=""
+REUSE_EXISTING=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -43,8 +45,12 @@ while [ "$#" -gt 0 ]; do
       OUT_DIR="$2"
       shift 2
       ;;
+    --reuse-existing)
+      REUSE_EXISTING=1
+      shift
+      ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -61,6 +67,16 @@ esac
 
 mkdir -p build "$OUT_DIR"
 GEN_BIN="build/taut-lean-prelude-gen${EXE_SUFFIX}"
+
+if [ "$REUSE_EXISTING" -eq 1 ] && [ -n "$BUILD_OUT" ] && [ -s "${OUT_DIR}/lin.tolean" ] && [ -s "${OUT_DIR}/bv.tolean" ]; then
+  mkdir -p "$(dirname "$BUILD_OUT")"
+  "$TAUT_BIN" build --backend "$TAUT_BACKEND" --opt "$TAUT_OPT" cli/main.taut -o "$BUILD_OUT"
+  if "$BUILD_OUT" emit-prelude-cache --check; then
+    exit 0
+  fi
+  echo "info: cached ${OUT_DIR}/{lin,bv}.tolean failed --check; regenerating cleanly from source..." >&2
+  rm -f "${OUT_DIR}/lin.tolean" "${OUT_DIR}/bv.tolean"
+fi
 
 "$TAUT_BIN" build --backend "$TAUT_BACKEND" --opt "$TAUT_OPT" cli/main.taut -o "$GEN_BIN"
 "$GEN_BIN" emit-prelude-cache "$OUT_DIR"
