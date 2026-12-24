@@ -1,0 +1,194 @@
+// lean_front/olean_import.taut
+// Read-Only Verified `.olean` Selective Importer (Layer 3, ZERO TCB touch):
+//   - Exports specific constants from official Lean 4.36.0 `.olean` modules via `leanexport`
+//     (read-only, zero shell interpolation via `Process.spawn_capture`).
+//   - Streams the 3.1.0 NDJSON directly through `lean_kernel.BundleStreamLoader` and checks
+//     EVERY new declaration through `self.ks.check_*` (`check_thm`, `check_def`,
+//     `check_inductive_block`, `check_axiom`, `check_opaque`, `check_quot`).
+//   - Enforces strict axiom budget (`--strict`: ONLY `{propext, Classical.choice, Quot.sound}`)
+//     and guarantees atomic O(1) CoW rollback on ANY kernel or axiom violation.
+
+import std.os.env
+import std.os.fs
+import std.os.process
+import std.text
+import taut_lean.lean_kernel.{
+    BundleStreamLoader,
+    DK_AXIOM, DK_DEF, DK_THM, DK_OPAQUE, DK_QUOT, DK_IND,
+}
+
+pub record OleanToolchainPaths {
+    pub leanexport_bin Text
+    pub lean_lib_dir   Text
+}
+
+pub record OleanImportResult {
+    pub imported_decls   Int
+    pub skipped_existing Int
+    pub axioms_used      List[Text]
+}
+
+/// Locates official Lean 4.36.0 `leanexport` and `lib/lean` paths read-only from env or `~/.elan`.
+pub fn find_olean_toolchain_paths() Option[OleanToolchainPaths] {
+    let env_bin = env.Env.get("LEAN_EXPORT_BIN") ?? ""
+    let env_lib = env.Env.get("LEAN_LIB_DIR") ?? ""
+    if env_bin.len() > 0 && env_lib.len() > 0 && fs.exists(env_bin) && fs.is_dir(env_lib) {
+        return Some(OleanToolchainPaths { leanexport_bin = env_bin, lean_lib_dir = env_lib })
+    }
+    match env.Env.get("HOME") {
+        Some(home) => {
+            let root = home ++ "/.elan/toolchains/leanprover--lean4---v4.36.0"
+            let bin = root ++ "/bin/leanexport"
+            let lib = root ++ "/lib/lean"
+            if fs.exists(bin) && fs.is_dir(lib) {
+                return Some(OleanToolchainPaths { leanexport_bin = bin, lean_lib_dir = lib })
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+impl Elaborator {
+    /// Verifies and imports a Lean 4 export 3.1.0 NDJSON stream into `self.ks`, skipping
+    /// constants already present in `self.ks.env` and rolling back atomically on ANY error.
+    pub pure fn import_olean_ndjson_verified(
+        inout self,
+        ndjson Text,
+        audit_roots List[Text],
+    ) Result[OleanImportResult, FrontError] {
+        if ndjson.len() == 0 {
+            return Err(FrontError.at0(FrontKernelError, "olean import: empty NDJSON stream"))
+        }
+        let saved_elab = self
+        var loader = BundleStreamLoader.new()
+        match loader.feed_text_chunk(self.ks, ndjson) {
+            Ok(_) => {}
+            Err(ke) => {
+                self = saved_elab
+                return Err(FrontError.from_kernel(ke))
+            }
+        }
+        let (_, _, raw_decls, raw_inds) = match loader.finish(self.ks) {
+            Ok(tup) => tup
+            Err(ke) => {
+                self = saved_elab
+                return Err(FrontError.from_kernel(ke))
+            }
+        }
+        var imported = 0
+        var skipped = 0
+        var newly_added List[Text] = []
+        for _, raw in raw_decls {
+            let kt = raw.kind.tag()
+            if kt == DK_IND {
+                if raw.ind_idx < 0 || raw.ind_idx >= raw_inds.len() {
+                    self = saved_elab
+                    return Err(FrontError.at0(FrontKernelError, "olean import: invalid inductive block index"))
+                }
+                let blk = raw_inds[raw.ind_idx]
+                if blk.types.len() > 0 && self.ks.env.has_decl(blk.types[0].name) {
+                    skipped = wrapping { skipped + 1 }
+                    continue
+                }
+                match self.ks.check_inductive_block(blk) {
+                    Ok(_) => {
+                        imported = wrapping { imported + 1 }
+                        for _, t in blk.types {
+                            newly_added.push(self.ks.names.format(t.name))
+                        }
+                    }
+                    Err(ke) => {
+                        self = saved_elab
+                        return Err(FrontError.from_kernel(ke))
+                    }
+                }
+                continue
+            }
+            if self.ks.env.has_decl(raw.name) {
+                skipped = wrapping { skipped + 1 }
+                continue
+            }
+            if kt == DK_AXIOM && self.opts.strict_mode {
+                let is_std_ax = raw.name == self.ks.wk.propext
+                    || raw.name == self.ks.wk.classical_choice
+                    || raw.name == self.ks.wk.quot_sound
+                if !is_std_ax {
+                    let anm = self.ks.names.format(raw.name)
+                    self = saved_elab
+                    return Err(FrontError.at0(
+                            FrontAxiomViolation,
+                            "olean import: unpermitted axiom `" ++ anm ++ "` rejected in --strict mode",
+                    ))
+                }
+            }
+            let step_res = if kt == DK_THM {
+                self.ks.check_thm(raw)
+            } else if kt == DK_DEF {
+                self.ks.check_def(raw)
+            } else if kt == DK_AXIOM {
+                self.ks.check_axiom(raw)
+            } else if kt == DK_OPAQUE {
+                self.ks.check_opaque(raw)
+            } else if kt == DK_QUOT {
+                self.ks.check_quot(raw)
+            } else {
+                self = saved_elab
+                return Err(FrontError.at0(FrontKernelError, "olean import: unexpected decl kind"))
+            }
+            match step_res {
+                Ok(_) => {
+                    imported = wrapping { imported + 1 }
+                    newly_added.push(self.ks.names.format(raw.name))
+                }
+                Err(ke) => {
+                    self = saved_elab
+                    return Err(FrontError.from_kernel(ke))
+                }
+            }
+        }
+        self.ks.reset_per_decl()
+        let roots_to_audit = if audit_roots.len() > 0 { audit_roots } else { newly_added }
+        let ax_rep = match self.ks.audit_axioms(roots_to_audit) {
+            Ok(r) => r
+            Err(ke) => {
+                self = saved_elab
+                return Err(FrontError.from_kernel(ke))
+            }
+        }
+        Ok(OleanImportResult {
+                imported_decls = imported,
+                skipped_existing = skipped,
+                axioms_used = ax_rep.union_axioms,
+        })
+    }
+
+    /// Exports selective constants from an official Lean 4.36.0 `.olean` module via read-only
+    /// `leanexport` and verifies every imported declaration through `lean_kernel` (0 TCB bypass).
+    pub fn import_olean_consts_verified(
+        inout self,
+        mod_nm Text,
+        const_names List[Text],
+    ) Result[OleanImportResult, FrontError] {
+        if mod_nm.len() == 0 {
+            return Err(FrontError.at0(FrontElabError, "olean import: empty module name"))
+        }
+        let paths = match find_olean_toolchain_paths() {
+            Some(p) => p
+            None => return Err(FrontError.at0(FrontElabError, "olean import: Lean 4.36.0 `leanexport` toolchain not found"))
+        }
+        var args List[Text] = ["LEAN_PATH=" ++ paths.lean_lib_dir, paths.leanexport_bin, mod_nm]
+        if const_names.len() > 0 {
+            args.push("--")
+            for _, cn in const_names { args.push(cn) }
+        }
+        let out = process.Process.spawn_capture("env", args)
+        if !out.is_ok() {
+            return Err(FrontError.at0(
+                    FrontElabError,
+                    "olean import: `leanexport " ++ mod_nm ++ "` failed: " ++ out.stderr,
+            ))
+        }
+        self.import_olean_ndjson_verified(out.stdout, const_names)
+    }
+}

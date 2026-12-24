@@ -4,10 +4,87 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{InstanceSynth, Unifier, replace_expr_id}
+import taut_lean.lean_meta.{MetavarContext, InstanceSynth, Unifier, replace_expr_id}
 
 impl Elaborator {
-    /// Standard Lean 4 expected-type coercions (`Nat -> Int`, `Bool -> Prop` via `b = true`).
+    /// Synthesizes `CoeFun.{u,v} ty ?γ` when a non-function value `e : ty` is applied to an argument.
+    pub pure fn try_coerce_fun(inout self, e ExprId, ty ExprId) Option[(ExprId, ExprId)] {
+        let cf_nm = self.ks.names.intern_dotted("CoeFun")
+        if !self.ks.env.has_decl(cf_nm) { return None }
+        if MetavarContext.is_any_mvar_fvar(self.ks, ty) { return None }
+        let snap = self.mctx.save()
+        let u = match self.ensure_sort_u(ty) {
+            Ok(lu) => lu
+            Err(_) => {
+                self.mctx.restore(snap)
+                return None
+            }
+        }
+        let (_, v) = self.mctx.mk_lmvar(self.ks)
+        let sort_v = self.ks.exprs.mk_sort(v, self.ks.levels)
+        let gamma_ty = self.ks.exprs.mk_forall(self.ks.names.anon(), ty, sort_v, Default)
+        let lctx = self.build_lctx_named()
+        let (_, gamma_e) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, gamma_ty)
+        let cf_c = self.ks.exprs.mk_const(cf_nm, [u, v], self.ks.levels)
+        let goal = self.ks.exprs.mk_apps(cf_c, [ty, gamma_e])
+        var synth = InstanceSynth.default()
+        match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+            Ok(inst) => {
+                let g_inst = self.mctx.instantiate_mvars(self.ks, gamma_e)
+                let v_inst = self.mctx.instantiate_level_mvars(self.ks, v)
+                let coe_c = self.ks.exprs.mk_const(
+                    self.ks.names.intern_dotted("CoeFun.coe"),
+                    [u, v_inst],
+                    self.ks.levels,
+                )
+                let res_e = self.ks.exprs.mk_apps(coe_c, [ty, g_inst, inst, e])
+                let g_app = self.ks.exprs.mk_app(g_inst, e)
+                let res_ty = self.mctx.whnf_meta(self.ks, g_app)
+                if self.ks.exprs.node(res_ty).tag == ForallE {
+                    return Some((res_e, res_ty))
+                }
+                self.mctx.restore(snap)
+                None
+            }
+            Err(_) => {
+                self.mctx.restore(snap)
+                None
+            }
+        }
+    }
+
+    /// Attempts general Lean 4 coercion synthesis (`Coe`, `CoeOut`, `CoeTail`, `CoeHead`, `CoeTC`).
+    pure fn try_synth_coe(inout self, e ExprId, src_ty ExprId, dst_ty ExprId) Option[(ExprId, ExprId)] {
+        if MetavarContext.is_any_mvar_fvar(self.ks, src_ty) || MetavarContext.is_any_mvar_fvar(self.ks, dst_ty) {
+            return None
+        }
+        let u = match self.ensure_sort_u(src_ty) { Ok(lu) => lu Err(_) => return None }
+        let v = match self.ensure_sort_u(dst_ty) { Ok(lv) => lv Err(_) => return None }
+        let lctx = self.build_lctx_named()
+        let cls_names = ["Coe", "CoeOut", "CoeTail", "CoeHead", "CoeTC"]
+        for _, cnm_s in cls_names {
+            let cnm = self.ks.names.intern_dotted(cnm_s)
+            if !self.ks.env.has_decl(cnm) { continue }
+            let snap = self.mctx.save()
+            let cc = self.ks.exprs.mk_const(cnm, [u, v], self.ks.levels)
+            let goal = self.ks.exprs.mk_apps(cc, [src_ty, dst_ty])
+            var synth = InstanceSynth.default()
+            match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+                Ok(inst) => {
+                    let coe_c = self.ks.exprs.mk_const(
+                        self.ks.names.intern_dotted(cnm_s ++ ".coe"),
+                        [u, v],
+                        self.ks.levels,
+                    )
+                    return Some((self.ks.exprs.mk_apps(coe_c, [src_ty, dst_ty, inst, e]), dst_ty))
+                }
+                Err(_) => self.mctx.restore(snap)
+            }
+        }
+        None
+    }
+
+    /// Standard Lean 4 expected-type coercions (`Nat -> Int`, `Fin -> Nat`, `Subtype -> α`, `Bool <-> Prop`, `T -> Option T`, `Coe*`).
     pure fn coerce_to_expected_impl(
         inout self,
         e ExprId,
@@ -40,6 +117,66 @@ impl Elaborator {
                 if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.nat {
                     match self.try_coerce_nat_to_fin(e, ew) { Some(fe) => return Ok((fe, exp)) None => {} }
                 }
+                // Automatic Lean 4 `Fin n -> Nat` (`Fin.val`), `Subtype P -> α` (`Subtype.val`), `Vector α n -> Array α`
+                let (th_c, targs_c) = self.ks.exprs.unwind_app(tw)
+                let th_nd_c = self.ks.exprs.node(th_c)
+                if th_nd_c.tag == Const {
+                    let th_nm = self.ks.names.format(NameId.from(th_nd_c.a.as(Int)))
+                    if th_nm == "Fin" && targs_c.len() == 1
+                        && end_nd.tag == Const && NameId.from(end_nd.a.as(Int)) == self.ks.wk.nat
+                    {
+                        let fv_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Fin.val"))
+                        return Ok((self.ks.exprs.mk_apps(fv_c, [targs_c[0], e]), exp))
+                    }
+                    if th_nm == "Fin" && targs_c.len() == 1
+                        && end_nd.tag == Const && self.ks.names.format(NameId.from(end_nd.a.as(Int))) == "Int"
+                    {
+                        let fv_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Fin.val"))
+                        let fn_e = self.ks.exprs.mk_apps(fv_c, [targs_c[0], e])
+                        let ofnat = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int.ofNat"))
+                        return Ok((self.ks.exprs.mk_app(ofnat, fn_e), exp))
+                    }
+                    if th_nm == "Subtype" && targs_c.len() == 2 {
+                        let snap_st = self.mctx.save()
+                        var u_st = Unifier.default()
+                        match u_st.is_def_eq_meta(self.mctx, self.ks, targs_c[0], exp) {
+                            Ok(true) => {
+                                let st_us = self.ks.exprs.const_levels(th_c)
+                                let u_s = if st_us.len() > 0 { st_us[0] } else { self.ks.levels.zero() }
+                                let sv_c = self.ks.exprs.mk_const(
+                                    self.ks.names.intern_dotted("Subtype.val"),
+                                    [u_s],
+                                    self.ks.levels,
+                                )
+                                return Ok((self.ks.exprs.mk_apps(sv_c, [targs_c[0], targs_c[1], e]), exp))
+                            }
+                            _ => self.mctx.restore(snap_st)
+                        }
+                    }
+                    if th_nm == "Vector" && targs_c.len() == 2 {
+                        let (eh_v, eargs_v) = self.ks.exprs.unwind_app(ew)
+                        let end_v = self.ks.exprs.node(eh_v)
+                        if end_v.tag == Const && self.ks.names.format(NameId.from(end_v.a.as(Int))) == "Array"
+                            && eargs_v.len() == 1
+                        {
+                            let snap_v = self.mctx.save()
+                            var u_v = Unifier.default()
+                            match u_v.is_def_eq_meta(self.mctx, self.ks, targs_c[0], eargs_v[0]) {
+                                Ok(true) => {
+                                    let v_us = self.ks.exprs.const_levels(th_c)
+                                    let u_v0 = if v_us.len() > 0 { v_us[0] } else { self.ks.levels.zero() }
+                                    let va_c = self.ks.exprs.mk_const(
+                                        self.ks.names.intern_dotted("Vector.toArray"),
+                                        [u_v0],
+                                        self.ks.levels,
+                                    )
+                                    return Ok((self.ks.exprs.mk_apps(va_c, [targs_c[0], targs_c[1], e]), exp))
+                                }
+                                _ => self.mctx.restore(snap_v)
+                            }
+                        }
+                    }
+                }
                 // Automatic Lean 4 `Coe Bool Prop` coercion (`b => Eq.{1} Bool b Bool.true`)
                 if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.bool_ty && end_nd.tag == Sort {
                     let lv_norm = self.ks.levels.normalize(LevelId.from(end_nd.a.as(Int)))
@@ -68,6 +205,49 @@ impl Elaborator {
                         }
                     }
                 }
+                // Automatic Lean 4 `T -> Option T` coercion (`Option.some`)
+                let (eh_opt, eargs_opt) = self.ks.exprs.unwind_app(ew)
+                let end_opt = self.ks.exprs.node(eh_opt)
+                if end_opt.tag == Const && self.ks.names.format(NameId.from(end_opt.a.as(Int))) == "Option"
+                    && eargs_opt.len() == 1
+                {
+                    let (th_opt, _) = self.ks.exprs.unwind_app(tw)
+                    let th_nd = self.ks.exprs.node(th_opt)
+                    let th_a = th_nd.a.as(Int)
+                    let th_is_opt = th_nd.tag == Const && th_a >= 0
+                        && self.ks.names.format(NameId.from(th_a)) == "Option"
+                    if !th_is_opt {
+                        let saved_mctx_opt = self.mctx
+                        var u_opt = Unifier.default()
+                        match u_opt.is_def_eq_meta(self.mctx, self.ks, ty_i, eargs_opt[0]) {
+                            Ok(true) => {
+                                let opt_us = self.ks.exprs.const_levels(eh_opt)
+                                let u_o = if opt_us.len() > 0 { opt_us[0] } else { self.ks.levels.zero() }
+                                let some_c = self.ks.exprs.mk_const(
+                                    self.ks.names.intern_dotted("Option.some"),
+                                    [u_o],
+                                    self.ks.levels,
+                                )
+                                return Ok((self.ks.exprs.mk_apps(some_c, [eargs_opt[0], e]), exp))
+                            }
+                            _ => { self.mctx = saved_mctx_opt }
+                        }
+                    }
+                }
+                // L3-4 coercions: implicit/instance binder auto-intro, fixed-width ints, CoeSort & MonadLiftT
+                match self.try_coerce_l3_4(e, ty_i, tw, exp, ew) {
+                    Some(res_l34) => return Ok(res_l34)
+                    None => {}
+                }
+                match self.try_coerce_sort_or_monad_lift(e, ty_i, tw, exp, ew) {
+                    Some(res_sm) => return Ok(res_sm)
+                    None => {}
+                }
+                // General Lean 4 `Coe` / `CoeOut` / `CoeTail` / `CoeHead` / `CoeTC` synthesis
+                match self.try_synth_coe(e, tw, ew) {
+                    Some(res_c) => return Ok(res_c)
+                    None => {}
+                }
                 discard self.unify_types(ty_i, exp, line, col)?
                 Ok((e, exp))
             }
@@ -89,8 +269,15 @@ impl Elaborator {
             let bn = arena.binder(bid)
             var shared_ty = ExprId.from(0)
             if bn.has_ty {
-                let (te, _) = self.elab_term(arena, bn.ty, None)?
-                shared_ty = te
+                let (te, tty) = self.elab_term(arena, bn.ty, None)?
+                let tty_w = self.mctx.whnf_meta(self.ks, tty)
+                let tty_nd = self.ks.exprs.node(tty_w)
+                if tty_nd.tag == Const && NameId.from(tty_nd.a.as(Int)) == self.ks.wk.bool_ty {
+                    let (ce, _) = self.coerce_to_expected(te, tty, Some(prop), nd.line, nd.col)?
+                    shared_ty = ce
+                } else {
+                    shared_ty = te
+                }
             }
             for _, vnm in bn.names {
                 let vty = if bn.has_ty {
@@ -198,7 +385,8 @@ impl Elaborator {
             let (te, _) = self.elab_term(arena, nd.a, None)?
             Some(te)
         } else {
-            None
+            let bnd_c = arena.term(nd.c)
+            if bnd_c.kind == TmIdent && bnd_c.text_val == nd.text_val { expected } else { None }
         }
         let mctx_snap = self.mctx.save()
         let saved_pending = self.pending_insts
@@ -252,7 +440,8 @@ impl Elaborator {
             let (te, _) = self.elab_term(arena, nd.a, None)?
             Some(te)
         } else {
-            None
+            let bnd_c = arena.term(nd.c)
+            if bnd_c.kind == TmIdent && bnd_c.text_val == nd.text_val { expected } else { None }
         }
         let (val_e, val_ty) = self.elab_term(arena, nd.b, ann_ty)?
         let saved_len = self.local_vars.len()
@@ -334,16 +523,47 @@ impl Elaborator {
         self.coerce_to_expected(res, tty, expected, nd.line, nd.col)
     }
 
-    /// Lean 4 `Coe Bool Prop` coercion for type/binder positions (`(h : b)`, `b → P`, `∀ (h : b), P`).
+    /// Lean 4 `Coe Bool Prop` and `CoeSort` coercion for type/binder positions (`(h : b)`, `b → P`, `(x : S)`).
     pure fn coerce_bool_to_prop_if_bool(inout self, e ExprId, ty ExprId) ExprId {
         let tw = self.mctx.whnf_meta(self.ks, ty)
         let tnd = self.ks.exprs.node(tw)
+        if tnd.tag == Sort { return e }
         if tnd.tag == Const && NameId.from(tnd.a.as(Int)) == self.ks.wk.bool_ty {
             let u1 = self.ks.levels.mk_nat(1)
             let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u1], self.ks.levels)
             let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
             let btrue = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Bool.true"))
             return self.ks.exprs.mk_apps(eq_c, [bool_c, e, btrue])
+        }
+        // Try `CoeSort.{u, v} ty ?β` when a non-Sort value is used in type position
+        let cs_nm = self.ks.names.intern_dotted("CoeSort")
+        if self.ks.env.has_decl(cs_nm) && !MetavarContext.is_any_mvar_fvar(self.ks, tw) {
+            let snap = self.mctx.save()
+            match self.ensure_sort_u(tw) {
+                Ok(u) => {
+                    let (_, v) = self.mctx.mk_lmvar(self.ks)
+                    let sort_v = self.ks.exprs.mk_sort(v, self.ks.levels)
+                    let lctx = self.build_lctx_named()
+                    let (_, beta_e) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, sort_v)
+                    let cs_c = self.ks.exprs.mk_const(cs_nm, [u, v], self.ks.levels)
+                    let goal = self.ks.exprs.mk_apps(cs_c, [tw, beta_e])
+                    var synth = InstanceSynth.default()
+                    match synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal) {
+                        Ok(inst) => {
+                            let b_inst = self.mctx.instantiate_mvars(self.ks, beta_e)
+                            let v_inst = self.mctx.instantiate_level_mvars(self.ks, v)
+                            let coe_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("CoeSort.coe"),
+                                [u, v_inst],
+                                self.ks.levels,
+                            )
+                            return self.ks.exprs.mk_apps(coe_c, [tw, b_inst, inst, e])
+                        }
+                        Err(_) => self.mctx.restore(snap)
+                    }
+                }
+                Err(_) => self.mctx.restore(snap)
+            }
         }
         e
     }
@@ -428,6 +648,69 @@ impl Elaborator {
         self.coerce_to_expected(cur_e, cur_ty, expected, line, col)
     }
 
+    /// Searches `base_e : base_ty0` and its parent `to*` structure projections for a field
+    /// matching `target_field` or a parent value whose type is def-eq to `target_ty`.
+    pure fn find_struct_base_field(
+        inout self,
+        base_e ExprId,
+        base_ty0 ExprId,
+        target_field Text,
+        target_ty ExprId,
+        depth Int,
+    ) Option[ExprId] {
+        if depth > 8 { return None }
+        let bw = self.mctx.whnf_meta(self.ks, base_ty0)
+        var u0 = Unifier.default()
+        if u0.try_def_eq_meta(self.mctx, self.ks, bw, target_ty) {
+            return Some(base_e)
+        }
+        let (bh, bargs) = self.ks.exprs.unwind_app(bw)
+        let bhnd = self.ks.exprs.node(bh)
+        if bhnd.tag != Const { return None }
+        let bnm = NameId.from(bhnd.a.as(Int))
+        let bmap = match self.prelude.find_struct(bnm) {
+            Some(m) => m
+            None => return None
+        }
+        let bus = self.ks.exprs.const_levels(bh)
+        let bcdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(bmap.ctor_name))
+        var cty = self.ks.expr_subst_lparams(bcdecl.ty, bcdecl.level_params, bus)
+        var p = 0
+        while p < bmap.num_params && p < bargs.len() {
+            let cw = self.mctx.whnf_meta_core(self.ks, cty, 0)
+            let fnd = self.ks.exprs.node(cw)
+            if fnd.tag != ForallE { return None }
+            cty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), bargs[p])
+            p = wrapping { p + 1 }
+        }
+        var field_projs List[(Text, ExprId, ExprId)] = []
+        for fi, fnm in bmap.fields {
+            let cw = self.mctx.whnf_meta_core(self.ks, cty, 0)
+            let fnd = self.ks.exprs.node(cw)
+            if fnd.tag != ForallE { break }
+            let dom = ExprId.from(fnd.a.as(Int))
+            let pe = self.ks.exprs.mk_proj(bnm, fi, base_e)
+            if fnm == target_field {
+                var u1 = Unifier.default()
+                if u1.try_def_eq_meta(self.mctx, self.ks, dom, target_ty) {
+                    return Some(pe)
+                }
+            }
+            field_projs.push((fnm, pe, dom))
+            cty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), pe)
+        }
+        for _, entry in field_projs {
+            let (fnm, pe, dom) = entry
+            if fnm.starts_with("to") {
+                match self.find_struct_base_field(pe, dom, target_field, target_ty, wrapping { depth + 1 }) {
+                    Some(found) => return Some(found)
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
     pure fn elab_struct_lit(
         inout self,
         arena AstArena,
@@ -436,63 +719,40 @@ impl Elaborator {
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
         if nd.flag {
-            // Struct update `{ base with f1 := v1, ... }`
-            let (base_e, base_ty) = self.elab_term(arena, nd.a, expected)?
-            let ew = self.mctx.whnf_meta(self.ks, base_ty)
-            let (eh, eargs) = self.ks.exprs.unwind_app(ew)
-            let end_nd = self.ks.exprs.node(eh)
-            if end_nd.tag != Const {
-                return Err(FrontError.new(FrontElabError, "struct update base is not a structure", nd.line, nd.col))
+            // Struct update `{ base1, base2, ... with f1 := v1, ... }` (left-to-right source resolution!)
+            let src_tids = if nd.args.len() > 0 { nd.args } else { [nd.a] }
+            var src_es List[ExprId] = []
+            var src_bws List[ExprId] = []
+            for _, stid in src_tids {
+                let (se, sty) = self.elab_term(arena, stid, None)?
+                src_es.push(se)
+                src_bws.push(self.mctx.whnf_meta(self.ks, sty))
             }
-            let snm = NameId.from(end_nd.a.as(Int))
-            let smap = match self.prelude.find_struct(snm) {
-                Some(m) => m
-                None => return Err(FrontError.new(FrontElabError, "unknown structure `" ++ self.ks.names.format(snm) ++ "`", nd.line, nd.col))
-            }
-            let us = self.ks.exprs.const_levels(eh)
-            let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(smap.ctor_name))
-            var cur_e = self.ks.exprs.mk_const(smap.ctor_name, us, self.ks.levels)
-            var cur_ty = self.ks.expr_subst_lparams(cdecl.ty, cdecl.level_params, us)
-            var p = 0
-            while p < smap.num_params && p < eargs.len() {
-                let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
-                let fnd = self.ks.exprs.node(cw)
-                cur_e = self.ks.exprs.mk_app(cur_e, eargs[p])
-                cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), eargs[p])
-                p = wrapping { p + 1 }
-            }
-            for fi, fname in smap.fields {
-                let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
-                let fnd = self.ks.exprs.node(cw)
-                if fnd.tag != ForallE {
-                    return Err(FrontError.new(FrontElabError, "malformed struct constructor for field `" ++ fname ++ "`", nd.line, nd.col))
-                }
-                let dom = ExprId.from(fnd.a.as(Int))
-                var found = false
-                var fval_tid = TermId.from(0)
-                for _, ini in nd.struct_inits {
-                    if ini.name == fname {
-                        found = true
-                        fval_tid = ini.val
-                        break
+            let bw = src_bws[0]
+            let target_ty = match expected {
+                Some(exp0) => {
+                    let ew0 = self.mctx.whnf_meta(self.ks, exp0)
+                    let (eh0, _) = self.ks.exprs.unwind_app(ew0)
+                    let ehnd0 = self.ks.exprs.node(eh0)
+                    if ehnd0.tag == Const && self.prelude.find_struct(NameId.from(ehnd0.a.as(Int))).is_some() {
+                        ew0
+                    } else {
+                        bw
                     }
                 }
-                let fe = if found {
-                    let (v_e, _) = self.elab_term(arena, fval_tid, Some(dom))?
-                    v_e
-                } else {
-                    self.ks.exprs.mk_proj(snm, fi, base_e)
-                }
-                cur_e = self.ks.exprs.mk_app(cur_e, fe)
-                cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fe)
+                None => bw
             }
+            let ew = self.mctx.whnf_meta(self.ks, target_ty)
+            let cur_e = self.elab_struct_update_fields(
+                arena, ew, src_es, src_bws, nd.struct_inits, nd.line, nd.col, 0,
+            )?
             return self.coerce_to_expected(cur_e, ew, expected, nd.line, nd.col)
         }
         let exp0 = match expected {
             Some(e) => e
             None => return Err(FrontError.new(FrontElabError, "structure literal `{ ... }` requires expected type", nd.line, nd.col))
         }
-        self.elab_struct_inits_for(arena, nd.struct_inits, exp0, nd.line, nd.col)
+        self.elab_struct_inits_ext(arena, nd.struct_inits, exp0, nd.int_val == 1, nd.line, nd.col, 0)
     }
 
     pub pure fn elab_struct_inits_for(
@@ -503,6 +763,42 @@ impl Elaborator {
         line Int,
         col Int,
     ) Result[(ExprId, ExprId), FrontError] {
+        self.elab_struct_inits_ext(arena, inits, exp0, false, line, col, 0)
+    }
+
+    pure fn struct_inits_has(inits List[StructFieldInit], nm Text) Bool {
+        for _, ini in inits { if ini.name == nm { return true } }
+        false
+    }
+
+    pure fn elab_struct_inits_ext(
+        inout self,
+        arena AstArena,
+        inits List[StructFieldInit],
+        exp0 ExprId,
+        allow_dotdot Bool,
+        line Int,
+        col Int,
+        depth Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        self.elab_struct_inits_scoped(arena, inits, exp0, allow_dotdot, [], [], line, col, depth)
+    }
+
+    pure fn elab_struct_inits_scoped(
+        inout self,
+        arena AstArena,
+        inits List[StructFieldInit],
+        exp0 ExprId,
+        allow_dotdot Bool,
+        ov_scopes List[StructDefaultScope],
+        fb_scopes List[StructDefaultScope],
+        line Int,
+        col Int,
+        depth Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        if depth > 8 {
+            return Err(FrontError.new(FrontElabError, "nested structure literal exceeded recursion depth", line, col))
+        }
         let ew = self.mctx.whnf_meta(self.ks, exp0)
         let (eh, eargs) = self.ks.exprs.unwind_app(ew)
         let end_nd = self.ks.exprs.node(eh)
@@ -510,22 +806,119 @@ impl Elaborator {
             return Err(FrontError.new(FrontElabError, "structure literal expected structure type", line, col))
         }
         let snm = NameId.from(end_nd.a.as(Int))
+        let snm_str = self.ks.names.format(snm)
         let smap = match self.prelude.find_struct(snm) {
             Some(m) => m
-            None => return Err(FrontError.new(FrontElabError, "unknown structure `" ++ self.ks.names.format(snm) ++ "`", line, col))
+            None => return Err(FrontError.new(FrontElabError, "unknown structure `" ++ snm_str ++ "`", line, col))
         }
         let us = self.ks.exprs.const_levels(eh)
+        // Special Lean 4 default-method elaboration for `instance : Monad M where pure := ...; bind := ...`
+        if snm_str == "Monad" && eargs.len() == 1 && !Elaborator.struct_inits_has(inits, "toApplicative")
+            && Elaborator.struct_inits_has(inits, "pure") && Elaborator.struct_inits_has(inits, "bind")
+        {
+            let m_e = eargs[0]
+            let pure_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Pure"), us, self.ks.levels)
+            let pure_ty = self.ks.exprs.mk_app(pure_c, m_e)
+            let bind_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Bind"), us, self.ks.levels)
+            let bind_ty = self.ks.exprs.mk_app(bind_c, m_e)
+            let (pure_e, _) = self.elab_struct_inits_ext(arena, inits, pure_ty, false, line, col, wrapping { depth + 1 })?
+            let (bind_e, _) = self.elab_struct_inits_ext(arena, inits, bind_ty, false, line, col, wrapping { depth + 1 })?
+            let fn_e = if Elaborator.struct_inits_has(inits, "map") {
+                let fn_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Functor"), us, self.ks.levels)
+                let fn_ty = self.ks.exprs.mk_app(fn_c, m_e)
+                let (fe, _) = self.elab_struct_inits_ext(arena, inits, fn_ty, false, line, col, wrapping { depth + 1 })?
+                fe
+            } else {
+                let fop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Functor.ofPureBind"), us, self.ks.levels)
+                self.ks.exprs.mk_apps(fop, [m_e, pure_e, bind_e])
+            }
+            let sq_e = if Elaborator.struct_inits_has(inits, "seq") {
+                let sq_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Seq"), us, self.ks.levels)
+                let sq_ty = self.ks.exprs.mk_app(sq_c, m_e)
+                let (se, _) = self.elab_struct_inits_ext(arena, inits, sq_ty, false, line, col, wrapping { depth + 1 })?
+                se
+            } else {
+                let sop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Seq.ofPureBind"), us, self.ks.levels)
+                self.ks.exprs.mk_apps(sop, [m_e, pure_e, bind_e])
+            }
+            let sl_e = if Elaborator.struct_inits_has(inits, "seqLeft") {
+                let sl_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqLeft"), us, self.ks.levels)
+                let sl_ty = self.ks.exprs.mk_app(sl_c, m_e)
+                let (se, _) = self.elab_struct_inits_ext(arena, inits, sl_ty, false, line, col, wrapping { depth + 1 })?
+                se
+            } else {
+                let slop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqLeft.ofPureBind"), us, self.ks.levels)
+                self.ks.exprs.mk_apps(slop, [m_e, pure_e, bind_e])
+            }
+            let sr_e = if Elaborator.struct_inits_has(inits, "seqRight") {
+                let sr_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqRight"), us, self.ks.levels)
+                let sr_ty = self.ks.exprs.mk_app(sr_c, m_e)
+                let (se, _) = self.elab_struct_inits_ext(arena, inits, sr_ty, false, line, col, wrapping { depth + 1 })?
+                se
+            } else {
+                let srop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqRight.ofBind"), us, self.ks.levels)
+                self.ks.exprs.mk_apps(srop, [m_e, bind_e])
+            }
+            let ap_mk = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Applicative.mk"), us, self.ks.levels)
+            let ap_e = self.ks.exprs.mk_apps(ap_mk, [m_e, fn_e, pure_e, sq_e, sl_e, sr_e])
+            let mo_mk = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Monad.mk"), us, self.ks.levels)
+            return Ok((self.ks.exprs.mk_apps(mo_mk, [m_e, ap_e, bind_e]), ew))
+        }
         let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(smap.ctor_name))
         var cur_e = self.ks.exprs.mk_const(smap.ctor_name, us, self.ks.levels)
         var cur_ty = self.ks.expr_subst_lparams(cdecl.ty, cdecl.level_params, us)
+        var param_vals List[ExprId] = []
         var p = 0
         while p < smap.num_params && p < eargs.len() {
             let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
             let fnd = self.ks.exprs.node(cw)
             cur_e = self.ks.exprs.mk_app(cur_e, eargs[p])
             cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), eargs[p])
+            param_vals.push(eargs[p])
             p = wrapping { p + 1 }
         }
+        let s_full_str = self.ks.names.format(snm)
+        var child_ov_scopes = ov_scopes
+        child_ov_scopes.push(StructDefaultScope { name = s_full_str, us, params = param_vals })
+        // Collect sibling parent structs for diamond default inheritance (`structure C extends A, B`)
+        var child_fb_scopes = fb_scopes
+        {
+            var scan_ty = cur_ty
+            for _, sf_s in smap.fields {
+                let sw = self.mctx.whnf_meta_core(self.ks, scan_ty, 0)
+                let snd = self.ks.exprs.node(sw)
+                if snd.tag != ForallE { break }
+                let sdom = ExprId.from(snd.a.as(Int))
+                if sf_s.starts_with("to") {
+                    let sdw = self.mctx.whnf_meta(self.ks, sdom)
+                    let (sdh, sda) = self.ks.exprs.unwind_app(sdw)
+                    let sdhnd = self.ks.exprs.node(sdh)
+                    if sdhnd.tag == Const {
+                        let spnm = NameId.from(sdhnd.a.as(Int))
+                        match self.prelude.find_struct(spnm) {
+                            Some(spmap) => {
+                                var sp_pvs List[ExprId] = []
+                                var spi = 0
+                                while spi < spmap.num_params && spi < sda.len() {
+                                    sp_pvs.push(sda[spi])
+                                    spi = wrapping { spi + 1 }
+                                }
+                                child_fb_scopes.push(StructDefaultScope {
+                                        name = self.ks.names.format(spnm),
+                                        us = self.ks.exprs.const_levels(sdh),
+                                        params = sp_pvs,
+                                })
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let sfv = self.ks.lctx.push_decl(sdom)
+                let sfve = self.ks.exprs.mk_fvar(sfv)
+                scan_ty = self.ks.exprs.instantiate1(ExprId.from(snd.b.as(Int)), sfve)
+            }
+        }
+        var elab_field_vals List[ExprId] = []
         for _, fname in smap.fields {
             let cw = self.mctx.whnf_meta_core(self.ks, cur_ty, 0)
             let fnd = self.ks.exprs.node(cw)
@@ -542,10 +935,122 @@ impl Elaborator {
                     break
                 }
             }
-            if !found {
-                return Err(FrontError.new(FrontElabError, "missing field `" ++ fname ++ "` in structure literal", line, col))
+            var fe = ExprId.from(0)
+            if found {
+                let (v_e, _) = self.elab_term(arena, fval_tid, Some(dom))?
+                fe = v_e
+            } else {
+                var filled = false
+                let dw = self.mctx.whnf_meta(self.ks, dom)
+                let (dh, _) = self.ks.exprs.unwind_app(dw)
+                let dhnd = self.ks.exprs.node(dh)
+                // 1. Inherited `extends` parent struct (`toParent` field) constructed from flat `inits` or typeclass synth
+                if dhnd.tag == Const && fname.starts_with("to") {
+                    let pnm = NameId.from(dhnd.a.as(Int))
+                    if self.prelude.find_struct(pnm).is_some() {
+                        let snap_p = self.mctx.save()
+                        match self.elab_struct_inits_scoped(
+                            arena,
+                            inits,
+                            dw,
+                            allow_dotdot,
+                            child_ov_scopes,
+                            child_fb_scopes,
+                            line,
+                            col,
+                            wrapping { depth + 1 }
+                        ) {
+                            Ok((pe, _)) => {
+                                fe = pe
+                                filled = true
+                            }
+                            Err(_) => { self.mctx.restore(snap_p) }
+                        }
+                    }
+                    if !filled && (self.tc_env.is_class(pnm) || self.ks.exprs.node(dw).tag == ForallE) {
+                        let lctx = self.build_lctx_named()
+                        var synth = InstanceSynth.default()
+                        match synth.synth(self.tc_env, self.mctx, self.ks, lctx, dw) {
+                            Ok(ie) => {
+                                fe = ie
+                                filled = true
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                } else if !filled && fname.starts_with("to") && self.ks.exprs.node(dw).tag == ForallE {
+                    let lctx = self.build_lctx_named()
+                    var synth = InstanceSynth.default()
+                    match synth.synth(self.tc_env, self.mctx, self.ks, lctx, dw) {
+                        Ok(ie) => {
+                            fe = ie
+                            filled = true
+                        }
+                        Err(_) => {}
+                    }
+                }
+                // 1b. Registered kernel-checked default values: child overrides -> own default -> diamond sibling defaults
+                if !filled {
+                    for _, ovs in ov_scopes {
+                        match self.try_apply_struct_default_from(
+                            ovs.name,
+                            ovs.us,
+                            ovs.params,
+                            elab_field_vals,
+                            fname,
+                            dom
+                        ) {
+                            Some(de) => {
+                                fe = de
+                                filled = true
+                                break
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                if !filled {
+                    match self.try_apply_struct_default_from(s_full_str, us, param_vals, elab_field_vals, fname, dom) {
+                        Some(de) => {
+                            fe = de
+                            filled = true
+                        }
+                        None => {}
+                    }
+                }
+                if !filled {
+                    for _, fbs in fb_scopes {
+                        if fbs.name == s_full_str { continue }
+                        match self.try_apply_struct_default_from(
+                            fbs.name,
+                            fbs.us,
+                            fbs.params,
+                            elab_field_vals,
+                            fname,
+                            dom
+                        ) {
+                            Some(de) => {
+                                fe = de
+                                filled = true
+                                break
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // 2. Trailing `..` wildcard fills remaining omitted fields with metavariables (fails closed if unresolved)
+                if !filled && allow_dotdot {
+                    let lctx = self.build_lctx_named()
+                    let fnm_id = self.ks.names.intern_dotted(fname)
+                    let (_, me) = self.mctx.mk_mvar(self.ks, fnm_id, lctx, dom)
+                    fe = me
+                    filled = true
+                }
+                if !filled {
+                    return Err(FrontError.new(FrontElabError, "missing field `" ++ fname ++ "` in structure literal", line, col))
+                }
             }
-            let (fe, _) = self.elab_term(arena, fval_tid, Some(dom))?
+            elab_field_vals.push(fe)
             cur_e = self.ks.exprs.mk_app(cur_e, fe)
             cur_ty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fe)
         }
@@ -559,6 +1064,7 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
+        let is_arr = nd.flag
         var elem_ty Option[ExprId] = None
         var u = self.ks.levels.zero()
         match expected {
@@ -566,10 +1072,14 @@ impl Elaborator {
                 let ew = self.mctx.whnf_meta(self.ks, exp0)
                 let (eh, eargs) = self.ks.exprs.unwind_app(ew)
                 let ehnd = self.ks.exprs.node(eh)
-                if ehnd.tag == Const && NameId.from(ehnd.a.as(Int)) == self.ks.wk.list_ty && eargs.len() == 1 {
-                    elem_ty = Some(eargs[0])
-                    let us = self.ks.exprs.const_levels(eh)
-                    if us.len() > 0 { u = us[0] }
+                if ehnd.tag == Const && eargs.len() == 1 {
+                    let enm = NameId.from(ehnd.a.as(Int))
+                    let want = if is_arr { self.ks.names.format(enm) == "Array" } else { enm == self.ks.wk.list_ty }
+                    if want {
+                        elem_ty = Some(eargs[0])
+                        let us = self.ks.exprs.const_levels(eh)
+                        if us.len() > 0 { u = us[0] }
+                    }
                 }
             }
             None => {}
@@ -601,6 +1111,18 @@ impl Elaborator {
         while k >= 0 {
             acc = self.ks.exprs.mk_apps(cons_c, [ety, elab_items[k], acc])
             k = wrapping { k - 1 }
+        }
+        if is_arr {
+            let arr_e = if elab_items.len() == 0 {
+                let emp_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Array.empty"), [u], self.ks.levels)
+                self.ks.exprs.mk_app(emp_c, ety)
+            } else {
+                let amk_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Array.mk"), [u], self.ks.levels)
+                self.ks.exprs.mk_apps(amk_c, [ety, acc])
+            }
+            let arr_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Array"), [u], self.ks.levels)
+            let arr_ty = self.ks.exprs.mk_app(arr_c, ety)
+            return self.coerce_to_expected(arr_e, arr_ty, expected, nd.line, nd.col)
         }
         let lc = self.ks.exprs.mk_const(self.ks.wk.list_ty, [u], self.ks.levels)
         let lty = self.ks.exprs.mk_app(lc, ety)
@@ -671,6 +1193,7 @@ impl Elaborator {
         inout self,
         arena AstArena,
         extends_terms List[TermId],
+        is_class Bool,
         line Int,
         col Int,
     ) Result[(List[FieldSpec], List[Text]), FrontError] {
@@ -678,7 +1201,8 @@ impl Elaborator {
         var field_names List[Text] = []
         for ei, etid in extends_terms {
             let (ety0, _) = self.elab_term(arena, etid, None)?
-            let ety = self.finalize_decl_expr(ety0, line, col)?
+            discard self.solve_pending_insts()?
+            let ety = self.mctx.instantiate_mvars(self.ks, ety0)
             let fu = self.ensure_sort_u(ety)?
             let fu_n = self.ks.levels.normalize(fu)
             let is_p = self.ks.levels.is_zero(fu_n)
@@ -693,14 +1217,16 @@ impl Elaborator {
                 li = wrapping { li - 1 }
             }
             if short.len() == 0 { short = "Parent" ++ text.from_int(ei) }
-            var pfnm = "to" ++ short
+            let pfnm0 = "to" ++ short
             var dup = false
-            for _, existing in field_names { if existing == pfnm { dup = true; break } }
-            if dup { pfnm = pfnm ++ "_" ++ text.from_int(ei) }
-            let fv = self.push_local(pfnm, ety)
+            for _, existing in field_names { if existing == pfnm0 { dup = true; break } }
+            let pfnm = if dup { pfnm0 ++ "_" ++ text.from_int(ei) } else { pfnm0 }
+            let parent_is_cls = is_class && hstr.len() > 0 && self.tc_env.is_class(self.ks.names.intern_dotted(hstr))
+            let pbi = if parent_is_cls { InstImplicit } else { Default }
+            let fv = self.push_local_bi(pfnm, ety, pbi)
             fields.push(FieldSpec {
                     name = self.ks.names.intern_dotted(pfnm),
-                    ty = ety, fv, bi = Default, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [],
+                    ty = ety, fv, bi = pbi, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [],
             })
             field_names.push(pfnm)
         }
@@ -724,8 +1250,8 @@ impl Elaborator {
             let bn = arena.binder(bid)
             var explicit_ty Option[ExprId] = None
             if bn.has_ty {
-                let (te, _) = self.elab_term(arena, bn.ty, None)?
-                explicit_ty = Some(te)
+                let (te, tety) = self.elab_term(arena, bn.ty, None)?
+                explicit_ty = Some(self.coerce_bool_to_prop_if_bool(te, tety))
             }
             for _, vnm in bn.names {
                 if bn.bi == Default { cur_exp = self.elab_lam_peel_implicits(cur_exp, fvs, nms, tys, bis) }
@@ -869,7 +1395,8 @@ impl Elaborator {
         for _, t in tys { itys.push(self.mctx.instantiate_mvars(self.ks, t)) }
         let res = IndBuilder.wrap_forall(self.ks, fvs, nms, itys, bis, body)
         self.pop_locals(saved_len)
-        let rty = self.infer_type(res)?
+        let u_res = self.ensure_sort_u(res)?
+        let rty = self.ks.exprs.mk_sort(u_res, self.ks.levels)
         self.coerce_to_expected(res, rty, expected, nd.line, nd.col)
     }
 }

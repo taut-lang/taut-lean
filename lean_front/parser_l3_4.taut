@@ -1,0 +1,507 @@
+// lean_front/parser_l3_4.taut
+// L3-4 General Lean 4.36.0 Parser Extensions (0 axioms, 0 TCB edits):
+//   - Declarative `infix` / `infixl` / `infixr` / `prefix` / `postfix` / simple `notation`
+//   - Integer `-[e+1]` (`Int.negSucc e`) expressions
+//   - `assert! cond; body` / newline-separated `assert! cond\n body`
+//   - `=<<` (`Bind.bind` flipped)
+
+import std.text
+import taut_lean.formal_base.{BinderInfo}
+
+pub record CustomOpSpec {
+    pub sym      Text
+    pub sym2     Text
+    pub prec     Int
+    pub is_right Bool
+    pub kind     Int // 0 = infix, 1 = prefix, 2 = postfix, 3 = nullary notation
+    pub rhs_fn   Text
+}
+
+pure fn trim_op_str(s Text) Text {
+    let n = s.len()
+    var lo = 0
+    while lo >= 0 && lo < n && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9) { lo = lo + 1 }
+    var hi = n
+    while hi > lo && hi > 0 && hi <= n && (s.byte_at(hi - 1) == 32 || s.byte_at(hi - 1) == 9) {
+        hi = hi - 1
+    }
+    if lo >= 0 && lo < hi && hi <= n { s.slice(lo, hi) } else { "" }
+}
+
+/// Splits a trimmed operator string into 1-token `(sym, "")` or 2-token `(sym1, sym2)`
+/// for common Lean 4 compound operators like `~m` (`~` + `m`), `<+` (`<` + `+`), `<+:` (`<` + `+`).
+pure fn split_custom_op_sym(raw Text) (Text, Text) {
+    let s = trim_op_str(raw)
+    let sn = s.len()
+    if sn >= 2 && s.byte_at(0) == 126 && s.byte_at(1) != 126 {
+        // `~m`, `~p`, etc. tokenize as `TokTilde("~")` + `TokIdent("m")`
+        return ("~", s.slice(1, sn))
+    }
+    (s, "")
+}
+
+impl Parser {
+    /// Parses declarative Lean 4 `infix` / `infixl` / `infixr` / `prefix` / `postfix` / simple `notation`
+    /// commands and registers them in `self.custom_ops` for subsequent declarations in the file.
+    pub pure fn parse_custom_op_decl(inout self, t Token) Result[DeclAstId, FrontError] {
+        let kw = t.text
+        discard self.bump()
+        var prec = 50
+        // Optional `:prec` or `:max` or `:arg` or `:lead`
+        if self.eat(TokColon) {
+            if self.cur().kind == TokNatLit {
+                prec = parse_small_nat_text(self.bump().text)
+            } else if self.cur().kind == TokIdent {
+                let pnm = self.bump().text
+                if pnm == "max" { prec = 1024 }
+                else if pnm == "arg" { prec = 1023 }
+                else if pnm == "lead" { prec = 1022 }
+            }
+        }
+        // Optional `(name := ...)` / `(priority := ...)` clauses
+        while self.cur().kind == TokLParen {
+            discard self.bump()
+            var d = 1
+            while !self.at_eof() && d > 0 {
+                if self.cur().kind == TokLParen { d = wrapping { d + 1 } }
+                if self.cur().kind == TokRParen { d = wrapping { d - 1 } }
+                discard self.bump()
+            }
+        }
+        if kw == "notation" {
+            // Simple nullary `notation "⊤" => Top.top` or binary `notation a " ≃ " b => Equiv a b`
+            var lhs_idents List[Text] = []
+            var sym_raw = ""
+            var n_syms = 0
+            while !self.at_eof() && !self.cur().kind.match(TokFatArrow | TokEof) {
+                if self.cur().kind == TokStrLit {
+                    sym_raw = self.bump().text
+                    n_syms = wrapping { n_syms + 1 }
+                } else if self.cur().kind.match(TokIdent | TokUnderscore) {
+                    lhs_idents.push(self.bump().text)
+                    if self.eat(TokColon) {
+                        if self.cur().kind.match(TokNatLit | TokIdent) { discard self.bump() }
+                    }
+                } else {
+                    discard self.bump()
+                }
+            }
+            if !self.eat(TokFatArrow) {
+                return Err(self.err_here("expected `=>` in `notation`"))
+            }
+            let rhs_tm = self.parse_term(0)?
+            // Extract target function name from simple RHS (`Top.top`, `Equiv a b`, etc.)
+            var rhs_fn = ""
+            let rnd = self.arena.term(rhs_tm)
+            if n_syms == 1 && lhs_idents.len() == 0 && rnd.kind == TmIdent {
+                rhs_fn = rnd.text_val
+                let (s1, s2) = split_custom_op_sym(sym_raw)
+                if s1.len() > 0 {
+                    self.custom_ops.push(CustomOpSpec { sym = s1, sym2 = s2, prec, is_right = false, kind = 3, rhs_fn })
+                }
+            } else if n_syms == 1 && lhs_idents.len() == 2 {
+                // Unwind `f a b` -> `rhs_fn = f`
+                var cur_id = rhs_tm
+                var g = 0
+                while g < 4 {
+                    let cnd = self.arena.term(cur_id)
+                    if cnd.kind == TmApp { cur_id = cnd.a; g = wrapping { g + 1 } } else { break }
+                }
+                let hnd = self.arena.term(cur_id)
+                if hnd.kind == TmIdent {
+                    let (s1, s2) = split_custom_op_sym(sym_raw)
+                    if s1.len() > 0 {
+                        self.custom_ops.push(CustomOpSpec { sym = s1, sym2 = s2, prec, is_right = false, kind = 0, rhs_fn = hnd.text_val })
+                    }
+                }
+            }
+            return Ok(self.arena.add_decl(AstArena.mk_decl_base(DkSetOption, kw, t.line, t.col)))
+        }
+        // `infix` / `infixl` / `infixr` / `prefix` / `postfix`: `"op" => fn`
+        let sym_tok = self.expect(TokStrLit, "operator string literal")?
+        discard self.expect(TokFatArrow, "`=>` in operator declaration")?
+        let rhs_fn = self.parse_dotted_name()?
+        let (s1, s2) = split_custom_op_sym(sym_tok.text)
+        let kind = if kw == "prefix" { 1 } else if kw == "postfix" { 2 } else { 0 }
+        let is_right = kw == "infixr"
+        if s1.len() > 0 {
+            self.custom_ops.push(CustomOpSpec { sym = s1, sym2 = s2, prec, is_right, kind, rhs_fn })
+        }
+        let hdr = self.arena.add_decl(AstArena.mk_decl_base(DkSetOption, kw, t.line, t.col))
+        self.wrap_optional_scoped_in(hdr, t.line, t.col)
+    }
+
+    pub pure fn match_custom_op_at(self, want_kind Int) Option[CustomOpSpec] {
+        if self.custom_ops.len() == 0 { return None }
+        let t0 = self.cur()
+        var i = wrapping { self.custom_ops.len() - 1 }
+        while i >= 0 {
+            let op = self.custom_ops[i]
+            if op.kind == want_kind && t0.text == op.sym {
+                if op.sym2.len() == 0 {
+                    return Some(op)
+                }
+                let t1 = self.peek_at(1)
+                if t1.text == op.sym2 && t0.line == t1.line && t0.end_off == t1.start_off {
+                    return Some(op)
+                }
+            }
+            i = wrapping { i - 1 }
+        }
+        None
+    }
+
+    pub pure fn has_custom_infix_or_postfix_here(self) Bool {
+        self.match_custom_op_at(0).is_some() || self.match_custom_op_at(2).is_some()
+    }
+
+    /// Parses `-[e+1]` (`Int.negSucc e`) after the leading `-` has already been consumed.
+    pub pure fn parse_neg_succ_term(inout self, t Token) Result[TermId, FrontError] {
+        discard self.expect(TokLBracket, "`[` in `-[e+1]`")?
+        let inner = self.parse_term(0)?
+        discard self.expect(TokRBracket, "`]` in `-[e+1]`")?
+        let ind = self.arena.term(inner)
+        var base = inner
+        if ind.kind == TmBinOp && ind.bin_op == OpAdd {
+            let rnd = self.arena.term(ind.b)
+            if rnd.kind == TmNatLit && rnd.text_val == "1" {
+                base = ind.a
+            }
+        }
+        var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        fn_nd.text_val = "Int.negSucc"
+        let fn_id = self.arena.add_term(fn_nd)
+        var app = AstArena.mk_term_base(TmApp, t.line, t.col)
+        app.a = fn_id; app.b = base
+        Ok(self.arena.add_term(app))
+    }
+
+    /// Parses `f =<< ma` (`Bind.bind ma f`) when `=<<` appears as three adjacent tokens `=` `<` `<`.
+    pub pure fn is_bind_rev_here(self) Bool {
+        let t0 = self.cur()
+        if t0.kind != TokEq { return false }
+        let t1 = self.peek_at(1)
+        let t2 = self.peek_at(2)
+        t1.kind == TokLt && t2.kind == TokLt
+            && t0.line == t1.line && t0.end_off == t1.start_off
+            && t1.line == t2.line && t1.end_off == t2.start_off
+    }
+
+    pub pure fn parse_bind_rev_infix(inout self, lhs TermId, t Token) Result[TermId, FrontError] {
+        discard self.bump(); discard self.bump(); discard self.bump()
+        let rhs = self.parse_term(55)?
+        var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        fn_nd.text_val = "Bind.bind"
+        let fn_id = self.arena.add_term(fn_nd)
+        var a1 = AstArena.mk_term_base(TmApp, t.line, t.col)
+        a1.a = fn_id; a1.b = rhs
+        let app1 = self.arena.add_term(a1)
+        var a2 = AstArena.mk_term_base(TmApp, t.line, t.col)
+        a2.a = app1; a2.b = lhs
+        Ok(self.arena.add_term(a2))
+    }
+
+    pub pure fn try_parse_custom_nullary(inout self) Option[TermId] {
+        match self.match_custom_op_at(3) {
+            Some(op) => {
+                let ot = self.bump()
+                if op.sym2.len() > 0 { discard self.bump() }
+                var nd = AstArena.mk_term_base(TmIdent, ot.line, ot.col)
+                nd.text_val = op.rhs_fn
+                Some(self.arena.add_term(nd))
+            }
+            None => None
+        }
+    }
+
+    pub pure fn try_parse_custom_prefix_or_lift(inout self) Result[Option[TermId], FrontError] {
+        match self.match_custom_op_at(1) {
+            Some(op) => {
+                let ot = self.bump()
+                if op.sym2.len() > 0 { discard self.bump() }
+                let arg = self.parse_term(op.prec)?
+                var fn_nd = AstArena.mk_term_base(TmIdent, ot.line, ot.col)
+                fn_nd.text_val = op.rhs_fn
+                let fn_id = self.arena.add_term(fn_nd)
+                var app = AstArena.mk_term_base(TmApp, ot.line, ot.col)
+                app.a = fn_id; app.b = arg
+                return Ok(Some(self.arena.add_term(app)))
+            }
+            None => {}
+        }
+        let t = self.cur()
+        if t.kind == TokIdent && t.text == "assert" && self.peek_at(1).kind == TokBang {
+            discard self.bump(); discard self.bump()
+            discard self.parse_term(0)?
+            discard self.eat(TokSemi)
+            let body = self.parse_term(0)?
+            return Ok(Some(body))
+        }
+        if self.in_do_block && t.kind == TokLeftArrow {
+            discard self.bump()
+            let lifted_rhs = self.parse_term(100)?
+            let lnm = "_dl_" ++ text.from_int(t.line) ++ "_" ++ text.from_int(t.col) ++ "_" ++ text.from_int(self.do_lifts.len())
+            self.do_lifts.push((lnm, lifted_rhs))
+            var nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+            nd.text_val = lnm
+            return Ok(Some(self.arena.add_term(nd)))
+        }
+        Ok(None)
+    }
+
+    pub pure fn try_parse_custom_infix(inout self, lhs TermId, min_prec Int) Result[Option[TermId], FrontError] {
+        match self.match_custom_op_at(0) {
+            Some(op) => {
+                if op.prec < min_prec { return Ok(None) }
+                let ot = self.bump()
+                if op.sym2.len() > 0 { discard self.bump() }
+                let next_min = if op.is_right { op.prec } else { wrapping { op.prec + 1 } }
+                let rhs = self.parse_term(next_min)?
+                var fn_nd = AstArena.mk_term_base(TmIdent, ot.line, ot.col)
+                fn_nd.text_val = op.rhs_fn
+                let fn_id = self.arena.add_term(fn_nd)
+                var a1 = AstArena.mk_term_base(TmApp, ot.line, ot.col)
+                a1.a = fn_id; a1.b = lhs
+                let app1 = self.arena.add_term(a1)
+                var a2 = AstArena.mk_term_base(TmApp, ot.line, ot.col)
+                a2.a = app1; a2.b = rhs
+                return Ok(Some(self.arena.add_term(a2)))
+            }
+            None => {}
+        }
+        if self.is_bind_rev_here() && 55 >= min_prec {
+            let res = self.parse_bind_rev_infix(lhs, self.cur())?
+            return Ok(Some(res))
+        }
+        Ok(None)
+    }
+
+    /// Parses tactic `let`: destructuring `let ⟨a, b⟩ := e` / `let (a, b) := e`,
+    /// function-binder `let f (x : T) ... [: R] := body`, and plain `let x [: T] := v`.
+    pub pure fn parse_let_tactic(inout self, t Token) Result[TacId, FrontError] {
+        if self.cur().kind == TokIdent && self.cur().text == "rec" {
+            discard self.bump()
+            return self.parse_let_rec_tactic(t)
+        }
+        if self.cur().kind.match(TokLAngle | TokLParen) {
+            var nms List[Text] = []
+            let rp = self.parse_rpat(nms)?
+            var has_ann = false
+            var ann_ty = TermId.from(0)
+            if self.eat(TokColon) {
+                has_ann = true
+                ann_ty = self.parse_term(0)?
+            }
+            discard self.expect(TokColonEq, "`:=` in destructuring `let` tactic")?
+            let tgt = self.parse_term(0)?
+            var nd = AstArena.mk_tac_base(TcObtain, t.line, t.col)
+            nd.names = nms; nd.has_rpat = true; nd.rpat = rp
+            nd.flag = has_ann; nd.term = tgt; nd.term2 = ann_ty
+            return Ok(self.arena.add_tac(nd))
+        }
+        let nm = if self.cur().kind.match(TokIdent | TokUnderscore) { self.bump().text } else { "_" }
+        var fn_binders List[BinderId] = []
+        while !self.at_eof() && !self.cur().kind.match(TokColon | TokColonEq) {
+            if self.cur().kind.match(TokLParen | TokLBrace | TokLBracket | TokLStrictBrace) {
+                match self.parse_bracketed_binder_impl(true)? {
+                    Some(bid) => {
+                        fn_binders.push(bid)
+                        continue
+                    }
+                    None => break
+                }
+            }
+            if self.cur().kind.match(TokIdent | TokUnderscore) {
+                let bt = self.bump()
+                fn_binders.push(self.arena.add_binder(BinderNode {
+                            names = [bt.text], has_ty = false, ty = TermId.from(0), bi = Default, line = bt.line, col = bt.col,
+                }))
+                continue
+            }
+            break
+        }
+        var has_ty = false
+        var ty = TermId.from(0)
+        if self.eat(TokColon) {
+            has_ty = true
+            ty = self.parse_term(0)?
+        }
+        discard self.expect(TokColonEq, "`:=` in `let` tactic")?
+        var val = self.parse_term(0)?
+        if fn_binders.len() > 0 {
+            var lam_nd = AstArena.mk_term_base(TmLam, t.line, t.col)
+            lam_nd.binders = fn_binders
+            lam_nd.a = val
+            val = self.arena.add_term(lam_nd)
+            if has_ty {
+                var pi_nd = AstArena.mk_term_base(TmForall, t.line, t.col)
+                pi_nd.binders = fn_binders
+                pi_nd.a = ty
+                ty = self.arena.add_term(pi_nd)
+            }
+        }
+        var nd = AstArena.mk_tac_base(TcLet, t.line, t.col)
+        nd.name = nm; nd.flag = has_ty; nd.term = ty; nd.term2 = val
+        Ok(self.arena.add_tac(nd))
+    }
+
+    /// Parses `case` / `case'` including multi-tag `case' t1 | t2 => body`.
+    pub pure fn parse_case_tactic(inout self, kw Text, t Token) Result[TacId, FrontError] {
+        var tags List[Text] = []
+        var names_list List[List[Text]] = []
+        while true {
+            var tag = "_"
+            if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+                tag = self.parse_dotted_name()?
+            }
+            var nms List[Text] = []
+            while !self.at_eof() && !self.cur().kind.match(TokFatArrow | TokPipe) {
+                if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+                    nms.push(self.bump().text)
+                } else {
+                    break
+                }
+            }
+            tags.push(tag)
+            names_list.push(nms)
+            if !self.eat(TokPipe) { break }
+        }
+        discard self.expect(TokFatArrow, "`=>` in `case`")?
+        let body = self.parse_tactic_block(if t.col > 0 { wrapping { t.col - 1 } } else { 0 })?
+        if tags.len() == 1 {
+            var nd = AstArena.mk_tac_base(TcCase, t.line, t.col)
+            nd.name = tags[0]; nd.flag = kw == "case'"; nd.names = names_list[0]; nd.sub_tacs = [body]
+            return Ok(self.arena.add_tac(nd))
+        }
+        var seq List[TacId] = []
+        for i, tg in tags {
+            var cnd = AstArena.mk_tac_base(TcCase, t.line, t.col)
+            cnd.name = tg; cnd.flag = kw == "case'"; cnd.names = names_list[i]; cnd.sub_tacs = [body]
+            seq.push(self.arena.add_tac(cnd))
+        }
+        var snd = AstArena.mk_tac_base(TcSeq, t.line, t.col)
+        snd.sub_tacs = seq
+        Ok(self.arena.add_tac(snd))
+    }
+
+    /// Parses `rename <type_pat> => <ident>`.
+    pub pure fn parse_rename_tactic(inout self, t Token) Result[TacId, FrontError] {
+        let pat_ty = self.parse_term(0)?
+        discard self.expect(TokFatArrow, "`=>` in `rename`")?
+        let new_nm = if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+            self.bump().text
+        } else {
+            return Err(self.err_here("expected identifier after `=>` in `rename`"))
+        }
+        var nd = AstArena.mk_tac_base(TcRename, t.line, t.col)
+        nd.term = pat_ty; nd.name = new_nm
+        Ok(self.arena.add_tac(nd))
+    }
+
+    /// Parses a `do` `match` scrutinee, skipping optional discriminant hypothesis `h : e`.
+    pub pure fn parse_do_match_scrut(inout self, inout da DoArena, inout out List[Int]) Result[TermId, FrontError] {
+        if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) && self.peek_at(1).kind == TokColon {
+            discard self.bump()
+            discard self.bump()
+        }
+        self.parse_do_expr_with_lifts(da, out)
+    }
+
+    /// Parses top-level `#guard_expr e1 = e2` (or `=ₛ` / `=~` / `==`) as an isolated verified
+    /// `example : True := by guard_expr ...; exact True.intro` declaration!
+    pub pure fn parse_hash_guard_expr_decl(inout self, t Token) Result[DeclAstId, FrontError] {
+        discard self.bump()
+        let saved_min = self.min_col
+        self.min_col = wrapping { t.col + 1 }
+        let gtac_res = self.parse_guard_expr_tactic(t)
+        self.min_col = saved_min
+        let gtac = gtac_res?
+        var tr_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        tr_nd.text_val = "True"
+        let tr_ty = self.arena.add_term(tr_nd)
+        var triv = AstArena.mk_tac_base(TcTrivial, t.line, t.col)
+        let triv_id = self.arena.add_tac(triv)
+        var seq_nd = AstArena.mk_tac_base(TcSeq, t.line, t.col)
+        seq_nd.sub_tacs = [gtac, triv_id]
+        let seq_id = self.arena.add_tac(seq_nd)
+        var by_nd = AstArena.mk_term_base(TmBy, t.line, t.col)
+        by_nd.tac = seq_id
+        let by_id = self.arena.add_term(by_nd)
+        var d = AstArena.mk_decl_base(DkExample, "_guard_expr", t.line, t.col)
+        d.has_ty = true
+        d.ty = tr_ty
+        d.has_val = true
+        d.val = by_id
+        Ok(self.arena.add_decl(d))
+    }
+
+    /// Parses full `simp`/`dsimp`/`simpa` configuration items (`+arith`, `+decide`, `+ground`,
+    /// `-failIfUnchanged`, `(disch := ...)`, `(config := { failIfUnchanged := false, ground := true, ... })`).
+    pub pure fn parse_simp_configs_full(
+        inout self,
+        inout disch_tacs List[TacId],
+        inout simp_arith Bool,
+        inout simp_decide Bool,
+        inout simp_fiu Bool,
+        inout simp_ground Bool,
+        inout simp_beta_off Bool,
+    ) Result[Bool, FrontError] {
+        while !self.at_eof() && !self.is_new_line() {
+            if self.cur().kind.match(TokPlus | TokMinus)
+                && self.peek_at(1).kind == TokIdent
+                && self.cur().end_off == self.peek_at(1).start_off
+            {
+                let is_pos = self.bump().kind == TokPlus
+                let fl = self.bump().text
+                if fl == "arith" { simp_arith = is_pos }
+                if fl == "decide" { simp_decide = is_pos }
+                if fl == "failIfUnchanged" { simp_fiu = is_pos }
+                if fl == "ground" { simp_ground = is_pos }
+                if fl == "beta" { simp_beta_off = !is_pos }
+                continue
+            }
+            if self.cur().kind == TokLParen && self.peek_at(1).kind == TokIdent && self.peek_at(2).kind == TokColonEq {
+                discard self.bump()
+                let opt_nm = self.bump().text
+                discard self.bump()
+                let saved_min = self.min_col
+                self.min_col = 0
+                if opt_nm.match("disch" | "discharger") {
+                    let dt = self.parse_tactic_seq_all(0)?
+                    discard self.expect(TokRParen, "`)` closing `(" ++ opt_nm ++ " := ...)`")?
+                    self.min_col = saved_min
+                    disch_tacs.push(dt)
+                } else {
+                    let cfg_tm = self.parse_term(0)?
+                    discard self.expect(TokRParen, "`)` closing `(" ++ opt_nm ++ " := ...)`")?
+                    self.min_col = saved_min
+                    let cnd = self.arena.term(cfg_tm)
+                    if opt_nm == "config" && cnd.kind == TmStructLit {
+                        for _, ini in cnd.struct_inits {
+                            let vnd = self.arena.term(ini.val)
+                            let is_true = vnd.kind == TmIdent && vnd.text_val == "true"
+                            if ini.name == "decide" { simp_decide = is_true }
+                            if ini.name == "arith" { simp_arith = is_true }
+                            if ini.name == "failIfUnchanged" { simp_fiu = is_true }
+                            if ini.name == "ground" { simp_ground = is_true }
+                            if ini.name == "beta" { simp_beta_off = !is_true }
+                        }
+                    } else if opt_nm == "decide" && cnd.kind == TmIdent {
+                        simp_decide = cnd.text_val == "true"
+                    } else if opt_nm == "arith" && cnd.kind == TmIdent {
+                        simp_arith = cnd.text_val == "true"
+                    } else if opt_nm == "failIfUnchanged" && cnd.kind == TmIdent {
+                        simp_fiu = cnd.text_val == "true"
+                    } else if opt_nm == "ground" && cnd.kind == TmIdent {
+                        simp_ground = cnd.text_val == "true"
+                    } else if opt_nm == "beta" && cnd.kind == TmIdent {
+                        simp_beta_off = cnd.text_val != "true"
+                    }
+                }
+                continue
+            }
+            break
+        }
+        Ok(true)
+    }
+}

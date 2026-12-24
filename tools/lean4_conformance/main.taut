@@ -1,0 +1,737 @@
+// tools/lean4_conformance/main.taut
+// Pure-Taut Official Lean 4.36.0 Conformance & Library Closure Harness (`L3-0`).
+// Respects `arch_dag.txt` (Layer 5 tool; zero upward dependencies from TCB/kernel/front/cli).
+//
+// Usage:
+//   lean4-conformance scan [--strict] [--limit <n>] [--top <k>] [--json] [--label <name>] <dir>
+//   lean4-conformance corpus [--strict] [--no-cache] [--label <name>] (--file-list <list> | <file.lean>...)
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.text
+import std.time
+import taut_lean.lean_front.{
+    FrontOptions, FrontErrKind, FrontError, FrontReport, Elaborator, WorkerState,
+    StdlibModCache, find_stdlib_root_for_path,
+}
+
+record ClusterBucket {
+    key          Text
+    count        Int
+    example_file Text
+    example_line Int
+    example_msg  Text
+}
+
+record StageCounts {
+    pass_decls     Int
+    pass_zero_decl Int
+    lex_err        Int
+    parse_err      Int
+    unknown_ident  Int
+    elab_err       Int
+    type_mismatch  Int
+    tactic_err     Int
+    sorry_rej      Int
+    kernel_err     Int
+    axiom_viol     Int
+    io_err         Int
+}
+
+impl StageCounts {
+    pure fn zero() StageCounts {
+        StageCounts {
+            pass_decls = 0,
+            pass_zero_decl = 0,
+            lex_err = 0,
+            parse_err = 0,
+            unknown_ident = 0,
+            elab_err = 0,
+            type_mismatch = 0,
+            tactic_err = 0,
+            sorry_rej = 0,
+            kernel_err = 0,
+            axiom_viol = 0,
+            io_err = 0,
+        }
+    }
+
+    pure fn total_pass(self) Int {
+        wrapping { self.pass_decls + self.pass_zero_decl }
+    }
+
+    pure fn total_fail(self) Int {
+        wrapping {
+            self.lex_err + self.parse_err + self.unknown_ident + self.elab_err
+            + self.type_mismatch + self.tactic_err + self.sorry_rej + self.kernel_err
+            + self.axiom_viol + self.io_err
+        }
+    }
+
+    @deny(wildcard_match)
+    pure fn record_err(inout self, k FrontErrKind) {
+        match k {
+            FrontLexError => { self.lex_err = wrapping { self.lex_err + 1 } }
+            FrontParseError => { self.parse_err = wrapping { self.parse_err + 1 } }
+            FrontUnknownIdent => { self.unknown_ident = wrapping { self.unknown_ident + 1 } }
+            FrontElabError => { self.elab_err = wrapping { self.elab_err + 1 } }
+            FrontTypeMismatch => { self.type_mismatch = wrapping { self.type_mismatch + 1 } }
+            FrontTacticError => { self.tactic_err = wrapping { self.tactic_err + 1 } }
+            FrontSorryRejected => { self.sorry_rej = wrapping { self.sorry_rej + 1 } }
+            FrontKernelError => { self.kernel_err = wrapping { self.kernel_err + 1 } }
+            FrontAxiomViolation => { self.axiom_viol = wrapping { self.axiom_viol + 1 } }
+        }
+    }
+}
+
+record RunnerConfig {
+    subcmd    Text
+    show_help Bool
+    strict    Bool
+    no_cache  Bool
+    json_out  Bool
+    limit     Int
+    top_k     Int
+    label     Text
+    file_list Text
+    dump_tsv  Text
+    targets   List[Text]
+}
+
+pure fn usage_text() Text {
+    "lean4-conformance — Pure-Taut Lean 4.36.0 Conformance & Closure Runner\n"
+        ++ "USAGE:\n"
+        ++ "  lean4-conformance scan [--strict] [--limit <n>] [--top <k>] [--json] [--dump-tsv <path>] [--label <name>] <dir>\n"
+        ++ "  lean4-conformance corpus [--strict] [--no-cache] [--label <name>] (--file-list <path> | <file.lean>...)\n"
+}
+
+pure fn parse_nonneg_int(s Text) Result[Int, Text] {
+    let t = s.trim()
+    if t.len() == 0 || t.len() > 12 {
+        return Err("invalid integer: `" ++ s ++ "`")
+    }
+    var acc = 0
+    var i = 0
+    while i < t.len() {
+        let b = t.byte_at(i)
+        if b < 48 || b > 57 {
+            return Err("invalid integer: `" ++ s ++ "`")
+        }
+        acc = wrapping { acc * 10 + (b - 48) }
+        i = wrapping { i + 1 }
+    }
+    Ok(acc)
+}
+
+pure fn parse_args(argv List[Text]) Result[RunnerConfig, Text] {
+    var subcmd = ""
+    var show_help = argv.len() == 0
+    var strict = false
+    var no_cache = false
+    var json_out = false
+    var limit = 0
+    var top_k = 20
+    var label = "suite"
+    var file_list = ""
+    var dump_tsv = ""
+    var targets List[Text] = []
+    var i = 0
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok.match("-h" | "--help" | "help") {
+            show_help = true
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--strict" {
+            strict = true
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--no-cache" {
+            no_cache = true
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--json" {
+            json_out = true
+            i = wrapping { i + 1 }
+            continue
+        }
+        if tok == "--limit" {
+            if i + 1 >= argv.len() { return Err("missing value for --limit") }
+            limit = parse_nonneg_int(argv[wrapping { i + 1 }])?
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok == "--top" {
+            if i + 1 >= argv.len() { return Err("missing value for --top") }
+            top_k = parse_nonneg_int(argv[wrapping { i + 1 }])?
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok == "--label" {
+            if i + 1 >= argv.len() { return Err("missing value for --label") }
+            label = argv[wrapping { i + 1 }]
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok == "--file-list" {
+            if i + 1 >= argv.len() { return Err("missing value for --file-list") }
+            file_list = argv[wrapping { i + 1 }]
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok == "--dump-tsv" {
+            if i + 1 >= argv.len() { return Err("missing value for --dump-tsv") }
+            dump_tsv = argv[wrapping { i + 1 }]
+            i = wrapping { i + 2 }
+            continue
+        }
+        if tok.starts_with("-") {
+            return Err("unknown option: `" ++ tok ++ "`")
+        }
+        if subcmd.len() == 0 {
+            subcmd = tok
+        } else {
+            targets.push(tok)
+        }
+        i = wrapping { i + 1 }
+    }
+    if !show_help && !subcmd.match("scan" | "corpus") {
+        return Err("expected subcommand `scan` or `corpus`, got `" ++ subcmd ++ "`")
+    }
+    Ok(RunnerConfig {
+            subcmd, show_help, strict, no_cache, json_out, limit, top_k, label, file_list, dump_tsv, targets,
+    })
+}
+
+pure fn text_lt(a Text, b Text) Bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    var i = 0
+    while i < n {
+        let ba = a.byte_at(i)
+        let bb = b.byte_at(i)
+        if ba != bb { return ba < bb }
+        i = wrapping { i + 1 }
+    }
+    na < nb
+}
+
+pure fn sort_texts(inout xs List[Text]) {
+    let n = xs.len()
+    if n <= 1 { return }
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let cur = xs[i]
+            var j = i
+            while j >= gap && text_lt(cur, xs[wrapping { j - gap }]) {
+                xs[j] = xs[wrapping { j - gap }]
+                j = wrapping { j - gap }
+            }
+            xs[j] = cur
+            i = wrapping { i + 1 }
+        }
+        gap = gap / 2
+    }
+}
+
+fn collect_lean_files_rec(dir Text, inout out List[Text], depth Int) {
+    if depth > 32 { return }
+    var entries = fs.read_dir(dir)
+    sort_texts(entries)
+    for _, name in entries {
+        if name == "." || name == ".." || name.starts_with(".") { continue }
+        let full = if dir == "/" { "/" ++ name } else { dir ++ "/" ++ name }
+        if fs.is_dir(full) {
+            collect_lean_files_rec(full, out, wrapping { depth + 1 })
+        } else if name.ends_with(".lean") {
+            out.push(full)
+        }
+    }
+}
+
+pure fn extract_backtick_tok(s Text, from Int) Text {
+    let n = s.len()
+    var i = if from >= 0 { from } else { 0 }
+    while i < n && s.byte_at(i) != 96 {
+        i = i + 1
+    }
+    if i >= n { return "" }
+    let start = i + 1
+    var j = start
+    while j < n && s.byte_at(j) != 96 {
+        j = j + 1
+    }
+    if j <= start || start > n { return "" }
+    let max_end = if start + 28 < n { start + 28 } else { n }
+    let end = if j > max_end { max_end } else { j }
+    if start >= 0 && start <= end && end <= n { s.slice(start, end) } else { "" }
+}
+
+pure fn find_substr(hay Text, needle Text) Option[Int] {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 { return Some(0) }
+    if nn > hn { return None }
+    let limit = wrapping { hn - nn }
+    var i = 0
+    while i <= limit {
+        var ok = true
+        var j = 0
+        while j < nn {
+            if hay.byte_at(wrapping { i + j }) != needle.byte_at(j) {
+                ok = false
+                break
+            }
+            j = wrapping { j + 1 }
+        }
+        if ok { return Some(i) }
+        i = wrapping { i + 1 }
+    }
+    None
+}
+
+@deny(wildcard_match)
+pure fn classify_error_cluster(fe FrontError) Text {
+    let d = fe.detail
+    match fe.kind {
+        FrontSorryRejected => "Sorry: explicit `sorry`"
+        FrontAxiomViolation => if find_substr(d, "unpermitted axiom declared").is_some() {
+            "Axiom: user `axiom` in strict mode"
+        } else {
+            "Axiom: transitive unpermitted axiom"
+        }
+        FrontTypeMismatch => "TypeMismatch: elaboration/unification"
+        FrontLexError => if d.len() > 48 { "Lex: " ++ d.slice(0, 48) } else { "Lex: " ++ d }
+        FrontParseError => {
+            if d.starts_with("unexpected top-level token") {
+                let got = extract_backtick_tok(d, 0)
+                return "Parse[top-level]: `" ++ got ++ "`"
+            }
+            if find_substr(d, "unknown tactic").is_some() {
+                let tac = extract_backtick_tok(d, 0)
+                return "Parse[tactic]: unknown `" ++ tac ++ "`"
+            }
+            let cut = match find_substr(d, " (got ") {
+                Some(idx) => if idx < 0 { 0 } else if idx > 42 { 42 } else { idx }
+                None => if d.len() > 42 { 42 } else { d.len() }
+            }
+            if cut >= 0 && cut <= d.len() { "Parse: " ++ d.slice(0, cut) } else { "Parse: " ++ d }
+        }
+        FrontUnknownIdent => {
+            let id = extract_backtick_tok(d, 0)
+            if id.len() > 0 { "UnknownIdent: `" ++ id ++ "`" } else { "UnknownIdent" }
+        }
+        FrontTacticError => if find_substr(d, "unknown tactic").is_some() {
+            "Tactic[unknown]: `" ++ extract_backtick_tok(d, 0) ++ "`"
+        } else {
+            let n = if d.len() > 48 { 48 } else { d.len() }
+            "Tactic: " ++ d.slice(0, n)
+        }
+        FrontElabError => if find_substr(d, "unresolved metavariables").is_some() {
+            "Elab[mvar]: unresolved metavariables"
+        } else if find_substr(d, "synthesize").is_some() || find_substr(d, "instance").is_some() {
+            "Elab[typeclass]: failed instance synthesis"
+        } else {
+            let n = if d.len() > 48 { 48 } else { d.len() }
+            "Elab: " ++ d.slice(0, n)
+        }
+        FrontKernelError => if find_substr(d, "UniverseError").is_some() {
+            "Kernel[UniverseError]"
+        } else if find_substr(d, "InvalidRecursor").is_some() {
+            "Kernel[InvalidRecursor]"
+        } else if find_substr(d, "TypeMismatch").is_some() {
+            "Kernel[TypeMismatch]"
+        } else {
+            let n = if d.len() > 48 { 48 } else { d.len() }
+            "Kernel: " ++ d.slice(0, n)
+        }
+    }
+}
+
+pure fn add_cluster(inout buckets List[ClusterBucket], key Text, rel Text, line Int, msg Text) {
+    for i, b in buckets {
+        if b.key == key {
+            buckets[i].count = wrapping { b.count + 1 }
+            return
+        }
+    }
+    let short_msg = if msg.len() > 96 { msg.slice(0, 96) } else { msg }
+    buckets.push(ClusterBucket { key, count = 1, example_file = rel, example_line = line, example_msg = short_msg })
+}
+
+pure fn sort_buckets_desc(inout buckets List[ClusterBucket]) {
+    let n = buckets.len()
+    var i = 1
+    while i < n {
+        let cur = buckets[i]
+        var j = i
+        while j > 0 && (buckets[wrapping { j - 1 }].count < cur.count
+            || (buckets[wrapping { j - 1 }].count == cur.count && text_lt(cur.key, buckets[wrapping { j - 1 }].key)))
+        {
+            buckets[j] = buckets[wrapping { j - 1 }]
+            j = wrapping { j - 1 }
+        }
+        buckets[j] = cur
+        i = wrapping { i + 1 }
+    }
+}
+
+@deny(wildcard_match)
+pure fn err_kind_label(k FrontErrKind) Text {
+    match k {
+        FrontLexError => "FrontLexError"
+        FrontParseError => "FrontParseError"
+        FrontUnknownIdent => "FrontUnknownIdent"
+        FrontElabError => "FrontElabError"
+        FrontTypeMismatch => "FrontTypeMismatch"
+        FrontTacticError => "FrontTacticError"
+        FrontSorryRejected => "FrontSorryRejected"
+        FrontKernelError => "FrontKernelError"
+        FrontAxiomViolation => "FrontAxiomViolation"
+    }
+}
+
+pure fn sanitize_tsv_cell(s Text) Text {
+    let tb = text.TextBuilder.new()
+    let lim = if s.len() > 240 { 240 } else { s.len() }
+    var i = 0
+    while i < lim {
+        let b = s.byte_at(i)
+        if b.match(9 | 10 | 13) { tb.push(" ") } else { tb.push_byte(b) }
+        i = wrapping { i + 1 }
+    }
+    tb.finish()
+}
+
+pure fn strip_root_prefix(root Text, full Text) Text {
+    let pref = if root.ends_with("/") { root } else { root ++ "/" }
+    if full.starts_with(pref) { full[pref.len()..] } else { full }
+}
+
+pure fn json_escape(s Text) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("\"")
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b == 34 { tb.push("\\\"") }
+        else if b == 92 { tb.push("\\\\") }
+        else if b == 10 { tb.push("\\n") }
+        else if b == 13 { tb.push("\\r") }
+        else if b == 9 { tb.push("\\t") }
+        else if b < 32 { tb.push(" ") }
+        else { tb.push_byte(b) }
+        i = wrapping { i + 1 }
+    }
+    tb.push("\"")
+    tb.finish()
+}
+
+fn run_scan(cfg RunnerConfig) Int {
+    if cfg.targets.len() != 1 {
+        io.eprintln("error: `scan` requires exactly one `<dir>` argument")
+        return 2
+    }
+    let root = cfg.targets[0]
+    var files List[Text] = []
+    if fs.is_dir(root) {
+        collect_lean_files_rec(root, files, 0)
+    } else if fs.is_file(root) {
+        files.push(root)
+    } else {
+        io.eprintln("error: path does not exist: `" ++ root ++ "`")
+        return 2
+    }
+    sort_texts(files)
+    let total = if cfg.limit > 0 && cfg.limit < files.len() { cfg.limit } else { files.len() }
+    let t0 = time.Instant.now()
+    var ws = match WorkerState.new_eager() {
+        Ok(w) => w
+        Err(fe) => {
+            io.eprintln("error: failed to initialize prelude: " ++ fe.format())
+            return 1
+        }
+    }
+    let base_elab = if cfg.strict {
+        match ws.base_strict {
+            Some(e) => e
+            None => {
+                io.eprintln("error: strict prelude unavailable")
+                return 1
+            }
+        }
+    } else {
+        match ws.base_default {
+            Some(e) => e
+            None => {
+                io.eprintln("error: default prelude unavailable")
+                return 1
+            }
+        }
+    }
+    var counts = StageCounts.zero()
+    var clusters List[ClusterBucket] = []
+    var total_decls = 0
+    var total_thms = 0
+    let stdlib_root_opt = find_stdlib_root_for_path(root)
+    var stdlib_cache = StdlibModCache.new()
+    let want_tsv = cfg.dump_tsv.len() > 0
+    let tsv_tb = text.TextBuilder.new()
+    if want_tsv {
+        tsv_tb.push("file\tstatus\tdecls\tthms\tkind\tline\tdetail\n")
+    }
+    var idx = 0
+    while idx < total {
+        let fpath = files[idx]
+        let rel = strip_root_prefix(root, fpath)
+        let src = match fs.read(fpath) {
+            Ok(s) => s
+            Err(_) => {
+                counts.io_err = wrapping { counts.io_err + 1 }
+                if want_tsv { tsv_tb.push(rel ++ "\tFAIL\t0\t0\tIOError\t0\tread failed\n") }
+                idx = wrapping { idx + 1 }
+                continue
+            }
+        }
+        var elab = base_elab
+        let vres = match stdlib_root_opt {
+            Some(sroot) => elab.verify_stdlib_file_with_cache(sroot, src, stdlib_cache)
+            None => elab.verify_source_in_place(src)
+        }
+        match vres {
+            Ok(rep) => {
+                if rep.decls_checked > 0 {
+                    counts.pass_decls = wrapping { counts.pass_decls + 1 }
+                } else {
+                    counts.pass_zero_decl = wrapping { counts.pass_zero_decl + 1 }
+                }
+                total_decls = wrapping { total_decls + rep.decls_checked }
+                total_thms = wrapping { total_thms + rep.thms_checked }
+                if want_tsv {
+                    tsv_tb.push(
+                        rel ++ "\tPASS\t" ++ text.from_int(rep.decls_checked)
+                        ++ "\t" ++ text.from_int(rep.thms_checked) ++ "\tOK\t0\t\n",
+                    )
+                }
+            }
+            Err(fe) => {
+                counts.record_err(fe.kind)
+                let ck = classify_error_cluster(fe)
+                add_cluster(clusters, ck, rel, fe.line, fe.detail)
+                if want_tsv {
+                    tsv_tb.push(
+                        rel ++ "\tFAIL\t0\t0\t" ++ err_kind_label(fe.kind)
+                        ++ "\t" ++ text.from_int(fe.line) ++ "\t" ++ sanitize_tsv_cell(fe.detail) ++ "\n",
+                    )
+                }
+            }
+        }
+        idx = wrapping { idx + 1 }
+    }
+    if want_tsv {
+        match fs.write(cfg.dump_tsv, tsv_tb.finish()) {
+            Ok(_) => {}
+            Err(e) => io.eprintln("warn: failed to write TSV `" ++ cfg.dump_tsv ++ "`: " ++ e.message())
+        }
+    }
+    let elapsed_ms = t0.elapsed_ms()
+    sort_buckets_desc(clusters)
+    let pass_all = counts.total_pass()
+    let fail_all = counts.total_fail()
+    let show_n = if cfg.top_k < clusters.len() { cfg.top_k } else { clusters.len() }
+    if cfg.json_out {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"label\": " ++ json_escape(cfg.label))
+        tb.push(", \"total\": " ++ text.from_int(total))
+        tb.push(", \"pass\": " ++ text.from_int(pass_all))
+        tb.push(", \"pass_decls_gt_0\": " ++ text.from_int(counts.pass_decls))
+        tb.push(", \"pass_decls_eq_0\": " ++ text.from_int(counts.pass_zero_decl))
+        tb.push(", \"fail\": " ++ text.from_int(fail_all))
+        tb.push(", \"decls_checked\": " ++ text.from_int(total_decls))
+        tb.push(", \"thms_checked\": " ++ text.from_int(total_thms))
+        tb.push(", \"elapsed_ms\": " ++ text.from_int(elapsed_ms))
+        tb.push(", \"stages\": {")
+        tb.push("\"FrontLexError\": " ++ text.from_int(counts.lex_err))
+        tb.push(", \"FrontParseError\": " ++ text.from_int(counts.parse_err))
+        tb.push(", \"FrontUnknownIdent\": " ++ text.from_int(counts.unknown_ident))
+        tb.push(", \"FrontElabError\": " ++ text.from_int(counts.elab_err))
+        tb.push(", \"FrontTypeMismatch\": " ++ text.from_int(counts.type_mismatch))
+        tb.push(", \"FrontTacticError\": " ++ text.from_int(counts.tactic_err))
+        tb.push(", \"FrontSorryRejected\": " ++ text.from_int(counts.sorry_rej))
+        tb.push(", \"FrontKernelError\": " ++ text.from_int(counts.kernel_err))
+        tb.push(", \"FrontAxiomViolation\": " ++ text.from_int(counts.axiom_viol))
+        tb.push("}, \"top_clusters\": [")
+        var ci = 0
+        while ci < show_n {
+            if ci > 0 { tb.push(", ") }
+            let b = clusters[ci]
+            tb.push("{\"cluster\": " ++ json_escape(b.key)
+                ++ ", \"count\": " ++ text.from_int(b.count)
+                ++ ", \"example\": " ++ json_escape(b.example_file)
+                ++ ", \"line\": " ++ text.from_int(b.example_line) ++ "}")
+            ci = wrapping { ci + 1 }
+        }
+        tb.push("]}")
+        io.println(tb.finish())
+        return 0
+    }
+    io.println(
+        "[" ++ cfg.label ++ "] total=" ++ text.from_int(total)
+        ++ " pass=" ++ text.from_int(pass_all)
+        ++ " (decls>0: " ++ text.from_int(counts.pass_decls)
+        ++ ", decls=0: " ++ text.from_int(counts.pass_zero_decl) ++ ")"
+        ++ " fail=" ++ text.from_int(fail_all)
+        ++ " decls=" ++ text.from_int(total_decls)
+        ++ " thms=" ++ text.from_int(total_thms)
+        ++ " elapsed=" ++ text.from_int(elapsed_ms) ++ "ms",
+    )
+    io.println(
+        "  stages: lex=" ++ text.from_int(counts.lex_err)
+        ++ " parse=" ++ text.from_int(counts.parse_err)
+        ++ " unknown_ident=" ++ text.from_int(counts.unknown_ident)
+        ++ " elab=" ++ text.from_int(counts.elab_err)
+        ++ " type_mismatch=" ++ text.from_int(counts.type_mismatch)
+        ++ " tactic=" ++ text.from_int(counts.tactic_err)
+        ++ " sorry=" ++ text.from_int(counts.sorry_rej)
+        ++ " kernel=" ++ text.from_int(counts.kernel_err)
+        ++ " axiom=" ++ text.from_int(counts.axiom_viol),
+    )
+    var ci = 0
+    while ci < show_n {
+        let b = clusters[ci]
+        io.println(
+            "  " ++ text.from_int(b.count) ++ "\t" ++ b.key
+            ++ "\t(e.g. " ++ b.example_file ++ ":" ++ text.from_int(b.example_line) ++ ")",
+        )
+        ci = wrapping { ci + 1 }
+    }
+    0
+}
+
+pure fn parse_manifest_lines(raw Text) List[Text] {
+    var out List[Text] = []
+    let n = raw.len()
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || raw.byte_at(i) == 10 {
+            if start >= 0 && start <= i && i <= n {
+                let line = raw.slice(start, i).trim()
+                if line.len() > 0 && !line.starts_with("#") {
+                    out.push(line)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn run_corpus(cfg RunnerConfig) Int {
+    var paths List[Text] = cfg.targets
+    if cfg.file_list.len() > 0 {
+        let raw = match fs.read(cfg.file_list) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln("error: failed to read manifest `" ++ cfg.file_list ++ "`: " ++ e.message())
+                return 2
+            }
+        }
+        for _, p in parse_manifest_lines(raw) { paths.push(p) }
+    }
+    if paths.len() == 0 {
+        io.eprintln("error: `corpus` requires `--file-list <path>` or `.lean` file paths")
+        return 2
+    }
+    let t0 = time.Instant.now()
+    var ws = match WorkerState.new_eager() {
+        Ok(w) => w
+        Err(fe) => {
+            io.eprintln("error: failed to initialize prelude: " ++ fe.format())
+            return 1
+        }
+    }
+    let base0 = if cfg.strict {
+        match ws.base_strict {
+            Some(e) => e
+            None => {
+                io.eprintln("error: strict prelude unavailable")
+                return 1
+            }
+        }
+    } else {
+        match ws.base_default {
+            Some(e) => e
+            None => {
+                io.eprintln("error: default prelude unavailable")
+                return 1
+            }
+        }
+    }
+    var passed = 0
+    var failed = 0
+    var total_decls = 0
+    var total_thms = 0
+    var total_axioms = 0
+    for _, fpath in paths {
+        let src = match fs.read(fpath) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln("FAIL " ++ fpath ++ ": " ++ e.message())
+                failed = wrapping { failed + 1 }
+                continue
+            }
+        }
+        var elab = base0
+        if cfg.no_cache { elab.opts.use_cache = false }
+        match elab.verify_path_in_place(fpath, src) {
+            Ok(rep) => {
+                passed = wrapping { passed + 1 }
+                total_decls = wrapping { total_decls + rep.decls_checked }
+                total_thms = wrapping { total_thms + rep.thms_checked }
+                total_axioms = wrapping { total_axioms + rep.axiom_report.union_axioms.len() }
+            }
+            Err(fe) => {
+                io.eprintln("FAIL " ++ fpath ++ ": " ++ fe.format())
+                failed = wrapping { failed + 1 }
+            }
+        }
+    }
+    let ms = t0.elapsed_ms()
+    io.println(
+        "[" ++ cfg.label ++ "] " ++ text.from_int(passed) ++ "/" ++ text.from_int(paths.len())
+        ++ " verified | decls=" ++ text.from_int(total_decls)
+        ++ " thms=" ++ text.from_int(total_thms)
+        ++ " axiom_entries=" ++ text.from_int(total_axioms)
+        ++ " elapsed=" ++ text.from_int(ms) ++ "ms",
+    )
+    if failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() Int {
+    let cfg = match parse_args(args.program_args()) {
+        Ok(c) => c
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            io.eprintln(usage_text())
+            return 2
+        }
+    }
+    if cfg.show_help {
+        io.print(usage_text())
+        return 0
+    }
+    if cfg.subcmd == "scan" {
+        return run_scan(cfg)
+    }
+    run_corpus(cfg)
+}

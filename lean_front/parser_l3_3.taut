@@ -1,0 +1,1112 @@
+// lean_front/parser_l3_3.taut
+// L3-3 Surface Syntax Parsers:
+//   - Lean 4.20+ Range Literals (`a...b`, `a...=b`, `a...<b`, `a...`, `...b`, `...=b`, `*...b`, `*...=b`, `*...*`)
+//   - `grind` / `grind?` / `grind only [...]` / `grind (splits := N)` / `grind => <subtac>`
+//   - `fun_induction` / `fun_cases` / `guard_expr` / `let rec` / `try ... catch ... finally ...` (term-mode)
+//   - Top-level `grind_pattern`, `reset_grind_attrs`, `#check_simp e ~> e'`
+
+import std.text
+import taut_lean.formal_base.{BinderInfo}
+
+impl Parser {
+    // =========================================================================
+    // 1. Lean 4.20+ Range Literals (`Std.Rco`, `Std.Rcc`, `Std.Rio`, `Std.Ric`, `Std.Rci`, `Std.Rii`)
+    // =========================================================================
+
+    pub pure fn parse_range_prefix(inout self, t Token) Result[TermId, FrontError] {
+        // Handles `...b`, `...=b`, `...<b`, `...*`, `*...b`, `*...=b`, `*...<b`, `*...*`
+        let has_star_lhs = t.kind == TokStar
+        if has_star_lhs { discard self.bump() }
+        let rk = self.bump().kind
+        let is_closed = rk == TokDotDotDotEq
+        if self.eat(TokStar) {
+            var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+            fn_nd.text_val = "Std.Rii.mk"
+            return Ok(self.arena.add_term(fn_nd))
+        }
+        let ub = self.parse_term(49)?
+        var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        fn_nd.text_val = if is_closed { "Std.Ric.mk" } else { "Std.Rio.mk" }
+        let fid = self.arena.add_term(fn_nd)
+        Ok(self.mk_app_node(fid, ub, t.line, t.col))
+    }
+
+    pub pure fn parse_range_infix(inout self, lhs TermId, t Token) Result[TermId, FrontError] {
+        let rk = self.bump().kind
+        let is_closed = rk == TokDotDotDotEq
+        if !is_closed && self.eat(TokStar) {
+            var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+            fn_nd.text_val = "Std.Rci.mk"
+            let fid = self.arena.add_term(fn_nd)
+            return Ok(self.mk_app_node(fid, lhs, t.line, t.col))
+        }
+        // Check open upper `a...` when next token cannot start a term (e.g. `a... do` or `a...)`)
+        let nk = self.cur().kind
+        let has_ub = !self.at_eof()
+            && !(self.min_col > 0 && self.is_new_line() && self.cur().col <= self.min_col)
+            && !(self.stop_at_do && nk == TokIdent && self.cur().text == "do")
+            && (nk.can_start_atom() || nk.match(TokMinus | TokNot | TokBang | TokTilde | KwIf | KwFun | KwMatch | KwLet))
+        if !is_closed && !has_ub {
+            var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+            fn_nd.text_val = "Std.Rci.mk"
+            let fid = self.arena.add_term(fn_nd)
+            return Ok(self.mk_app_node(fid, lhs, t.line, t.col))
+        }
+        let ub = self.parse_term(49)?
+        var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        fn_nd.text_val = if is_closed { "Std.Rcc.mk" } else { "Std.Rco.mk" }
+        let fid = self.arena.add_term(fn_nd)
+        let a1 = self.mk_app_node(fid, lhs, t.line, t.col)
+        Ok(self.mk_app_node(a1, ub, t.line, t.col))
+    }
+
+    // =========================================================================
+    // 2. `grind` / `grind?` / `grind only [...]` / `grind (splits := N)` / `grind => ...`
+    // =========================================================================
+
+    pure fn parse_grind_params(
+        inout self,
+        inout rules List[RwRule],
+        inout cases_nms List[Text],
+    ) Result[Bool, FrontError] {
+        if !self.eat(TokLBracket) { return Ok(true) }
+        let saved = self.min_col
+        self.min_col = 0
+        while !self.at_eof() && self.cur().kind != TokRBracket {
+            let before = self.pos
+            if self.eat(TokMinus) {
+                let tm = self.parse_term(0)?
+                rules.push(RwRule { reverse = false, is_star = false, is_erase = true, term = tm })
+                discard self.eat(TokComma)
+                continue
+            }
+            if self.cur().kind == TokIdent && self.cur().text == "cases" {
+                discard self.bump()
+                if self.cur().kind == TokIdent && self.cur().text == "eager" { discard self.bump() }
+                let nm = self.parse_dotted_name()?
+                cases_nms.push(nm)
+                discard self.eat(TokComma)
+                continue
+            }
+            // Optional Lean 4.36 grind modifier prefixes: `=`, `=_`, `_=_`, `→`, `←`, `<-`, `!`, `usr`, `ext`, `gen`, `inj`, `funCC`
+            var rev = false
+            while !self.at_eof() {
+                if self.eat(TokEq) {
+                    discard self.eat(TokUnderscore)
+                    continue
+                }
+                if self.cur().kind == TokUnderscore && self.peek_at(1).kind == TokEq {
+                    discard self.bump(); discard self.bump(); discard self.eat(TokUnderscore)
+                    continue
+                }
+                if self.eat(TokArrow) || self.eat(TokBang) { continue }
+                if self.eat(TokLeftArrow) {
+                    rev = true
+                    continue
+                }
+                if self.cur().kind == TokIdent
+                    && self.cur().text.match("usr" | "ext" | "gen" | "inj" | "funCC" | "norm" | "symbol")
+                    && !self.peek_at(1).kind.match(TokComma | TokRBracket)
+                {
+                    discard self.bump()
+                    continue
+                }
+                break
+            }
+            if self.cur().kind == TokHash {
+                // `grind [#hash]` anchor reference — skip hash token & identifier cleanly
+                discard self.bump()
+                if self.cur().kind.match(TokIdent | TokNatLit) { discard self.bump() }
+                discard self.eat(TokComma)
+                continue
+            }
+            let tm = self.parse_term(0)?
+            rules.push(RwRule { reverse = rev, is_star = false, is_erase = false, term = tm })
+            discard self.eat(TokComma)
+            if self.pos == before {
+                self.min_col = saved
+                return Err(self.err_here("expected parameter inside `grind [...]`"))
+            }
+        }
+        discard self.expect(TokRBracket, "`]` closing `grind [...]`")?
+        self.min_col = saved
+        Ok(true)
+    }
+
+    pure fn parse_grind_interactive_step(inout self, block_col Int) Result[TacId, FrontError] {
+        let t = self.cur()
+        if t.kind == TokIdent && t.text.match("finish" | "finish?") {
+            discard self.bump()
+            var gnd = AstArena.mk_tac_base(TcGrind, t.line, t.col)
+            var rules List[RwRule] = []
+            var cases_nms List[Text] = []
+            discard self.parse_grind_params(rules, cases_nms)?
+            gnd.rw_rules = rules
+            gnd.names = cases_nms
+            return Ok(self.arena.add_tac(gnd))
+        }
+        if t.kind == TokIdent && t.text.match("instantiate" | "mbtc" | "ring" | "linarith" | "cutsat" | "order") {
+            let kw = self.bump().text
+            if kw == "instantiate" {
+                var is_only = false
+                if self.cur().kind == TokIdent && self.cur().text == "only" {
+                    is_only = true
+                    discard self.bump()
+                }
+                var rules List[RwRule] = []
+                var cases_nms List[Text] = []
+                discard self.parse_grind_params(rules, cases_nms)?
+                var gnd = AstArena.mk_tac_base(TcGrind, t.line, t.col)
+                gnd.flag = is_only
+                gnd.rw_rules = rules
+                gnd.names = cases_nms
+                return Ok(self.arena.add_tac(gnd))
+            }
+            if kw.match("cutsat" | "linarith") {
+                return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcOmega, t.line, t.col)))
+            }
+            return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSkip, t.line, t.col)))
+        }
+        if t.kind == TokIdent && t.text == "cases" && self.peek_at(1).kind == TokHash {
+            discard self.bump(); discard self.bump()
+            if self.cur().kind.match(TokIdent | TokNatLit) { discard self.bump() }
+            return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSkip, t.line, t.col)))
+        }
+        self.parse_tactic_seq_all(block_col)
+    }
+
+    pub pure fn parse_grind_tactic(inout self, t Token, block_col Int) Result[TacId, FrontError] {
+        var is_only = false
+        var splits = 8
+        var rules List[RwRule] = []
+        var cases_nms List[Text] = []
+        // Parse optional `+flag` / `-flag` / `(opt := val)` / `only` in any order
+        while !self.at_eof() && !self.is_new_line() {
+            if self.cur().kind.match(TokPlus | TokMinus)
+                && self.peek_at(1).kind == TokIdent
+                && self.cur().end_off == self.peek_at(1).start_off
+            {
+                discard self.bump()
+                discard self.bump()
+                continue
+            }
+            if self.cur().kind == TokLParen && self.peek_at(1).kind == TokIdent && self.peek_at(2).kind == TokColonEq {
+                discard self.bump()
+                let opt_nm = self.bump().text
+                discard self.bump()
+                let saved_min = self.min_col
+                self.min_col = 0
+                let val_tm = self.parse_term(0)?
+                discard self.expect(TokRParen, "`)` closing `grind` option")?
+                self.min_col = saved_min
+                if opt_nm == "splits" && self.arena.term(val_tm).kind == TmNatLit {
+                    splits = self.arena.term(val_tm).int_val
+                }
+                continue
+            }
+            if self.cur().kind == TokIdent && self.cur().text == "only" {
+                is_only = true
+                discard self.bump()
+                continue
+            }
+            break
+        }
+        discard self.parse_grind_params(rules, cases_nms)?
+        var sub_tacs List[TacId] = []
+        var has_interactive = false
+        if self.eat(TokFatArrow) {
+            has_interactive = true
+            let first_s = self.cur()
+            if !self.at_eof() && !first_s.kind.is_command_start() {
+                let s_col = first_s.col
+                let saved_min = self.min_col
+                self.min_col = s_col
+                while !self.at_eof() {
+                    let st = self.cur()
+                    if st.kind.match(TokRParen | TokRBracket | TokRBrace | TokRAngle | TokPipe | TokComma) { break }
+                    if st.kind.is_command_start() { break }
+                    if sub_tacs.len() > 0 && self.is_new_line() && st.col < s_col { break }
+                    if sub_tacs.len() > 0 && self.is_new_line() && block_col > 0 && st.col <= block_col { break }
+                    let before = self.pos
+                    sub_tacs.push(self.parse_grind_interactive_step(s_col)?)
+                    if self.pos == before { break }
+                    if self.eat(TokSemi) { continue }
+                    if !self.is_new_line() { break }
+                }
+                self.min_col = saved_min
+            }
+        }
+        var nd = AstArena.mk_tac_base(TcGrind, t.line, t.col)
+        nd.flag = is_only
+        nd.flag2 = has_interactive
+        nd.grind_splits = splits
+        nd.rw_rules = rules
+        nd.names = cases_nms
+        nd.sub_tacs = sub_tacs
+        Ok(self.arena.add_tac(nd))
+    }
+
+    // =========================================================================
+    // 3. `fun_induction`, `fun_cases`, `guard_expr`, `let rec`, `try ... catch`
+    // =========================================================================
+
+    pub pure fn parse_fun_induction_tactic(inout self, is_cases Bool, t Token) Result[TacId, FrontError] {
+        let call_tm = self.parse_term(0)?
+        var gen_nms List[Text] = []
+        if self.cur().kind == TokIdent && self.cur().text == "generalizing" {
+            discard self.bump()
+            while !self.at_eof() && !self.is_new_line() && self.cur().kind == TokIdent {
+                gen_nms.push(self.bump().text)
+            }
+        }
+        let alts = self.parse_case_alts(t.col)?
+        var nd = AstArena.mk_tac_base(if is_cases { TcFunCases } else { TcFunInduction }, t.line, t.col)
+        nd.term = call_tm
+        nd.names = gen_nms
+        nd.case_alts = alts
+        Ok(self.arena.add_tac(nd))
+    }
+
+    pub pure fn parse_guard_expr_tactic(inout self, t Token) Result[TacId, FrontError] {
+        let lhs = self.parse_term(51)?
+        let is_syn = self.eat(TokEqSub) || self.eat(TokBeqSub)
+        if !is_syn {
+            if !self.eat(TokEq) && !self.eat(TokBeq) {
+                return Err(self.err_here("expected `=`, `=ₛ`, `==`, or `==ₛ` in `guard_expr`"))
+            }
+        }
+        let rhs = self.parse_term(0)?
+        var nd = AstArena.mk_tac_base(TcGuardExpr, t.line, t.col)
+        nd.flag = is_syn
+        nd.term = lhs
+        nd.term2 = rhs
+        Ok(self.arena.add_tac(nd))
+    }
+
+    pub pure fn parse_let_rec_term(inout self, t Token) Result[TermId, FrontError] {
+        // Parses `let rec [@[attr]...] f binders [: T] (:= val | | pat => rhs) ; body`
+        while self.cur().kind == TokAt && self.peek_at(1).kind == TokLBracket {
+            discard self.bump(); discard self.bump()
+            var depth = 1
+            while !self.at_eof() && depth > 0 {
+                if self.cur().kind == TokLBracket { depth = wrapping { depth + 1 } }
+                if self.cur().kind == TokRBracket { depth = wrapping { depth - 1 } }
+                discard self.bump()
+            }
+        }
+        let nm = if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+            self.bump().text
+        } else {
+            return Err(self.err_here("expected function name in `let rec`"))
+        }
+        let let_bs = self.parse_let_binders()?
+        var has_ty = false
+        var ty = TermId.from(0)
+        if self.eat(TokColon) {
+            has_ty = true
+            ty = self.parse_term(0)?
+        }
+        var val = TermId.from(0)
+        if self.cur().kind == TokPipe {
+            let alts = self.parse_match_alts("`=>` in `let rec` equation arm")?
+            let n_pats = if alts.len() > 0 { alts[0].pats.len() } else { 1 }
+            var m_bs List[BinderId] = []
+            var m_scruts List[TermId] = []
+            var wi = 0
+            while wi < n_pats {
+                let wnm = "_lr_" ++ text.from_int(t.line) ++ "_" ++ text.from_int(wi)
+                m_bs.push(self.arena.add_binder(BinderNode {
+                            names = [wnm], has_ty = false, ty = TermId.from(0), bi = Default, line = t.line, col = t.col,
+                }))
+                var sn = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                sn.text_val = wnm
+                m_scruts.push(self.arena.add_term(sn))
+                wi = wrapping { wi + 1 }
+            }
+            var mnd = AstArena.mk_term_base(TmMatch, t.line, t.col)
+            mnd.args = m_scruts; mnd.match_alts = alts
+            var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
+            lnd.binders = m_bs; lnd.a = self.arena.add_term(mnd)
+            val = self.arena.add_term(lnd)
+        } else {
+            discard self.expect(TokColonEq, "`:=` in `let rec`")?
+            let saved_min = self.min_col
+            self.min_col = t.col
+            val = self.parse_term(0)?
+            self.min_col = saved_min
+        }
+        if let_bs.len() > 0 {
+            if has_ty {
+                var ft = AstArena.mk_term_base(TmForall, t.line, t.col)
+                ft.binders = let_bs; ft.a = ty
+                ty = self.arena.add_term(ft)
+            }
+            var lt = AstArena.mk_term_base(TmLam, t.line, t.col)
+            lt.binders = let_bs; lt.a = val
+            val = self.arena.add_term(lt)
+        }
+        discard self.eat(TokSemi)
+        discard self.eat(KwIn)
+        let body = self.parse_term(0)?
+        var nd = AstArena.mk_term_base(TmLet, t.line, t.col)
+        nd.text_val = nm
+        nd.flag = has_ty
+        nd.a = ty
+        nd.b = val
+        nd.c = body
+        Ok(self.arena.add_term(nd))
+    }
+
+    pub pure fn parse_do_if_with_col(
+        inout self,
+        inout da DoArena,
+        ref_col Int,
+        braced Bool,
+        inout out List[Int],
+    ) Result[Bool, FrontError] {
+        let t = self.bump() // consume `if`
+        var has_h = false
+        var h_nm = ""
+        if self.cur().kind.match(TokIdent | TokEscIdent) && self.peek_at(1).kind == TokColon {
+            has_h = true
+            h_nm = self.bump().text
+            discard self.bump()
+        }
+        let cond = self.parse_do_expr_with_lifts(da, out)?
+        discard self.expect(KwThen, "`then` in `else if`")?
+        let th_stmts = self.parse_do_sub_block(da, ref_col)?
+        var has_else = false
+        var el_stmts List[Int] = []
+        if self.cur().kind == KwElse && (!self.is_new_line() || self.cur().col >= ref_col) {
+            let else_t = self.bump()
+            has_else = true
+            if self.cur().kind == KwIf && !self.is_new_line() {
+                var sub_el List[Int] = []
+                discard self.parse_do_if_with_col(da, else_t.col, braced, sub_el)?
+                el_stmts = sub_el
+            } else {
+                el_stmts = self.parse_do_sub_block(da, ref_col)?
+            }
+        }
+        var st = DoArena.mk_base(DsIf, t.line, ref_col)
+        st.has_h = has_h; st.name = h_nm; st.expr = cond
+        st.then_stmts = th_stmts; st.has_else = has_else; st.else_stmts = el_stmts
+        out.push(da.add(st))
+        Ok(true)
+    }
+
+    pub pure fn parse_do_try_stmt(
+        inout self,
+        inout da DoArena,
+        t Token,
+        block_col Int,
+        braced Bool,
+        inout out List[Int],
+    ) Result[Bool, FrontError] {
+        discard self.bump() // consume `try`
+        let try_col = if block_col > 0 && block_col < t.col { block_col } else { t.col }
+        let body_stmts = self.parse_do_sub_block(da, try_col)?
+        var has_catch = false
+        var catch_nm = "_"
+        var catch_has_ty = false
+        var catch_ty = TermId.from(0)
+        var catch_stmts List[Int] = []
+        var catch_arms List[DoMatchArm] = []
+        while self.cur().kind == TokIdent && self.cur().text == "catch"
+            && (!self.is_new_line() || self.cur().col >= try_col)
+        {
+            let ct = self.bump()
+            if self.cur().kind == TokPipe {
+                while self.cur().kind == TokPipe {
+                    let pt = self.bump()
+                    let pat = self.parse_pattern()?
+                    discard self.expect(TokFatArrow, "`=>` in `catch` arm")?
+                    let arm_body = self.parse_do_sub_block(da, pt.col)?
+                    catch_arms.push(DoMatchArm { pats = [pat], body = arm_body })
+                }
+            } else {
+                var enm = "_"
+                if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+                    enm = self.bump().text
+                }
+                if self.eat(TokColon) {
+                    catch_has_ty = true
+                    catch_ty = self.parse_term(0)?
+                }
+                discard self.expect(TokFatArrow, "`=>` in `catch`")?
+                let h_stmts = self.parse_do_sub_block(da, ct.col)?
+                if !has_catch && catch_arms.len() == 0 {
+                    has_catch = true
+                    catch_nm = enm
+                    catch_stmts = h_stmts
+                } else {
+                    let p = self.arena.add_pat(PatNode { kind = if enm == "_" { PatWild } else { PatIdent }, name = enm, int_val = 0, sub_pats = [], line = ct.line, col = ct.col })
+                    catch_arms.push(DoMatchArm { pats = [p], body = h_stmts })
+                }
+            }
+        }
+        var has_fin = false
+        var fin_stmts List[Int] = []
+        if self.cur().kind == TokIdent && self.cur().text == "finally"
+            && (!self.is_new_line() || self.cur().col >= try_col)
+        {
+            let ft = self.bump()
+            has_fin = true
+            fin_stmts = self.parse_do_sub_block(da, ft.col)?
+        }
+        var st = DoArena.mk_base(DsTry, t.line, t.col)
+        st.name = catch_nm; st.has_ty = catch_has_ty; st.ty = catch_ty
+        st.then_stmts = body_stmts
+        st.has_else = has_catch; st.else_stmts = catch_stmts
+        st.has_fin = has_fin; st.fin_stmts = fin_stmts
+        st.match_arms = catch_arms
+        out.push(da.add(st))
+        Ok(true)
+    }
+
+    pub pure fn parse_try_term(inout self, t Token) Result[TermId, FrontError] {
+        // Parses `try <do-body> [catch [e] => <do-handler>] [finally <do-fin>]` in term/do-RHS position
+        var da = DoArena.new()
+        var out List[Int] = []
+        discard self.parse_do_try_stmt(da, t, t.col, false, out)?
+        Ok(self.desugar_do_stmts(da, out, 0, [], None, None, false))
+    }
+
+    // =========================================================================
+    // 4. Top-Level `grind_pattern`, `reset_grind_attrs`, `#check_simp`
+    // =========================================================================
+
+    pub pure fn parse_grind_pattern_decl(inout self, t Token) Result[DeclAstId, FrontError] {
+        discard self.bump() // consume `grind_pattern`
+        let thm_nm = self.parse_dotted_name()?
+        discard self.expect(TokFatArrow, "`=>` in `grind_pattern`")?
+        let saved_min = self.min_col
+        self.min_col = t.col
+        discard self.parse_term(0)?
+        while self.eat(TokComma) {
+            discard self.parse_term(0)?
+        }
+        if self.eat(KwWhere) {
+            while !self.at_eof() && !self.cur().kind.is_command_start() {
+                if self.is_new_line() && self.cur().col <= t.col { break }
+                // Skip constraint tokens (`x =/= y`, `guard ...`, etc.) until next command or dedent
+                let before = self.pos
+                var first_tok = true
+                while !self.at_eof() && (first_tok || !self.is_new_line()) && !self.cur().kind.match(TokSemi)
+                    && !self.cur().kind.is_command_start() {
+                    first_tok = false
+                    discard self.bump()
+                }
+                discard self.eat(TokSemi)
+                if self.pos == before { break }
+            }
+        }
+        self.min_col = saved_min
+        Ok(self.arena.add_decl(AstArena.mk_decl_base(DkGrindPattern, thm_nm, t.line, t.col)))
+    }
+
+    pub pure fn parse_hash_check_simp_decl(inout self, t Token) Result[DeclAstId, FrontError] {
+        discard self.bump() // consume `#check_simp` / `#check_tactic` / `#check_failure`
+        if t.text == "#check_failure" {
+            let tm = self.parse_term(0)?
+            var d = AstArena.mk_decl_base(DkHashCheckFail, "#check_failure", t.line, t.col)
+            d.has_val = true
+            d.val = tm
+            return Ok(self.arena.add_decl(d))
+        }
+        let lhs = self.parse_term(0)?
+        let arrow = self.expect(TokTildeGt, "`~>` or `!~>` in `#check_simp`")?
+        let is_neg = arrow.text == "!~>"
+        var d = AstArena.mk_decl_base(
+            if t.text == "#check_tactic" { DkHashCheckTactic } else { DkHashCheckSimp },
+            "",
+            t.line,
+            t.col
+        )
+        d.has_ty = true
+        d.ty = lhs
+        d.is_erase_simp = is_neg
+        if !is_neg {
+            d.has_val = true
+            d.val = self.parse_term(0)?
+        }
+        if t.text == "#check_tactic" && self.eat(KwBy) {
+            d.has_dec_by = true
+            d.dec_by_tac = self.parse_tactic_block(t.col)?
+        }
+        Ok(self.arena.add_decl(d))
+    }
+
+    /// Parses `open <ns...> in <term>` and `set_option ... in <term>` in expression position.
+    pub pure fn parse_scoped_term_prefix(inout self, t Token) Result[TermId, FrontError] {
+        let is_open = t.kind == KwOpen
+        discard self.bump() // consume `open` or `set_option`
+        var opened List[Text] = []
+        if is_open {
+            if self.cur().kind == TokIdent && self.cur().text == "scoped" { discard self.bump() }
+            while !self.at_eof() && self.cur().kind != KwIn {
+                if self.cur().kind.match(TokIdent | TokEscIdent)
+                    && !self.cur().text.match("hiding" | "renaming")
+                {
+                    opened.push(self.parse_dotted_name()?)
+                    if self.eat(TokLParen) {
+                        var dp = 1
+                        while !self.at_eof() && dp > 0 {
+                            if self.cur().kind == TokLParen { dp = wrapping { dp + 1 } }
+                            if self.cur().kind == TokRParen { dp = wrapping { dp - 1 } }
+                            discard self.bump()
+                        }
+                    }
+                } else {
+                    discard self.bump()
+                }
+            }
+        } else {
+            while !self.at_eof() && self.cur().kind != KwIn {
+                discard self.bump()
+            }
+        }
+        discard self.expect(KwIn, "`in` in scoped term prefix")?
+        let bod = self.parse_term(0)?
+        if is_open && opened.len() > 0 {
+            var nd = AstArena.mk_term_base(TmOpenIn, t.line, t.col)
+            nd.level_names = opened
+            nd.a = bod
+            return Ok(self.arena.add_term(nd))
+        }
+        Ok(bod)
+    }
+
+    /// Parses `Σ x : A, B` / `Σ α n, Body` into nested `Sigma (fun x : A => B)`.
+    pub pure fn parse_sigma_term(inout self, t Token) Result[TermId, FrontError] {
+        discard self.bump() // consume `Σ`
+        let saved_min = self.min_col
+        self.min_col = 0
+        var bs List[BinderId] = []
+        while !self.at_eof() && self.cur().kind != TokComma {
+            if self.cur().kind.match(TokLParen | TokLBrace | TokLBracket) {
+                match self.parse_bracketed_binder_impl(true)? {
+                    Some(b) => {
+                        bs.push(b)
+                        continue
+                    }
+                    None => break
+                }
+            }
+            if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+                var nms List[Text] = []
+                while self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
+                    nms.push(self.bump().text)
+                }
+                var has_ty = false
+                var ty = TermId.from(0)
+                if self.eat(TokColon) {
+                    has_ty = true
+                    ty = self.parse_term(0)?
+                }
+                bs.push(self.arena.add_binder(BinderNode {
+                            names = nms, has_ty, ty, bi = Default, line = t.line, col = t.col,
+                }))
+                continue
+            }
+            break
+        }
+        self.min_col = saved_min
+        discard self.expect(TokComma, "`,` in `Σ` type")?
+        var acc = self.parse_term(0)?
+        var bi = wrapping { bs.len() - 1 }
+        while bi >= 0 {
+            let bn = self.arena.binder(bs[bi])
+            var ni = wrapping { bn.names.len() - 1 }
+            while ni >= 0 {
+                let single_b = self.arena.add_binder(BinderNode {
+                        names = [bn.names[ni]], has_ty = bn.has_ty, ty = bn.ty, bi = Default, line = bn.line, col = bn.col,
+                })
+                var lnd = AstArena.mk_term_base(TmLam, bn.line, bn.col)
+                lnd.binders = [single_b]; lnd.a = acc
+                let lam_t = self.arena.add_term(lnd)
+                var sig_id = AstArena.mk_term_base(TmIdent, bn.line, bn.col)
+                sig_id.text_val = if t.text == "Σ'" { "PSigma" } else { "Sigma" }
+                let sig_t = self.arena.add_term(sig_id)
+                var app_nd = AstArena.mk_term_base(TmApp, bn.line, bn.col)
+                app_nd.a = sig_t; app_nd.b = lam_t
+                acc = self.arena.add_term(app_nd)
+                ni = wrapping { ni - 1 }
+            }
+            bi = wrapping { bi - 1 }
+        }
+        Ok(acc)
+    }
+
+    /// Parses `assert! cond; body` / `dbg_trace msg; body` in expression position.
+    pub pure fn parse_assert_or_dbg_term(inout self, t Token) Result[TermId, FrontError] {
+        let is_assert = t.text == "assert!"
+        discard self.bump()
+        let saved_min = self.min_col
+        self.min_col = t.col
+        let arg = self.parse_term(0)?
+        self.min_col = saved_min
+        discard self.eat(TokSemi)
+        let body = self.parse_term(0)?
+        if is_assert {
+            // Desugar `assert! cond; body` to `if cond then body else body` (preserves typing of `cond : Bool`)
+            var nd = AstArena.mk_term_base(TmIf, t.line, t.col)
+            nd.a = arg; nd.b = body; nd.c = body
+            return Ok(self.arena.add_term(nd))
+        }
+        // `dbg_trace msg; body` -> `let _ := msg; body`
+        var lnd = AstArena.mk_term_base(TmLet, t.line, t.col)
+        lnd.text_val = "_"; lnd.b = arg; lnd.c = body
+        Ok(self.arena.add_term(lnd))
+    }
+
+    /// Parses `haveI [h] [: T] := v; body` in expression position.
+    pub pure fn parse_have_i_term(inout self, t Token) Result[TermId, FrontError] {
+        discard self.bump() // consume `haveI`
+        var nm = "this"
+        if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore)
+            && self.peek_at(1).kind.match(TokColon | TokColonEq)
+        {
+            nm = self.bump().text
+        }
+        var has_ty = false
+        var ty = TermId.from(0)
+        if self.eat(TokColon) {
+            has_ty = true
+            ty = self.parse_term(0)?
+        }
+        discard self.expect(TokColonEq, "`:=` in `haveI`")?
+        let saved_min = self.min_col
+        self.min_col = t.col
+        let val = self.parse_term(0)?
+        self.min_col = saved_min
+        discard self.eat(TokSemi)
+        let body = self.parse_term(0)?
+        var nd = AstArena.mk_term_base(TmHave, t.line, t.col)
+        nd.text_val = nm; nd.flag = has_ty; nd.a = ty; nd.b = val; nd.c = body
+        Ok(self.arena.add_term(nd))
+    }
+
+    /// Parses `letI` / `let_delayed` in expression position.
+    pub pure fn parse_let_i_term(inout self, t Token) Result[TermId, FrontError] {
+        discard self.bump() // consume `letI` / `let_delayed`
+        let nm = if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) { self.bump().text } else { "_" }
+        let let_bs = self.parse_let_binders()?
+        var has_ty = false
+        var ty = TermId.from(0)
+        if self.eat(TokColon) {
+            has_ty = true
+            ty = self.parse_term(0)?
+        }
+        discard self.expect(TokColonEq, "`:=` in `letI`")?
+        let saved_min = self.min_col
+        self.min_col = t.col
+        var val = self.parse_term(0)?
+        self.min_col = saved_min
+        if let_bs.len() > 0 {
+            var lt = AstArena.mk_term_base(TmLam, t.line, t.col)
+            lt.binders = let_bs; lt.a = val
+            val = self.arena.add_term(lt)
+        }
+        discard self.eat(TokSemi)
+        discard self.eat(KwIn)
+        let body = self.parse_term(0)?
+        var nd = AstArena.mk_term_base(TmLet, t.line, t.col)
+        nd.text_val = nm; nd.flag = has_ty; nd.a = ty; nd.b = val; nd.c = body
+        Ok(self.arena.add_term(nd))
+    }
+
+    /// Parses `let rec [@[attr]...] f ... := ...` or `let rec f ... | pat => ...` inside tactic blocks.
+    pub pure fn parse_let_rec_tactic(inout self, t Token) Result[TacId, FrontError] {
+        while self.cur().kind == TokAt && self.peek_at(1).kind == TokLBracket {
+            discard self.bump(); discard self.bump()
+            var depth = 1
+            while !self.at_eof() && depth > 0 {
+                if self.cur().kind == TokLBracket { depth = wrapping { depth + 1 } }
+                if self.cur().kind == TokRBracket { depth = wrapping { depth - 1 } }
+                discard self.bump()
+            }
+        }
+        let nm = if self.cur().kind.match(TokIdent | TokUnderscore) { self.bump().text } else { "_" }
+        let let_bs = self.parse_let_binders()?
+        var has_ty = false
+        var ty = TermId.from(0)
+        if self.eat(TokColon) {
+            has_ty = true
+            ty = self.parse_term(0)?
+        }
+        var val = TermId.from(0)
+        if self.cur().kind == TokPipe {
+            val = self.parse_fun_match(t)?
+        } else {
+            discard self.expect(TokColonEq, "`:=` in `let rec` tactic")?
+            val = self.parse_term(0)?
+        }
+        if let_bs.len() > 0 {
+            var lt = AstArena.mk_term_base(TmLam, t.line, t.col)
+            lt.binders = let_bs; lt.a = val
+            val = self.arena.add_term(lt)
+        }
+        var nd = AstArena.mk_tac_base(TcLet, t.line, t.col)
+        nd.name = nm; nd.flag = has_ty; nd.term = ty; nd.term2 = val
+        Ok(self.arena.add_tac(nd))
+    }
+
+    /// Parses standalone `return e` (supporting nested `(← ...)` monadic lifts even outside `do`).
+    pub pure fn parse_return_term(inout self, t Token) Result[TermId, FrontError] {
+        discard self.bump()
+        let saved_in_do = self.in_do_block
+        let saved_lifts = self.do_lifts
+        if !saved_in_do {
+            self.in_do_block = true
+            self.do_lifts = []
+        }
+        let rv = match self.parse_term(0) {
+            Ok(v) => v
+            Err(e) => {
+                if !saved_in_do {
+                    self.in_do_block = saved_in_do
+                    self.do_lifts = saved_lifts
+                }
+                return Err(e)
+            }
+        }
+        var pf = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        pf.text_val = "Pure.pure"
+        let pf_id = self.arena.add_term(pf)
+        var res = self.mk_app_node(pf_id, rv, t.line, t.col)
+        if !saved_in_do {
+            let lifts = self.do_lifts
+            self.in_do_block = false
+            self.do_lifts = saved_lifts
+            var li = wrapping { lifts.len() - 1 }
+            while li >= 0 {
+                let (lnm, lrhs) = lifts[li]
+                let lb = self.arena.add_binder(BinderNode {
+                        names = [lnm], has_ty = false, ty = TermId.from(0), bi = Default, line = t.line, col = t.col,
+                })
+                var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
+                lnd.binders = [lb]; lnd.a = res
+                let k_id = self.arena.add_term(lnd)
+                var bind_id_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                bind_id_nd.text_val = "Bind.bind"
+                let bind_c = self.arena.add_term(bind_id_nd)
+                let app1 = self.mk_app_node(bind_c, lrhs, t.line, t.col)
+                res = self.mk_app_node(app1, k_id, t.line, t.col)
+                li = wrapping { li - 1 }
+            }
+        }
+        Ok(res)
+    }
+
+    /// Parses dependent Sigma / PSigma type `(x : A) × B` or `(x : A) ×' B`.
+    pub pure fn parse_sigma_times_body(inout self, bs List[BinderId], t Token) Result[TermId, FrontError] {
+        let is_psigma = self.eat(TokQuote)
+        let body = self.parse_term(35)?
+        var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
+        lnd.binders = bs
+        lnd.a = body
+        let lam_id = self.arena.add_term(lnd)
+        var sc = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        sc.text_val = if is_psigma { "PSigma" } else { "Sigma" }
+        let sc_id = self.arena.add_term(sc)
+        Ok(self.mk_app_node(sc_id, lam_id, t.line, t.col))
+    }
+
+    /// Parses `{ tac1; tac2 }` focused tactic block (`TcFocus`).
+    pub pure fn parse_braced_focus_tactic(inout self, t Token) Result[TacId, FrontError] {
+        let body = self.parse_tactic_block(t.col)?
+        var nd = AstArena.mk_tac_base(TcFocus, t.line, t.col)
+        nd.sub_tacs = [body]
+        Ok(self.arena.add_tac(nd))
+    }
+
+    /// Parses `exists t1, t2, ...` tactic into `refine ⟨t1, t2, ..., ?_⟩; try rfl; try assumption`.
+    pub pure fn parse_exists_tactic(inout self, t Token) Result[TacId, FrontError] {
+        var wits List[TermId] = []
+        wits.push(self.parse_term(0)?)
+        while self.eat(TokComma) {
+            wits.push(self.parse_term(0)?)
+        }
+        let hole = self.arena.add_term(AstArena.mk_term_base(TmHole, t.line, t.col))
+        wits.push(hole)
+        var ctor_nd = AstArena.mk_term_base(TmAnonCtor, t.line, t.col)
+        ctor_nd.args = wits
+        var ref_nd = AstArena.mk_tac_base(TcRefine, t.line, t.col)
+        ref_nd.term = self.arena.add_term(ctor_nd)
+        let ref_tac = self.arena.add_tac(ref_nd)
+        var tr_rfl = AstArena.mk_tac_base(TcTry, t.line, t.col)
+        tr_rfl.sub_tacs = [self.arena.add_tac(AstArena.mk_tac_base(TcRfl, t.line, t.col))]
+        var tr_ass = AstArena.mk_tac_base(TcTry, t.line, t.col)
+        tr_ass.sub_tacs = [self.arena.add_tac(AstArena.mk_tac_base(TcAssumption, t.line, t.col))]
+        var seq_nd = AstArena.mk_tac_base(TcSeq, t.line, t.col)
+        seq_nd.sub_tacs = [ref_tac, self.arena.add_tac(tr_rfl), self.arena.add_tac(tr_ass)]
+        Ok(self.arena.add_tac(seq_nd))
+    }
+
+    /// Parses `while [h :] cond do do_block` inside a `do` block (desugaring to `DsIf`
+    /// so proof hypotheses `h : cond` typecheck identically inside `partial def` / `do`).
+    pub pure fn parse_do_while_stmt(
+        inout self,
+        inout da DoArena,
+        t Token,
+        block_col Int,
+        braced Bool,
+        inout out List[Int],
+    ) Result[Bool, FrontError] {
+        discard self.bump() // consume `while`
+        var has_h = false
+        var h_nm = ""
+        if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) && self.peek_at(1).kind == TokColon {
+            has_h = true
+            h_nm = self.bump().text
+            discard self.bump()
+        }
+        let saved_sdo = self.stop_at_do
+        self.stop_at_do = true
+        let cond_res = self.parse_do_expr_with_lifts(da, out)
+        self.stop_at_do = saved_sdo
+        let cond = cond_res?
+        if !(self.cur().kind == TokIdent && self.cur().text == "do") {
+            return Err(self.err_here("expected `do` after `while` condition"))
+        }
+        discard self.bump()
+        let body_stmts = self.parse_do_sub_block(da, t.col)?
+        var st = DoArena.mk_base(DsIf, t.line, t.col)
+        st.has_h = has_h
+        st.name = h_nm
+        st.expr = cond
+        st.then_stmts = body_stmts
+        st.has_else = false
+        out.push(da.add(st))
+        discard block_col
+        discard braced
+        Ok(true)
+    }
+
+    /// Parses a `TokSciLit` (`"mant:sign:exp"`) into `OfScientific.ofScientific mant sign exp`.
+    pub pure fn parse_sci_lit(inout self, t Token) Result[TermId, FrontError] {
+        discard self.bump()
+        let parts = t.text.split(":")
+        let mant_s = if parts.len() > 0 { parts[0] } else { "0" }
+        let neg_e = parts.len() > 1 && parts[1] == "1"
+        let exp_s = if parts.len() > 2 { parts[2] } else { "0" }
+        var fn_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        fn_nd.text_val = "OfScientific.ofScientific"
+        let fn_id = self.arena.add_term(fn_nd)
+        var m_nd = AstArena.mk_term_base(TmNatLit, t.line, t.col)
+        m_nd.text_val = mant_s
+        var m_val = 0
+        var mi = 0
+        while mi < mant_s.len() {
+            let b = mant_s.byte_at(mi).as(Int)
+            if b >= 48 && b <= 57 && m_val < 1000000000000 { m_val = wrapping { m_val * 10 + (b - 48) } }
+            mi = wrapping { mi + 1 }
+        }
+        m_nd.int_val = m_val
+        let m_id = self.arena.add_term(m_nd)
+        var s_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        s_nd.text_val = if neg_e { "Bool.true" } else { "Bool.false" }
+        let s_id = self.arena.add_term(s_nd)
+        var e_nd = AstArena.mk_term_base(TmNatLit, t.line, t.col)
+        e_nd.text_val = exp_s
+        var e_val = 0
+        var ei = 0
+        while ei < exp_s.len() {
+            let b = exp_s.byte_at(ei).as(Int)
+            if b >= 48 && b <= 57 && e_val < 1000000 { e_val = wrapping { e_val * 10 + (b - 48) } }
+            ei = wrapping { ei + 1 }
+        }
+        e_nd.int_val = e_val
+        let e_id = self.arena.add_term(e_nd)
+        var a1 = AstArena.mk_term_base(TmApp, t.line, t.col); a1.a = fn_id; a1.b = m_id
+        let a1_id = self.arena.add_term(a1)
+        var a2 = AstArena.mk_term_base(TmApp, t.line, t.col); a2.a = a1_id; a2.b = s_id
+        let a2_id = self.arena.add_term(a2)
+        var a3 = AstArena.mk_term_base(TmApp, t.line, t.col); a3.a = a2_id; a3.b = e_id
+        Ok(self.arena.add_term(a3))
+    }
+
+    /// Parses optional multi-source struct update prefix `{ s1, s2, ... with ... }`.
+    pub pure fn parse_struct_lit_bases(inout self) List[TermId] {
+        if self.at_eof() || self.cur().kind == TokRBrace { return [] }
+        let saved_upd = self.pos
+        var cands List[TermId] = []
+        var upd_ok = false
+        while !self.at_eof() {
+            match self.parse_term(0) {
+                Ok(cb) => {
+                    cands.push(cb)
+                    if self.eat(KwWith) {
+                        upd_ok = true
+                        break
+                    }
+                    if !self.eat(TokComma) { break }
+                }
+                Err(_) => break
+            }
+        }
+        if upd_ok && cands.len() > 0 { return cands }
+        self.pos = saved_upd
+        []
+    }
+
+    /// Parses term-mode destructuring `have (a, b) := val; body` / `have ⟨a, b⟩ := val; body`.
+    pub pure fn parse_have_pat_destruct(inout self, t Token) Result[TermId, FrontError] {
+        let pat = self.parse_pattern()?
+        discard self.expect(TokColonEq, "`:=` in `have` pattern")?
+        let saved_min = self.min_col
+        self.min_col = t.col
+        let val = self.parse_term(0)?
+        self.min_col = saved_min
+        discard self.eat(TokSemi)
+        let body = self.parse_term(0)?
+        var mnd = AstArena.mk_term_base(TmMatch, t.line, t.col)
+        mnd.args = [val]
+        mnd.match_alts = [MatchAlt { pats = [pat], rhs = body }]
+        Ok(self.arena.add_term(mnd))
+    }
+
+    pub pure fn parse_guard_target_tactic(inout self, t Token) Result[TacId, FrontError] {
+        let is_syntactic = self.eat(TokEqSub)
+        if !is_syntactic {
+            if !self.eat(TokEq) { discard self.eat(TokColon) }
+        }
+        let tm = self.parse_term(0)?
+        var nd = AstArena.mk_tac_base(TcGuardTarget, t.line, t.col)
+        nd.flag = is_syntactic
+        nd.term = tm
+        Ok(self.arena.add_tac(nd))
+    }
+
+    pub pure fn parse_guard_hyp_tactic(inout self, t Token) Result[TacId, FrontError] {
+        let hnm = self.bump().text
+        var is_syntactic = false
+        var has_ty_chk = false
+        var tm = TermId.from(0)
+        if self.cur().kind.match(TokColon | TokEqSub) {
+            let sep = self.bump()
+            is_syntactic = sep.kind == TokEqSub || sep.text == ":ₛ"
+            has_ty_chk = true
+            tm = self.parse_term(0)?
+        }
+        if self.cur().kind == TokColonEq {
+            discard self.bump()
+            discard self.parse_term(0)?
+        }
+        var nd = AstArena.mk_tac_base(TcGuardHyp, t.line, t.col)
+        nd.name = hnm
+        nd.flag = is_syntactic
+        nd.flag2 = has_ty_chk
+        nd.term = tm
+        Ok(self.arena.add_tac(nd))
+    }
+
+    pub pure fn parse_nomatch_tactic(inout self, t Token) Result[TacId, FrontError] {
+        var rrs List[RwRule] = []
+        while !self.at_eof() && !self.is_new_line() {
+            let k = self.cur().kind
+            if k.match(TokSemi | TokRBrace | TokPipe | TokRParen | TokRBracket) {
+                break
+            }
+            let tm = self.parse_term(0)?
+            rrs.push(RwRule { reverse = false, is_star = false, is_erase = false, term = tm })
+            if !self.eat(TokComma) { break }
+        }
+        var nd = AstArena.mk_tac_base(TcNofun, t.line, t.col)
+        if rrs.len() > 0 {
+            nd.term = rrs[0].term
+            nd.rw_rules = rrs
+            nd.flag = true
+        }
+        Ok(self.arena.add_tac(nd))
+    }
+
+    /// Parses `<lhs> matches <pat1> | <pat2> ...` into a Bool `match` term.
+    pub pure fn parse_matches_infix(inout self, lhs TermId, t Token) Result[TermId, FrontError] {
+        discard self.bump()
+        var mpats List[PatId] = [self.parse_pattern()?]
+        while self.eat(TokPipe) {
+            mpats.push(self.parse_pattern()?)
+        }
+        var t_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        t_nd.text_val = "Bool.true"
+        let t_id = self.arena.add_term(t_nd)
+        var f_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        f_nd.text_val = "Bool.false"
+        let f_id = self.arena.add_term(f_nd)
+        var malts List[MatchAlt] = []
+        for _, mp in mpats {
+            malts.push(MatchAlt { pats = [mp], rhs = t_id })
+        }
+        let wp = self.arena.add_pat(PatNode { kind = PatWild, name = "_", int_val = 0, sub_pats = [], line = t.line, col = t.col })
+        malts.push(MatchAlt { pats = [wp], rhs = f_id })
+        var mnd = AstArena.mk_term_base(TmMatch, t.line, t.col)
+        mnd.args = [lhs]
+        mnd.match_alts = malts
+        Ok(self.arena.add_term(mnd))
+    }
+
+    /// Parses a desugared infix operator (`<*>` / `<|>` / `>>=` / etc.) with optional lazy RHS thunk.
+    pub pure fn parse_desugar_binop_infix(
+        inout self,
+        lhs TermId,
+        t Token,
+        fn_nm Text,
+        next_min Int,
+        lazy_rhs Bool,
+    ) Result[TermId, FrontError] {
+        discard self.bump()
+        var rhs = self.parse_term(next_min)?
+        if lazy_rhs {
+            var ut = AstArena.mk_term_base(TmIdent, t.line, t.col)
+            ut.text_val = "Unit"
+            let ut_id = self.arena.add_term(ut)
+            let bid = self.arena.add_binder(BinderNode {
+                    names = ["_"], has_ty = true, ty = ut_id, bi = Default, line = t.line, col = t.col,
+            })
+            var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
+            lnd.binders = [bid]
+            lnd.a = rhs
+            rhs = self.arena.add_term(lnd)
+        }
+        var fnd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        fnd.text_val = fn_nm
+        let f_id = self.arena.add_term(fnd)
+        var a1 = AstArena.mk_term_base(TmApp, t.line, t.col)
+        a1.a = f_id; a1.b = lhs
+        let app1 = self.arena.add_term(a1)
+        var a2 = AstArena.mk_term_base(TmApp, t.line, t.col)
+        a2.a = app1; a2.b = rhs
+        Ok(self.arena.add_term(a2))
+    }
+
+    /// Collects leading binder infos from a parsed `TmForall` / `TmArrow` type term so
+    /// `let f : {n : Nat} → Nat | _ => 0` preserves `{...}` implicitness on `_lp_*` binders.
+    pub pure fn collect_type_binder_infos(self, ty_id TermId, limit Int) List[BinderInfo] {
+        var out List[BinderInfo] = []
+        var cur = ty_id
+        var steps = 0
+        while steps < 32 && out.len() < limit {
+            let nd = self.arena.term(cur)
+            if nd.kind == TmForall {
+                for _, bid in nd.binders {
+                    let bn = self.arena.binder(bid)
+                    for _, _ in bn.names {
+                        out.push(bn.bi)
+                        if out.len() >= limit { break }
+                    }
+                    if out.len() >= limit { break }
+                }
+                cur = nd.a
+            } else if nd.kind == TmArrow {
+                out.push(Default)
+                cur = nd.b
+            } else {
+                break
+            }
+            steps = wrapping { steps + 1 }
+        }
+        out
+    }
+}

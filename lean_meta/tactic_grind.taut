@@ -1,0 +1,818 @@
+// lean_meta/tactic_grind.taut
+// Layer-2 100% Kernel-Checked, 0-Axiom `grind` Core Engine:
+//   - Enhanced E-Graph Congruence Closure (`EGraph` + `EufCert.verify` -> `Eq.refl`/`Eq.symm`/`Eq.trans`/`mk_congr_nary`):
+//       * Direct equality closure `a = b`
+//       * Prop-transport closure `a = b, P a ⊢ P b` via `Eq.mp (congr P (a = b)) h`
+//       * Refutation via disequality `a ≠ b` in same E-class, `P a ∧ ¬ P b`, or `Bool.true = Bool.false`
+//   - 0-Axiom Hypothesis Normalization (`And`, `Exists`, `Iff`, `Prod`, `Subtype`, `Not (Or A B)`)
+//   - Bounded 0-Axiom E-Matching & Forward Implication/Universal Instantiation
+//   - Nelson-Oppen EUF+LIA Shared Arithmetic Term Pair Collector
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, ENodeId, BinderInfo}
+import taut_lean.formal_core.{EufStepKind, EufProblem, EufCert, EGraph}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, KernelState}
+
+// =========================================================================
+// 1. E-Graph Proof Term Reconstruction Helpers (0-Axiom)
+// =========================================================================
+
+impl TacticState {
+    /// Reconstructs a 0-axiom kernel proof term `lhs = rhs` from a verified `EufCert`.
+    pure fn grind_reconstruct_euf(
+        inout self,
+        inout ks KernelState,
+        inout cc_ctx CcContext,
+        n_lhs ENodeId,
+        n_rhs ENodeId,
+    ) Result[ExprId, MetaError] {
+        let (prob, cert) = match cc_ctx.eg.certify_eq(n_lhs, n_rhs) {
+            Ok(p) => p
+            Err(ce) => return Err(MetaError.new(MetaTacticFailed, "grind cc: " ++ ce.format()))
+        }
+        match cert.verify(prob) {
+            Ok(_) => {}
+            Err(ce) => return Err(MetaError.new(MetaCertFailed, "grind EufCert failed: " ++ ce.format()))
+        }
+        var step_pfs List[ExprId] = []
+        for _, st in cert.steps {
+            let le = cc_ctx.node_exprs[st.lhs.raw()]
+            let re = cc_ctx.node_exprs[st.rhs.raw()]
+            let ty = self.mctx.infer_type_meta(ks, le)?
+            let u = self.mctx.ensure_sort_meta(ks, ty)?
+            let pf = match st.kind {
+                EufAssertEq => cc_ctx.assert_pfs[st.ref_a]
+                EufRefl => meta_mk_eq_refl(ks, u, ty, le)
+                EufSymm => meta_mk_eq_symm(ks, u, ty, re, le, step_pfs[st.ref_a])
+                EufTrans => {
+                    let mid = cc_ctx.node_exprs[cert.steps[st.ref_a].rhs.raw()]
+                    meta_mk_eq_trans(ks, u, ty, le, mid, re, step_pfs[st.ref_a], step_pfs[st.ref_b])
+                }
+                EufCongr => {
+                    let (hl, al) = ks.exprs.unwind_app(le)
+                    let (_, ar) = ks.exprs.unwind_app(re)
+                    var apfs List[ExprId] = []
+                    for _, ps in st.arg_steps { apfs.push(step_pfs[ps]) }
+                    self.mctx.mk_congr_nary(ks, hl, al, ar, apfs, ty, u)?
+                }
+            }
+            step_pfs.push(pf)
+        }
+        if step_pfs.len() == 0 {
+            return Err(MetaError.new(MetaTacticFailed, "grind cc: empty certificate"))
+        }
+        Ok(step_pfs[wrapping { step_pfs.len() - 1 }])
+    }
+
+    /// Builds `Eq.mp eq_pf h_pf : q` from `eq_pf : Eq Prop p q` and `h_pf : p` (0-axiom via `Eq.rec`).
+    pure fn grind_mk_prop_mp(
+        inout ks KernelState,
+        p ExprId,
+        q ExprId,
+        eq_pf ExprId,
+        h_pf ExprId,
+    ) ExprId {
+        let prop_e = ks.exprs.mk_sort(ks.levels.zero(), ks.levels)
+        let u1 = ks.levels.mk_nat(1)
+        let u0 = ks.levels.zero()
+        let x_fv = ks.lctx.push_decl(prop_e)
+        let x_e = ks.exprs.mk_fvar(x_fv)
+        meta_mk_eq_rec_app(ks, u1, u0, prop_e, p, x_fv, x_e, h_pf, q, eq_pf)
+    }
+
+    /// 100% 0-axiom E-graph congruence closure for `grind`:
+    ///   1. Direct equality `a = b`
+    ///   2. Prop congruence transport `a = b, h : P a ⊢ P b`
+    ///   3. Disequality contradiction `h_ne : a ≠ b` when `a == b` in E-graph
+    ///   4. Prop contradiction `h1 : P a, h2 : ¬ P b` when `P a == P b` in E-graph
+    ///   5. Boolean constructor contradiction `Bool.true == Bool.false` in E-graph
+    pub pure fn grind_cc_close(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let snap = self.save()
+        let res = self.grind_cc_close_inner(ks)
+        self.rollback_res(snap, res)
+    }
+
+    pure fn grind_cc_close_inner(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        let (_, decl, goal_ty0) = self.goal_ctx(ks)?
+        let goal_ty = self.mctx.instantiate_mvars(ks, goal_ty0)
+        var cc_ctx = CcContext.new()
+        var prop_hyps List[(ExprId, ExprId, ENodeId)] = []
+        var neg_hyps List[(ExprId, ExprId, ENodeId)] = []
+        var neq_hyps List[(ExprId, ENodeId, ENodeId)] = []
+        let not_nm = ks.names.intern_dotted("Not")
+        let ne_nm = ks.names.intern_dotted("Ne")
+        let false_nm = ks.names.intern_dotted("False")
+
+        for _, ld in decl.lctx.decls {
+            let hty = self.mctx.instantiate_mvars(ks, ld.ty)
+            let hfve = ks.exprs.mk_fvar(ld.fvar_id)
+            match self.mctx.extract_eq(ks, hty) {
+                Some((_, _, l, r)) => {
+                    let nl = cc_ctx.intern_expr(ks, l, 0)
+                    let nr = cc_ctx.intern_expr(ks, r, 0)
+                    discard cc_ctx.eg.assert_eq(nl, nr)
+                    cc_ctx.assert_pfs.push(hfve)
+                }
+                None => {}
+            }
+            let hw = self.mctx.whnf_meta_core(ks, hty, 0)
+            let (hh, hargs) = ks.exprs.unwind_app(hw)
+            let hhnd = ks.exprs.node(hh)
+            if hhnd.tag == Const {
+                let hnm = NameId.from(hhnd.a.as(Int))
+                if hnm == not_nm && hargs.len() == 1 {
+                    let inner = hargs[0]
+                    match self.mctx.extract_eq(ks, inner) {
+                        Some((_, _, l, r)) => {
+                            let nl = cc_ctx.intern_expr(ks, l, 0)
+                            let nr = cc_ctx.intern_expr(ks, r, 0)
+                            neq_hyps.push((hfve, nl, nr))
+                        }
+                        None => {
+                            let ni = cc_ctx.intern_expr(ks, inner, 0)
+                            neg_hyps.push((inner, hfve, ni))
+                        }
+                    }
+                    continue
+                }
+                if hnm == ne_nm && hargs.len() == 3 {
+                    let nl = cc_ctx.intern_expr(ks, hargs[1], 0)
+                    let nr = cc_ctx.intern_expr(ks, hargs[2], 0)
+                    neq_hyps.push((hfve, nl, nr))
+                    continue
+                }
+                if hnm == false_nm && hargs.len() == 0 {
+                    discard self.exfalso(ks)?
+                    return self.exact(ks, hfve)
+                }
+            }
+            // Also handle `P → False` as negation
+            let hw_nd = ks.exprs.node(hw)
+            if hw_nd.tag == ForallE {
+                let dom = ExprId.from(hw_nd.a.as(Int))
+                let bod = ExprId.from(hw_nd.b.as(Int))
+                let bnd = ks.exprs.node(bod)
+                if bnd.tag == Const && NameId.from(bnd.a.as(Int)) == false_nm {
+                    match self.mctx.extract_eq(ks, dom) {
+                        Some((_, _, l, r)) => {
+                            let nl = cc_ctx.intern_expr(ks, l, 0)
+                            let nr = cc_ctx.intern_expr(ks, r, 0)
+                            neq_hyps.push((hfve, nl, nr))
+                        }
+                        None => {
+                            let nd = cc_ctx.intern_expr(ks, dom, 0)
+                            neg_hyps.push((dom, hfve, nd))
+                        }
+                    }
+                    continue
+                }
+            }
+            // Record Prop hypotheses for congruence transport `P a ⊢ P b`
+            match self.mctx.ensure_sort_meta(ks, hty) {
+                Ok(hu) => {
+                    let hu_n = ks.levels.normalize(hu)
+                    if ks.levels.is_zero(hu_n) {
+                        let nh = cc_ctx.intern_expr(ks, hty, 0)
+                        prop_hyps.push((hty, hfve, nh))
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        // 1. Direct equality goal `lhs = rhs`
+        match self.mctx.extract_eq(ks, goal_ty) {
+            Some((_, _, lhs_g, rhs_g)) => {
+                let n_lhs = cc_ctx.intern_expr(ks, lhs_g, 0)
+                let n_rhs = cc_ctx.intern_expr(ks, rhs_g, 0)
+                match self.grind_reconstruct_euf(ks, cc_ctx, n_lhs, n_rhs) {
+                    Ok(pf) => return self.exact(ks, pf)
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+
+        // 2. Prop-congruence transport: `h : P_a` with `P_a == goal_ty` in E-graph
+        let n_goal = cc_ctx.intern_expr(ks, goal_ty, 0)
+        for _, ph in prop_hyps {
+            let (pty, hpf, np) = ph
+            match self.grind_reconstruct_euf(ks, cc_ctx, np, n_goal) {
+                Ok(eq_pf) => {
+                    let pf = TacticState.grind_mk_prop_mp(ks, pty, goal_ty, eq_pf, hpf)
+                    let snap_mp = self.save()
+                    if self.exact(ks, pf).is_ok() { return Ok(true) }
+                    self.restore(snap_mp)
+                }
+                Err(_) => {}
+            }
+        }
+
+        // 3. Disequality contradiction: `h_ne : a ≠ b` with `a == b` in E-graph
+        for _, nq in neq_hyps {
+            let (ne_pf, nl, nr) = nq
+            match self.grind_reconstruct_euf(ks, cc_ctx, nl, nr) {
+                Ok(eq_pf) => {
+                    let false_pf = ks.exprs.mk_app(ne_pf, eq_pf)
+                    let snap_ne = self.save()
+                    if self.exfalso(ks).is_ok() && self.exact(ks, false_pf).is_ok() {
+                        return Ok(true)
+                    }
+                    self.restore(snap_ne)
+                }
+                Err(_) => {}
+            }
+        }
+
+        // 4. Prop contradiction: `h1 : P_a`, `h2 : ¬ P_b` with `P_a == P_b` in E-graph
+        for _, ph in prop_hyps {
+            let (p_a, h_a, na) = ph
+            for _, nh in neg_hyps {
+                let (p_b, h_nb, nb) = nh
+                match self.grind_reconstruct_euf(ks, cc_ctx, na, nb) {
+                    Ok(eq_pf) => {
+                        let pb_pf = TacticState.grind_mk_prop_mp(ks, p_a, p_b, eq_pf, h_a)
+                        let false_pf = ks.exprs.mk_app(h_nb, pb_pf)
+                        let snap_pc = self.save()
+                        if self.exfalso(ks).is_ok() && self.exact(ks, false_pf).is_ok() {
+                            return Ok(true)
+                        }
+                        self.restore(snap_pc)
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // 5. Boolean constructor contradiction: `Bool.true == Bool.false` in E-graph
+        let btrue = ks.exprs.mk_const0(ks.wk.bool_true)
+        let bfalse = ks.exprs.mk_const0(ks.wk.bool_false)
+        let nt = cc_ctx.intern_expr(ks, btrue, 0)
+        let nf = cc_ctx.intern_expr(ks, bfalse, 0)
+        match self.grind_reconstruct_euf(ks, cc_ctx, nt, nf) {
+            Ok(eq_pf) => {
+                let ne_nm_b = ks.names.intern_dotted("Bool.true_ne_false")
+                if ks.env.has_decl(ne_nm_b) {
+                    let ne_c = ks.exprs.mk_const0(ne_nm_b)
+                    let false_pf = ks.exprs.mk_app(ne_c, eq_pf)
+                    let snap_bc = self.save()
+                    if self.exfalso(ks).is_ok() && self.exact(ks, false_pf).is_ok() {
+                        return Ok(true)
+                    }
+                    self.restore(snap_bc)
+                }
+            }
+            Err(_) => {}
+        }
+
+        Err(MetaError.new(MetaTacticFailed, "grind cc: no closure found"))
+    }
+
+    // =====================================================================
+    // 2. 0-Axiom Hypothesis Normalization (`And`, `Exists`, `Iff`, `Subtype`)
+    // =====================================================================
+
+    /// Decomposes single-branch structural hypotheses (`And`, `Exists`, `Iff`, `Subtype`)
+    /// into flat local hypotheses with 0 axioms. Returns number of hypotheses decomposed.
+    pub pure fn grind_norm_hyps(inout self, inout ks KernelState, max_steps Int) Int {
+        var steps = 0
+        var done_fvs List[FVarId] = []
+        while steps < max_steps && self.goals.len() > 0 {
+            let lctx = match self.goal_lctx() { Ok(lc) => lc Err(_) => break }
+            var found_fv Option[FVarId] = None
+            for _, ld in lctx.decls {
+                var seen = false
+                for _, df in done_fvs { if df == ld.fvar_id { seen = true; break } }
+                if seen { continue }
+                let hw = self.mctx.whnf_meta_core(ks, ld.ty, 0)
+                let (hd, _) = ks.exprs.unwind_app(hw)
+                let hnd = ks.exprs.node(hd)
+                if hnd.tag == Const {
+                    let hns = ks.names.format(NameId.from(hnd.a.as(Int)))
+                    if hns.match("And" | "Exists" | "Iff" | "Subtype" | "False") {
+                        found_fv = Some(ld.fvar_id)
+                        break
+                    }
+                }
+            }
+            match found_fv {
+                Some(fv) => {
+                    done_fvs.push(fv)
+                    let snap = self.save()
+                    match self.cases(ks, fv) {
+                        Ok(n_br) => {
+                            if n_br <= 1 {
+                                steps = wrapping { steps + 1 }
+                            } else {
+                                self.restore(snap)
+                            }
+                        }
+                        Err(_) => self.restore(snap)
+                    }
+                }
+                None => break
+            }
+        }
+        steps
+    }
+
+    // =====================================================================
+    // 3. Bounded 0-Axiom Forward Instantiation (Implications, `∀`, `Injective`)
+    // =====================================================================
+
+    pure fn grind_collect_subterms_rec(
+        self,
+        ks KernelState,
+        e ExprId,
+        inout out List[ExprId],
+        depth Int,
+    ) {
+        if depth > 16 || out.len() >= 96 { return }
+        if !ks.exprs.has_loose_bvars(e) {
+            var dup = false
+            for _, ex in out { if ex == e { dup = true; break } }
+            if !dup { out.push(e) }
+        }
+        let nd = ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            App => {
+                self.grind_collect_subterms_rec(ks, ExprId.from(nd.a.as(Int)), out, d1)
+                self.grind_collect_subterms_rec(ks, ExprId.from(nd.b.as(Int)), out, d1)
+            }
+            Proj => self.grind_collect_subterms_rec(ks, ExprId.from(nd.a.as(Int)), out, d1)
+            BVar | FVar | Sort | Const | Lam | ForallE | LetE | NatVal | StrVal => {}
+        }
+    }
+
+    /// Bounded forward instantiation of local implications (`h : A → B` when `ha : A`),
+    /// `Function.Injective f` hypotheses (`h : f a = f b → a = b`), and 1-var `∀ x : T, P x`
+    /// hypotheses against terms of type `T` present in the goal/local context (0 axioms!).
+    pub pure fn grind_instantiate_foralls(inout self, inout ks KernelState, max_new Int) Int {
+        if self.goals.len() == 0 { return 0 }
+        // @allow(silent_err_swallow: speculative grind instantiation returns 0 when goal is absent)
+        let lctx0 = match self.goal_lctx() { Ok(lc) => lc Err(_) => return 0 }
+        // @allow(silent_err_swallow: speculative grind instantiation returns 0 when target is absent)
+        let goal_ty = match self.goal_target(ks) { Ok(t) => t Err(_) => return 0 }
+
+        var all_terms List[ExprId] = []
+        self.grind_collect_subterms_rec(ks, goal_ty, all_terms, 0)
+        for _, ld in lctx0.decls {
+            let fve = ks.exprs.mk_fvar(ld.fvar_id)
+            var dup = false
+            for _, ex in all_terms { if ex == fve { dup = true; break } }
+            if !dup { all_terms.push(fve) }
+            self.grind_collect_subterms_rec(ks, ld.ty, all_terms, 0)
+        }
+
+        // Cache inferred types of candidate terms (ignoring terms whose type fails)
+        var cand_es List[ExprId] = []
+        var cand_tys List[ExprId] = []
+        for _, te in all_terms {
+            match self.mctx.infer_type_meta(ks, te) {
+                Ok(ty) => {
+                    cand_es.push(te)
+                    cand_tys.push(self.mctx.instantiate_mvars(ks, ty))
+                }
+                Err(_) => {}
+            }
+        }
+
+        var existing_tys List[ExprId] = []
+        for _, ld in lctx0.decls {
+            existing_tys.push(self.mctx.instantiate_mvars(ks, ld.ty))
+        }
+
+        var added = 0
+        for _, ld in lctx0.decls {
+            if added >= max_new || self.goals.len() == 0 { break }
+            let h_fve = ks.exprs.mk_fvar(ld.fvar_id)
+            // Unfold transparent definitions like `Function.Injective`!
+            let hw = self.mctx.whnf_meta(ks, ld.ty)
+            if ks.exprs.node(hw).tag != ForallE { continue }
+
+            // Try matching against every local hypothesis `hl` (modus ponens / multi-implicit `Injective`!)
+            for _, hl in lctx0.decls {
+                if added >= max_new { break }
+                if hl.fvar_id == ld.fvar_id || ks.exprs.has_mvar(hl.ty) { continue }
+                let snap = self.save()
+                var cur_e = h_fve
+                var cur_ty = hw
+                var mvs List[MVarId] = []
+                var matched = false
+                var step = 0
+                while step < 8 {
+                    cur_ty = self.mctx.whnf_meta_core(ks, cur_ty, 0)
+                    let nd = ks.exprs.node(cur_ty)
+                    if nd.tag != ForallE { break }
+                    let dom = ExprId.from(nd.a.as(Int))
+                    let bod = ExprId.from(nd.b.as(Int))
+                    let bi = ks.exprs.binder_info(cur_ty)
+                    if bi == Default {
+                        var u = Unifier.default()
+                        if u.try_def_eq_meta(self.mctx, ks, hl.ty, dom) {
+                            let hle = ks.exprs.mk_fvar(hl.fvar_id)
+                            cur_e = ks.exprs.mk_app(cur_e, hle)
+                            cur_ty = ks.exprs.instantiate1(bod, hle)
+                            matched = true
+                            break
+                        }
+                    }
+                    let (mid, me) = self.mctx.mk_mvar(ks, NameId.from(nd.c.as(Int)), lctx0, dom)
+                    mvs.push(mid)
+                    cur_e = ks.exprs.mk_app(cur_e, me)
+                    cur_ty = ks.exprs.instantiate1(bod, me)
+                    step = wrapping { step + 1 }
+                }
+                if matched {
+                    var all_assigned = true
+                    for _, m in mvs {
+                        if !self.mctx.is_mvar_assigned(m) {
+                            all_assigned = false
+                            break
+                        }
+                    }
+                    if all_assigned {
+                        let pf = self.mctx.instantiate_mvars(ks, cur_e)
+                        let res_ty = self.mctx.instantiate_mvars(ks, cur_ty)
+                        var already = false
+                        for _, et in existing_tys {
+                            if expr_eq_cached(ks, et, res_ty) {
+                                already = true
+                                break
+                            }
+                        }
+                        if !already {
+                            let nm = "_gi_" ++ text.from_int(added)
+                            if self.have_stmt(ks, nm, res_ty).is_ok() && self.exact(ks, pf).is_ok() {
+                                existing_tys.push(res_ty)
+                                added = wrapping { added + 1 }
+                                continue
+                            }
+                        }
+                    }
+                }
+                self.restore(snap)
+            }
+
+            // Also try direct 1-step instantiation of `∀ (x : T), P x` on ground/local terms of type `T`
+            if added < max_new {
+                let nd1 = ks.exprs.node(hw)
+                let dom1 = ExprId.from(nd1.a.as(Int))
+                let bod1 = ExprId.from(nd1.b.as(Int))
+                let dom1_u = match self.mctx.ensure_sort_meta(ks, dom1) {
+                    Ok(u) => ks.levels.normalize(u)
+                    Err(_) => ks.levels.zero()
+                }
+                // Only instantiate non-Prop value domains (e.g. `Nat`, `Int`, `α`) whose body is not deeply nested
+                let bod1_nd = ks.exprs.node(bod1)
+                let deep_nested = bod1_nd.tag == ForallE && ks.exprs.node(ExprId.from(bod1_nd.b.as(Int))).tag == ForallE
+                if !ks.levels.is_zero(dom1_u) && !deep_nested {
+                    var inst_for_this = 0
+                    for ci, ce in cand_es {
+                        if added >= max_new || inst_for_this >= 3 { break }
+                        if ks.exprs.has_mvar(ce) || ks.exprs.has_mvar(cand_tys[ci]) { continue }
+                        if expr_eq_cached(ks, cand_tys[ci], dom1) {
+                            let res_ty = ks.exprs.instantiate1(bod1, ce)
+                            var already = false
+                            for _, et in existing_tys {
+                                if expr_eq_cached(ks, et, res_ty) {
+                                    already = true
+                                    break
+                                }
+                            }
+                            if !already {
+                                let pf = ks.exprs.mk_app(h_fve, ce)
+                                let nm = "_gf_" ++ text.from_int(added)
+                                let snap_f = self.save()
+                                if self.have_stmt(ks, nm, res_ty).is_ok() && self.exact(ks, pf).is_ok() {
+                                    existing_tys.push(res_ty)
+                                    added = wrapping { added + 1 }
+                                    inst_for_this = wrapping { inst_for_this + 1 }
+                                } else {
+                                    self.restore(snap_f)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        added
+    }
+
+    // =====================================================================
+    // 4. Nelson-Oppen EUF + LIA Shared Arithmetic Term-Pair Collector
+    // =====================================================================
+
+    /// Collects pairs `(a, b)` of distinct `Nat` or `Int` expressions appearing at the same
+    /// argument index of the same uninterpreted function head `f` across the goal and hyps
+    /// (e.g. `g (a + b - a)` and `g b` yields `(a + b - a, b, Nat)`!).
+    pub pure fn grind_collect_arith_pairs(
+        self,
+        inout ks KernelState,
+    ) List[(ExprId, ExprId, ExprId)] {
+        if self.goals.len() == 0 { return [] }
+        // @allow(silent_err_swallow: speculative Nelson-Oppen term collector returns empty when goal absent)
+        let lctx = match self.goal_lctx() { Ok(lc) => lc Err(_) => return [] }
+        // @allow(silent_err_swallow: speculative Nelson-Oppen term collector returns empty when target absent)
+        let goal_ty = match self.goal_target(ks) { Ok(t) => t Err(_) => return [] }
+        var terms List[ExprId] = []
+        self.grind_collect_subterms_rec(ks, goal_ty, terms, 0)
+        for _, ld in lctx.decls {
+            self.grind_collect_subterms_rec(ks, ld.ty, terms, 0)
+        }
+        let nat_nm = ks.wk.nat
+        let int_nm = ks.names.intern_dotted("Int")
+        var app_heads List[ExprId] = []
+        var app_args List[List[ExprId]] = []
+        for _, tm in terms {
+            if ks.exprs.node(tm).tag == App {
+                let (h, args) = ks.exprs.unwind_app(tm)
+                let hnd = ks.exprs.node(h)
+                // Skip `Eq`, `Not`, `And`, `Or`, `LE`, `LT`
+                if hnd.tag == Const {
+                    let hs = ks.names.format(NameId.from(hnd.a.as(Int)))
+                    if hs.match("Eq" | "Not" | "And" | "Or" | "Iff" | "Nat.le" | "Nat.lt" | "Int.le" | "Int.lt") {
+                        continue
+                    }
+                }
+                app_heads.push(h)
+                app_args.push(args)
+            }
+        }
+        var pairs List[(ExprId, ExprId, ExprId)] = []
+        var i = 0
+        while i < app_heads.len() && pairs.len() < 16 {
+            var j = wrapping { i + 1 }
+            while j < app_heads.len() && pairs.len() < 16 {
+                if app_heads[i] == app_heads[j] && app_args[i].len() == app_args[j].len() {
+                    for k, a in app_args[i] {
+                        let b = app_args[j][k]
+                        if a != b && !expr_eq_cached(ks, a, b) {
+                            match self.mctx.infer_type_meta(ks, a) {
+                                Ok(aty) => {
+                                    let aw = self.mctx.whnf_meta(ks, aty)
+                                    let and = ks.exprs.node(aw)
+                                    if and.tag == Const {
+                                        let anm = NameId.from(and.a.as(Int))
+                                        if anm == nat_nm || anm == int_nm {
+                                            var dup = false
+                                            for _, ex in pairs {
+                                                if (ex.0 == a && ex.1 == b) || (ex.0 == b && ex.1 == a) {
+                                                    dup = true
+                                                    break
+                                                }
+                                            }
+                                            if !dup { pairs.push((a, b, aw)) }
+                                        }
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+                j = wrapping { j + 1 }
+            }
+            i = wrapping { i + 1 }
+        }
+        pairs
+    }
+
+    // =====================================================================
+    // 5. 0-Axiom Kernel-Proved Preorder / Order Transitive Closure Solver
+    // =====================================================================
+
+    /// Extracts `(u, alpha, a, b, is_strict)` from `LE.le` / `LT.lt` / `GE.ge` / `GT.gt`.
+    pure fn grind_extract_ord_rel(
+        self,
+        inout ks KernelState,
+        e0 ExprId,
+    ) Option[(LevelId, ExprId, ExprId, ExprId, Bool)] {
+        let ew = self.mctx.whnf_meta_core(ks, e0, 0)
+        let (h, args) = ks.exprs.unwind_app(ew)
+        let hnd = ks.exprs.node(h)
+        if hnd.tag != Const || args.len() != 4 { return None }
+        let hs = ks.names.format(NameId.from(hnd.a.as(Int)))
+        let is_le = hs == "LE.le"
+        let is_lt = hs == "LT.lt"
+        let is_ge = hs == "GE.ge"
+        let is_gt = hs == "GT.gt"
+        if !is_le && !is_lt && !is_ge && !is_gt { return None }
+        let us = ks.exprs.const_levels(h)
+        let u = if us.len() > 0 { us[0] } else { ks.levels.zero() }
+        let a = if is_ge || is_gt { args[3] } else { args[2] }
+        let b = if is_ge || is_gt { args[2] } else { args[3] }
+        Some((u, args[0], a, b, is_lt || is_gt))
+    }
+
+    /// Finds a `Std.IsPreorder α` witness (either directly, or via `IsPartialOrder` / `IsLinearOrder`)
+    /// and a `Std.LawfulOrderLT α` witness in `lctx`.
+    pure fn grind_find_order_insts(
+        self,
+        inout ks KernelState,
+        lctx MetaLocalCtx,
+        alpha ExprId,
+    ) (Option[(LevelId, ExprId, ExprId)], Option[(LevelId, ExprId, ExprId, ExprId)]) {
+        var pre_opt Option[(LevelId, ExprId, ExprId)] = None
+        var llt_opt Option[(LevelId, ExprId, ExprId, ExprId)] = None
+        for _, ld in lctx.decls {
+            let ty = self.mctx.whnf_meta_core(ks, ld.ty, 0)
+            let (h, args) = ks.exprs.unwind_app(ty)
+            let hnd = ks.exprs.node(h)
+            if hnd.tag != Const { continue }
+            let hs = ks.names.format(NameId.from(hnd.a.as(Int)))
+            let us = ks.exprs.const_levels(h)
+            let u = if us.len() > 0 { us[0] } else { ks.levels.zero() }
+            let fve = ks.exprs.mk_fvar(ld.fvar_id)
+            if hs == "Std.IsPreorder" && args.len() == 2 && expr_eq_cached(ks, args[0], alpha) {
+                pre_opt = Some((u, args[1], fve))
+            } else if hs == "Std.IsPartialOrder" && args.len() == 2 && expr_eq_cached(ks, args[0], alpha) {
+                let to_p = ks.exprs.mk_const(ks.names.intern_dotted("Std.IsPartialOrder.toIsPreorder"), [u], ks.levels)
+                let pe = ks.exprs.mk_apps(to_p, [alpha, args[1], fve])
+                pre_opt = Some((u, args[1], pe))
+            } else if hs == "Std.IsLinearOrder" && args.len() == 2 && expr_eq_cached(ks, args[0], alpha) {
+                let to_p = ks.exprs.mk_const(ks.names.intern_dotted("Std.IsLinearOrder.toIsPreorder"), [u], ks.levels)
+                let pe = ks.exprs.mk_apps(to_p, [alpha, args[1], fve])
+                pre_opt = Some((u, args[1], pe))
+            } else if hs == "Std.LawfulOrderLT" && args.len() == 3 && expr_eq_cached(ks, args[0], alpha) {
+                llt_opt = Some((u, args[1], args[2], fve))
+            }
+        }
+        (pre_opt, llt_opt)
+    }
+
+    /// BFS shortest-path proof builder for `src ≤ dst` using 0-axiom `Std.IsPreorder.le_refl` / `le_trans`.
+    pure fn grind_order_bfs_le(
+        inout ks KernelState,
+        u LevelId,
+        alpha ExprId,
+        inst_le ExprId,
+        inst_pre ExprId,
+        edges List[(ExprId, ExprId, ExprId)],
+        src ExprId,
+        dst ExprId,
+    ) Option[ExprId] {
+        if expr_eq_cached(ks, src, dst) {
+            let r_c = ks.exprs.mk_const(ks.names.intern_dotted("Std.IsPreorder.le_refl"), [u], ks.levels)
+            return Some(ks.exprs.mk_apps(r_c, [alpha, inst_le, inst_pre, src]))
+        }
+        var vis List[ExprId] = [src]
+        var pfs List[ExprId] = [ExprId.from(0)]
+        var q = 0
+        let tr_c = ks.exprs.mk_const(ks.names.intern_dotted("Std.IsPreorder.le_trans"), [u], ks.levels)
+        while q < vis.len() && vis.len() < 48 {
+            let cur = vis[q]
+            let cur_pf = pfs[q]
+            for _, ed in edges {
+                let (ea, eb, epf) = ed
+                if expr_eq_cached(ks, ea, cur) {
+                    let next_pf = if q == 0 {
+                        epf
+                    } else {
+                        ks.exprs.mk_apps(tr_c, [alpha, inst_le, inst_pre, src, cur, eb, cur_pf, epf])
+                    }
+                    if expr_eq_cached(ks, eb, dst) { return Some(next_pf) }
+                    var seen = false
+                    for _, v in vis { if expr_eq_cached(ks, v, eb) { seen = true; break } }
+                    if !seen {
+                        vis.push(eb)
+                        pfs.push(next_pf)
+                    }
+                }
+            }
+            q = wrapping { q + 1 }
+        }
+        None
+    }
+
+    /// 0-axiom kernel-checked generic Preorder / Order solver (`Std.IsPreorder` + `Std.LawfulOrderLT`).
+    /// Proves chains `a ≤ b → b ≤ c → a ≤ c` and refutes cycles `a ≤ b → b ≤ c → c < a → False` or `b < b → False`.
+    pub pure fn grind_order_close(inout self, inout ks KernelState) Result[Bool, MetaError] {
+        if self.goals.len() == 0 { return Err(MetaError.new(MetaTacticFailed, "grind_order: no goals")) }
+        let lctx = self.goal_lctx()?
+        let goal_ty = self.goal_target(ks)?
+        // Collect candidate ordered types `α` from `Std.IsPreorder` / `IsPartialOrder` / `IsLinearOrder` hyps
+        var alphas List[ExprId] = []
+        for _, ld in lctx.decls {
+            let ty = self.mctx.whnf_meta_core(ks, ld.ty, 0)
+            let (h, args) = ks.exprs.unwind_app(ty)
+            let hnd = ks.exprs.node(h)
+            if hnd.tag == Const && args.len() >= 2 {
+                let hs = ks.names.format(NameId.from(hnd.a.as(Int)))
+                if hs.match("Std.IsPreorder" | "Std.IsPartialOrder" | "Std.IsLinearOrder") {
+                    var dup = false
+                    for _, al in alphas { if expr_eq_cached(ks, al, args[0]) { dup = true; break } }
+                    if !dup { alphas.push(args[0]) }
+                }
+            }
+        }
+        if alphas.len() == 0 { return Err(MetaError.new(MetaTacticFailed, "grind_order: no preorder")) }
+        let iff_mp = ks.exprs.mk_const0(ks.names.intern_dotted("Iff.mp"))
+        let and_l = ks.exprs.mk_const0(ks.names.intern_dotted("And.left"))
+        let and_r = ks.exprs.mk_const0(ks.names.intern_dotted("And.right"))
+        let not_c = ks.exprs.mk_const0(ks.names.intern_dotted("Not"))
+        let and_c = ks.exprs.mk_const0(ks.names.intern_dotted("And"))
+        let lt_iff_nm = ks.names.intern_dotted("Std.LawfulOrderLT.lt_iff")
+        let le_nm = ks.names.intern_dotted("LE.le")
+        let lt_nm = ks.names.intern_dotted("LT.lt")
+        for _, alpha in alphas {
+            let (pre_opt, llt_opt) = self.grind_find_order_insts(ks, lctx, alpha)
+            let (u, inst_le, inst_pre) = match pre_opt { Some(p) => p None => continue }
+            var le_edges List[(ExprId, ExprId, ExprId)] = []
+            var nle_edges List[(ExprId, ExprId, ExprId)] = []
+            let le_c = ks.exprs.mk_const(le_nm, [u], ks.levels)
+            for _, ld in lctx.decls {
+                let hfve = ks.exprs.mk_fvar(ld.fvar_id)
+                match self.grind_extract_ord_rel(ks, ld.ty) {
+                    Some((_, r_al, a, b, is_strict)) => {
+                        if expr_eq_cached(ks, r_al, alpha) {
+                            if !is_strict {
+                                le_edges.push((a, b, hfve))
+                            } else {
+                                match llt_opt {
+                                    Some((ul, inst_lt, inst_le_l, inst_llt)) => {
+                                        let lt_c = ks.exprs.mk_const(lt_nm, [ul], ks.levels)
+                                        let lt_ab = ks.exprs.mk_apps(lt_c, [alpha, inst_lt, a, b])
+                                        let le_ab = ks.exprs.mk_apps(le_c, [alpha, inst_le_l, a, b])
+                                        let le_ba = ks.exprs.mk_apps(le_c, [alpha, inst_le_l, b, a])
+                                        let nle_ba = ks.exprs.mk_app(not_c, le_ba)
+                                        let rhs_and = ks.exprs.mk_apps(and_c, [le_ab, nle_ba])
+                                        let li_c = ks.exprs.mk_const(lt_iff_nm, [ul], ks.levels)
+                                        let iff_pf = ks.exprs.mk_apps(li_c, [alpha, inst_lt, inst_le_l, inst_llt, a, b])
+                                        let and_pf = ks.exprs.mk_apps(iff_mp, [lt_ab, rhs_and, iff_pf, hfve])
+                                        let pf_le = ks.exprs.mk_apps(and_l, [le_ab, nle_ba, and_pf])
+                                        let pf_nle = ks.exprs.mk_apps(and_r, [le_ab, nle_ba, and_pf])
+                                        le_edges.push((a, b, pf_le))
+                                        nle_edges.push((b, a, pf_nle))
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let hty_w = self.mctx.whnf_meta_core(ks, ld.ty, 0)
+                        let (nh_hd, nh_args) = ks.exprs.unwind_app(hty_w)
+                        let nh_nd = ks.exprs.node(nh_hd)
+                        var neg_inner Option[ExprId] = None
+                        if nh_nd.tag == Const && nh_args.len() == 1
+                            && ks.names.format(NameId.from(nh_nd.a.as(Int))) == "Not"
+                        {
+                            neg_inner = Some(nh_args[0])
+                        } else if nh_nd.tag == ForallE {
+                            let b_nd = ks.exprs.node(ExprId.from(nh_nd.b.as(Int)))
+                            if b_nd.tag == Const && ks.names.format(NameId.from(b_nd.a.as(Int))) == "False" {
+                                neg_inner = Some(ExprId.from(nh_nd.a.as(Int)))
+                            }
+                        }
+                        match neg_inner {
+                            Some(inner) => match self.grind_extract_ord_rel(ks, inner) {
+                                Some((_, r_al, a, b, is_strict)) => {
+                                    if !is_strict && expr_eq_cached(ks, r_al, alpha) {
+                                        nle_edges.push((a, b, hfve))
+                                    }
+                                }
+                                None => {}
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            // 1. Direct `a ≤ b` goal
+            match self.grind_extract_ord_rel(ks, goal_ty) {
+                Some((_, g_al, ga, gb, is_strict)) => {
+                    if !is_strict && expr_eq_cached(ks, g_al, alpha) {
+                        match TacticState.grind_order_bfs_le(ks, u, alpha, inst_le, inst_pre, le_edges, ga, gb) {
+                            Some(pf) => {
+                                let snap_g = self.save()
+                                if self.exact(ks, pf).is_ok() { return Ok(true) }
+                                self.restore(snap_g)
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+            // 2. Contradiction: `¬ (u ≤ v)` with BFS path `u ≤* v`
+            for _, ne in nle_edges {
+                let (nu, nv, npf) = ne
+                match TacticState.grind_order_bfs_le(ks, u, alpha, inst_le, inst_pre, le_edges, nu, nv) {
+                    Some(le_pf) => {
+                        let false_pf = ks.exprs.mk_app(npf, le_pf)
+                        let snap_c = self.save()
+                        if self.exfalso(ks).is_ok() && self.exact(ks, false_pf).is_ok() {
+                            return Ok(true)
+                        }
+                        self.restore(snap_c)
+                    }
+                    None => {}
+                }
+            }
+        }
+        Err(MetaError.new(MetaTacticFailed, "grind_order: failed"))
+    }
+}

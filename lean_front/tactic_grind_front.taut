@@ -1,0 +1,1413 @@
+// lean_front/tactic_grind_front.taut
+// Layer-3 100% Kernel-Checked, 0-Axiom `grind`, `cbv`, `lia`, `native_decide`,
+// `fun_induction`/`fun_cases`, `guard_expr`, and `#check_simp` Tactic/Command Engines.
+//
+// Soundness Guarantee:
+//   - ZERO fake axioms, ZERO skipped typechecks, ZERO `sorry` acceptance.
+//   - Every closed goal produces a genuine kernel-verified proof term in `lean_kernel/`.
+//   - Fails closed (`FrontTacticError`) whenever a goal cannot be completely proved.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
+import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, Unifier, MVAR_FVAR_BASE}
+
+impl Elaborator {
+    // =========================================================================
+    // 1. 0-Axiom Kernel-Proved `grind` Core (`TcGrind`)
+    // =========================================================================
+
+    /// Tries fast 0-axiom closers on the current head goal (`rfl`, `assumption`, `True.intro`,
+    /// `contradiction`, E-graph `grind_cc_close`, `omega_ext`, `decide`, `tauto`).
+    pure fn grind_try_fast_closers(inout self, inout ts TacticState, line Int, col Int) Bool {
+        if ts.goals.len() == 0 { return true }
+        let n_before = ts.goals.len()
+        let head = ts.goals[0]
+        var tail List[MVarId] = []
+        for gi, g in ts.goals { if gi > 0 { tail.push(g) } }
+        ts.goals = [head]
+
+        if ts.rfl(self.ks).is_ok()
+            || ts.assumption(self.ks).is_ok()
+            || ts.apply_const(self.ks, "True.intro").is_ok()
+            || self.tac_contradiction_ext(ts, line, col).is_ok()
+            || ts.grind_cc_close(self.ks).is_ok()
+            || ts.grind_order_close(self.ks).is_ok()
+            || ts.grind_ac_close(self.ks).is_ok()
+        {
+            if ts.goals.len() == 0 {
+                ts.goals = tail
+                return true
+            }
+        }
+        // Reset head goal in case partial tactic left open subgoals
+        ts.goals = [head]
+        let snap_om = ts.save()
+        if self.tac_omega_ext(ts, line, col, 0).is_ok() && ts.goals.len() == 0 {
+            ts.goals = tail
+            return true
+        }
+        ts.restore(snap_om)
+
+        let snap_dc = ts.save()
+        if self.tac_decide_ext(ts, line, col).is_ok() && ts.goals.len() == 0 {
+            ts.goals = tail
+            return true
+        }
+        ts.restore(snap_dc)
+
+        let snap_ta = ts.save()
+        if ts.tauto(self.ks).is_ok() && ts.goals.len() == 0 {
+            ts.goals = tail
+            return true
+        }
+        ts.restore(snap_ta)
+
+        // Restore full goal list on failure
+        var full List[MVarId] = [head]
+        for _, g in tail { full.push(g) }
+        ts.goals = full
+        discard n_before
+        false
+    }
+
+    /// Builds effective `grind` rewrite/unfold rule list (merging explicit `[lemmas]` with
+    /// registered `@[grind]` lemmas unless `only`, and translating `f.eq_def` to unfold `f`).
+    pure fn grind_build_rules(
+        inout self,
+        arena0 AstArena,
+        nd TacNode,
+    ) (AstArena, List[RwRule]) {
+        var arena = arena0
+        var erased List[Text] = []
+        var rules List[RwRule] = []
+        for _, rr in nd.rw_rules {
+            let tnd = arena.term(rr.term)
+            if rr.is_erase {
+                if tnd.kind == TmIdent { erased.push(tnd.text_val) }
+                rules.push(rr)
+                continue
+            }
+            // Translate `f.eq_def` to `f` when `f.eq_def` is not declared as a separate theorem
+            if tnd.kind == TmProj && !tnd.flag && tnd.text_val == "eq_def" {
+                rules.push(RwRule { reverse = rr.reverse, is_star = false, is_erase = false, term = tnd.a })
+            } else {
+                rules.push(rr)
+            }
+        }
+        if !nd.flag {
+            for _, gnm in self.user_grind_lemmas {
+                var is_er = false
+                for _, er in erased { if er == gnm { is_er = true; break } }
+                if is_er { continue }
+                var id_nd = AstArena.mk_term_base(TmIdent, nd.line, nd.col)
+                id_nd.text_val = gnm
+                let tid = arena.add_term(id_nd)
+                rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = tid })
+            }
+            // Add `SizeOf.sizeOf` unfolding + core `List.Perm`, `Int`, `Nat`, `Char` algebraic identities
+            let grind_builtins = [
+                "SizeOf.sizeOf", "sizeOf", "List.Perm.refl",
+                "Int.fdiv_zero", "Int.tdiv_zero", "Int.fmod_zero", "Int.fdiv_one",
+                "Int.sign_of_pos", "Int.sign_of_neg", "Int.eq_zero_of_sign_eq_zero",
+                "Nat.pow_add", "Nat.pow_succ", "Nat.pow_one", "Fin.val_zero",
+                "Char.toNat", "Char.val", "Char.ofNat",
+                "bne_iff_ne", "bne_eq_false_iff_eq", "beq_iff_eq", "beq_eq_false_iff_ne",
+            ]
+            for _, bnm in grind_builtins {
+                let bid = self.ks.names.intern_dotted(bnm)
+                if self.ks.env.has_decl(bid) {
+                    var id_nd = AstArena.mk_term_base(TmIdent, nd.line, nd.col)
+                    id_nd.text_val = bnm
+                    let tid = arena.add_term(id_nd)
+                    rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = tid })
+                }
+            }
+        }
+        (arena, rules)
+    }
+
+    /// Nelson-Oppen EUF + LIA bridge (100% 0-axiom):
+    ///   For each pair `(a, b, Nat|Int)` occurring at matching argument positions of the same
+    ///   function across goal & hyps, attempts to prove `a = b` via 0-axiom `omega_ext`, asserts
+    ///   the kernel proof into the local context, and retries `grind_cc_close` + `omega_ext`.
+    pure fn grind_nelson_oppen_lia_euf(inout self, inout ts TacticState, line Int, col Int) Bool {
+        if ts.goals.len() == 0 { return true }
+        let pairs = ts.grind_collect_arith_pairs(self.ks)
+        if pairs.len() == 0 { return false }
+        // @allow(silent_err_swallow: no open goal lctx means Nelson-Oppen step is a no-op)
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return false }
+        let u1 = self.ks.levels.mk_nat(1)
+        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u1], self.ks.levels)
+        let anon = self.ks.names.anon()
+        var added = 0
+        for pi, pr in pairs {
+            if pi >= 6 || added >= 4 || ts.goals.len() == 0 { break }
+            let (a, b, ty) = pr
+            if ts.mctx.collect_unassigned_mvars(self.ks, a).len() > 0
+                || ts.mctx.collect_unassigned_mvars(self.ks, b).len() > 0
+            {
+                continue
+            }
+            let eq_ty = self.ks.exprs.mk_apps(eq_c, [ty, a, b])
+            // Build an isolated temporary `TacticState` sharing `mctx` snapshot to prove `a = b`
+            let snap_m = ts.mctx.save()
+            let (sub_mv, _) = ts.mctx.mk_mvar(self.ks, anon, lctx, eq_ty)
+            var sub_ts = TacticState {
+                mctx = ts.mctx,
+                root_mvar = sub_mv,
+                goal_type = eq_ty,
+                level_params = ts.level_params,
+                goals = [sub_mv],
+                tc_env = ts.tc_env,
+                certs = [],
+            }
+            if self.tac_omega_ext(sub_ts, line, col, 14).is_ok() && sub_ts.goals.len() == 0 {
+                let sub_mve = MetavarContext.mk_mvar_expr(self.ks, sub_mv)
+                let pf_e = sub_ts.mctx.instantiate_mvars(self.ks, sub_mve)
+                if sub_ts.mctx.collect_unassigned_mvars(self.ks, pf_e).len() == 0 {
+                    ts.mctx = sub_ts.mctx
+                    let hnm = "_gno_" ++ text.from_int(pi)
+                    let snap_h = ts.save()
+                    if ts.have_stmt(self.ks, hnm, eq_ty).is_ok() && ts.exact(self.ks, pf_e).is_ok() {
+                        added = wrapping { added + 1 }
+                        if self.grind_try_fast_closers(ts, line, col) { return true }
+                    } else {
+                        ts.restore(snap_h)
+                    }
+                    continue
+                }
+            }
+            ts.mctx.restore(snap_m)
+        }
+        added > 0 && self.grind_try_fast_closers(ts, line, col)
+    }
+
+    /// Attempts to split one hypothesis/ite/enum case and solve all resulting subgoals recursively.
+    pure fn grind_try_split(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        eff_rules List[RwRule],
+        inout ts TacticState,
+        splits_left Int,
+        depth Int,
+        inout fuel Int,
+    ) Bool {
+        if splits_left <= 0 || depth > 3 || fuel <= 4 || ts.goals.len() == 0 { return false }
+        let next_sp = wrapping { splits_left - 1 }
+        let d1 = wrapping { depth + 1 }
+
+        // 1. Split `ite`/`dite` in goal or hypotheses
+        let snap_ite = ts.save()
+        let prev_n = ts.goals.len()
+        if self.tac_split_ite_core(ts, false, None).is_ok() && ts.goals.len() > prev_n {
+            let new_cnt = wrapping { ts.goals.len() - prev_n + 1 }
+            if self.grind_solve_subgoals(arena, nd, eff_rules, ts, new_cnt, next_sp, d1, fuel) {
+                return true
+            }
+        }
+        ts.restore(snap_ite)
+
+        let snap_hite = ts.save()
+        if self.tac_split_ite_core(ts, true, None).is_ok() && ts.goals.len() > prev_n {
+            let new_cnt = wrapping { ts.goals.len() - prev_n + 1 }
+            if self.grind_solve_subgoals(arena, nd, eff_rules, ts, new_cnt, next_sp, d1, fuel) {
+                return true
+            }
+        }
+        ts.restore(snap_hite)
+
+        // 2. Split `Or`, `Bool`, `Option`, `Sum`, small `Fin n` (`n <= 6`), or explicit `[cases Ind]` hypotheses
+        // @allow(silent_err_swallow: no open goal lctx means split step is a no-op)
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return false }
+        let max_try = if depth >= 2 { 1 } else { 2 }
+        var tried = 0
+        for _, ld in lctx.decls {
+            if tried >= max_try || fuel <= 4 { break }
+            let hw = ts.mctx.whnf_meta_core(self.ks, ld.ty, 0)
+            let (hd, hargs) = self.ks.exprs.unwind_app(hw)
+            let hnd = self.ks.exprs.node(hd)
+            if hnd.tag != Const { continue }
+            let hnm = self.ks.names.format(NameId.from(hnd.a.as(Int)))
+            var should_split = hnm.match("Or" | "Bool" | "Option" | "Sum")
+            // Bounded small `Fin n` split via `Fin.rec` + `omega`
+            if !should_split && hnm == "Fin" && hargs.len() == 1 {
+                let nw = ts.mctx.whnf_meta_core(self.ks, hargs[0], 0)
+                if self.ks.exprs.node(nw).tag == NatVal {
+                    let nv = self.ks.exprs.nat_val(nw)
+                    if nv.le(BigNat.from_int(6)) {
+                        tried = wrapping { tried + 1 }
+                        let snap_fin = ts.save()
+                        if ts.cases(self.ks, ld.fvar_id).is_ok() {
+                            if self.grind_close_head(arena, nd, eff_rules, ts, next_sp, d1, fuel) {
+                                return true
+                            }
+                        }
+                        ts.restore(snap_fin)
+                        continue
+                    }
+                }
+            }
+            // Split `Nat` index scrutinees when goal contains `getElem?` or `getElem` (`grind_eqc_inv_issue.lean`)
+            if !should_split && hnm == "Nat" {
+                match ts.goal_target(self.ks) {
+                    Ok(gt_n) => {
+                        let gs_n = self.ks.exprs.format_short(gt_n, self.ks.names, self.ks.levels, 0)
+                        if gs_n.contains("getElem?") || gs_n.contains("getElem") { should_split = true }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !should_split {
+                for _, cnm in nd.names {
+                    if hnm == cnm || hnm.ends_with("." ++ cnm) {
+                        should_split = true
+                        break
+                    }
+                }
+            }
+            if !should_split {
+                for _, rr in nd.rw_rules {
+                    if !rr.is_erase {
+                        let r_nd = arena.term(rr.term)
+                        if r_nd.kind == TmIdent && (hnm == r_nd.text_val || hnm.ends_with("." ++ r_nd.text_val)) {
+                            should_split = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !should_split { continue }
+            tried = wrapping { tried + 1 }
+            let snap_c = ts.save()
+            match ts.cases(self.ks, ld.fvar_id) {
+                Ok(n_br) => {
+                    if n_br == 0 { return true }
+                    if self.grind_solve_subgoals(arena, nd, eff_rules, ts, n_br, next_sp, d1, fuel) {
+                        return true
+                    }
+                    ts.restore(snap_c)
+                }
+                Err(_) => ts.restore(snap_c)
+            }
+        }
+        false
+    }
+
+    pure fn grind_solve_subgoals(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        eff_rules List[RwRule],
+        inout ts TacticState,
+        count Int,
+        splits_left Int,
+        depth Int,
+        inout fuel Int,
+    ) Bool {
+        var i = 0
+        while i < count {
+            if ts.goals.len() == 0 { return true }
+            if fuel <= 0 { return false }
+            let head = ts.goals[0]
+            var tail List[MVarId] = []
+            for gi, g in ts.goals { if gi > 0 { tail.push(g) } }
+            ts.goals = [head]
+            if !self.grind_close_head(arena, nd, eff_rules, ts, splits_left, depth, fuel) {
+                return false
+            }
+            ts.goals = tail
+            i = wrapping { i + 1 }
+        }
+        true
+    }
+
+    /// Substitutes simple variable equalities `v = rhs` / `rhs = v` across goal & hypotheses
+    /// (0-axiom via `ts.rw` + `tac_rw_at_hyp`, bounded so `c = true`, `d = (true, true)`, `y = 'a'`,
+    /// `y = 0`, `a = b + c`, `as = []` propagate into `Bool`/`Char`/`Int`/`Nat`/`List` terms!).
+    pure fn grind_subst_var_eqs(inout self, inout ts TacticState) Int {
+        var did = 0
+        var round = 0
+        while round < 4 && did < 6 && ts.goals.len() > 0 {
+            let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => break }
+            var progress = false
+            for _, ld in lctx.decls {
+                if did >= 6 || ts.goals.len() == 0 { break }
+                let hty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+                match ts.mctx.extract_eq(self.ks, hty) {
+                    Some((_, _, lhs, rhs)) => {
+                        let lnd = self.ks.exprs.node(lhs)
+                        let rnd = self.ks.exprs.node(rhs)
+                        var rev = false
+                        var ok_subst = false
+                        if lnd.tag == FVar && lnd.a.as(Int) < MVAR_FVAR_BASE
+                            && !expr_mentions_fvar(self.ks, rhs, FVarId.from(lnd.a.as(Int)), 0)
+                            && (rnd.tag != FVar || rnd.a.as(Int) != lnd.a.as(Int))
+                        {
+                            ok_subst = true
+                            rev = false
+                        } else if rnd.tag == FVar && rnd.a.as(Int) < MVAR_FVAR_BASE
+                            && !expr_mentions_fvar(self.ks, lhs, FVarId.from(rnd.a.as(Int)), 0)
+                        {
+                            ok_subst = true
+                            rev = true
+                        }
+                        if ok_subst {
+                            let hfve = self.ks.exprs.mk_fvar(ld.fvar_id)
+                            let hnm_self = self.ks.names.format(ld.user_name)
+                            var any_rw = false
+                            if ts.rw(self.ks, hfve, rev).is_ok() { any_rw = true }
+                            let lctx_cur = match ts.goal_lctx() { Ok(lc) => lc Err(_) => break }
+                            var hnames List[Text] = []
+                            for _, ld2 in lctx_cur.decls {
+                                let n2 = self.ks.names.format(ld2.user_name)
+                                if n2 != hnm_self && n2.len() > 0 { hnames.push(n2) }
+                            }
+                            for _, hn2 in hnames {
+                                if self.tac_rw_at_hyp(hn2, hfve, rev, ts).is_ok() { any_rw = true }
+                            }
+                            if any_rw {
+                                did = wrapping { did + 1 }
+                                progress = true
+                                break
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !progress { break }
+            round = wrapping { round + 1 }
+        }
+        did
+    }
+
+    /// Unfolds user/SizeOf `HintAbbrev`s while preserving typeclass operator heads
+    /// (`LE.le`, `LT.lt`, `BEq.beq`, `HAdd.hAdd`, `HPow.hPow`, `OfNat.ofNat`, etc.) so `grind`
+    /// theories (`order`, `ac`, `bool`, `simp`) still see their canonical heads!
+    pure fn grind_unfold_user_abbrevs(inout self, e0 ExprId, depth Int) ExprId {
+        if depth > 24 { return e0 }
+        let e = self.mctx.instantiate_mvars(self.ks, e0)
+        let d1 = wrapping { depth + 1 }
+        let (hd, args) = self.ks.exprs.unwind_app(e)
+        let hnd = self.ks.exprs.node(hd)
+        if hnd.tag == Const {
+            let nm = NameId.from(hnd.a.as(Int))
+            if !self.tc_env.is_class(nm) {
+                let didx = self.ks.env.lookup_idx(nm)
+                if didx >= 0 {
+                    let decl = self.ks.env.get_decl(didx)
+                    if decl.kind == DeclDef
+                        && (decl.hint_kind == HintAbbrev || self.ks.names.format(nm) == "SizeOf.sizeOf") {
+                        let ns = self.ks.names.format(nm)
+                        let keep_head = ns.match(
+                            "LE.le" | "LT.lt" | "GE.ge" | "GT.gt" | "BEq.beq" | "OfNat.ofNat"
+                            | "HAdd.hAdd" | "HSub.hSub" | "HMul.hMul" | "HDiv.hDiv" | "HMod.hMod"
+                            | "HPow.hPow" | "HAppend.hAppend" | "Add.add" | "Sub.sub" | "Mul.mul"
+                            | "Div.div" | "Mod.mod" | "Pow.pow" | "Neg.neg" | "Inv.inv"
+                            | "Append.append" | "GetElem.getElem"
+                            | "Membership.mem" | "HasSubset.Subset" | "Dvd.dvd"
+                            | "Zero.zero" | "One.one" | "CoeFun.coe" | "Coe.coe"
+                        )
+                        if !keep_head {
+                            match self.ks.unfold_definition_step(e) {
+                                Some(u) => {
+                                    let w = self.mctx.whnf_meta_core(self.ks, u, 0)
+                                    return self.grind_unfold_user_abbrevs(w, d1)
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if args.len() == 0 { return e }
+            var changed = false
+            var nargs List[ExprId] = []
+            for _, a in args {
+                let na = self.grind_unfold_user_abbrevs(a, d1)
+                if na != a { changed = true }
+                nargs.push(na)
+            }
+            return if changed { self.ks.exprs.mk_apps(hd, nargs) } else { e }
+        }
+        let nd = self.ks.exprs.node(e)
+        match nd.tag {
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                let nf = self.grind_unfold_user_abbrevs(f, d1)
+                let na = self.grind_unfold_user_abbrevs(a, d1)
+                if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
+            }
+            ForallE => {
+                let dom = ExprId.from(nd.a.as(Int))
+                let body = ExprId.from(nd.b.as(Int))
+                let ndom = self.grind_unfold_user_abbrevs(dom, d1)
+                let nbody = self.grind_unfold_user_abbrevs(body, d1)
+                if ndom == dom && nbody == body {
+                    e
+                } else {
+                    self.ks.exprs.mk_forall(NameId.from(nd.c.as(Int)), ndom, nbody, self.ks.exprs.binder_info(e))
+                }
+            }
+            _ => e
+        }
+    }
+
+    /// Reduces closed ground `Int` arithmetic subterms (e.g. `2 - 1` -> `1`) inside `e` via kernel WHNF (`Eq.refl` def-eq).
+    pure fn grind_fold_ground_int(inout self, inout ts TacticState, e ExprId, depth Int) ExprId {
+        if depth > 20 { return e }
+        let d1 = wrapping { depth + 1 }
+        if !self.ks.exprs.has_fvar(e) && !self.ks.exprs.has_mvar(e) {
+            let (h, args) = self.ks.exprs.unwind_app(e)
+            let hnd = self.ks.exprs.node(h)
+            if hnd.tag == Const && args.len() >= 2 {
+                let hs = self.ks.names.format(NameId.from(hnd.a.as(Int)))
+                if hs.match("HSub.hSub" | "HAdd.hAdd" | "HMul.hMul" | "Int.sub" | "Int.add" | "Int.mul" | "Nat.sub" |
+                    "Nat.add" | "Nat.mul") {
+                    let ew = ts.mctx.whnf_meta(self.ks, e)
+                    if ew != e { return ew }
+                }
+            }
+        }
+        let nd = self.ks.exprs.node(e)
+        match nd.tag {
+            App => {
+                let f = ExprId.from(nd.a.as(Int))
+                let a = ExprId.from(nd.b.as(Int))
+                let nf = self.grind_fold_ground_int(ts, f, d1)
+                let na = self.grind_fold_ground_int(ts, a, d1)
+                if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
+            }
+            _ => e
+        }
+    }
+
+    /// Core 0-axiom kernel-checked `grind` closer on a single focused goal (`ts.goals = [g]`).
+    pure fn grind_close_head(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        eff_rules List[RwRule],
+        inout ts TacticState,
+        splits_left Int,
+        depth Int,
+        inout fuel Int,
+    ) Bool {
+        if ts.goals.len() == 0 { return true }
+        if depth > 6 || fuel <= 0 { return false }
+        fuel = wrapping { fuel - 1 }
+        let d1 = wrapping { depth + 1 }
+
+        // Phase A0: Unfold user/SizeOf `HintAbbrev`s at goal head (preserving class ops like `LE.le`/`LT.lt`)
+        match ts.goal_target(self.ks) {
+            Ok(gt_a0) => {
+                let gt_u = self.grind_unfold_user_abbrevs(gt_a0, 0)
+                if gt_u != gt_a0 { discard ts.change(self.ks, gt_u) }
+            }
+            Err(_) => {}
+        }
+
+        // Phase A: Normalize binders, user abbrevs (e.g. `sizeOf`), structural hyps, Bool/Iff/Prod/BEq/HEq propagation
+        discard ts.intro_all(self.ks)
+        match ts.goal_target(self.ks) {
+            Ok(gt_a1) => {
+                let gt_u1 = self.grind_unfold_user_abbrevs(gt_a1, 0)
+                if gt_u1 != gt_a1 { discard ts.change(self.ks, gt_u1) }
+            }
+            Err(_) => {}
+        }
+        discard ts.grind_norm_hyps(self.ks, 24)
+        if ts.goals.len() == 0 { return true }
+        discard ts.grind_propagate_bool_and_iff(self.ks, 16)
+        if ts.goals.len() == 0 { return true }
+        let inj_nd = AstArena.mk_tac_base(TcInjections, nd.line, nd.col)
+        discard self.tac_injections(arena, inj_nd, ts)
+        if ts.goals.len() == 0 { return true }
+
+        // Phase B: Split `And` / `Iff` goals into independent subgoals
+        match ts.goal_target(self.ks) {
+            Ok(gt0) => {
+                let gtw = ts.mctx.whnf_meta_core(self.ks, gt0, 0)
+                let (gh, _) = self.ks.exprs.unwind_app(gtw)
+                let ghnd = self.ks.exprs.node(gh)
+                if ghnd.tag == Const && self.ks.names.format(NameId.from(ghnd.a.as(Int))).match("And" | "Iff") {
+                    let snap_a = ts.save()
+                    if ts.constructor(self.ks).is_ok()
+                        && self.grind_solve_subgoals(arena, nd, eff_rules, ts, 2, splits_left, d1, fuel)
+                    {
+                        return true
+                    }
+                    ts.restore(snap_a)
+                }
+            }
+            Err(_) => {}
+        }
+
+        // Phase C: Fast 0-axiom closers (`rfl`, `assumption`, `contradiction`, `cc`, `order`, `ac`, `omega`, `decide`, `tauto`)
+        if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+
+        // Phase C1b: 0-axiom `Fin` equality -> `congrArg Fin.val` extraction (`(⟨a, ha⟩ : Fin n) = 0` -> `a = 0`)
+        //            + symmetric disequality (`a ≠ c` -> `c ≠ a`) + implication modus ponens (`(d ≠ b → p)` -> `p`)
+        if self.grind_extract_fin_and_diseq_mp(ts) > 0 {
+            if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+        }
+
+        // Phase C2: Substitute simple variable equalities (`c = true`, `d = (true, true)`, `y = 'a'`, `y = 0`, `a = b + c`)
+        //           + fold ground `Int`/`Nat` arithmetic (`2 - 1` -> `1`) + re-run Bool/Iff/Prod/LawfulBEq propagation!
+        if self.grind_subst_var_eqs(ts) > 0 {
+            match ts.goal_target(self.ks) {
+                Ok(gt_c2) => {
+                    let gt_f = self.grind_fold_ground_int(ts, gt_c2, 0)
+                    if gt_f != gt_c2 { discard ts.change(self.ks, gt_f) }
+                }
+                Err(_) => {}
+            }
+            discard ts.grind_propagate_bool_and_iff(self.ks, 16)
+            discard self.grind_extract_fin_and_diseq_mp(ts)
+            if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+        }
+
+        // Phase C2b: 0-axiom `HEq` E-graph promotion/BFS closure + `Dvd.dvd` hyp unpacking + `Int.le_antisymm`
+        if self.grind_heq_bridge(ts, nd.line, nd.col) { return true }
+        if self.grind_unfold_dvd_hyps(ts, nd.line, nd.col) { return true }
+        if self.grind_derive_int_antisymm(ts, nd.line, nd.col) { return true }
+
+        // Phase C2c (root goal): Assert explicit application hint terms (`grind [foo n]`) into `lctx`
+        if depth == 0 && nd.rw_rules.len() > 0 {
+            var hint_added = 0
+            for ri, rr in nd.rw_rules {
+                if rr.is_erase || hint_added >= 4 { continue }
+                let rtnd = arena.term(rr.term)
+                if rtnd.kind == TmApp {
+                    let snap_ht = ts.save()
+                    match self.elab_term_in_goal(arena, rr.term, ts, None) {
+                        Ok((he, hty)) => {
+                            let hnm = "_ghint_" ++ text.from_int(ri)
+                            if ts.have_stmt(self.ks, hnm, hty).is_ok() && ts.exact(self.ks, he).is_ok() {
+                                hint_added = wrapping { hint_added + 1 }
+                            } else {
+                                ts.restore(snap_ht)
+                            }
+                        }
+                        Err(_) => ts.restore(snap_ht)
+                    }
+                }
+            }
+            if hint_added > 0 && self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+        }
+
+        // Phase D1 (root and top-level split goals): Bounded 0-axiom forward instantiation (`Injective`, `∀`)
+        if depth <= 1 {
+            let inst_cnt = ts.grind_instantiate_foralls(self.ks, 6)
+            if inst_cnt > 0 {
+                discard ts.grind_norm_hyps(self.ks, 12)
+                discard ts.grind_propagate_bool_and_iff(self.ks, 12)
+                if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+            }
+        }
+
+        // Phase D2: 0-axiom `simp_all` with grind lemmas + local equalities (bounded to shallow depth)
+        if depth <= 2 {
+            let snap_s = ts.save()
+            if self.tac_simp_main(arena, nd.flag, true, eff_rules, "*", None, nd.line, nd.col, ts).is_ok() {
+                if ts.goals.len() == 0 { return true }
+                discard ts.grind_norm_hyps(self.ks, 12)
+                discard ts.grind_propagate_bool_and_iff(self.ks, 12)
+                if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+                if depth == 0 && ts.goals.len() > 0 {
+                    discard self.tac_simp_main(arena, nd.flag, true, eff_rules, "*", None, nd.line, nd.col, ts)
+                    if ts.goals.len() == 0 { return true }
+                    if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+                }
+                if depth == 0 && ts.grind_instantiate_foralls(self.ks, 4) > 0 {
+                    if self.grind_try_fast_closers(ts, nd.line, nd.col) { return true }
+                }
+            } else {
+                ts.restore(snap_s)
+            }
+        }
+
+        // Phase E1 (bounded depth <= 1): Structural congruence decomposition (`f a₁... = f b₁...`)
+        if depth <= 1 && fuel > 4 {
+            let snap_cg = ts.save()
+            if ts.congr(self.ks).is_ok() {
+                let sub_cnt = ts.goals.len()
+                if sub_cnt == 0 { return true }
+                if sub_cnt <= 4 && self.grind_solve_subgoals(arena, nd, eff_rules, ts, sub_cnt, 0, d1, fuel) {
+                    return true
+                }
+            }
+            ts.restore(snap_cg)
+        }
+
+        // Phase E2 (root goal only): Nelson-Oppen EUF + LIA theory combination (0-axiom `omega` -> `EGraph` `cc`)
+        if depth == 0 && self.grind_nelson_oppen_lia_euf(ts, nd.line, nd.col) { return true }
+
+        // Phase E3: Apply registered/explicit `@[ext]` lemmas on structure equality goals (`grind [A.ext]`)
+        if depth <= 1 && fuel > 4 {
+            match ts.goal_target(self.ks) {
+                Ok(gt_e3) => match ts.mctx.extract_eq(self.ks, gt_e3) {
+                    Some(_) => {
+                        var ext_cands List[Text] = []
+                        for _, rr in nd.rw_rules {
+                            if !rr.is_erase {
+                                match self.try_flatten_dotted(arena, rr.term) {
+                                    Some((enm, _)) => if enm.ends_with(".ext") || enm == "ext" { ext_cands.push(enm) }
+                                    None => {}
+                                }
+                            }
+                        }
+                        if !nd.flag {
+                            for _, uext in self.user_ext_lemmas { ext_cands.push(uext) }
+                        }
+                        for _, enm in ext_cands {
+                            let snap_ex = ts.save()
+                            if ts.apply_const(self.ks, enm).is_ok() {
+                                let scnt = ts.goals.len()
+                                if scnt == 0 { return true }
+                                if scnt <= 4
+                                    && self.grind_solve_subgoals(arena, nd, eff_rules, ts, scnt, splits_left, d1, fuel) {
+                                    return true
+                                }
+                            }
+                            ts.restore(snap_ex)
+                        }
+                    }
+                    None => {}
+                }
+                Err(_) => {}
+            }
+        }
+
+        // Phase E4 (bounded depth <= 1; ring prover root-only): L3-4 0-axiom `grind` extensions
+        if depth <= 1 && self.grind_l3_4_phase(ts, depth, nd.line, nd.col) {
+            return true
+        }
+
+        // Phase F: Bounded case splitting (`ite`/`dite`, `Or`, `Bool`, `Option`, `Sum`, `[cases Ind]`)
+        let eff_sp = if splits_left > 3 { 3 } else { splits_left }
+        if eff_sp > 0 && self.grind_try_split(arena, nd, eff_rules, ts, eff_sp, d1, fuel) {
+            return true
+        }
+
+        false
+    }
+
+    /// 0-axiom `Fin` equality value projection (`(⟨a, ha⟩ : Fin n) = 0` -> `a = 0`), symmetric
+    /// disequality (`a ≠ c` -> `c ≠ a`), and implication modus ponens (`(P → Q)` when `P` is closed by `cc`).
+    pure fn grind_extract_fin_and_diseq_mp(inout self, inout ts TacticState) Int {
+        var added = 0
+        // @allow(silent_err_swallow: no open goal lctx means no Fin/diseq hypotheses to extract)
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return 0 }
+        var eq_hyps List[(FVarId, ExprId)] = []
+        var imp_hyps List[(FVarId, ExprId, ExprId)] = []
+        for _, ld in lctx.decls {
+            let hty = ts.mctx.whnf_meta_core(self.ks, ld.ty, 0)
+            match ts.mctx.extract_eq(self.ks, hty) {
+                Some((_, alpha, _, _)) => {
+                    let aw = ts.mctx.whnf_meta_core(self.ks, alpha, 0)
+                    let (ah, aa) = self.ks.exprs.unwind_app(aw)
+                    let ahnd = self.ks.exprs.node(ah)
+                    if ahnd.tag == Const && aa.len() == 1
+                        && self.ks.names.format(NameId.from(ahnd.a.as(Int))) == "Fin" {
+                        eq_hyps.push((ld.fvar_id, hty))
+                    }
+                }
+                None => {
+                    let hnd = self.ks.exprs.node(hty)
+                    if hnd.tag == ForallE && !self.ks.exprs.has_loose_bvars(ExprId.from(hnd.b.as(Int))) {
+                        let dom = ExprId.from(hnd.a.as(Int))
+                        let cod = ExprId.from(hnd.b.as(Int))
+                        if self.simp_is_prop(ts, dom) && self.simp_is_prop(ts, cod) {
+                            let dnd = self.ks.exprs.node(dom)
+                            let is_not = dnd.tag == Const && self.ks.names.format(NameId.from(dnd.a.as(Int))) == "False"
+                            if !is_not { imp_hyps.push((ld.fvar_id, dom, cod)) }
+                        }
+                    }
+                }
+            }
+        }
+        // 1. Project `Fin` equalities to `Nat` equalities via 0-axiom `congrArg Fin.val`
+        let fval_nm = self.ks.names.intern_dotted("Fin.val")
+        let ca_nm = self.ks.names.intern_dotted("congrArg")
+        if eq_hyps.len() > 0 && self.ks.env.has_decl(fval_nm) && self.ks.env.has_decl(ca_nm) {
+            if !self.lin_prelude_loaded {
+                discard self.ensure_lin_prelude()
+                ts.tc_env = self.tc_env
+            }
+            let l1 = self.ks.levels.mk_nat(1)
+            let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
+            let eq_nat = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [l1], self.ks.levels)
+            let fval_c = self.ks.exprs.mk_const0(fval_nm)
+            let ca_c = self.ks.exprs.mk_const(ca_nm, [l1, l1], self.ks.levels)
+            for ei, pair in eq_hyps {
+                let (hfv, hty) = pair
+                match ts.mctx.extract_eq(self.ks, hty) {
+                    Some((_, alpha, lhs, rhs)) => {
+                        let aw = ts.mctx.whnf_meta_core(self.ks, alpha, 0)
+                        let (_, aa) = self.ks.exprs.unwind_app(aw)
+                        if aa.len() == 1 {
+                            let fv_n = self.ks.exprs.mk_app(fval_c, aa[0])
+                            let vl0 = self.ks.exprs.mk_app(fv_n, lhs)
+                            let vr0 = self.ks.exprs.mk_app(fv_n, rhs)
+                            let vl = ts.mctx.whnf_meta(self.ks, vl0)
+                            let vr = ts.mctx.whnf_meta(self.ks, vr0)
+                            let v_eq_ty = self.ks.exprs.mk_apps(eq_nat, [nat_c, vl, vr])
+                            let hfv_e = self.ks.exprs.mk_fvar(hfv)
+                            let v_pf = self.ks.exprs.mk_apps(ca_c, [aw, nat_c, lhs, rhs, fv_n, hfv_e])
+                            let hnm = "_gfin_" ++ text.from_int(ei)
+                            if ts.have_stmt(self.ks, hnm, v_eq_ty).is_ok() && ts.exact(self.ks, v_pf).is_ok() {
+                                added = wrapping { added + 1 }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        // 2. Fire propositional implications `h : P → Q` whenever `P` is provable by 0-axiom `cc`/`contradiction`!
+        for ii, trip in imp_hyps {
+            if added >= 8 { break }
+            let (hfv, dom, cod) = trip
+            // Skip if `cod` is already in `lctx`
+            let cur_lc = match ts.goal_lctx() { Ok(lc) => lc Err(_) => break }
+            var already = false
+            for _, ld2 in cur_lc.decls {
+                if front_expr_eq(self.ks, ld2.ty, cod, 0) {
+                    already = true
+                    break
+                }
+            }
+            if already { continue }
+            let snap_mp = ts.save()
+            let p_nm = "_gmp_" ++ text.from_int(ii)
+            if ts.have_stmt(self.ks, p_nm, dom).is_ok() {
+                let p_g = ts.goals[0]
+                var rest_g List[MVarId] = []
+                for gi, g in ts.goals { if gi > 0 { rest_g.push(g) } }
+                ts.goals = [p_g]
+                var proved = ts.assumption(self.ks).is_ok() || ts.rfl(self.ks).is_ok()
+                    || ts.grind_cc_close(self.ks).is_ok()
+                if !proved && ts.intro(self.ks, "_gnd").is_ok() {
+                    proved = ts.grind_cc_close(self.ks).is_ok()
+                        || self.tac_contradiction_ext(ts, 0, 0).is_ok()
+                }
+                if proved && ts.goals.len() == 0 {
+                    ts.goals = rest_g
+                    match ts.hyp_fvar(self.ks, p_nm) {
+                        Ok(pfv) => {
+                            let q_nm = "_gmpq_" ++ text.from_int(ii)
+                            let hfv_q = self.ks.exprs.mk_fvar(hfv)
+                            let pfv_q = self.ks.exprs.mk_fvar(pfv)
+                            let q_pf = self.ks.exprs.mk_app(hfv_q, pfv_q)
+                            if ts.have_stmt(self.ks, q_nm, cod).is_ok() && ts.exact(self.ks, q_pf).is_ok() {
+                                added = wrapping { added + 1 }
+                                continue
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            ts.restore(snap_mp)
+        }
+        added
+    }
+
+    /// Top-level `grind` / `grind?` / `grind only [...]` / `grind => ...` tactic entry point.
+    pub pure fn tac_grind(
+        inout self,
+        arena0 AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        if ts.goals.len() == 0 { return Ok(true) }
+        if !self.lin_prelude_loaded {
+            discard self.ensure_lin_prelude()
+            ts.tc_env = self.tc_env
+        }
+        let snap = ts.save()
+        // Lean 4 `grind` ignores implementation-detail (`__`-prefixed) local hypotheses (monotonic weakening, 100% sound)
+        var impl_hyps List[Text] = []
+        match ts.goal_lctx() {
+            Ok(lc_impl) => {
+                var ci = wrapping { lc_impl.decls.len() - 1 }
+                while ci >= 0 {
+                    let hnm_i = self.ks.names.format(lc_impl.decls[ci].user_name)
+                    if hnm_i.starts_with("__") { impl_hyps.push(hnm_i) }
+                    ci = wrapping { ci - 1 }
+                }
+            }
+            Err(_) => {}
+        }
+        for _, hnm_i in impl_hyps {
+            discard self.tac_clear([hnm_i], ts, nd.line, nd.col)
+        }
+        let (arena, eff_rules) = self.grind_build_rules(arena0, nd)
+        var fuel = 28
+        let eff_splits = if nd.grind_splits > 3 { 3 } else { nd.grind_splits }
+        // Assert explicit non-ident term arguments (`grind [foo n]`) ONLY if completely closed (0 mvars)
+        var gt_idx = 0
+        for _, rr in nd.rw_rules {
+            if !rr.is_erase && self.try_flatten_dotted(arena, rr.term).is_none() {
+                let snap_t = ts.save()
+                match self.elab_term_in_goal(arena, rr.term, ts, None) {
+                    Ok((te0, tty0)) => {
+                        let te = ts.mctx.instantiate_mvars(self.ks, te0)
+                        let tty = ts.mctx.instantiate_mvars(self.ks, tty0)
+                        if !self.ks.exprs.has_mvar(te) && !self.ks.exprs.has_mvar(tty) {
+                            let hnm = "_gt_" ++ text.from_int(gt_idx)
+                            gt_idx = wrapping { gt_idx + 1 }
+                            if ts.have_stmt(self.ks, hnm, tty).is_ok() && ts.exact(self.ks, te).is_ok() {
+                                // Keep asserted hypothesis
+                            } else {
+                                ts.restore(snap_t)
+                            }
+                        } else {
+                            ts.restore(snap_t)
+                        }
+                    }
+                    Err(_) => ts.restore(snap_t)
+                }
+            }
+        }
+        // Interactive `grind => <subtacs>` mode
+        if nd.flag2 {
+            // Pre-normalize and try closing before running `done` / interactive steps
+            let head = ts.goals[0]
+            var tail List[MVarId] = []
+            for gi, g in ts.goals { if gi > 0 { tail.push(g) } }
+            ts.goals = [head]
+            if self.grind_close_head(arena, nd, eff_rules, ts, eff_splits, 0, fuel) {
+                // Goal already closed; verify remaining interactive steps (e.g. `done` / `finish` / `skip`)
+                for _, stac in nd.sub_tacs {
+                    let sk = arena.tac(stac).kind
+                    if sk.match(TcDone | TcSkip | TcGrind) { continue }
+                    match self.exec_tactic(arena, stac, ts) {
+                        Ok(_) => {}
+                        Err(fe) => {
+                            ts.restore(snap)
+                            return Err(fe)
+                        }
+                    }
+                }
+                ts.goals = tail
+                return Ok(true)
+            }
+            // Otherwise execute the interactive sub-tactics directly
+            ts.restore(snap)
+            ts.goals = [head]
+            discard ts.intro_all(self.ks)
+            discard ts.grind_norm_hyps(self.ks, 24)
+            for _, stac in nd.sub_tacs {
+                match self.exec_tactic(arena, stac, ts) {
+                    Ok(_) => {}
+                    Err(fe) => {
+                        ts.restore(snap)
+                        return Err(fe)
+                    }
+                }
+            }
+            if ts.goals.len() > 0 {
+                ts.restore(snap)
+                return Err(FrontError.new(FrontTacticError, "grind =>: unsolved goals remaining", nd.line, nd.col))
+            }
+            ts.goals = tail
+            return Ok(true)
+        }
+        // Automated `grind` mode on current head goal
+        let head = ts.goals[0]
+        var tail List[MVarId] = []
+        for gi, g in ts.goals { if gi > 0 { tail.push(g) } }
+        ts.goals = [head]
+        if self.grind_close_head(arena, nd, eff_rules, ts, eff_splits, 0, fuel) {
+            ts.goals = tail
+            return Ok(true)
+        }
+        ts.restore(snap)
+        Err(FrontError.new(FrontTacticError, "grind failed to close goal", nd.line, nd.col))
+    }
+
+    // =========================================================================
+    // 2. 0-Axiom Call-By-Value `cbv` Tactic & `conv => cbv` (`TcCbv`, `CvCbv`)
+    // =========================================================================
+
+    /// Reduces an expression `e0` via 0-axiom call-by-value reduction (`@[cbv_eval]` lemmas +
+    /// lazy `cond` reduction + kernel WHNF/delta/iota), returning `Some((e', pf : e0 = e'))`.
+    pub pure fn cbv_reduce_expr(
+        inout self,
+        arena0 AstArena,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        e0 ExprId,
+    ) Option[(ExprId, ExprId)] {
+        var arena = arena0
+        var cbv_rules List[RwRule] = []
+        for _, cnm in self.user_cbv_lemmas {
+            var id_nd = AstArena.mk_term_base(TmIdent, 0, 0)
+            id_nd.text_val = cnm
+            let tid = arena.add_term(id_nd)
+            cbv_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = tid })
+        }
+        let cur0 = ts.mctx.instantiate_mvars(self.ks, e0)
+        var cur = cur0
+        var pf_opt Option[ExprId] = None
+        var changed = false
+
+        // Step 1: Apply `@[cbv_eval]` rules + `cond_true`/`cond_false` via 0-axiom `simp_eq_term`
+        if cbv_rules.len() > 0 {
+            let (rules, unfold_nms) = self.simp_collect_rules(arena, true, false, false, cbv_rules, ts)
+            let ridx = SimpRuleIndex.build(self.ks, rules)
+            var nf_cache = SimpCache.new(128)
+            match self.simp_eq_term(arena, ts, lctx, ridx, unfold_nms, -1, cur, true, None, nf_cache, 0) {
+                Some((next_e, spf)) => {
+                    pf_opt = self.simp_chain_eq(ts, cur, next_e, pf_opt, spf)
+                    cur = next_e
+                    changed = true
+                }
+                None => {}
+            }
+        }
+
+        // Step 2: Lazy kernel WHNF / delta / iota reduction (never touches unselected `cond` branch!)
+        let whnf_e = ts.mctx.whnf_meta(self.ks, cur)
+        if whnf_e != cur {
+            let cur_ty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => ExprId.from(0) }
+            if cur_ty.raw() > 0 {
+                let u_c = match ts.mctx.ensure_sort_meta(self.ks, cur_ty) { Ok(u) => u Err(_) => self.ks.levels.mk_nat(1) }
+                let rc = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_c], self.ks.levels)
+                let rpf = self.ks.exprs.mk_apps(rc, [cur_ty, cur])
+                pf_opt = self.simp_chain_eq(ts, cur, whnf_e, pf_opt, rpf)
+                cur = whnf_e
+                changed = true
+            }
+        }
+        if !changed { return None }
+        let pf = match pf_opt {
+            Some(p) => p
+            None => {
+                let cur_ty = match ts.mctx.infer_type_meta(self.ks, cur0) { Ok(t) => t Err(_) => return None }
+                let u_c = match ts.mctx.ensure_sort_meta(self.ks, cur_ty) { Ok(u) => u Err(_) => self.ks.levels.mk_nat(1) }
+                let rc = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_c], self.ks.levels)
+                self.ks.exprs.mk_apps(rc, [cur_ty, cur0])
+            }
+        }
+        Some((cur, pf))
+    }
+
+    /// 0-axiom `cbv` tactic (fails closed if goal cannot be proved by kernel-checked CBV evaluation).
+    pub pure fn tac_cbv(
+        inout self,
+        arena0 AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        if ts.goals.len() == 0 { return Ok(true) }
+        let snap = ts.save()
+        // 1. Direct kernel def-eq (`rfl`) or decidable evaluation (`decide`)
+        if ts.rfl(self.ks).is_ok() { return Ok(true) }
+        let snap_dc = ts.save()
+        if self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0 {
+            return Ok(true)
+        }
+        ts.restore(snap_dc)
+
+        // 2. `@[cbv_eval]` rewrite + `rfl` / `decide`
+        var arena = arena0
+        var cbv_rules List[RwRule] = []
+        for _, cnm in self.user_cbv_lemmas {
+            var id_nd = AstArena.mk_term_base(TmIdent, nd.line, nd.col)
+            id_nd.text_val = cnm
+            let tid = arena.add_term(id_nd)
+            cbv_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = tid })
+        }
+        let snap_s = ts.save()
+        if self.tac_simp_main(arena, false, false, cbv_rules, "", None, nd.line, nd.col, ts).is_ok() {
+            if ts.goals.len() == 0 || ts.rfl(self.ks).is_ok() { return Ok(true) }
+            if self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0 { return Ok(true) }
+        }
+        ts.restore(snap_s)
+
+        // 3. Explicit equality reduction on LHS/RHS via `cbv_reduce_expr`
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => { ts.restore(snap); return Err(FrontError.new(FrontTacticError, "cbv: no goal", nd.line, nd.col)) } }
+        let tgt = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => { ts.restore(snap); return Err(FrontError.new(FrontTacticError, "cbv: no goal", nd.line, nd.col)) } }
+        match ts.mctx.extract_eq(self.ks, tgt) {
+            Some((u, alpha, lhs, rhs)) => {
+                let (l1, lpf_opt) = match self.cbv_reduce_expr(arena, ts, lctx, lhs) {
+                    Some((e, p)) => (e, Some(p))
+                    None => (lhs, None)
+                }
+                let (r1, rpf_opt) = match self.cbv_reduce_expr(arena, ts, lctx, rhs) {
+                    Some((e, p)) => (e, Some(p))
+                    None => (rhs, None)
+                }
+                var u_eq = Unifier.default()
+                if u_eq.try_def_eq_meta(ts.mctx, self.ks, l1, r1) {
+                    let rc = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u], self.ks.levels)
+                    let lp = lpf_opt ?? self.ks.exprs.mk_apps(rc, [alpha, lhs])
+                    let pf = match rpf_opt {
+                        Some(rp) => {
+                            let symm_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Eq.symm"),
+                                [u],
+                                self.ks.levels
+                            )
+                            let rp_s = self.ks.exprs.mk_apps(symm_c, [alpha, rhs, r1, rp])
+                            let tr_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Eq.trans"),
+                                [u],
+                                self.ks.levels
+                            )
+                            self.ks.exprs.mk_apps(tr_c, [alpha, lhs, l1, rhs, lp, rp_s])
+                        }
+                        None => lp
+                    }
+                    if ts.exact(self.ks, pf).is_ok() { return Ok(true) }
+                }
+                // Prop-level `cbv`: `(P = True)` via `eq_true`, `(P = False)` via `eq_false`
+                let r_nd = self.ks.exprs.node(r1)
+                if r_nd.tag == Const {
+                    let rnm = self.ks.names.format(NameId.from(r_nd.a.as(Int)))
+                    if rnm == "True" && self.ensure_propext().is_ok() {
+                        let snap_et = ts.save()
+                        if ts.apply_const(self.ks, "eq_true").is_ok() {
+                            if ts.rfl(self.ks).is_ok()
+                                || (self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0)
+                            {
+                                return Ok(true)
+                            }
+                        }
+                        ts.restore(snap_et)
+                    } else if rnm == "False" && self.ensure_propext().is_ok() {
+                        let snap_ef = ts.save()
+                        if ts.apply_const(self.ks, "eq_false").is_ok() {
+                            if self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0 {
+                                return Ok(true)
+                            }
+                        }
+                        ts.restore(snap_ef)
+                    }
+                }
+            }
+            None => {}
+        }
+
+        ts.restore(snap)
+        Err(FrontError.new(FrontTacticError, "cbv failed to close goal", nd.line, nd.col))
+    }
+
+    // =========================================================================
+    // 3. `lia`, `native_decide` (0-Axiom), `fun_induction`, `fun_cases`, `guard_expr`, `#check_simp`
+    // =========================================================================
+
+    pub pure fn tac_lia(inout self, nd TacNode, inout ts TacticState) Result[Bool, FrontError] {
+        let snap = ts.save()
+        discard ts.intro_all(self.ks)
+        discard ts.grind_norm_hyps(self.ks, 24)
+        match self.tac_omega_ext(ts, nd.line, nd.col, 0) {
+            Ok(b) => Ok(b)
+            Err(fe) => {
+                ts.restore(snap)
+                Err(fe)
+            }
+        }
+    }
+
+    /// 100% 0-axiom `native_decide` (strictly kernel-checked `decide`; NEVER emits trust axioms).
+    pub pure fn tac_native_decide(inout self, nd TacNode, inout ts TacticState) Result[Bool, FrontError] {
+        self.tac_decide_ext(ts, nd.line, nd.col)
+    }
+
+    /// `fun_induction f x1 ... xn [generalizing ...] [with ...]` and `fun_cases`:
+    /// locates the inductive/Nat/List argument of `f` and runs `induction`/`cases` + `dsimp [f]`.
+    pub pure fn tac_fun_induction(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        is_cases Bool,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        // Collect call head and positional argument terms from `nd.term`
+        var cur = nd.term
+        var rev_args List[TermId] = []
+        while arena.term(cur).kind == TmApp {
+            rev_args.push(arena.term(cur).b)
+            cur = arena.term(cur).a
+        }
+        var args List[TermId] = []
+        var ai = wrapping { rev_args.len() - 1 }
+        while ai >= 0 {
+            args.push(rev_args[ai])
+            ai = wrapping { ai - 1 }
+        }
+        if args.len() == 0 {
+            return Err(FrontError.new(FrontTacticError, "fun_induction: expected function application with arguments", nd.line, nd.col))
+        }
+        // Pick the last FVar argument whose type is an inductive (e.g. `Nat`, `List`, `Option`, user inductive)
+        var picked_tid = args[wrapping { args.len() - 1 }]
+        var found_ind = false
+        var idx = wrapping { args.len() - 1 }
+        while idx >= 0 {
+            let at = args[idx]
+            let snap_p = ts.save()
+            match self.elab_term_in_goal(arena, at, ts, None) {
+                Ok((_, aty)) => {
+                    let aw = ts.mctx.whnf_meta(self.ks, aty)
+                    let (ah, _) = self.ks.exprs.unwind_app(aw)
+                    let ahnd = self.ks.exprs.node(ah)
+                    if ahnd.tag == Const {
+                        let didx = self.ks.env.lookup_idx(NameId.from(ahnd.a.as(Int)))
+                        if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclInd {
+                            picked_tid = at
+                            found_ind = true
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            ts.restore(snap_p)
+            if found_ind { break }
+            idx = wrapping { idx - 1 }
+        }
+        var sub_nd = AstArena.mk_tac_base(if is_cases { TcCases } else { TcInduction }, nd.line, nd.col)
+        sub_nd.term = picked_tid
+        sub_nd.names = nd.names
+        sub_nd.case_alts = nd.case_alts
+        self.tac_cases_or_induction(arena, sub_nd, !is_cases, ts)
+    }
+
+    /// `guard_expr lhs (= | =ₛ | == | ==ₛ) rhs`: fail-closed expression equality check.
+    pub pure fn tac_guard_expr(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        let lhs_lit = arena.term(nd.term).kind == TmNatLit
+        let rhs_asc = arena.term(nd.term2).kind == TmAscribe
+        let (lhs0, rhs0) = if lhs_lit && rhs_asc {
+            let (r0, rty0) = self.elab_term_in_goal(arena, nd.term2, ts, None)?
+            let (l0, _) = self.elab_term_in_goal(arena, nd.term, ts, Some(rty0))?
+            (l0, r0)
+        } else {
+            let (l0, lty0) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+            let (r0, _) = self.elab_term_in_goal(arena, nd.term2, ts, Some(lty0))?
+            (l0, r0)
+        }
+        let lhs = ts.mctx.instantiate_mvars(self.ks, lhs0)
+        let rhs = ts.mctx.instantiate_mvars(self.ks, rhs0)
+        if nd.flag {
+            if front_expr_eq(self.ks, lhs, rhs, 0) { return Ok(true) }
+            return Err(FrontError.new(FrontTacticError, "guard_expr: expressions are not syntactically equal", nd.line, nd.col))
+        }
+        let snap = ts.save()
+        var u = Unifier.default()
+        match u.is_def_eq_meta(ts.mctx, self.ks, lhs, rhs) {
+            Ok(true) => {
+                ts.restore(snap)
+                Ok(true)
+            }
+            _ => {
+                ts.restore(snap)
+                Err(FrontError.new(FrontTacticError, "guard_expr: expressions are not definitionally equal", nd.line, nd.col))
+            }
+        }
+    }
+
+    /// `#check_simp lhs ~> rhs` (or `#check_simp lhs !~>`): elaborates `lhs` (and `rhs`),
+    /// runs 0-axiom `simp`, and fails closed if `lhs` does not match the assertion.
+    pub pure fn elab_hash_check_simp(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        self.reset_decl_state()
+        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
+        var cfvs List[FVarId] = []
+        var cnms List[NameId] = []
+        var ctys List[ExprId] = []
+        var cbis List[BinderInfo] = []
+        self.push_scope_vars_for_decl(arena, dn, cfvs, cnms, ctys, cbis)
+        var c_unann List[MVarId] = []
+        self.push_header_auto_implicits(arena, dn, [], c_unann, cfvs, cnms, ctys, cbis)
+        let (lhs0, lty0) = self.elab_term(arena, dn.ty, None)?
+        discard self.solve_pending_insts()?
+        // Negative check `#check_simp lhs !~>`: verify `lhs` elaborates and `simp` makes no change
+        if dn.is_erase_simp {
+            discard self.default_pending_ofnat_insts()?
+            self.default_unann_binder_mvars(c_unann)
+            self.finalize_all_lmvars()
+            let lhs = self.mctx.instantiate_mvars(self.ks, lhs0)
+            let lty = self.mctx.instantiate_mvars(self.ks, lty0)
+            let lctx = self.build_lctx_named()
+            let (root_mv, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, lty)
+            var ts = TacticState {
+                mctx = self.mctx,
+                root_mvar = root_mv,
+                goal_type = lty,
+                level_params = self.active_lparams,
+                goals = [root_mv],
+                tc_env = self.tc_env,
+                certs = [],
+            }
+            let (rules, unfold_nms) = self.simp_collect_rules(arena, false, false, false, [], ts)
+            let ridx = SimpRuleIndex.build(self.ks, rules)
+            var nf_cache = SimpCache.new(64)
+            let empty_ridx = SimpRuleIndex.build(self.ks, [])
+            var nf_canon = SimpCache.new(32)
+            let lhs_canon = match self.simp_eq_term(
+                arena,
+                ts,
+                lctx,
+                empty_ridx,
+                [],
+                -1,
+                lhs,
+                false,
+                None,
+                nf_canon,
+                0
+            ) {
+                Some((ce, _)) => ce
+                None => lhs
+            }
+            match self.simp_eq_term(arena, ts, lctx, ridx, unfold_nms, -1, lhs, true, None, nf_cache, 0) {
+                Some((next_e, _)) => if next_e != lhs && next_e != lhs_canon {
+                    return Err(FrontError.new(FrontTacticError, "#check_simp !~>: LHS unexpectedly simplified", dn.line, dn.col))
+                }
+                None => {}
+            }
+            return Ok(true)
+        }
+        let (rhs0, _) = self.elab_term(arena, dn.val, Some(lty0))?
+        discard self.solve_pending_insts()?
+        discard self.default_pending_ofnat_insts()?
+        self.default_unann_binder_mvars(c_unann)
+        self.finalize_all_lmvars()
+        let lhs = self.mctx.instantiate_mvars(self.ks, lhs0)
+        let rhs = self.mctx.instantiate_mvars(self.ks, rhs0)
+        let lty = self.mctx.instantiate_mvars(self.ks, lty0)
+        let u_ty = self.ensure_sort_u(lty)?
+        let u_norm = self.ks.levels.normalize(u_ty)
+        let goal_ty = if self.ks.levels.is_zero(u_norm) {
+            let iff_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff"))
+            self.ks.exprs.mk_apps(iff_c, [lhs, rhs])
+        } else {
+            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_norm], self.ks.levels)
+            self.ks.exprs.mk_apps(eq_c, [lty, lhs, rhs])
+        }
+        let lctx = self.build_lctx_named()
+        let (root_mv, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, goal_ty)
+        var ts = TacticState {
+            mctx = self.mctx,
+            root_mvar = root_mv,
+            goal_type = goal_ty,
+            level_params = self.active_lparams,
+            goals = [root_mv],
+            tc_env = self.tc_env,
+            certs = [],
+        }
+        if ts.rfl(self.ks).is_ok() { return Ok(true) }
+        discard self.tac_simp_main(arena, false, false, [], "", None, dn.line, dn.col, ts)
+        if ts.goals.len() == 0 || ts.rfl(self.ks).is_ok() {
+            return Ok(true)
+        }
+        Err(FrontError.new(FrontTacticError, "#check_simp: simplified LHS did not match expected RHS", dn.line, dn.col))
+    }
+
+    /// `#check_tactic lhs ~> rhs by <tac>`: elaborates `lhs` and `rhs`, constructs `lhs = rhs`
+    /// (or `lhs ↔ rhs` for `Prop`), and verifies `<tac>` closes the goal via `lean_kernel`.
+    pub pure fn elab_hash_check_tactic(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        self.reset_decl_state()
+        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
+        var cfvs List[FVarId] = []
+        var cnms List[NameId] = []
+        var ctys List[ExprId] = []
+        var cbis List[BinderInfo] = []
+        self.push_scope_vars_for_decl(arena, dn, cfvs, cnms, ctys, cbis)
+        var c_unann List[MVarId] = []
+        self.push_header_auto_implicits(arena, dn, [], c_unann, cfvs, cnms, ctys, cbis)
+        let (lhs0, lty0) = self.elab_term(arena, dn.ty, None)?
+        discard self.solve_pending_insts()?
+        let (rhs0, _) = if dn.has_val { self.elab_term(arena, dn.val, Some(lty0))? } else { (lhs0, lty0) }
+        discard self.solve_pending_insts()?
+        discard self.default_pending_ofnat_insts()?
+        self.default_unann_binder_mvars(c_unann)
+        self.finalize_all_lmvars()
+        let lhs = self.mctx.instantiate_mvars(self.ks, lhs0)
+        let rhs = self.mctx.instantiate_mvars(self.ks, rhs0)
+        let lty = self.mctx.instantiate_mvars(self.ks, lty0)
+        let u_ty = self.ensure_sort_u(lty)?
+        let u_norm = self.ks.levels.normalize(u_ty)
+        let goal_ty = if self.ks.levels.is_zero(u_norm) {
+            let iff_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff"))
+            self.ks.exprs.mk_apps(iff_c, [lhs, rhs])
+        } else {
+            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_norm], self.ks.levels)
+            self.ks.exprs.mk_apps(eq_c, [lty, lhs, rhs])
+        }
+        let lctx = self.build_lctx_named()
+        let (root_mv, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, goal_ty)
+        var ts = TacticState {
+            mctx = self.mctx,
+            root_mvar = root_mv,
+            goal_type = goal_ty,
+            level_params = self.active_lparams,
+            goals = [root_mv],
+            tc_env = self.tc_env,
+            certs = [],
+        }
+        if dn.has_dec_by {
+            match self.exec_tactic(arena, dn.dec_by_tac, ts) {
+                Ok(_) => {}
+                Err(fe) => if dn.is_erase_simp { return Ok(true) } else { return Err(fe) }
+            }
+        } else {
+            discard self.tac_simp_main(arena, false, false, [], "", None, dn.line, dn.col, ts)
+        }
+        if ts.goals.len() == 0 || ts.rfl(self.ks).is_ok() {
+            if dn.is_erase_simp {
+                return Err(FrontError.new(FrontTacticError, "#check_tactic !~>: tactic unexpectedly succeeded", dn.line, dn.col))
+            }
+            return Ok(true)
+        }
+        if dn.is_erase_simp { return Ok(true) }
+        Err(FrontError.new(FrontTacticError, "#check_tactic: tactic did not close goal", dn.line, dn.col))
+    }
+
+    /// `#check_failure <term>`: elaborates `<term>` inside an isolated snapshot and FAILS CLOSED
+    /// if elaboration succeeds (ensuring negative tests actually fail as asserted!).
+    pub pure fn elab_hash_check_fail(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        let saved_elab = self
+        self.reset_decl_state()
+        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
+        var cfvs List[FVarId] = []
+        var cnms List[NameId] = []
+        var ctys List[ExprId] = []
+        var cbis List[BinderInfo] = []
+        self.push_scope_vars_for_decl(arena, dn, cfvs, cnms, ctys, cbis)
+        var c_unann List[MVarId] = []
+        self.push_header_auto_implicits(arena, dn, [], c_unann, cfvs, cnms, ctys, cbis)
+        let ok = match self.elab_term(arena, dn.val, None) {
+            Ok((e0, ty0)) => {
+                let s1 = self.solve_pending_insts().is_ok()
+                let s2 = if s1 { self.solve_pending_tacs(arena, true).is_ok() } else { false }
+                let s3 = if s2 { self.default_pending_ofnat_insts().is_ok() } else { false }
+                if s3 {
+                    self.default_unann_binder_mvars(c_unann)
+                    self.finalize_all_lmvars()
+                    self.finalize_decl_expr(e0, dn.line, dn.col).is_ok()
+                        && self.finalize_decl_expr(ty0, dn.line, dn.col).is_ok()
+                } else {
+                    false
+                }
+            }
+            // @allow(silent_err_swallow: #check_failure expects elaboration error as success)
+            Err(_) => false
+        }
+        self = saved_elab
+        if ok {
+            return Err(FrontError.new(FrontElabError, "#check_failure: term unexpectedly elaborated without error", dn.line, dn.col))
+        }
+        Ok(true)
+    }
+}

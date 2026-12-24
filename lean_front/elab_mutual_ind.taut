@@ -4,7 +4,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag}
-import taut_lean.lean_meta.{Unifier}
+import taut_lean.lean_meta.{MVarId, Unifier}
 
 impl Elaborator {
     /// Dispatches `mutual <decls...> end`: routes `mutual inductive` blocks to
@@ -43,15 +43,59 @@ impl Elaborator {
         }
         self.reset_decl_state()
         let d0 = decls[0]
-        let lps = self.collect_decl_lparams(d0.level_params)
+        var lps = self.collect_decl_lparams_for(arena, d0)
+        for qi, dq in decls {
+            if qi > 0 {
+                let dlps = self.collect_decl_lparams_for(arena, dq)
+                for _, lp in dlps {
+                    var exists = false
+                    for _, ex in lps { if ex == lp { exists = true; break } }
+                    if !exists { lps.push(lp) }
+                }
+            }
+        }
         self.active_lparams = lps
-        let ind_lvls = self.ks.make_param_levels(lps)
 
-        // Elaborate shared parameters from the first inductive declaration
-        let (pfvs, pnms, ptys, pbis) = self.elab_binders_push(arena, d0.binders)?
+        // Auto-include in-scope `variable` binders & header `autoImplicit` params for `mutual inductive`
+        var excl_nms List[Text] = []
+        for _, dq in decls {
+            excl_nms.push(dq.name)
+            excl_nms.push(self.qualify_name(dq.name))
+        }
+        var pfvs List[FVarId] = []
+        var pnms List[NameId] = []
+        var ptys List[ExprId] = []
+        var pbis List[BinderInfo] = []
+        self.push_scope_vars_for_decl(arena, d0, pfvs, pnms, ptys, pbis)
+        var unann_mvars List[MVarId] = []
+        self.push_header_auto_implicits(arena, d0, excl_nms, unann_mvars, pfvs, pnms, ptys, pbis)
+        let (bfvs, bnms, btys, bbis) = self.elab_binders_push_infer(arena, d0.binders, unann_mvars)?
+        for i, fv in bfvs {
+            pfvs.push(fv); pnms.push(bnms[i]); ptys.push(btys[i]); pbis.push(bbis[i])
+        }
+        self.default_unann_binder_mvars(unann_mvars)
+        self.finalize_all_lmvars()
+        self.refresh_local_binder_types(pfvs, ptys)
+        let ind_lvls = self.ks.make_param_levels(self.active_lparams)
         var shared_params List[ParamSpec] = []
         for i, fv in pfvs {
-            shared_params.push(ParamSpec { name = pnms[i], ty = ptys[i], fv, bi = pbis[i] })
+            let pty_f = self.finalize_decl_expr(ptys[i], d0.line, d0.col)?
+            ptys[i] = pty_f
+            shared_params.push(ParamSpec { name = pnms[i], ty = pty_f, fv, bi = pbis[i] })
+        }
+        self.refresh_local_binder_types(pfvs, ptys)
+
+        // Compute initial lower bound on result universe from parameter sorts (`α : Type u`, `β : Type v` -> `max(u+1, v+1)`)
+        // so Pass-2 nested recursive occurrences (`List (TreeNeg α β)`) infer the exact final universe (`sizeof1`/`sizeof2`)!
+        var init_param_max = self.ks.levels.mk_nat(1)
+        for _, pty_i in ptys {
+            let pw = self.mctx.whnf_meta(self.ks, pty_i)
+            let pnd = self.ks.exprs.node(pw)
+            if pnd.tag == Sort {
+                let plv = self.ks.levels.normalize(LevelId.from(pnd.a.as(Int)))
+                let mx = self.ks.levels.mk_max(init_param_max, plv)
+                init_param_max = self.ks.levels.normalize(mx)
+            }
         }
 
         // First pass: validate matching params and elaborate indices + result sort for every `T_q`
@@ -62,11 +106,8 @@ impl Elaborator {
         var per_param_names List[List[Text]] = []
         var entries List[SelfIndEntry] = []
 
+        let shared_auto_prefix = wrapping { pfvs.len() - bfvs.len() }
         for qi, d in decls {
-            let dlps = self.collect_decl_lparams(d.level_params)
-            if dlps.len() != lps.len() {
-                return Err(FrontError.new(FrontElabError, "mutual inductive universe parameter mismatch", d.line, d.col))
-            }
             // Validate & collect parameter names for `d`, mapping them to shared `pfvs`
             var q_pnms List[Text] = []
             if qi == 0 {
@@ -75,6 +116,14 @@ impl Elaborator {
                 let saved_lv = self.local_vars
                 self.local_vars = []
                 var pi = 0
+                while pi < shared_auto_prefix && pi < pfvs.len() {
+                    let anm = self.ks.names.format(pnms[pi])
+                    self.local_vars.push(LocalVarEntry {
+                            name = anm, fv = pfvs[pi], ty = ptys[pi], bi = pbis[pi], has_val = false, val = ExprId.from(0),
+                    })
+                    q_pnms.push(anm)
+                    pi = wrapping { pi + 1 }
+                }
                 for _, bid in d.binders {
                     let bn = arena.binder(bid)
                     let bty = if bn.has_ty {
@@ -89,7 +138,13 @@ impl Elaborator {
                             return Err(FrontError.new(FrontElabError, "mutual inductive parameter count mismatch", d.line, d.col))
                         }
                         var u_chk = Unifier.default()
-                        let same_ty = match u_chk.is_def_eq_meta(self.mctx, self.ks, bty, ptys[pi]) { Ok(b) => b Err(_) => false }
+                        let same_ty = match u_chk.is_def_eq_meta(self.mctx, self.ks, bty, ptys[pi]) {
+                            Ok(b) => b
+                            Err(me) => {
+                                self.local_vars = saved_lv
+                                return Err(FrontError.from_meta(me))
+                            }
+                        }
                         if !same_ty {
                             self.local_vars = saved_lv
                             return Err(FrontError.new(FrontTypeMismatch, "mutual inductive parameter type mismatch", d.line, d.col))
@@ -119,7 +174,7 @@ impl Elaborator {
             }
             let full_name = self.qualify_name(d.name)
             let ind_nm = self.ks.names.intern_dotted(full_name)
-            var res_level = self.ks.levels.mk_nat(1)
+            var res_level = init_param_max
             var indices List[ParamSpec] = []
             var all_fvs = pfvs; var all_nms = pnms; var all_tys = ptys; var all_bis = pbis
             if d.has_ty {
@@ -156,13 +211,14 @@ impl Elaborator {
             per_res_levels.push(res_level)
             entries.push(SelfIndEntry {
                     name = ind_nm, short_name = d.name, lvls = ind_lvls, ty = ind_ty,
-                    res_level, param_fvs = pfvs, param_bis = pbis, num_indices = indices.len(),
+                    res_level, param_fvs = pfvs, param_bis = pbis, n_scope_params = 0, num_indices = indices.len(),
             })
         }
 
         // Second pass: elaborate constructors with ALL `N` mutual types visible in `self.self_inds`!
         self.self_inds = entries
         var specs List[IndSpec] = []
+        var max_field_lvl = self.ks.levels.mk_nat(1)
         for qi, d in decls {
             self.local_vars = []
             for pi, pfv in pfvs {
@@ -174,6 +230,19 @@ impl Elaborator {
             var ctors List[CtorSpec] = []
             for _, c in d.ctors {
                 let cs = self.elab_inductive_ctor(arena, ind_names[qi], full_names[qi], pfvs, per_indices[qi].len(), c)?
+                for _, fl_s in cs.fields {
+                    if !fl_s.is_prop {
+                        match self.ensure_sort_u(fl_s.ty) {
+                            Ok(fu_s) => {
+                                let fu_si = self.mctx.instantiate_level_mvars(self.ks, fu_s)
+                                let fu_sn = self.ks.levels.normalize(fu_si)
+                                let mx = self.ks.levels.mk_max(max_field_lvl, fu_sn)
+                                max_field_lvl = self.ks.levels.normalize(mx)
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 ctors.push(cs)
             }
             specs.push(IndSpec {
@@ -186,6 +255,20 @@ impl Elaborator {
             })
         }
         self.self_inds = []
+        self.finalize_all_lmvars()
+        let final_mut_lps = self.active_lparams
+        let fm_inst = self.mctx.instantiate_level_mvars(self.ks, max_field_lvl)
+        let final_max_lvl = self.ks.levels.normalize(fm_inst)
+        for qi, d in decls {
+            var sp = specs[qi]
+            sp.level_params = final_mut_lps
+            let res_is_hole = !d.has_ty || Elaborator.inductive_ty_ends_in_sort_hole(arena, d.ty, 0)
+            if res_is_hole {
+                let mx = self.ks.levels.mk_max(sp.res_level, final_max_lvl)
+                sp.res_level = self.ks.levels.normalize(mx)
+            }
+            specs[qi] = sp
+        }
 
         discard IndBuilder.register_mutual_inductive(self.ks, specs)?
         for qi, d in decls {

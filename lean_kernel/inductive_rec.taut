@@ -6,11 +6,14 @@ import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, ErrKi
 
 impl KernelState {
     /// Registers or finds a nested auxiliary inductive instance `(G, g_us, g_params)`.
+    /// Explicitly re-typechecks every parameter argument (including phantom parameters,
+    /// Lean 4 `#14576` / `#14577`) against `G`'s instantiated parameter telescope.
     pure fn intern_nested_aux(
         inout self,
         g_name NameId,
         g_us List[LevelId],
         g_params List[ExprId],
+        ind_names List[NameId],
         num_orig Int,
         inout checked_inds List[CheckedInd],
         inout pending List[PendingAux],
@@ -44,6 +47,13 @@ impl KernelState {
         if g_us.len() != gdecl.level_params.len() || g_params.len() != ginfo.num_params {
             return Err(self.err(InvalidInductive, "nested container arity mismatch"))
         }
+        var ui = 0
+        while ui < g_us.len() {
+            if !self.levels.all_params_defined(g_us[ui], self.active_lparams) {
+                return Err(self.err(UniverseError, "undeclared universe param in nested inductive container"))
+            }
+            ui = wrapping { ui + 1 }
+        }
         var cur = self.expr_subst_lparams(gdecl.ty, gdecl.level_params, g_us)
         var p = 0
         while p < ginfo.num_params {
@@ -51,6 +61,14 @@ impl KernelState {
             let pnd = self.exprs.node(cur)
             if pnd.tag != ForallE {
                 return Err(self.err(InvalidInductive, "malformed nested container param telescope"))
+            }
+            let p_dom = ExprId.from(pnd.a.as(Int))
+            let pa_ty = self.infer_type_check(g_params[p])?
+            if !self.is_def_eq(pa_ty, p_dom)? {
+                return Err(self.err(
+                        InvalidInductive,
+                        "nested inductive container parameter type mismatch in " ++ self.names.format(g_name),
+                ))
             }
             cur = self.expr_inst1(ExprId.from(pnd.b.as(Int)), g_params[p])
             p = wrapping { p + 1 }
@@ -68,6 +86,9 @@ impl KernelState {
                 return Err(self.err(InvalidInductive, "malformed nested container index telescope"))
             }
             let dom = ExprId.from(ind_nd.a.as(Int))
+            if self.exprs.mentions_any_const(dom, ind_names) {
+                return Err(self.err(InvalidInductive, "inductive occurs in nested container index type"))
+            }
             let fv = self.lctx_push_decl(dom)
             let fv_e = self.expr_mk_fvar(fv)
             idx_fvs.push(fv)
@@ -123,9 +144,14 @@ impl KernelState {
         if rec.rules.len() != count_q {
             return false
         }
+        var seen_ctors List[NameId] = []
         var ri = 0
         while ri < rec.rules.len() {
             let rctor = rec.rules[ri].ctor
+            if self.find_name_idx(seen_ctors, rctor) >= 0 {
+                return false
+            }
+            seen_ctors.push(rctor)
             var found = false
             ci = 0
             while ci < checked_ctors.len() {
@@ -193,8 +219,12 @@ impl KernelState {
             q = wrapping { q + 1 }
         }
 
-        // Validate headers and register all recursors in `env` so recursive RHS rules resolve cleanly.
+        // Validate headers and register recursors with empty reduction rules initially so
+        // unverified rules can NEVER fire during type/RHS verification; rules are installed
+        // only after all recursors and RHS terms pass full verification.
         var rec_elim_levels List[LevelId] = []
+        var rec_aux_indices List[Int] = []
+        let empty_rules List[RecRule] = []
         q = 0
         while q < total_types {
             let rec = block.recs[rec_for_q[q]]
@@ -249,8 +279,9 @@ impl KernelState {
                     num_motives = rec.num_motives,
                     num_minors = rec.num_minors,
                     k = rec.k,
-                    rules = rec.rules,
+                    rules = empty_rules,
             })
+            rec_aux_indices.push(raux)
             discard self.env_add_entry(DeclEntry {
                     kind = DeclRec,
                     name = rec.name,
@@ -268,12 +299,23 @@ impl KernelState {
             q = wrapping { q + 1 }
         }
 
+        // Verify every exported recursor type is a well-formed Sort before checking rule RHSs.
+        q = 0
+        while q < total_types {
+            let rec = block.recs[rec_for_q[q]]
+            self.active_lparams = rec.level_params
+            self.clear_kernel_caches()
+            discard self.ensure_type(rec.ty, false)?
+            q = wrapping { q + 1 }
+        }
+
         // Independently synthesize canonical recursor type and every rule RHS for each `q`.
         let anon = self.names.anon()
         q = 0
         while q < total_types {
             let rec = block.recs[rec_for_q[q]]
             self.active_lparams = rec.level_params
+            self.clear_kernel_caches()
             let elim_u = rec_elim_levels[q]
             let elim_sort = self.expr_mk_sort(elim_u)
             let rec_lvls = self.make_param_levels(rec.level_params)
@@ -523,6 +565,25 @@ impl KernelState {
                     fi = wrapping { fi + 1 }
                 }
                 let expected_rhs = self.wrap_lam_fvs(lam_fvs, lam_nms, lam_tys, lam_bis, rhs_body)
+                if !self.expr_in_bounds_and_valid(rule.rhs) {
+                    return Err(self.err(ParseError, "out-of-bounds recursor rule RHS"))
+                }
+                if self.exprs.has_loose_bvars(rule.rhs)
+                    || self.exprs.has_fvar(rule.rhs)
+                    || self.exprs.has_mvar(rule.rhs)
+                {
+                    return Err(self.err(
+                            LooseBVar,
+                            "open variable in recursor rule RHS for " ++ self.names.format(rec.name),
+                    ))
+                }
+                if !self.exprs.all_lparams_defined(rule.rhs, rec.level_params, self.levels) {
+                    return Err(self.err(
+                            UniverseError,
+                            "undeclared universe param in recursor rule RHS for " ++ self.names.format(rec.name),
+                    ))
+                }
+                discard self.infer_type_check(rule.rhs)?
                 if !self.is_def_eq(rule.rhs, expected_rhs)? {
                     return Err(self.err(
                             InvalidRecursor,
@@ -536,6 +597,25 @@ impl KernelState {
             }
             q = wrapping { q + 1 }
         }
+
+        // All recursor types and rule RHSs verified: atomically install verified rules.
+        q = 0
+        while q < total_types {
+            let rec = block.recs[rec_for_q[q]]
+            let raux = rec_aux_indices[q]
+            let prev = self.env.rec_infos[raux]
+            self.env.rec_infos[raux] = RecInfo {
+                all = prev.all,
+                num_params = prev.num_params,
+                num_indices = prev.num_indices,
+                num_motives = prev.num_motives,
+                num_minors = prev.num_minors,
+                k = prev.k,
+                rules = rec.rules,
+            }
+            q = wrapping { q + 1 }
+        }
+        self.env.epoch = wrapping { self.env.epoch + 1 }
         Ok(true)
     }
 }
