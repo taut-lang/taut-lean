@@ -57,7 +57,11 @@ Every reasoning engine in `formal_core/` separates **untrusted proof search** fr
 ### Build & Test from Source
 
 ```bash
-# 1. Generate deterministic build-time `.tolean` prelude caches (gitignored, ~0.6s) & build optimized `taut-lean`
+# 0. One-command self-contained build (uses preinstalled taut/kova/z3 if present,
+#    otherwise fetches pinned SHA-256-verified releases and builds `build/taut-lean`)
+bash scripts/build.sh
+
+# 1. Or with taut/kova already installed, generate `.tolean` prelude caches (~0.6s) & build optimized `taut-lean`
 ./scripts/gen_prelude_tolean.sh --build build/taut-lean
 # (Or LLVM -O3: TAUT_BACKEND=llvm TAUT_OPT=O3 ./scripts/gen_prelude_tolean.sh --build build/taut-lean)
 # (Windows PowerShell: `taut build --backend kova --opt O3 cli/main.taut -o build/taut-lean.exe`,
