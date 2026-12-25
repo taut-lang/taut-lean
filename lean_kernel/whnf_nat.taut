@@ -1,0 +1,450 @@
+// lean_kernel/whnf_nat.taut
+// Literal constructors (`nat_lit_to_ctor`, `str_lit_to_ctor`) and sound symbolic-verified
+// `BigNat` & `ByteArray` native evaluators shared by `whnf.taut` and `def_eq.taut`.
+
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, ErrKind, KernelError, BigNat}
+
+const NAT_UNFOLD_LIMIT      Int = 64
+const MAX_NAT_OPEN_UNFOLDS  Int = 16
+
+pure fn bignat_exceeds_limit(v BigNat, lim Int) Bool {
+    v.small < 0 || v.small > lim
+}
+
+impl KernelState {
+    /// Expands `NatVal(n)` one constructor step (`Nat.zero` or `Nat.succ (NatVal (n - 1))`).
+    pub pure fn nat_lit_to_ctor(inout self, e ExprId) ExprId {
+        let v = self.exprs.nat_val(e)
+        if v.is_zero() {
+            return self.exprs.mk_const0(self.wk.nat_zero)
+        }
+        let pred_v = v.pred()
+        let pred_e = self.exprs.mk_nat_val(pred_v)
+        let succ_c = self.exprs.mk_const0(self.wk.nat_succ)
+        self.exprs.mk_app(succ_c, pred_e)
+    }
+
+    /// Expands legacy `StrVal(s)` (`canonical_string_kind() == 2`) to
+    /// `String.{mk|ofList} (List.cons.{0} Char (Char.ofNat cp0) ... (List.nil.{0} Char))`.
+    pub pure fn str_lit_to_ctor(inout self, e ExprId) ExprId {
+        let s = self.exprs.str_val(e)
+        let n = s.len()
+        var cps List[Int] = []
+        var i = 0
+        while i < n {
+            let b0 = s.byte_at(i)
+            if b0 < 128 {
+                cps.push(b0)
+                i = wrapping { i + 1 }
+            } else if (b0 & 224) == 192 && i + 1 < n {
+                let b1 = s.byte_at(wrapping { i + 1 })
+                let cp = wrapping { ((b0 & 31) << 6) | (b1 & 63) }
+                cps.push(cp)
+                i = wrapping { i + 2 }
+            } else if (b0 & 240) == 224 && i + 2 < n {
+                let b1 = s.byte_at(wrapping { i + 1 })
+                let b2 = s.byte_at(wrapping { i + 2 })
+                let cp = wrapping { ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63) }
+                cps.push(cp)
+                i = wrapping { i + 3 }
+            } else if (b0 & 248) == 240 && i + 3 < n {
+                let b1 = s.byte_at(wrapping { i + 1 })
+                let b2 = s.byte_at(wrapping { i + 2 })
+                let b3 = s.byte_at(wrapping { i + 3 })
+                let cp = wrapping { ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63) }
+                cps.push(cp)
+                i = wrapping { i + 4 }
+            } else {
+                cps.push(b0)
+                i = wrapping { i + 1 }
+            }
+        }
+        let z0 = LevelId.from(0)
+        let char_ty = self.exprs.mk_const0(self.wk.char_ty)
+        let char_of_nat = self.exprs.mk_const0(self.wk.char_of_nat)
+        let nil_c = self.exprs.mk_const1(self.wk.list_nil, z0, self.levels)
+        let cons_c = self.exprs.mk_const1(self.wk.list_cons, z0, self.levels)
+        let cons_char = self.exprs.mk_app(cons_c, char_ty)
+        var acc = self.exprs.mk_app(nil_c, char_ty)
+        var k = wrapping { cps.len() - 1 }
+        while k >= 0 {
+            let cp = cps[k]
+            let cp_nn = if cp >= 0 { cp } else { 0 }
+            let nat_e = self.exprs.mk_nat_val(BigNat.from_int(cp_nn))
+            let ch_e = self.exprs.mk_app(char_of_nat, nat_e)
+            let step = self.exprs.mk_app(cons_char, ch_e)
+            acc = self.exprs.mk_app(step, acc)
+            k = wrapping { k - 1 }
+        }
+        var ctor_nm = self.wk.string_of_list
+        let sdidx = self.env.lookup_idx_lim(self.wk.string_ty, self.env_visible_limit)
+        if sdidx >= 0 && self.env.decl_kinds[sdidx] == DK_IND {
+            let sinfo = self.env.ind_infos[self.env.get_decl(sdidx).aux_idx]
+            if sinfo.ctors.len() == 1 && sinfo.ctors[0] == self.wk.string_mk {
+                ctor_nm = self.wk.string_mk
+            }
+        }
+        let ctor_c = self.exprs.mk_const0(ctor_nm)
+        self.exprs.mk_app(ctor_c, acc)
+    }
+
+    pure fn expr_to_bignat(inout self, e0 ExprId) Result[Option[BigNat], KernelError] {
+        var cur = e0
+        var succs = 0
+        while succs >= 0 && succs < MAX_WHNF_STEPS {
+            let w = match self.whnf_k(cur) {
+                Some(v) => from_kexpr(v)
+                None => return Err(self.take_err())
+            }
+            let wt = self.exprs.tag_code(w)
+            if wt == TAG_NAT_VAL {
+                var v = self.exprs.nat_val(w)
+                if succs > 0 {
+                    v = v.add(BigNat.from_int(succs))
+                }
+                return Ok(Some(v))
+            }
+            if wt == TAG_CONST && NameId.from(self.exprs.field_a(w)) == self.wk.nat_zero {
+                return Ok(Some(BigNat.from_int(succs)))
+            }
+            if wt == TAG_APP {
+                let f = ExprId.from(self.exprs.field_a(w))
+                if self.exprs.tag_code(f) == TAG_CONST && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ {
+                    cur = ExprId.from(self.exprs.field_b(w))
+                    succs = wrapping { succs + 1 }
+                    continue
+                }
+            }
+            return Ok(None)
+        }
+        Ok(None)
+    }
+
+    pure fn is_nat_prim(self, nm NameId) Bool {
+        let r = nm.raw()
+        if r < self.wk.nat_add.raw() || r > self.wk.nat_shr.raw() {
+            return false
+        }
+        nm == self.wk.nat_add
+            || nm == self.wk.nat_sub
+            || nm == self.wk.nat_mul
+            || nm == self.wk.nat_pow
+            || nm == self.wk.nat_gcd
+            || nm == self.wk.nat_mod
+            || nm == self.wk.nat_div
+            || nm == self.wk.nat_beq
+            || nm == self.wk.nat_ble
+            || nm == self.wk.nat_land
+            || nm == self.wk.nat_lor
+            || nm == self.wk.nat_xor
+            || nm == self.wk.nat_shl
+            || nm == self.wk.nat_shr
+    }
+
+    pure fn is_byte_array_prim(self, nm NameId) Bool {
+        nm == self.wk.byte_array_size || nm == self.wk.byte_array_get_as_nat
+    }
+
+    pure fn is_nat_prim_arg0_rec(self, nm NameId) Bool {
+        nm == self.wk.nat_ble
+            || nm == self.wk.nat_beq
+            || nm == self.wk.nat_div
+            || nm == self.wk.nat_mod
+            || nm == self.wk.nat_gcd
+            || nm == self.wk.nat_land
+            || nm == self.wk.nat_lor
+            || nm == self.wk.nat_xor
+            || nm == self.wk.nat_shr
+    }
+
+    pure fn is_nat_prim_arg1_rec(self, nm NameId) Bool {
+        nm == self.wk.nat_add
+            || nm == self.wk.nat_sub
+            || nm == self.wk.nat_mul
+            || nm == self.wk.nat_pow
+            || nm == self.wk.nat_shl
+            || nm == self.wk.nat_div
+            || nm == self.wk.nat_mod
+            || nm == self.wk.nat_gcd
+            || nm == self.wk.nat_land
+            || nm == self.wk.nat_lor
+            || nm == self.wk.nat_xor
+            || nm == self.wk.nat_shr
+    }
+
+    /// Evaluates a verified `Nat` primitive once both arguments have been reduced to `Option[BigNat]`.
+    /// Permits up to `MAX_NAT_OPEN_UNFOLDS` open large-literal delta steps per declaration
+    /// (`natLitOffsetBeq`, `natLitOffsetPred`, `natLitOpenMul`, `natLitOpenSub`) before guarding
+    /// against unary `Nat.rec` explosion (`bad_mul_big` / `bad_sub_big`).
+    pure fn eval_nat_op_k(
+        inout self,
+        nm NameId,
+        args List[ExprId],
+        a_opt Option[BigNat],
+        b_opt Option[BigNat],
+    ) ReduceResult {
+        let (a, b) = match (a_opt, b_opt) {
+            (Some(av), Some(bv)) => (av, bv)
+            (None, Some(bv)) => {
+                if self.env.lookup_kind_u8_lim(nm, self.env_visible_limit) == DK_DEF
+                    && bignat_exceeds_limit(bv, NAT_UNFOLD_LIMIT)
+                    && self.is_nat_prim_arg1_rec(nm)
+                {
+                    // For verified structural ops (`Nat.add`/`Nat.sub`/`Nat.mul`), perform a single
+                    // O(1) definitional step directly from the verified recursion equation without
+                    // expanding `Nat.brecOn` / `Nat.below` (`nat-lit-open-op`, `nat-lit-offset-whnf`),
+                    // while immediately blocking unary explosion on `Nat.div`/`Nat.mod`/`Nat.ble`/etc.
+                    if self.nat_open_unfolds < MAX_NAT_OPEN_UNFOLDS {
+                        if nm == self.wk.nat_add {
+                            self.nat_open_unfolds = wrapping { self.nat_open_unfolds + 1 }
+                            let add_c = self.expr_mk_const0(self.wk.nat_add)
+                            let pred_e = self.exprs.mk_nat_val(bv.pred())
+                            let inner = self.expr_mk_apps(add_c, [args[0], pred_e])
+                            let succ_c = self.expr_mk_const0(self.wk.nat_succ)
+                            let step = self.expr_mk_app(succ_c, inner)
+                            return ReduceResult.applied(self.apply_tail_args(step, args, 2))
+                        }
+                        if nm == self.wk.nat_sub {
+                            self.nat_open_unfolds = wrapping { self.nat_open_unfolds + 1 }
+                            let sub_c = self.expr_mk_const0(self.wk.nat_sub)
+                            let pred_e = self.exprs.mk_nat_val(bv.pred())
+                            let inner = self.expr_mk_apps(sub_c, [args[0], pred_e])
+                            let pred_c = self.expr_mk_const0(self.wk.nat_pred)
+                            let step = self.expr_mk_app(pred_c, inner)
+                            return ReduceResult.applied(self.apply_tail_args(step, args, 2))
+                        }
+                        if nm == self.wk.nat_mul {
+                            self.nat_open_unfolds = wrapping { self.nat_open_unfolds + 1 }
+                            let mul_c = self.expr_mk_const0(self.wk.nat_mul)
+                            let add_c = self.expr_mk_const0(self.wk.nat_add)
+                            let pred_e = self.exprs.mk_nat_val(bv.pred())
+                            let inner = self.expr_mk_apps(mul_c, [args[0], pred_e])
+                            let step = self.expr_mk_apps(add_c, [inner, args[0]])
+                            return ReduceResult.applied(self.apply_tail_args(step, args, 2))
+                        }
+                    }
+                    return ReduceResult.block_delta()
+                }
+                return ReduceResult.irreducible()
+            }
+            (Some(av), None) => {
+                if self.env.lookup_kind_u8_lim(nm, self.env_visible_limit) == DK_DEF
+                    && bignat_exceeds_limit(av, NAT_UNFOLD_LIMIT)
+                    && self.is_nat_prim_arg0_rec(nm)
+                {
+                    return ReduceResult.block_delta()
+                }
+                return ReduceResult.irreducible()
+            }
+            (None, None) => return ReduceResult.irreducible()
+        }
+        var res_opt Option[ExprId] = None
+        if nm == self.wk.nat_add {
+            res_opt = Some(self.exprs.mk_nat_val(a.add(b)))
+        } else if nm == self.wk.nat_sub {
+            res_opt = Some(self.exprs.mk_nat_val(a.sub(b)))
+        } else if nm == self.wk.nat_mul {
+            res_opt = Some(self.exprs.mk_nat_val(a.mul(b)))
+        } else if nm == self.wk.nat_div {
+            res_opt = Some(self.exprs.mk_nat_val(a.div_val(b)))
+        } else if nm == self.wk.nat_mod {
+            res_opt = Some(self.exprs.mk_nat_val(a.mod_val(b)))
+        } else if nm == self.wk.nat_gcd {
+            res_opt = Some(self.exprs.mk_nat_val(a.gcd(b)))
+        } else if nm == self.wk.nat_land {
+            res_opt = Some(self.exprs.mk_nat_val(a.bit_and(b)))
+        } else if nm == self.wk.nat_lor {
+            res_opt = Some(self.exprs.mk_nat_val(a.bit_or(b)))
+        } else if nm == self.wk.nat_xor {
+            res_opt = Some(self.exprs.mk_nat_val(a.bit_xor(b)))
+        } else if nm == self.wk.nat_shr {
+            res_opt = Some(self.exprs.mk_nat_val(a.shift_right(b)))
+        } else if nm == self.wk.nat_pow {
+            match a.pow(b) {
+                Some(p) => { res_opt = Some(self.exprs.mk_nat_val(p)) }
+                None => return ReduceResult.block_delta()
+            }
+        } else if nm == self.wk.nat_shl {
+            match a.shift_left(b) {
+                Some(s) => { res_opt = Some(self.exprs.mk_nat_val(s)) }
+                None => return ReduceResult.block_delta()
+            }
+        } else if nm == self.wk.nat_beq {
+            let bnm = if a.eq(b) { self.wk.bool_true } else { self.wk.bool_false }
+            res_opt = Some(self.expr_mk_const0(bnm))
+        } else if nm == self.wk.nat_ble {
+            let bnm = if a.le(b) { self.wk.bool_true } else { self.wk.bool_false }
+            res_opt = Some(self.expr_mk_const0(bnm))
+        }
+        let res_e = res_opt ?? return ReduceResult.irreducible()
+        ReduceResult.applied(self.apply_tail_args(res_e, args, 2))
+    }
+
+    /// Reduces ground `Nat` primitive applications via exact `BigNat`, strictly gated on
+    /// universal symbolic prelude verification (`is_nat_op_verified(nm)`).
+    pure fn reduce_nat_k(inout self, head ExprId, nm NameId, args List[ExprId]) ReduceResult {
+        if args.len() < 2 || self.exprs.const_lv_len(head) != 0 {
+            return ReduceResult.irreducible()
+        }
+        if !self.is_nat_op_verified(nm) {
+            return ReduceResult.irreducible()
+        }
+        let a_opt = match self.expr_to_bignat(args[0]) {
+            Err(e) => return self.fail_reduce(e.kind, e.detail)
+            Ok(v) => v
+        }
+        let b_opt = match self.expr_to_bignat(args[1]) {
+            Err(e) => return self.fail_reduce(e.kind, e.detail)
+            Ok(v) => v
+        }
+        self.eval_nat_op_k(nm, args, a_opt, b_opt)
+    }
+
+    /// Reduces `ByteArray.size b"..."` and `ByteArray.getAsNat! b"..." i` natively when
+    /// symbolically verified sound against the prelude definitions (Lean PR #16917).
+    pure fn reduce_byte_array_k(inout self, head ExprId, nm NameId, args List[ExprId]) ReduceResult {
+        if self.exprs.const_lv_len(head) != 0 || !self.is_nat_op_verified(nm) {
+            return ReduceResult.irreducible()
+        }
+        if nm == self.wk.byte_array_size && args.len() >= 1 {
+            let bw = from_kexpr(self.whnf_k(args[0]) ?? return ReduceResult.failed())
+            if self.exprs.tag_code(bw) != TAG_BYTE_ARRAY_VAL {
+                return ReduceResult.irreducible()
+            }
+            let bs = self.exprs.byte_array_val(bw)
+            let sz = self.exprs.mk_nat_val(BigNat.from_int(bs.len()))
+            return ReduceResult.applied(self.apply_tail_args(sz, args, 1))
+        }
+        if nm == self.wk.byte_array_get_as_nat && args.len() >= 2 {
+            let bw = from_kexpr(self.whnf_k(args[0]) ?? return ReduceResult.failed())
+            if self.exprs.tag_code(bw) != TAG_BYTE_ARRAY_VAL {
+                return ReduceResult.irreducible()
+            }
+            let idx_opt = match self.expr_to_bignat(args[1]) {
+                Err(e) => return self.fail_reduce(e.kind, e.detail)
+                Ok(v) => v
+            }
+            let idx_bn = idx_opt ?? return ReduceResult.irreducible()
+            let bs = self.exprs.byte_array_val(bw)
+            let bv = if idx_bn.small >= 0 && idx_bn.small < bs.len() {
+                bs.get(idx_bn.small).as(Int)
+            } else {
+                0
+            }
+            let res_e = self.exprs.mk_nat_val(BigNat.from_int(if bv >= 0 { bv } else { 0 }))
+            return ReduceResult.applied(self.apply_tail_args(res_e, args, 2))
+        }
+        ReduceResult.irreducible()
+    }
+
+    /// Zero-allocation fast-path WHNF check: returns `Some(w)` immediately if `e` is
+    /// structurally already in full WHNF (including `App` headed by an inductive, constructor,
+    /// axiom, opaque, or non-let `FVar`) or already cached in `whnf_cache`.
+    pure fn whnf_fast_lookup(self, e ExprId) Option[KExprId] {
+        let t = self.exprs.tag_code(e)
+        if t.match(TAG_SORT | TAG_LAM | TAG_FORALL | TAG_BVAR | TAG_NAT_VAL | TAG_STR_VAL | TAG_BYTE_ARRAY_VAL) {
+            return Some(to_kexpr(e))
+        }
+        if t == TAG_FVAR {
+            let fv = FVarId.from(self.exprs.field_a(e))
+            if !self.lctx.has_let_val(fv) {
+                return Some(to_kexpr(e))
+            }
+        }
+        if t == TAG_CONST {
+            let nm = NameId.from(self.exprs.field_a(e))
+            if self.env.lookup_kind_u8_lim(nm, self.env_visible_limit) != DK_DEF {
+                return Some(to_kexpr(e))
+            }
+        }
+        if t == TAG_APP {
+            let h = self.exprs.app_head(e)
+            let ht = self.exprs.tag_code(h)
+            if ht == TAG_CONST {
+                let nm = NameId.from(self.exprs.field_a(h))
+                let dk = self.env.lookup_kind_u8_lim(nm, self.env_visible_limit)
+                if dk != DK_DEF && dk != DK_REC && dk != DK_QUOT
+                    && !self.is_nat_prim(nm) && !self.is_byte_array_prim(nm)
+                {
+                    return Some(to_kexpr(e))
+                }
+            } else if ht == TAG_FVAR {
+                let fv = FVarId.from(self.exprs.field_a(h))
+                if !self.lctx.has_let_val(fv) {
+                    return Some(to_kexpr(e))
+                }
+            } else if ht.match(TAG_SORT | TAG_FORALL | TAG_BVAR | TAG_NAT_VAL | TAG_STR_VAL | TAG_BYTE_ARRAY_VAL) {
+                return Some(to_kexpr(e))
+            }
+        }
+        let cached = self.whnf_cache.get(e.raw())
+        if cached >= 0 {
+            return Some(KExprId.from(cached))
+        }
+        None
+    }
+
+    /// Zero-allocation fast-path `whnf_core` prefix: resolves flat `LetE`, beta, and
+    /// already-irreducible `App`/`Proj` without allocating CEK trampoline lists.
+    /// Returns `Some(res)` when finished, or `None` to fall back to `whnf_machine_k`.
+    pure fn whnf_core_fast_try(inout self, e0 ExprId, lazy_proj Bool) Option[KExprId] {
+        var cur = e0
+        var fsteps = 0
+        while fsteps < 64 {
+            let t = self.exprs.tag_code(cur)
+            if t == TAG_LET {
+                cur = self.expr_inst1(ExprId.from(self.exprs.field_c(cur)), ExprId.from(self.exprs.field_b(cur)))
+                fsteps = wrapping { fsteps + 1 }
+                continue
+            }
+            if t == TAG_APP {
+                let h0 = self.exprs.app_head(cur)
+                let ht = self.exprs.tag_code(h0)
+                if ht == TAG_CONST {
+                    let nm = NameId.from(self.exprs.field_a(h0))
+                    let dk = self.env.lookup_kind_u8_lim(nm, self.env_visible_limit)
+                    if dk != DK_REC && dk != DK_QUOT {
+                        if !lazy_proj && cur != e0 {
+                            self.whnf_core_cache_set(e0.raw(), cur.raw())
+                        }
+                        return Some(to_kexpr(cur))
+                    }
+                    return None
+                }
+                if ht == TAG_LAM {
+                    if ExprId.from(self.exprs.field_a(cur)) == h0 {
+                        cur = self.expr_inst1(ExprId.from(self.exprs.field_b(h0)), ExprId.from(self.exprs.field_b(cur)))
+                        fsteps = wrapping { fsteps + 1 }
+                        continue
+                    }
+                    let args = self.exprs.unwind_app_args(cur)
+                    cur = self.apply_beta_or_apps(h0, args)
+                    fsteps = wrapping { fsteps + 1 }
+                    continue
+                }
+                if ht != TAG_LET && ht != TAG_PROJ {
+                    if !lazy_proj && cur != e0 {
+                        self.whnf_core_cache_set(e0.raw(), cur.raw())
+                    }
+                    return Some(to_kexpr(cur))
+                }
+                return None
+            }
+            if t == TAG_PROJ {
+                if lazy_proj {
+                    let s_expr = ExprId.from(self.exprs.field_a(cur))
+                    let st = self.exprs.tag_code(s_expr)
+                    if st == TAG_FVAR || st == TAG_BVAR {
+                        return Some(to_kexpr(cur))
+                    }
+                }
+                return None
+            }
+            if !lazy_proj && cur != e0 {
+                self.whnf_core_cache_set(e0.raw(), cur.raw())
+            }
+            return Some(to_kexpr(cur))
+        }
+        None
+    }
+}

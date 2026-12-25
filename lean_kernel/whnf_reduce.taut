@@ -1,0 +1,325 @@
+// lean_kernel/whnf_reduce.taut
+// Recursor (K-rule, major-premise structure eta PR #15371, standard iota),
+// Quotient (`Quot.lift` / `Quot.ind`), and Projection reduction helpers used by
+// `lean_kernel/whnf.taut`.
+
+import taut_lean.formal_base.{NameId, ExprId, ErrKind}
+
+impl KernelState {
+    /// Expands a neutral expression of a `has_eta` structure into `ctor params (e.0) ... (e.(k-1))`.
+    pure fn to_ctor_when_structure_k(inout self, ind_name NameId, e ExprId) ReduceResult {
+        let ind_didx = self.env.lookup_idx_lim(ind_name, self.env_visible_limit)
+        if ind_didx < 0 || self.env.decl_kinds[ind_didx] != DK_IND {
+            return ReduceResult.irreducible()
+        }
+        let ind_decl = self.env.get_decl(ind_didx)
+        let info = self.env.ind_infos[ind_decl.aux_idx]
+        if !info.has_eta || info.ctors.len() != 1 {
+            return ReduceResult.irreducible()
+        }
+        let ty0 = from_kexpr(self.infer_type_k(e, true) ?? return ReduceResult.failed())
+        let ty_w = from_kexpr(self.whnf_k(ty0) ?? return ReduceResult.failed())
+        let th = self.exprs.app_head(ty_w)
+        if self.exprs.tag_code(th) != TAG_CONST || NameId.from(self.exprs.field_a(th)) != ind_name {
+            return ReduceResult.irreducible()
+        }
+        let targs = self.exprs.unwind_app_args(ty_w)
+        if targs.len() != info.num_params {
+            return ReduceResult.irreducible()
+        }
+        let ctor_name = info.ctors[0]
+        let ctor_didx = self.env.lookup_idx_lim(ctor_name, self.env_visible_limit)
+        if ctor_didx < 0 {
+            return ReduceResult.irreducible()
+        }
+        let ctor_info = self.env.ctor_infos[self.env.get_decl(ctor_didx).aux_idx]
+        let us = self.exprs.const_levels(th)
+        var cur = self.expr_mk_const(ctor_name, us)
+        cur = self.expr_mk_apps(cur, targs)
+        var j = 0
+        while j >= 0 && j < ctor_info.num_fields {
+            let proj = self.expr_mk_proj(ind_name, j, e)
+            cur = self.expr_mk_app(cur, proj)
+            j = wrapping { j + 1 }
+        }
+        ReduceResult.applied(cur)
+    }
+
+    /// Tries immediate K-reduction or major-premise structure eta (Lean PR #15371) BEFORE
+    /// evaluating `whnf(major0)`. Returns `RedApplied` if reduced immediately, `RedBlockDelta`
+    /// to signal the trampoline should evaluate `whnf(major0)` for standard iota reduction,
+    /// `RedIrreducible` if stuck, or `RedErr` on failure.
+    @deny(wildcard_match)
+    pure fn reduce_recursor_fast_k(
+        inout self,
+        rec_decl DeclEntry,
+        head ExprId,
+        args List[ExprId],
+    ) ReduceResult {
+        let rinfo = self.env.rec_infos[rec_decl.aux_idx]
+        let major_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+        if args.len() <= major_idx || rinfo.rules.len() == 0 {
+            return ReduceResult.irreducible()
+        }
+        let lv_off = self.exprs.const_lv_off(head)
+        let lv_len = self.exprs.const_lv_len(head)
+        let major0 = args[major_idx]
+        if rinfo.k {
+            if rinfo.rules.len() != 1 || rinfo.all.len() != 1 {
+                return ReduceResult.irreducible()
+            }
+            let rule = rinfo.rules[0]
+            let mty0 = from_kexpr(self.infer_type_k(major0, true) ?? return ReduceResult.failed())
+            let mty = from_kexpr(self.whnf_k(mty0) ?? return ReduceResult.failed())
+            let mh = self.exprs.app_head(mty)
+            if self.exprs.tag_code(mh) != TAG_CONST || NameId.from(self.exprs.field_a(mh)) != rinfo.all[0] {
+                return ReduceResult.irreducible()
+            }
+            let margs = self.exprs.unwind_app_args(mty)
+            if margs.len() != wrapping { rinfo.num_params + rinfo.num_indices } {
+                return ReduceResult.irreducible()
+            }
+            let ind_us = self.exprs.const_levels(mh)
+            var synth = self.expr_mk_const(rule.ctor, ind_us)
+            var p = 0
+            while p < rinfo.num_params {
+                synth = self.expr_mk_app(synth, margs[p])
+                p = wrapping { p + 1 }
+            }
+            let synth_ty = from_kexpr(self.infer_type_k(synth, true) ?? return ReduceResult.failed())
+            match self.is_def_eq_k(mty, synth_ty) {
+                KTrue => {}
+                KFalse => return ReduceResult.irreducible()
+                KErr => return ReduceResult.failed()
+            }
+            let rhs_inst = self.expr_subst_lparams_slice(rule.rhs, rec_decl.level_params, lv_off, lv_len)
+            let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+            var res = rhs_inst
+            var i = 0
+            while i < prefix_len {
+                res = self.expr_mk_app(res, args[i])
+                i = wrapping { i + 1 }
+            }
+            return ReduceResult.applied(self.apply_tail_args(res, args, wrapping { major_idx + 1 }))
+        }
+        // Lean PR #15371: major-premise structure eta BEFORE calling `whnf(major0)`!
+        // Guarded on non-mutual non-nested `has_eta && has_projections` structures.
+        if rinfo.rules.len() == 1 && rinfo.num_motives == 1 && rinfo.all.len() == 1 {
+            let rule = rinfo.rules[0]
+            let cdidx = self.env.lookup_idx_lim(rule.ctor, self.env_visible_limit)
+            if cdidx >= 0 && self.env.decl_kinds[cdidx] == DK_CTOR {
+                let cinfo = self.env.ctor_infos[self.env.get_decl(cdidx).aux_idx]
+                let sind = cinfo.induct
+                if sind == rinfo.all[0] {
+                    let ididx = self.env.lookup_idx_lim(sind, self.env_visible_limit)
+                    if ididx >= 0 && self.env.decl_kinds[ididx] == DK_IND {
+                        let iinfo = self.env.ind_infos[self.env.get_decl(ididx).aux_idx]
+                        if iinfo.has_eta && iinfo.has_projections && iinfo.num_indices == 0 {
+                            let rhs_inst = self.expr_subst_lparams_slice(
+                                rule.rhs,
+                                rec_decl.level_params,
+                                lv_off,
+                                lv_len,
+                            )
+                            let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+                            var res = rhs_inst
+                            var i = 0
+                            while i < prefix_len {
+                                res = self.expr_mk_app(res, args[i])
+                                i = wrapping { i + 1 }
+                            }
+                            let mh0 = self.exprs.app_head(major0)
+                            var used_direct = false
+                            if self.exprs.tag_code(mh0) == TAG_CONST
+                                && NameId.from(self.exprs.field_a(mh0)) == rule.ctor
+                            {
+                                let cargs = self.exprs.unwind_app_args(major0)
+                                if cargs.len() == wrapping { cinfo.num_params + rule.nfields } {
+                                    var f = 0
+                                    while f >= 0 && f < rule.nfields {
+                                        res = self.expr_mk_app(res, cargs[wrapping { cinfo.num_params + f }])
+                                        f = wrapping { f + 1 }
+                                    }
+                                    used_direct = true
+                                }
+                            }
+                            if !used_direct {
+                                var f = 0
+                                while f >= 0 && f < rule.nfields {
+                                    let pf = self.expr_mk_proj(sind, f, major0)
+                                    res = self.expr_mk_app(res, pf)
+                                    f = wrapping { f + 1 }
+                                }
+                            }
+                            return ReduceResult.applied(
+                                self.apply_tail_args(res, args, wrapping { major_idx + 1 }),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        ReduceResult.block_delta()
+    }
+
+    /// Completes standard iota reduction once `major` has been reduced to WHNF.
+    @deny(wildcard_match)
+    pure fn reduce_recursor_with_major_k(
+        inout self,
+        rec_decl DeclEntry,
+        head ExprId,
+        args List[ExprId],
+        major_w ExprId,
+    ) ReduceResult {
+        let rinfo = self.env.rec_infos[rec_decl.aux_idx]
+        let major_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+        let lv_off = self.exprs.const_lv_off(head)
+        let lv_len = self.exprs.const_lv_len(head)
+        var major = major_w
+        let mtag = self.exprs.tag_code(major)
+        if mtag == TAG_NAT_VAL {
+            major = self.nat_lit_to_ctor(major)
+        } else if mtag == TAG_BYTE_ARRAY_VAL {
+            major = self.byte_array_lit_to_ctor(major)
+        } else if mtag == TAG_STR_VAL {
+            if self.canonical_string_kind() == 2 {
+                let expanded = self.str_lit_to_ctor(major)
+                major = from_kexpr(self.whnf_k(expanded) ?? return ReduceResult.failed())
+            }
+        }
+        var ch = self.exprs.app_head(major)
+        var matched_idx = -1
+        if self.exprs.tag_code(ch) == TAG_CONST {
+            let cnm = NameId.from(self.exprs.field_a(ch))
+            var ri = 0
+            while ri < rinfo.rules.len() {
+                if rinfo.rules[ri].ctor == cnm {
+                    matched_idx = ri
+                    break
+                }
+                ri = wrapping { ri + 1 }
+            }
+        }
+        if matched_idx < 0 && rinfo.rules.len() == 1 {
+            let cdidx = self.env.lookup_idx_lim(rinfo.rules[0].ctor, self.env_visible_limit)
+            if cdidx >= 0 && self.env.decl_kinds[cdidx] == DK_CTOR {
+                let sind = self.env.ctor_infos[self.env.get_decl(cdidx).aux_idx].induct
+                if rinfo.num_motives == 1 && rinfo.all.len() == 1 && rinfo.all[0] == sind {
+                    let exp_r = self.to_ctor_when_structure_k(sind, major)
+                    match exp_r.status {
+                        RedErr => return ReduceResult.failed()
+                        RedApplied => match exp_r.expr {
+                            Some(exp_e) => {
+                                major = from_kexpr(exp_e)
+                                ch = self.exprs.app_head(major)
+                                if self.exprs.tag_code(ch) == TAG_CONST
+                                    && NameId.from(self.exprs.field_a(ch)) == rinfo.rules[0].ctor
+                                {
+                                    matched_idx = 0
+                                }
+                            }
+                            None => return self.fail_reduce(ParseError, "missing expr on structure eta expansion")
+                        }
+                        RedIrreducible | RedBlockDelta => {}
+                    }
+                }
+            }
+        }
+        if matched_idx < 0 {
+            return ReduceResult.irreducible()
+        }
+        let rule = rinfo.rules[matched_idx]
+        var ctor_np = rinfo.num_params
+        let rc_didx = self.env.lookup_idx_lim(rule.ctor, self.env_visible_limit)
+        if rc_didx >= 0 && self.env.decl_kinds[rc_didx] == DK_CTOR {
+            ctor_np = self.env.ctor_infos[self.env.get_decl(rc_didx).aux_idx].num_params
+        }
+        let cargs = self.exprs.unwind_app_args(major)
+        let expected_cargs = wrapping { ctor_np + rule.nfields }
+        if cargs.len() != expected_cargs {
+            return ReduceResult.irreducible()
+        }
+        let rhs_inst = self.expr_subst_lparams_slice(rule.rhs, rec_decl.level_params, lv_off, lv_len)
+        let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+        var res = rhs_inst
+        var i = 0
+        while i < prefix_len {
+            res = self.expr_mk_app(res, args[i])
+            i = wrapping { i + 1 }
+        }
+        var f = 0
+        while f < rule.nfields {
+            res = self.expr_mk_app(res, cargs[wrapping { ctor_np + f }])
+            f = wrapping { f + 1 }
+        }
+        ReduceResult.applied(self.apply_tail_args(res, args, wrapping { major_idx + 1 }))
+    }
+
+    pure fn reduce_quot_with_major_k(
+        inout self,
+        fn_idx Int,
+        major_idx Int,
+        args List[ExprId],
+        major_w ExprId,
+    ) ReduceResult {
+        let mh0 = self.exprs.app_head(major_w)
+        if self.exprs.tag_code(mh0) != TAG_CONST || NameId.from(self.exprs.field_a(mh0)) != self.wk.quot_mk
+            || self.exprs.const_lv_len(mh0) != 1
+        {
+            return ReduceResult.irreducible()
+        }
+        let margs = self.exprs.unwind_app_args(major_w)
+        if margs.len() != 3 {
+            return ReduceResult.irreducible()
+        }
+        let base = self.expr_mk_app(args[fn_idx], margs[2])
+        ReduceResult.applied(self.apply_tail_args(base, args, wrapping { major_idx + 1 }))
+    }
+
+    /// Completes projection reduction once `s_w` has been reduced.
+    pure fn reduce_proj_with_val_k(inout self, tn NameId, idx Int, s_w ExprId) ReduceResult {
+        var s = s_w
+        let stag = self.exprs.tag_code(s)
+        if stag == TAG_BYTE_ARRAY_VAL {
+            if tn == self.wk.byte_array_ty && idx == 0 && self.is_canonical_byte_array() {
+                return ReduceResult.applied(self.byte_array_to_array_expr(self.exprs.byte_array_val(s)))
+            }
+            return ReduceResult.irreducible()
+        }
+        if stag == TAG_STR_VAL {
+            let sk = self.canonical_string_kind()
+            if sk == 1 {
+                if tn == self.wk.string_ty && idx == 0 {
+                    return ReduceResult.applied(self.exprs.mk_byte_array_val(self.exprs.str_val(s).to_bytes()))
+                }
+                return ReduceResult.irreducible()
+            } else if sk == 2 {
+                let expanded = self.str_lit_to_ctor(s)
+                s = from_kexpr(self.whnf_k(expanded) ?? return ReduceResult.failed())
+            } else {
+                return ReduceResult.irreducible()
+            }
+        }
+        let ch0 = self.exprs.app_head(s)
+        if self.exprs.tag_code(ch0) != TAG_CONST {
+            return ReduceResult.irreducible()
+        }
+        let cnm = NameId.from(self.exprs.field_a(ch0))
+        let didx = self.env.lookup_idx_lim(cnm, self.env_visible_limit)
+        if didx < 0 || self.env.decl_kinds[didx] != DK_CTOR {
+            return ReduceResult.irreducible()
+        }
+        let cdecl = self.env.get_decl(didx)
+        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        if cinfo.induct != tn || idx < 0 || idx >= cinfo.num_fields
+            || self.exprs.const_lv_len(ch0) != cdecl.level_params.len()
+        {
+            return ReduceResult.irreducible()
+        }
+        let cargs = self.exprs.unwind_app_args(s)
+        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
+            return ReduceResult.irreducible()
+        }
+        ReduceResult.applied(cargs[wrapping { cinfo.num_params + idx }])
+    }
+}

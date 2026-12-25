@@ -1,246 +1,42 @@
 // lean_kernel/whnf.taut
-// Weak-Head Normal Form (`whnf_core` and cached `whnf`) implementing Lean 4.36.0
-// exact reduction rules using zero-alloc niche `Option[ExprId]` (`@layout.niche(-1)`)
-// and typed `ReduceResult` / `KernelBool` enums (zero raw `< 0` error sentinels),
-// with inline beta-on-unfold, zero-alloc slice substitution, and per-decl unfold caching.
+// Weak-Head Normal Form (`whnf_core` and cached `whnf`) implementing Lean 4.36–4.38
+// exact reduction rules via an explicit-stack CEK trampoline (O(1) C call stack on
+// 500,000+-deep `Nat.add` / `not` / recursor / projection / quotient chains),
+// lazy `whnf_core` projections (no delta inside `whnf_core(Proj)`, matching Lean 4),
+// major-premise structure eta BEFORE `whnf(major)` (Lean PR #15371), and
+// trampolined symbolic-verified `BigNat` & `ByteArray` native reduction.
 
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, ErrKind, KernelError, BigNat}
 
-const MAX_WHNF_STEPS Int = 2000000
-const NAT_UNFOLD_LIMIT Int = 64
+const MAX_WHNF_STEPS Int = 200000000
 
-pure fn bignat_exceeds_limit(v BigNat, lim Int) Bool {
-    v.small < 0 || v.small > lim
+enum WhnfFrameKind {
+    WfDelta
+    WfCacheCore
+    WfAppHead
+    WfProj
+    WfRecMajor
+    WfQuotMajor
+    WfNatArg0
+    WfNatArg1
+    WfBaSizeArg
+    WfBaGetArg0
+    WfBaGetArg1
+}
+
+record WhnfFrame {
+    kind    WhnfFrameKind
+    orig    ExprId
+    head    ExprId
+    head0   ExprId
+    name_id NameId
+    aux_int Int
+    aux2    Int
+    args    List[ExprId]
 }
 
 impl KernelState {
-    /// Expands `NatVal(n)` one constructor step (`Nat.zero` or `Nat.succ (NatVal (n - 1))`).
-    pub pure fn nat_lit_to_ctor(inout self, e ExprId) ExprId {
-        let v = self.exprs.nat_val(e)
-        if v.is_zero() {
-            return self.exprs.mk_const0(self.wk.nat_zero)
-        }
-        let pred_v = v.pred()
-        let pred_e = self.exprs.mk_nat_val(pred_v)
-        let succ_c = self.exprs.mk_const0(self.wk.nat_succ)
-        self.exprs.mk_app(succ_c, pred_e)
-    }
-
-    /// Expands `StrVal(s)` to `String.ofList (List.cons.{0} Char (Char.ofNat cp0) ... (List.nil.{0} Char))`.
-    pub pure fn str_lit_to_ctor(inout self, e ExprId) ExprId {
-        let s = self.exprs.str_val(e)
-        let n = s.len()
-        var cps List[Int] = []
-        var i = 0
-        while i < n {
-            let b0 = s.byte_at(i)
-            if b0 < 128 {
-                cps.push(b0)
-                i = wrapping { i + 1 }
-            } else if (b0 & 224) == 192 && i + 1 < n {
-                let b1 = s.byte_at(wrapping { i + 1 })
-                let cp = wrapping { ((b0 & 31) << 6) | (b1 & 63) }
-                cps.push(cp)
-                i = wrapping { i + 2 }
-            } else if (b0 & 240) == 224 && i + 2 < n {
-                let b1 = s.byte_at(wrapping { i + 1 })
-                let b2 = s.byte_at(wrapping { i + 2 })
-                let cp = wrapping { ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63) }
-                cps.push(cp)
-                i = wrapping { i + 3 }
-            } else if (b0 & 248) == 240 && i + 3 < n {
-                let b1 = s.byte_at(wrapping { i + 1 })
-                let b2 = s.byte_at(wrapping { i + 2 })
-                let b3 = s.byte_at(wrapping { i + 3 })
-                let cp = wrapping { ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63) }
-                cps.push(cp)
-                i = wrapping { i + 4 }
-            } else {
-                cps.push(b0)
-                i = wrapping { i + 1 }
-            }
-        }
-        let z0 = LevelId.from(0)
-        let char_ty = self.exprs.mk_const0(self.wk.char_ty)
-        let char_of_nat = self.exprs.mk_const0(self.wk.char_of_nat)
-        let nil_c = self.exprs.mk_const1(self.wk.list_nil, z0, self.levels)
-        let cons_c = self.exprs.mk_const1(self.wk.list_cons, z0, self.levels)
-        let cons_char = self.exprs.mk_app(cons_c, char_ty)
-        var acc = self.exprs.mk_app(nil_c, char_ty)
-        var k = wrapping { cps.len() - 1 }
-        while k >= 0 {
-            let cp = cps[k]
-            let cp_nn = if cp >= 0 { cp } else { 0 }
-            let nat_e = self.exprs.mk_nat_val(BigNat.from_int(cp_nn))
-            let ch_e = self.exprs.mk_app(char_of_nat, nat_e)
-            let step = self.exprs.mk_app(cons_char, ch_e)
-            acc = self.exprs.mk_app(step, acc)
-            k = wrapping { k - 1 }
-        }
-        let of_list = self.exprs.mk_const0(self.wk.string_of_list)
-        self.exprs.mk_app(of_list, acc)
-    }
-
-    pure fn expr_to_bignat(inout self, e0 ExprId) Result[Option[BigNat], KernelError] {
-        var cur = e0
-        var succs = 0
-        while succs >= 0 && succs < MAX_WHNF_STEPS {
-            let w = match self.whnf_k(cur) {
-                Some(v) => from_kexpr(v)
-                None => return Err(self.take_err())
-            }
-            let wt = self.exprs.tag_code(w)
-            if wt == TAG_NAT_VAL {
-                var v = self.exprs.nat_val(w)
-                if succs > 0 {
-                    v = v.add(BigNat.from_int(succs))
-                }
-                return Ok(Some(v))
-            }
-            if wt == TAG_CONST && NameId.from(self.exprs.field_a(w)) == self.wk.nat_zero {
-                return Ok(Some(BigNat.from_int(succs)))
-            }
-            if wt == TAG_APP {
-                let f = ExprId.from(self.exprs.field_a(w))
-                if self.exprs.tag_code(f) == TAG_CONST && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ {
-                    cur = ExprId.from(self.exprs.field_b(w))
-                    succs = wrapping { succs + 1 }
-                    continue
-                }
-            }
-            return Ok(None)
-        }
-        Ok(None)
-    }
-
-    pure fn is_nat_prim(self, nm NameId) Bool {
-        let r = nm.raw()
-        if r < self.wk.nat_add.raw() || r > self.wk.nat_shr.raw() {
-            return false
-        }
-        nm == self.wk.nat_add
-            || nm == self.wk.nat_sub
-            || nm == self.wk.nat_mul
-            || nm == self.wk.nat_pow
-            || nm == self.wk.nat_gcd
-            || nm == self.wk.nat_mod
-            || nm == self.wk.nat_div
-            || nm == self.wk.nat_beq
-            || nm == self.wk.nat_ble
-            || nm == self.wk.nat_land
-            || nm == self.wk.nat_lor
-            || nm == self.wk.nat_xor
-            || nm == self.wk.nat_shl
-            || nm == self.wk.nat_shr
-    }
-
-    pure fn is_nat_prim_arg0_rec(self, nm NameId) Bool {
-        nm == self.wk.nat_ble
-            || nm == self.wk.nat_beq
-            || nm == self.wk.nat_div
-            || nm == self.wk.nat_mod
-            || nm == self.wk.nat_gcd
-            || nm == self.wk.nat_land
-            || nm == self.wk.nat_lor
-            || nm == self.wk.nat_xor
-            || nm == self.wk.nat_shr
-    }
-
-    pure fn is_nat_prim_arg1_rec(self, nm NameId) Bool {
-        nm == self.wk.nat_add
-            || nm == self.wk.nat_sub
-            || nm == self.wk.nat_mul
-            || nm == self.wk.nat_pow
-            || nm == self.wk.nat_shl
-            || nm == self.wk.nat_div
-            || nm == self.wk.nat_mod
-            || nm == self.wk.nat_gcd
-            || nm == self.wk.nat_land
-            || nm == self.wk.nat_lor
-            || nm == self.wk.nat_xor
-            || nm == self.wk.nat_shr
-    }
-
-    /// Reduces ground `Nat` primitive applications via exact `BigNat`.
-    /// Returns `RedApplied(e)`, `RedIrreducible`, `RedBlockDelta` (guarding unary
-    /// `Nat.rec` explosion on large `NatVal`s), or `RedErr` (diagnostic in `last_err`).
-    pure fn reduce_nat_k(inout self, head ExprId, nm NameId, args List[ExprId]) ReduceResult {
-        if args.len() < 2 || self.exprs.const_lv_len(head) != 0 {
-            return ReduceResult.irreducible()
-        }
-        let a_opt = match self.expr_to_bignat(args[0]) {
-            Err(e) => return self.fail_reduce(e.kind, e.detail)
-            Ok(v) => v
-        }
-        let b_opt = match self.expr_to_bignat(args[1]) {
-            Err(e) => return self.fail_reduce(e.kind, e.detail)
-            Ok(v) => v
-        }
-        let (a, b) = match (a_opt, b_opt) {
-            (Some(av), Some(bv)) => (av, bv)
-            (None, Some(bv)) => {
-                if self.env.lookup_kind_u8_lim(nm, self.env_visible_limit) == DK_DEF
-                    && bignat_exceeds_limit(bv, NAT_UNFOLD_LIMIT)
-                    && self.is_nat_prim_arg1_rec(nm)
-                {
-                    return ReduceResult.block_delta()
-                }
-                return ReduceResult.irreducible()
-            }
-            (Some(av), None) => {
-                if self.env.lookup_kind_u8_lim(nm, self.env_visible_limit) == DK_DEF
-                    && bignat_exceeds_limit(av, NAT_UNFOLD_LIMIT)
-                    && self.is_nat_prim_arg0_rec(nm)
-                {
-                    return ReduceResult.block_delta()
-                }
-                return ReduceResult.irreducible()
-            }
-            (None, None) => return ReduceResult.irreducible()
-        }
-        var res_opt Option[ExprId] = None
-        if nm == self.wk.nat_add {
-            res_opt = Some(self.exprs.mk_nat_val(a.add(b)))
-        } else if nm == self.wk.nat_sub {
-            res_opt = Some(self.exprs.mk_nat_val(a.sub(b)))
-        } else if nm == self.wk.nat_mul {
-            res_opt = Some(self.exprs.mk_nat_val(a.mul(b)))
-        } else if nm == self.wk.nat_div {
-            res_opt = Some(self.exprs.mk_nat_val(a.div_val(b)))
-        } else if nm == self.wk.nat_mod {
-            res_opt = Some(self.exprs.mk_nat_val(a.mod_val(b)))
-        } else if nm == self.wk.nat_gcd {
-            res_opt = Some(self.exprs.mk_nat_val(a.gcd(b)))
-        } else if nm == self.wk.nat_land {
-            res_opt = Some(self.exprs.mk_nat_val(a.bit_and(b)))
-        } else if nm == self.wk.nat_lor {
-            res_opt = Some(self.exprs.mk_nat_val(a.bit_or(b)))
-        } else if nm == self.wk.nat_xor {
-            res_opt = Some(self.exprs.mk_nat_val(a.bit_xor(b)))
-        } else if nm == self.wk.nat_shr {
-            res_opt = Some(self.exprs.mk_nat_val(a.shift_right(b)))
-        } else if nm == self.wk.nat_pow {
-            match a.pow(b) {
-                Some(p) => { res_opt = Some(self.exprs.mk_nat_val(p)) }
-                None => return ReduceResult.block_delta()
-            }
-        } else if nm == self.wk.nat_shl {
-            match a.shift_left(b) {
-                Some(s) => { res_opt = Some(self.exprs.mk_nat_val(s)) }
-                None => return ReduceResult.block_delta()
-            }
-        } else if nm == self.wk.nat_beq {
-            let bnm = if a.eq(b) { self.wk.bool_true } else { self.wk.bool_false }
-            res_opt = Some(self.expr_mk_const0(bnm))
-        } else if nm == self.wk.nat_ble {
-            let bnm = if a.le(b) { self.wk.bool_true } else { self.wk.bool_false }
-            res_opt = Some(self.expr_mk_const0(bnm))
-        }
-        let res_e = res_opt ?? return ReduceResult.irreducible()
-        ReduceResult.applied(self.apply_tail_args(res_e, args, 2))
-    }
-
     pure fn apply_tail_args(inout self, head ExprId, args List[ExprId], start Int) ExprId {
         var cur = head
         let n = args.len()
@@ -253,7 +49,7 @@ impl KernelState {
     }
 
     /// Applies `args[0..n]` to `head`, performing zero-alloc batched beta-reduction directly
-    /// if `head` is a `Lam` telescope (avoiding intermediate `App` node construction + unwinding!).
+    /// if `head` is a `Lam` telescope.
     pure fn apply_beta_or_apps(inout self, head ExprId, args List[ExprId]) ExprId {
         let n = args.len()
         if n == 0 {
@@ -276,253 +72,104 @@ impl KernelState {
         }
     }
 
-    /// Expands a neutral expression of a structure-like inductive into `ctor params (e.0) ... (e.(k-1))`.
-    pure fn to_ctor_when_structure_k(inout self, ind_name NameId, e ExprId) ReduceResult {
-        let ind_didx = self.env.lookup_idx_lim(ind_name, self.env_visible_limit)
-        if ind_didx < 0 || self.env.decl_kinds[ind_didx] != DK_IND {
+    /// Unfolds a `DK_DEF` constant head directly (without re-entering native Nat/ByteArray hooks).
+    pure fn unfold_const_def_only_k(inout self, e ExprId, head ExprId) ReduceResult {
+        let nm = NameId.from(self.exprs.field_a(head))
+        let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+        if didx < 0 || self.env.decl_kinds[didx] != DK_DEF {
             return ReduceResult.irreducible()
         }
-        let ind_decl = self.env.get_decl(ind_didx)
-        let info = self.env.ind_infos[ind_decl.aux_idx]
-        if !info.is_structure_like || info.ctors.len() != 1 {
-            return ReduceResult.irreducible()
-        }
-        let ty0 = from_kexpr(self.infer_type_k(e, true) ?? return ReduceResult.failed())
-        let ty_w = from_kexpr(self.whnf_k(ty0) ?? return ReduceResult.failed())
-        let th = self.exprs.app_head(ty_w)
-        if self.exprs.tag_code(th) != TAG_CONST || NameId.from(self.exprs.field_a(th)) != ind_name {
-            return ReduceResult.irreducible()
-        }
-        let targs = self.exprs.unwind_app_args(ty_w)
-        if targs.len() != info.num_params {
-            return ReduceResult.irreducible()
-        }
-        let ctor_name = info.ctors[0]
-        let ctor_didx = self.env.lookup_idx_lim(ctor_name, self.env_visible_limit)
-        if ctor_didx < 0 {
-            return ReduceResult.irreducible()
-        }
-        let ctor_info = self.env.ctor_infos[self.env.get_decl(ctor_didx).aux_idx]
-        let us = self.exprs.const_levels(th)
-        var cur = self.expr_mk_const(ctor_name, us)
-        cur = self.expr_mk_apps(cur, targs)
-        var j = 0
-        while j >= 0 && j < ctor_info.num_fields {
-            let proj = self.expr_mk_proj(ind_name, j, e)
-            cur = self.expr_mk_app(cur, proj)
-            j = wrapping { j + 1 }
-        }
-        ReduceResult.applied(cur)
-    }
-
-    /// Reduces a Lean 4 recursor application (K-reduction or standard iota/structure eta).
-    @deny(wildcard_match)
-    pure fn reduce_recursor_k(
-        inout self,
-        rec_decl DeclEntry,
-        head ExprId,
-        args List[ExprId],
-    ) ReduceResult {
-        let rinfo = self.env.rec_infos[rec_decl.aux_idx]
-        let major_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
-        if args.len() <= major_idx {
-            return ReduceResult.irreducible()
-        }
-        let lv_off = self.exprs.const_lv_off(head)
+        var body = ExprId.from(0)
         let lv_len = self.exprs.const_lv_len(head)
-        let major0 = args[major_idx]
-        if rinfo.k {
-            if rinfo.rules.len() != 1 || rinfo.all.len() != 1 {
+        if lv_len == 0 {
+            let decl = self.env.get_decl(didx)
+            if decl.level_params.len() != 0 {
                 return ReduceResult.irreducible()
             }
-            let rule = rinfo.rules[0]
-            let mty0 = from_kexpr(self.infer_type_k(major0, true) ?? return ReduceResult.failed())
-            let mty = from_kexpr(self.whnf_k(mty0) ?? return ReduceResult.failed())
-            let mh = self.exprs.app_head(mty)
-            if self.exprs.tag_code(mh) != TAG_CONST || NameId.from(self.exprs.field_a(mh)) != rinfo.all[0] {
-                return ReduceResult.irreducible()
-            }
-            let margs = self.exprs.unwind_app_args(mty)
-            if margs.len() != wrapping { rinfo.num_params + rinfo.num_indices } {
-                return ReduceResult.irreducible()
-            }
-            let ind_us = self.exprs.const_levels(mh)
-            var synth = self.expr_mk_const(rule.ctor, ind_us)
-            var p = 0
-            while p < rinfo.num_params {
-                synth = self.expr_mk_app(synth, margs[p])
-                p = wrapping { p + 1 }
-            }
-            let synth_ty = from_kexpr(self.infer_type_k(synth, true) ?? return ReduceResult.failed())
-            match self.is_def_eq_k(mty, synth_ty) {
-                KTrue => {}
-                KFalse => return ReduceResult.irreducible()
-                KErr => return ReduceResult.failed()
-            }
-            let rhs_inst = self.expr_subst_lparams_slice(rule.rhs, rec_decl.level_params, lv_off, lv_len)
-            let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
-            var res = rhs_inst
-            var i = 0
-            while i < prefix_len {
-                res = self.expr_mk_app(res, args[i])
-                i = wrapping { i + 1 }
-            }
-            return ReduceResult.applied(self.apply_tail_args(res, args, wrapping { major_idx + 1 }))
-        }
-        // Standard iota reduction
-        var major = from_kexpr(self.whnf_k(major0) ?? return ReduceResult.failed())
-        let mtag = self.exprs.tag_code(major)
-        if mtag == TAG_NAT_VAL {
-            major = self.nat_lit_to_ctor(major)
-        } else if mtag == TAG_STR_VAL {
-            let expanded = self.str_lit_to_ctor(major)
-            major = from_kexpr(self.whnf_k(expanded) ?? return ReduceResult.failed())
-        }
-        var ch = self.exprs.app_head(major)
-        var matched_idx = -1
-        if self.exprs.tag_code(ch) == TAG_CONST {
-            let cnm = NameId.from(self.exprs.field_a(ch))
-            var ri = 0
-            while ri < rinfo.rules.len() {
-                if rinfo.rules[ri].ctor == cnm {
-                    matched_idx = ri
-                    break
-                }
-                ri = wrapping { ri + 1 }
-            }
-        }
-        if matched_idx < 0 && rinfo.rules.len() == 1 {
-            let cdidx = self.env.lookup_idx_lim(rinfo.rules[0].ctor, self.env_visible_limit)
-            if cdidx >= 0 && self.env.decl_kinds[cdidx] == DK_CTOR {
-                let sind = self.env.ctor_infos[self.env.get_decl(cdidx).aux_idx].induct
-                let exp_r = self.to_ctor_when_structure_k(sind, major)
-                match exp_r.status {
-                    RedErr => return ReduceResult.failed()
-                    RedApplied => match exp_r.expr {
-                        Some(exp_e) => {
-                            major = from_kexpr(exp_e)
-                            ch = self.exprs.app_head(major)
-                            if self.exprs.tag_code(ch) == TAG_CONST
-                                && NameId.from(self.exprs.field_a(ch)) == rinfo.rules[0].ctor
-                            {
-                                matched_idx = 0
-                            }
-                        }
-                        None => return self.fail_reduce(ParseError, "missing expr on structure eta expansion")
-                    }
-                    RedIrreducible | RedBlockDelta => {}
-                }
-            }
-        }
-        if matched_idx < 0 {
-            return ReduceResult.irreducible()
-        }
-        let rule = rinfo.rules[matched_idx]
-        var ctor_np = rinfo.num_params
-        let rc_didx = self.env.lookup_idx_lim(rule.ctor, self.env_visible_limit)
-        if rc_didx >= 0 && self.env.decl_kinds[rc_didx] == DK_CTOR {
-            ctor_np = self.env.ctor_infos[self.env.get_decl(rc_didx).aux_idx].num_params
-        }
-        let cargs = self.exprs.unwind_app_args(major)
-        let expected_cargs = wrapping { ctor_np + rule.nfields }
-        if cargs.len() != expected_cargs {
-            return ReduceResult.irreducible()
-        }
-        let rhs_inst = self.expr_subst_lparams_slice(rule.rhs, rec_decl.level_params, lv_off, lv_len)
-        let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
-        var res = rhs_inst
-        var i = 0
-        while i < prefix_len {
-            res = self.expr_mk_app(res, args[i])
-            i = wrapping { i + 1 }
-        }
-        var f = 0
-        while f < rule.nfields {
-            res = self.expr_mk_app(res, cargs[wrapping { ctor_np + f }])
-            f = wrapping { f + 1 }
-        }
-        ReduceResult.applied(self.apply_tail_args(res, args, wrapping { major_idx + 1 }))
-    }
-
-    pure fn reduce_quot_k(inout self, qkind QuotKind, args List[ExprId]) ReduceResult {
-        if !self.env.quot_inited
-            || self.env.lookup_kind_u8_lim(self.wk.quot_mk, self.env_visible_limit) != DK_QUOT
-        {
-            return ReduceResult.irreducible()
-        }
-        let qt = qkind.tag()
-        var major_idx = -1
-        var fn_idx = -1
-        if qt == 2u8 {
-            major_idx = 5
-            fn_idx = 3
-        } else if qt == 3u8 {
-            major_idx = 4
-            fn_idx = 3
+            body = decl.val
         } else {
-            return ReduceResult.irreducible()
+            let cached = self.unfold_cache.get(head.raw())
+            if cached >= 0 {
+                body = ExprId.from(cached)
+            } else {
+                let decl = self.env.get_decl(didx)
+                if lv_len != decl.level_params.len() {
+                    return ReduceResult.irreducible()
+                }
+                let lv_off = self.exprs.const_lv_off(head)
+                body = self.expr_subst_lparams_slice(decl.val, decl.level_params, lv_off, lv_len)
+                self.unfold_cache_set(head.raw(), body.raw())
+            }
         }
-        if args.len() <= major_idx {
-            return ReduceResult.irreducible()
+        if head == e {
+            return ReduceResult.applied(body)
         }
-        let major_w = from_kexpr(self.whnf_k(args[major_idx]) ?? return ReduceResult.failed())
-        let mh0 = self.exprs.app_head(major_w)
-        if self.exprs.tag_code(mh0) != TAG_CONST || NameId.from(self.exprs.field_a(mh0)) != self.wk.quot_mk
-            || self.exprs.const_lv_len(mh0) != 1
-        {
-            return ReduceResult.irreducible()
+        if ExprId.from(self.exprs.field_a(e)) == head {
+            let arg0 = ExprId.from(self.exprs.field_b(e))
+            if self.exprs.tag_code(body) == TAG_LAM {
+                return ReduceResult.applied(self.expr_inst1(ExprId.from(self.exprs.field_b(body)), arg0))
+            }
+            return ReduceResult.applied(self.expr_mk_app(body, arg0))
         }
-        let margs = self.exprs.unwind_app_args(major_w)
-        if margs.len() != 3 {
-            return ReduceResult.irreducible()
-        }
-        let base = self.expr_mk_app(args[fn_idx], margs[2])
-        ReduceResult.applied(self.apply_tail_args(base, args, wrapping { major_idx + 1 }))
+        let args = self.exprs.unwind_app_args(e)
+        ReduceResult.applied(self.apply_beta_or_apps(body, args))
     }
 
-    pure fn reduce_proj_k(inout self, tn NameId, idx Int, s_expr ExprId) ReduceResult {
-        let ididx = self.env.lookup_idx_lim(tn, self.env_visible_limit)
-        if ididx < 0 || self.env.decl_kinds[ididx] != DK_IND {
-            return ReduceResult.irreducible()
-        }
-        let iinfo = self.env.ind_infos[self.env.get_decl(ididx).aux_idx]
-        if iinfo.ctors.len() != 1 || iinfo.all.len() != 1 || iinfo.num_indices != 0 {
-            return ReduceResult.irreducible()
-        }
-        var s = from_kexpr(self.whnf_k(s_expr) ?? return ReduceResult.failed())
-        if self.exprs.tag_code(s) == TAG_STR_VAL {
-            let expanded = self.str_lit_to_ctor(s)
-            s = from_kexpr(self.whnf_k(expanded) ?? return ReduceResult.failed())
-        }
-        let ch0 = self.exprs.app_head(s)
-        if self.exprs.tag_code(ch0) != TAG_CONST {
-            return ReduceResult.irreducible()
-        }
-        let cnm = NameId.from(self.exprs.field_a(ch0))
-        let didx = self.env.lookup_idx_lim(cnm, self.env_visible_limit)
-        if didx < 0 || self.env.decl_kinds[didx] != DK_CTOR {
-            return ReduceResult.irreducible()
-        }
-        let cdecl = self.env.get_decl(didx)
-        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
-        if cinfo.induct != tn || idx < 0 || idx >= cinfo.num_fields
-            || self.exprs.const_lv_len(ch0) != cdecl.level_params.len()
-        {
-            return ReduceResult.irreducible()
-        }
-        let cargs = self.exprs.unwind_app_args(s)
-        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
-            return ReduceResult.irreducible()
-        }
-        ReduceResult.applied(cargs[wrapping { cinfo.num_params + idx }])
-    }
-
-    /// Performs 1 step of delta unfolding (with fast BigNat primitive reduction before
-    /// symbolic unfolding, and inline beta-reduction if `body` is a `Lam`).
+    /// Performs 1 step of delta unfolding (supports `TAG_PROJ` — including applied projections
+    /// like `Proj(BEq, 0, instBEqBool) a b` — let-bound `FVar`s, verified `BigNat`/`ByteArray`
+    /// shortcuts, and `DK_DEF` constants).
     @deny(wildcard_match)
     pure fn unfold_definition_step_k(inout self, e ExprId) ReduceResult {
         let head = self.exprs.app_head(e)
         let htag = self.exprs.tag_code(head)
+        if htag == TAG_PROJ {
+            let s_expr = ExprId.from(self.exprs.field_a(head))
+            let tn = NameId.from(self.exprs.field_b(head))
+            let pidx = self.exprs.field_c(head)
+            let ididx = self.env.lookup_idx_lim(tn, self.env_visible_limit)
+            if ididx < 0 || self.env.decl_kinds[ididx] != DK_IND {
+                return ReduceResult.irreducible()
+            }
+            let iinfo = self.env.ind_infos[self.env.get_decl(ididx).aux_idx]
+            if !iinfo.has_projections || iinfo.ctors.len() != 1 || iinfo.num_indices != 0 {
+                return ReduceResult.irreducible()
+            }
+            let imm = self.reduce_proj_with_val_k(tn, pidx, s_expr)
+            match imm.status {
+                RedErr => return ReduceResult.failed()
+                RedApplied => match imm.expr {
+                    Some(pe) => {
+                        let pval = from_kexpr(pe)
+                        if head == e {
+                            return ReduceResult.applied(pval)
+                        }
+                        let args = self.exprs.unwind_app_args(e)
+                        return ReduceResult.applied(self.apply_beta_or_apps(pval, args))
+                    }
+                    None => return self.fail_reduce(ParseError, "missing expr on proj reduction")
+                }
+                RedIrreducible | RedBlockDelta => {}
+            }
+            let sub = self.unfold_definition_step_k(s_expr)
+            match sub.status {
+                RedErr => return ReduceResult.failed()
+                RedApplied => match sub.expr {
+                    Some(sn) => {
+                        if pidx < 0 {
+                            return ReduceResult.irreducible()
+                        }
+                        let new_proj = self.expr_mk_proj(tn, pidx, from_kexpr(sn))
+                        if head == e {
+                            return ReduceResult.applied(new_proj)
+                        }
+                        let args = self.exprs.unwind_app_args(e)
+                        return ReduceResult.applied(self.expr_mk_apps(new_proj, args))
+                    }
+                    None => return self.fail_reduce(ParseError, "missing expr on proj struct unfold")
+                }
+                RedIrreducible | RedBlockDelta => return ReduceResult.irreducible()
+            }
+        }
         if htag == TAG_FVAR {
             let fv = FVarId.from(self.exprs.field_a(head))
             if !self.lctx.has_let_val(fv) {
@@ -532,7 +179,6 @@ impl KernelState {
             if head == e {
                 return ReduceResult.applied(v)
             }
-            // Single-arg fast path
             if ExprId.from(self.exprs.field_a(e)) == head {
                 let arg0 = ExprId.from(self.exprs.field_b(e))
                 if self.exprs.tag_code(v) == TAG_LAM {
@@ -545,55 +191,28 @@ impl KernelState {
         }
         if htag == TAG_CONST {
             let nm = NameId.from(self.exprs.field_a(head))
-            if head != e && self.is_nat_prim(nm) {
-                let args = self.exprs.unwind_app_args(e)
-                let nr = self.reduce_nat_k(head, nm, args)
-                match nr.status {
-                    RedErr => return ReduceResult.failed()
-                    RedBlockDelta => return ReduceResult.irreducible()
-                    RedApplied => return nr
-                    RedIrreducible => {}
-                }
-            }
-            let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
-            if didx < 0 || self.env.decl_kinds[didx] != DK_DEF {
-                return ReduceResult.irreducible()
-            }
-            var body = ExprId.from(0)
-            let lv_len = self.exprs.const_lv_len(head)
-            if lv_len == 0 {
-                let decl = self.env.get_decl(didx)
-                if decl.level_params.len() != 0 {
-                    return ReduceResult.irreducible()
-                }
-                body = decl.val
-            } else {
-                let cached = self.unfold_cache.get(head.raw())
-                if cached >= 0 {
-                    body = ExprId.from(cached)
-                } else {
-                    let decl = self.env.get_decl(didx)
-                    if lv_len != decl.level_params.len() {
-                        return ReduceResult.irreducible()
+            if head != e {
+                if self.is_nat_prim(nm) {
+                    let args = self.exprs.unwind_app_args(e)
+                    let nr = self.reduce_nat_k(head, nm, args)
+                    match nr.status {
+                        RedErr => return ReduceResult.failed()
+                        RedBlockDelta => return ReduceResult.irreducible()
+                        RedApplied => return nr
+                        RedIrreducible => {}
                     }
-                    let lv_off = self.exprs.const_lv_off(head)
-                    body = self.expr_subst_lparams_slice(decl.val, decl.level_params, lv_off, lv_len)
-                    self.unfold_cache_set(head.raw(), body.raw())
+                } else if self.is_byte_array_prim(nm) {
+                    let args = self.exprs.unwind_app_args(e)
+                    let br = self.reduce_byte_array_k(head, nm, args)
+                    match br.status {
+                        RedErr => return ReduceResult.failed()
+                        RedBlockDelta => return ReduceResult.irreducible()
+                        RedApplied => return br
+                        RedIrreducible => {}
+                    }
                 }
             }
-            if head == e {
-                return ReduceResult.applied(body)
-            }
-            // Single-arg fast path: zero list allocation, inline beta!
-            if ExprId.from(self.exprs.field_a(e)) == head {
-                let arg0 = ExprId.from(self.exprs.field_b(e))
-                if self.exprs.tag_code(body) == TAG_LAM {
-                    return ReduceResult.applied(self.expr_inst1(ExprId.from(self.exprs.field_b(body)), arg0))
-                }
-                return ReduceResult.applied(self.expr_mk_app(body, arg0))
-            }
-            let args = self.exprs.unwind_app_args(e)
-            return ReduceResult.applied(self.apply_beta_or_apps(body, args))
+            return self.unfold_const_def_only_k(e, head)
         }
         ReduceResult.irreducible()
     }
@@ -625,8 +244,845 @@ impl KernelState {
         }
     }
 
-    /// Zero-alloc niche WHNF without delta unfolding of `DefVal`s or let-bound `FVar`s (`None` on error).
+    pure fn mk_wf(self, kind WhnfFrameKind, orig ExprId) WhnfFrame {
+        let empty_args List[ExprId] = []
+        WhnfFrame {
+            kind,
+            orig,
+            head = ExprId.from(0),
+            head0 = ExprId.from(0),
+            name_id = NameId.from(0),
+            aux_int = 0,
+            aux2 = 0,
+            args = empty_args,
+        }
+    }
+
+    /// Explicit-stack CEK trampoline implementing both `whnf_core_k` (`want_delta = false`)
+    /// and `whnf_k` (`want_delta = true`) in O(1) C call stack space, including trampolined
+    /// `Nat` & `ByteArray` argument reduction (eliminating `rec_depth` overflow on 500K-deep
+    /// arithmetic trees like `g 19 0`).
     @deny(wildcard_match)
+    pure fn whnf_machine_k(inout self, e0 ExprId, want_delta Bool, lazy_proj Bool) Option[KExprId] {
+        let empty_args List[ExprId] = []
+        let zero_nm = NameId.from(0)
+        var frames List[WhnfFrame] = []
+        var nat_vals List[Option[BigNat]] = []
+        var delta_depth = if want_delta { 1 } else { 0 }
+        frames.push(self.mk_wf(if want_delta { WfDelta } else { WfCacheCore }, e0))
+        var cur = e0
+        var returning = false
+        var steps = 0
+        while steps < MAX_WHNF_STEPS {
+            steps = wrapping { steps + 1 }
+            if !returning {
+                let tag = self.exprs.tag_code(cur)
+                if tag == TAG_LET {
+                    let val = ExprId.from(self.exprs.field_b(cur))
+                    let body = ExprId.from(self.exprs.field_c(cur))
+                    cur = self.expr_inst1(body, val)
+                    continue
+                }
+                if tag == TAG_PROJ {
+                    let s_expr = ExprId.from(self.exprs.field_a(cur))
+                    let tn = NameId.from(self.exprs.field_b(cur))
+                    let pidx = self.exprs.field_c(cur)
+                    let ididx = self.env.lookup_idx_lim(tn, self.env_visible_limit)
+                    if ididx < 0 || self.env.decl_kinds[ididx] != DK_IND {
+                        returning = true
+                        continue
+                    }
+                    let iinfo = self.env.ind_infos[self.env.get_decl(ididx).aux_idx]
+                    if !iinfo.has_projections || iinfo.ctors.len() != 1 || iinfo.num_indices != 0 {
+                        returning = true
+                        continue
+                    }
+                    // In lazy-proj `whnf_core` (`lazy_proj && delta_depth == 0`, called by `is_def_eq`),
+                    // reduce `s_expr` ONLY with `whnf_core` (no delta on `s_expr`, `proj-cheap-struct`).
+                    if lazy_proj && delta_depth == 0 {
+                        let st = self.exprs.tag_code(s_expr)
+                        if st != TAG_APP && st != TAG_LET && st != TAG_PROJ {
+                            let pr = self.reduce_proj_with_val_k(tn, pidx, s_expr)
+                            match pr.status {
+                                RedErr => return None
+                                RedApplied => match pr.expr {
+                                    Some(pe) => {
+                                        cur = from_kexpr(pe)
+                                        continue
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on proj reduction")
+                                }
+                                RedIrreducible | RedBlockDelta => {
+                                    returning = true
+                                    continue
+                                }
+                            }
+                        }
+                        let sc = self.whnf_core_cache.get(s_expr.raw())
+                        if sc >= 0 {
+                            let s_red = ExprId.from(sc)
+                            let pr = self.reduce_proj_with_val_k(tn, pidx, s_red)
+                            match pr.status {
+                                RedErr => return None
+                                RedApplied => match pr.expr {
+                                    Some(pe) => {
+                                        cur = from_kexpr(pe)
+                                        continue
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on proj reduction")
+                                }
+                                RedIrreducible | RedBlockDelta => {
+                                    if s_red != s_expr && pidx >= 0 {
+                                        cur = self.expr_mk_proj(tn, pidx, s_red)
+                                    }
+                                    returning = true
+                                    continue
+                                }
+                            }
+                        }
+                        frames.push(WhnfFrame {
+                                kind = WfProj, orig = cur, head = ExprId.from(0), head0 = ExprId.from(0),
+                                name_id = tn, aux_int = pidx, aux2 = 0, args = empty_args,
+                        })
+                        frames.push(self.mk_wf(WfCacheCore, s_expr))
+                        cur = s_expr
+                        continue
+                    }
+                    match self.whnf_fast_lookup(s_expr) {
+                        Some(sw) => {
+                            let s_red = from_kexpr(sw)
+                            let pr = self.reduce_proj_with_val_k(tn, pidx, s_red)
+                            match pr.status {
+                                RedErr => return None
+                                RedApplied => match pr.expr {
+                                    Some(pe) => {
+                                        cur = from_kexpr(pe)
+                                        continue
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on proj reduction")
+                                }
+                                RedIrreducible | RedBlockDelta => {
+                                    if s_red != s_expr && pidx >= 0 {
+                                        cur = self.expr_mk_proj(tn, pidx, s_red)
+                                    }
+                                    returning = true
+                                    continue
+                                }
+                            }
+                        }
+                        None => {
+                            frames.push(WhnfFrame {
+                                    kind = WfProj, orig = cur, head = ExprId.from(0), head0 = ExprId.from(0),
+                                    name_id = tn, aux_int = pidx, aux2 = 0, args = empty_args,
+                            })
+                            frames.push(self.mk_wf(WfDelta, s_expr))
+                            delta_depth = wrapping { delta_depth + 1 }
+                            cur = s_expr
+                            continue
+                        }
+                    }
+                }
+                if tag == TAG_APP {
+                    let head0 = self.exprs.app_head(cur)
+                    let ht0 = self.exprs.tag_code(head0)
+                    if ht0 == TAG_LET || ht0 == TAG_PROJ {
+                        let hc = self.whnf_core_cache.get(head0.raw())
+                        if hc < 0 {
+                            frames.push(WhnfFrame {
+                                    kind = WfAppHead, orig = cur, head = ExprId.from(0), head0,
+                                    name_id = zero_nm, aux_int = 0, aux2 = 0, args = empty_args,
+                            })
+                            frames.push(self.mk_wf(WfCacheCore, head0))
+                            cur = head0
+                            continue
+                        }
+                        frames.push(WhnfFrame {
+                                kind = WfAppHead, orig = cur, head = ExprId.from(0), head0,
+                                name_id = zero_nm, aux_int = 0, aux2 = 0, args = empty_args,
+                        })
+                        cur = ExprId.from(hc)
+                        returning = true
+                        continue
+                    }
+                    if ht0 == TAG_LAM {
+                        if ExprId.from(self.exprs.field_a(cur)) == head0 {
+                            let arg0 = ExprId.from(self.exprs.field_b(cur))
+                            cur = self.expr_inst1(ExprId.from(self.exprs.field_b(head0)), arg0)
+                            continue
+                        }
+                        let args = self.exprs.unwind_app_args(cur)
+                        cur = self.apply_beta_or_apps(head0, args)
+                        continue
+                    }
+                    if ht0 == TAG_CONST {
+                        let nm = NameId.from(self.exprs.field_a(head0))
+                        let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+                        let dk = if didx >= 0 { self.env.decl_kinds[didx] } else { 255u8 }
+                        if dk == DK_REC {
+                            let args = self.exprs.unwind_app_args(cur)
+                            let decl = self.env.get_decl(didx)
+                            let fast_r = self.reduce_recursor_fast_k(decl, head0, args)
+                            match fast_r.status {
+                                RedErr => return None
+                                RedApplied => match fast_r.expr {
+                                    Some(re) => {
+                                        cur = from_kexpr(re)
+                                        continue
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on recursor reduction")
+                                }
+                                RedIrreducible => {
+                                    returning = true
+                                    continue
+                                }
+                                RedBlockDelta => {
+                                    let rinfo = self.env.rec_infos[decl.aux_idx]
+                                    let major_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+                                    let major0 = args[major_idx]
+                                    match self.whnf_fast_lookup(major0) {
+                                        Some(mw) => {
+                                            let rr = self.reduce_recursor_with_major_k(
+                                                decl,
+                                                head0,
+                                                args,
+                                                from_kexpr(mw)
+                                            )
+                                            match rr.status {
+                                                RedErr => return None
+                                                RedApplied => match rr.expr {
+                                                    Some(re) => {
+                                                        cur = from_kexpr(re)
+                                                        continue
+                                                    }
+                                                    None => return self.fail_expr(ParseError, "missing expr on iota")
+                                                }
+                                                RedIrreducible | RedBlockDelta => {
+                                                    returning = true
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            frames.push(WhnfFrame {
+                                                    kind = WfRecMajor, orig = cur, head = head0, head0,
+                                                    name_id = zero_nm, aux_int = didx, aux2 = 0, args,
+                                            })
+                                            frames.push(self.mk_wf(WfDelta, major0))
+                                            delta_depth = wrapping { delta_depth + 1 }
+                                            cur = major0
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        } else if dk == DK_QUOT {
+                            let args = self.exprs.unwind_app_args(cur)
+                            let decl = self.env.get_decl(didx)
+                            if self.env.quot_inited
+                                && self.env.lookup_kind_u8_lim(self.wk.quot_mk, self.env_visible_limit) == DK_QUOT
+                            {
+                                let qt = decl.quot_kind.tag()
+                                let major_idx = if qt == 2u8 { 5 } else if qt == 3u8 { 4 } else { -1 }
+                                let fn_idx = if qt == 2u8 || qt == 3u8 { 3 } else { -1 }
+                                if major_idx >= 0 && args.len() > major_idx {
+                                    let major0 = args[major_idx]
+                                    match self.whnf_fast_lookup(major0) {
+                                        Some(mw) => {
+                                            let qr = self.reduce_quot_with_major_k(
+                                                fn_idx,
+                                                major_idx,
+                                                args,
+                                                from_kexpr(mw)
+                                            )
+                                            match qr.status {
+                                                RedErr => return None
+                                                RedApplied => match qr.expr {
+                                                    Some(qe) => {
+                                                        cur = from_kexpr(qe)
+                                                        continue
+                                                    }
+                                                    None => return self.fail_expr(ParseError, "missing expr on quot")
+                                                }
+                                                RedIrreducible | RedBlockDelta => {}
+                                            }
+                                        }
+                                        None => {
+                                            frames.push(WhnfFrame {
+                                                    kind = WfQuotMajor, orig = cur, head = head0, head0,
+                                                    name_id = zero_nm, aux_int = fn_idx, aux2 = major_idx, args,
+                                            })
+                                            frames.push(self.mk_wf(WfDelta, major0))
+                                            delta_depth = wrapping { delta_depth + 1 }
+                                            cur = major0
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            returning = true
+                            continue
+                        }
+                    }
+                    returning = true
+                    continue
+                }
+                returning = true
+                continue
+            }
+
+            // Unwind top continuation frame with `cur` as reduced value.
+            let fr = match frames.pop() {
+                Some(f) => f
+                None => return Some(to_kexpr(cur))
+            }
+            match fr.kind {
+                WfCacheCore => {
+                    if !lazy_proj {
+                        self.whnf_core_cache_set(fr.orig.raw(), cur.raw())
+                    }
+                }
+                WfDelta => {
+                    // Trampoline verified `Nat` & `ByteArray` native reductions without C recursion!
+                    if self.exprs.tag_code(cur) == TAG_APP {
+                        let head = self.exprs.app_head(cur)
+                        if self.exprs.tag_code(head) == TAG_CONST && self.exprs.const_lv_len(head) == 0 {
+                            let nm = NameId.from(self.exprs.field_a(head))
+                            if self.is_nat_prim(nm) && self.is_nat_op_verified(nm) {
+                                let args = self.exprs.unwind_app_args(cur)
+                                if args.len() >= 2 {
+                                    frames.push(fr)
+                                    frames.push(WhnfFrame {
+                                            kind = WfNatArg0, orig = cur, head, head0 = head,
+                                            name_id = nm, aux_int = 0, aux2 = 0, args,
+                                    })
+                                    let a0 = args[0]
+                                    match self.whnf_fast_lookup(a0) {
+                                        Some(aw) => {
+                                            cur = from_kexpr(aw)
+                                            returning = true
+                                        }
+                                        None => {
+                                            frames.push(self.mk_wf(WfDelta, a0))
+                                            delta_depth = wrapping { delta_depth + 1 }
+                                            cur = a0
+                                            returning = false
+                                        }
+                                    }
+                                    continue
+                                }
+                            } else if self.is_byte_array_prim(nm) && self.is_nat_op_verified(nm) {
+                                let args = self.exprs.unwind_app_args(cur)
+                                if nm == self.wk.byte_array_size && args.len() >= 1 {
+                                    frames.push(fr)
+                                    frames.push(WhnfFrame {
+                                            kind = WfBaSizeArg, orig = cur, head, head0 = head,
+                                            name_id = nm, aux_int = 0, aux2 = 0, args,
+                                    })
+                                    let a0 = args[0]
+                                    match self.whnf_fast_lookup(a0) {
+                                        Some(aw) => {
+                                            cur = from_kexpr(aw)
+                                            returning = true
+                                        }
+                                        None => {
+                                            frames.push(self.mk_wf(WfDelta, a0))
+                                            delta_depth = wrapping { delta_depth + 1 }
+                                            cur = a0
+                                            returning = false
+                                        }
+                                    }
+                                    continue
+                                } else if nm == self.wk.byte_array_get_as_nat && args.len() >= 2 {
+                                    frames.push(fr)
+                                    frames.push(WhnfFrame {
+                                            kind = WfBaGetArg0, orig = cur, head, head0 = head,
+                                            name_id = nm, aux_int = 0, aux2 = 0, args,
+                                    })
+                                    let a0 = args[0]
+                                    match self.whnf_fast_lookup(a0) {
+                                        Some(aw) => {
+                                            cur = from_kexpr(aw)
+                                            returning = true
+                                        }
+                                        None => {
+                                            frames.push(self.mk_wf(WfDelta, a0))
+                                            delta_depth = wrapping { delta_depth + 1 }
+                                            cur = a0
+                                            returning = false
+                                        }
+                                    }
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    let nxt = self.unfold_definition_step_k(cur)
+                    match nxt.status {
+                        RedErr => return None
+                        RedApplied => match nxt.expr {
+                            Some(ne) => {
+                                let next_e = from_kexpr(ne)
+                                match self.whnf_fast_lookup(next_e) {
+                                    Some(cw) => {
+                                        let w_id = from_kexpr(cw)
+                                        self.whnf_cache_set(fr.orig.raw(), w_id.raw())
+                                        delta_depth = wrapping { delta_depth - 1 }
+                                        cur = w_id
+                                    }
+                                    None => {
+                                        frames.push(fr)
+                                        cur = next_e
+                                        returning = false
+                                    }
+                                }
+                            }
+                            None => return self.fail_expr(ParseError, "missing expr on delta unfold")
+                        }
+                        RedIrreducible | RedBlockDelta => {
+                            self.whnf_cache_set(fr.orig.raw(), cur.raw())
+                            delta_depth = wrapping { delta_depth - 1 }
+                        }
+                    }
+                }
+                WfNatArg0 => {
+                    let wt = self.exprs.tag_code(cur)
+                    if wt == TAG_APP {
+                        let f = ExprId.from(self.exprs.field_a(cur))
+                        if self.exprs.tag_code(f) == TAG_CONST
+                            && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
+                        {
+                            let inner = ExprId.from(self.exprs.field_b(cur))
+                            frames.push(WhnfFrame {
+                                    kind = WfNatArg0, orig = fr.orig, head = fr.head, head0 = fr.head0,
+                                    name_id = fr.name_id, aux_int = wrapping { fr.aux_int + 1 }, aux2 = 0, args = fr.args,
+                            })
+                            match self.whnf_fast_lookup(inner) {
+                                Some(iw) => {
+                                    cur = from_kexpr(iw)
+                                    returning = true
+                                }
+                                None => {
+                                    frames.push(self.mk_wf(WfDelta, inner))
+                                    delta_depth = wrapping { delta_depth + 1 }
+                                    cur = inner
+                                    returning = false
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    var a_opt Option[BigNat] = None
+                    if wt == TAG_NAT_VAL {
+                        var v = self.exprs.nat_val(cur)
+                        if fr.aux_int > 0 {
+                            v = v.add(BigNat.from_int(fr.aux_int))
+                        }
+                        a_opt = Some(v)
+                    } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
+                        a_opt = Some(BigNat.from_int(if fr.aux_int >= 0 { fr.aux_int } else { 0 }))
+                    }
+                    nat_vals.push(a_opt)
+                    frames.push(WhnfFrame {
+                            kind = WfNatArg1, orig = fr.orig, head = fr.head, head0 = fr.head0,
+                            name_id = fr.name_id, aux_int = 0, aux2 = 0, args = fr.args,
+                    })
+                    let a1 = fr.args[1]
+                    match self.whnf_fast_lookup(a1) {
+                        Some(bw) => {
+                            cur = from_kexpr(bw)
+                            returning = true
+                        }
+                        None => {
+                            frames.push(self.mk_wf(WfDelta, a1))
+                            delta_depth = wrapping { delta_depth + 1 }
+                            cur = a1
+                            returning = false
+                        }
+                    }
+                }
+                WfNatArg1 => {
+                    let wt = self.exprs.tag_code(cur)
+                    if wt == TAG_APP {
+                        let f = ExprId.from(self.exprs.field_a(cur))
+                        if self.exprs.tag_code(f) == TAG_CONST
+                            && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
+                        {
+                            let inner = ExprId.from(self.exprs.field_b(cur))
+                            frames.push(WhnfFrame {
+                                    kind = WfNatArg1, orig = fr.orig, head = fr.head, head0 = fr.head0,
+                                    name_id = fr.name_id, aux_int = wrapping { fr.aux_int + 1 }, aux2 = 0, args = fr.args,
+                            })
+                            match self.whnf_fast_lookup(inner) {
+                                Some(iw) => {
+                                    cur = from_kexpr(iw)
+                                    returning = true
+                                }
+                                None => {
+                                    frames.push(self.mk_wf(WfDelta, inner))
+                                    delta_depth = wrapping { delta_depth + 1 }
+                                    cur = inner
+                                    returning = false
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    var b_opt Option[BigNat] = None
+                    if wt == TAG_NAT_VAL {
+                        var v = self.exprs.nat_val(cur)
+                        if fr.aux_int > 0 {
+                            v = v.add(BigNat.from_int(fr.aux_int))
+                        }
+                        b_opt = Some(v)
+                    } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
+                        b_opt = Some(BigNat.from_int(if fr.aux_int >= 0 { fr.aux_int } else { 0 }))
+                    }
+                    let a_opt = nat_vals.pop() ?? None
+                    let nr = self.eval_nat_op_k(fr.name_id, fr.args, a_opt, b_opt)
+                    match nr.status {
+                        RedErr => return None
+                        RedApplied => match nr.expr {
+                            Some(re) => {
+                                cur = from_kexpr(re)
+                                returning = false
+                            }
+                            None => return self.fail_expr(ParseError, "missing expr on nat eval")
+                        }
+                        RedBlockDelta => {
+                            // Finish outer WfDelta immediately with `fr.orig` without unfolding `nm`.
+                            let outer = frames.pop()
+                            match outer {
+                                Some(of) => {
+                                    self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
+                                    delta_depth = wrapping { delta_depth - 1 }
+                                }
+                                None => {}
+                            }
+                            cur = fr.orig
+                        }
+                        RedIrreducible => {
+                            let ur = self.unfold_const_def_only_k(fr.orig, fr.head)
+                            match ur.status {
+                                RedErr => return None
+                                RedApplied => match ur.expr {
+                                    Some(ue) => {
+                                        cur = from_kexpr(ue)
+                                        returning = false
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on nat def unfold")
+                                }
+                                RedIrreducible | RedBlockDelta => {
+                                    let outer = frames.pop()
+                                    match outer {
+                                        Some(of) => {
+                                            self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
+                                            delta_depth = wrapping { delta_depth - 1 }
+                                        }
+                                        None => {}
+                                    }
+                                    cur = fr.orig
+                                }
+                            }
+                        }
+                    }
+                }
+                WfBaSizeArg => {
+                    if self.exprs.tag_code(cur) == TAG_BYTE_ARRAY_VAL {
+                        let bs = self.exprs.byte_array_val(cur)
+                        let sz = self.exprs.mk_nat_val(BigNat.from_int(bs.len()))
+                        cur = self.apply_tail_args(sz, fr.args, 1)
+                        returning = false
+                    } else {
+                        let ur = self.unfold_const_def_only_k(fr.orig, fr.head)
+                        match ur.status {
+                            RedErr => return None
+                            RedApplied => match ur.expr {
+                                Some(ue) => {
+                                    cur = from_kexpr(ue)
+                                    returning = false
+                                }
+                                None => return self.fail_expr(ParseError, "missing expr on ba size unfold")
+                            }
+                            RedIrreducible | RedBlockDelta => {
+                                let outer = frames.pop()
+                                match outer {
+                                    Some(of) => {
+                                        self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
+                                        delta_depth = wrapping { delta_depth - 1 }
+                                    }
+                                    None => {}
+                                }
+                                cur = fr.orig
+                            }
+                        }
+                    }
+                }
+                WfBaGetArg0 => {
+                    if self.exprs.tag_code(cur) == TAG_BYTE_ARRAY_VAL {
+                        frames.push(WhnfFrame {
+                                kind = WfBaGetArg1, orig = fr.orig, head = fr.head, head0 = cur,
+                                name_id = fr.name_id, aux_int = 0, aux2 = 0, args = fr.args,
+                        })
+                        let a1 = fr.args[1]
+                        match self.whnf_fast_lookup(a1) {
+                            Some(iw) => {
+                                cur = from_kexpr(iw)
+                                returning = true
+                            }
+                            None => {
+                                frames.push(self.mk_wf(WfDelta, a1))
+                                delta_depth = wrapping { delta_depth + 1 }
+                                cur = a1
+                                returning = false
+                            }
+                        }
+                    } else {
+                        let ur = self.unfold_const_def_only_k(fr.orig, fr.head)
+                        match ur.status {
+                            RedErr => return None
+                            RedApplied => match ur.expr {
+                                Some(ue) => {
+                                    cur = from_kexpr(ue)
+                                    returning = false
+                                }
+                                None => return self.fail_expr(ParseError, "missing expr on ba get unfold")
+                            }
+                            RedIrreducible | RedBlockDelta => {
+                                let outer = frames.pop()
+                                match outer {
+                                    Some(of) => {
+                                        self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
+                                        delta_depth = wrapping { delta_depth - 1 }
+                                    }
+                                    None => {}
+                                }
+                                cur = fr.orig
+                            }
+                        }
+                    }
+                }
+                WfBaGetArg1 => {
+                    let wt = self.exprs.tag_code(cur)
+                    if wt == TAG_APP {
+                        let f = ExprId.from(self.exprs.field_a(cur))
+                        if self.exprs.tag_code(f) == TAG_CONST
+                            && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
+                        {
+                            let inner = ExprId.from(self.exprs.field_b(cur))
+                            frames.push(WhnfFrame {
+                                    kind = WfBaGetArg1, orig = fr.orig, head = fr.head, head0 = fr.head0,
+                                    name_id = fr.name_id, aux_int = wrapping { fr.aux_int + 1 }, aux2 = 0, args = fr.args,
+                            })
+                            match self.whnf_fast_lookup(inner) {
+                                Some(iw) => {
+                                    cur = from_kexpr(iw)
+                                    returning = true
+                                }
+                                None => {
+                                    frames.push(self.mk_wf(WfDelta, inner))
+                                    delta_depth = wrapping { delta_depth + 1 }
+                                    cur = inner
+                                    returning = false
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    var idx_opt Option[BigNat] = None
+                    if wt == TAG_NAT_VAL {
+                        var v = self.exprs.nat_val(cur)
+                        if fr.aux_int > 0 {
+                            v = v.add(BigNat.from_int(fr.aux_int))
+                        }
+                        idx_opt = Some(v)
+                    } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
+                        idx_opt = Some(BigNat.from_int(if fr.aux_int >= 0 { fr.aux_int } else { 0 }))
+                    }
+                    match idx_opt {
+                        Some(idx_bn) => {
+                            let bs = self.exprs.byte_array_val(fr.head0)
+                            let bv = if idx_bn.small >= 0 && idx_bn.small < bs.len() {
+                                bs.get(idx_bn.small).as(Int)
+                            } else {
+                                0
+                            }
+                            let res_e = self.exprs.mk_nat_val(BigNat.from_int(if bv >= 0 { bv } else { 0 }))
+                            cur = self.apply_tail_args(res_e, fr.args, 2)
+                            returning = false
+                        }
+                        None => {
+                            let ur = self.unfold_const_def_only_k(fr.orig, fr.head)
+                            match ur.status {
+                                RedErr => return None
+                                RedApplied => match ur.expr {
+                                    Some(ue) => {
+                                        cur = from_kexpr(ue)
+                                        returning = false
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on ba get unfold")
+                                }
+                                RedIrreducible | RedBlockDelta => {
+                                    let outer = frames.pop()
+                                    match outer {
+                                        Some(of) => {
+                                            self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
+                                            delta_depth = wrapping { delta_depth - 1 }
+                                        }
+                                        None => {}
+                                    }
+                                    cur = fr.orig
+                                }
+                            }
+                        }
+                    }
+                }
+                WfProj => {
+                    let pr = self.reduce_proj_with_val_k(fr.name_id, fr.aux_int, cur)
+                    match pr.status {
+                        RedErr => return None
+                        RedApplied => match pr.expr {
+                            Some(pe) => {
+                                cur = from_kexpr(pe)
+                                returning = false
+                            }
+                            None => return self.fail_expr(ParseError, "missing expr on proj reduction")
+                        }
+                        RedIrreducible | RedBlockDelta => {
+                            cur = if cur == ExprId.from(self.exprs.field_a(fr.orig)) {
+                                fr.orig
+                            } else if fr.aux_int >= 0 {
+                                self.expr_mk_proj(fr.name_id, fr.aux_int, cur)
+                            } else {
+                                fr.orig
+                            }
+                        }
+                    }
+                }
+                WfRecMajor => {
+                    let decl = self.env.get_decl(fr.aux_int)
+                    let rr = self.reduce_recursor_with_major_k(decl, fr.head, fr.args, cur)
+                    match rr.status {
+                        RedErr => return None
+                        RedApplied => match rr.expr {
+                            Some(re) => {
+                                cur = from_kexpr(re)
+                                returning = false
+                            }
+                            None => return self.fail_expr(ParseError, "missing expr on recursor reduction")
+                        }
+                        RedIrreducible | RedBlockDelta => {
+                            cur = if fr.head == fr.head0 { fr.orig } else { self.expr_mk_apps(fr.head, fr.args) }
+                        }
+                    }
+                }
+                WfQuotMajor => {
+                    let qr = self.reduce_quot_with_major_k(fr.aux_int, fr.aux2, fr.args, cur)
+                    match qr.status {
+                        RedErr => return None
+                        RedApplied => match qr.expr {
+                            Some(qe) => {
+                                cur = from_kexpr(qe)
+                                returning = false
+                            }
+                            None => return self.fail_expr(ParseError, "missing expr on quot reduction")
+                        }
+                        RedIrreducible | RedBlockDelta => {
+                            cur = if fr.head == fr.head0 { fr.orig } else { self.expr_mk_apps(fr.head, fr.args) }
+                        }
+                    }
+                }
+                WfAppHead => {
+                    let head = cur
+                    let htag = self.exprs.tag_code(head)
+                    if htag == TAG_LAM {
+                        if ExprId.from(self.exprs.field_a(fr.orig)) == fr.head0 {
+                            let arg0 = ExprId.from(self.exprs.field_b(fr.orig))
+                            cur = self.expr_inst1(ExprId.from(self.exprs.field_b(head)), arg0)
+                            returning = false
+                        } else {
+                            let args = self.exprs.unwind_app_args(fr.orig)
+                            cur = self.apply_beta_or_apps(head, args)
+                            returning = false
+                        }
+                    } else if htag == TAG_CONST {
+                        let nm = NameId.from(self.exprs.field_a(head))
+                        let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+                        let dk = if didx >= 0 { self.env.decl_kinds[didx] } else { 255u8 }
+                        if dk == DK_REC {
+                            let args = self.exprs.unwind_app_args(fr.orig)
+                            let decl = self.env.get_decl(didx)
+                            let fast_r = self.reduce_recursor_fast_k(decl, head, args)
+                            match fast_r.status {
+                                RedErr => return None
+                                RedApplied => match fast_r.expr {
+                                    Some(re) => {
+                                        cur = from_kexpr(re)
+                                        returning = false
+                                    }
+                                    None => return self.fail_expr(ParseError, "missing expr on recursor reduction")
+                                }
+                                RedIrreducible => {
+                                    cur = if head == fr.head0 { fr.orig } else { self.expr_mk_apps(head, args) }
+                                }
+                                RedBlockDelta => {
+                                    let rinfo = self.env.rec_infos[decl.aux_idx]
+                                    let major_idx = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+                                    let major0 = args[major_idx]
+                                    frames.push(WhnfFrame {
+                                            kind = WfRecMajor, orig = fr.orig, head, head0 = fr.head0,
+                                            name_id = zero_nm, aux_int = didx, aux2 = 0, args,
+                                    })
+                                    frames.push(self.mk_wf(WfDelta, major0))
+                                    delta_depth = wrapping { delta_depth + 1 }
+                                    cur = major0
+                                    returning = false
+                                }
+                            }
+                        } else if dk == DK_QUOT {
+                            let args = self.exprs.unwind_app_args(fr.orig)
+                            let decl = self.env.get_decl(didx)
+                            let qt = decl.quot_kind.tag()
+                            let major_idx = if qt == 2u8 { 5 } else if qt == 3u8 { 4 } else { -1 }
+                            let fn_idx = if qt == 2u8 || qt == 3u8 { 3 } else { -1 }
+                            if self.env.quot_inited
+                                && self.env.lookup_kind_u8_lim(self.wk.quot_mk, self.env_visible_limit) == DK_QUOT
+                                && major_idx >= 0 && args.len() > major_idx
+                            {
+                                let major0 = args[major_idx]
+                                frames.push(WhnfFrame {
+                                        kind = WfQuotMajor, orig = fr.orig, head, head0 = fr.head0,
+                                        name_id = zero_nm, aux_int = fn_idx, aux2 = major_idx, args,
+                                })
+                                frames.push(self.mk_wf(WfDelta, major0))
+                                delta_depth = wrapping { delta_depth + 1 }
+                                cur = major0
+                                returning = false
+                            } else {
+                                cur = if head == fr.head0 { fr.orig } else { self.expr_mk_apps(head, args) }
+                            }
+                        } else {
+                            cur = if head == fr.head0 {
+                                fr.orig
+                            } else {
+                                let args = self.exprs.unwind_app_args(fr.orig)
+                                self.expr_mk_apps(head, args)
+                            }
+                        }
+                    } else {
+                        cur = if head == fr.head0 {
+                            fr.orig
+                        } else {
+                            let args = self.exprs.unwind_app_args(fr.orig)
+                            self.expr_mk_apps(head, args)
+                        }
+                    }
+                }
+            }
+        }
+        self.fail_expr(FuelExhausted, "whnf exceeded step limit")
+    }
+
+    /// Zero-alloc niche WHNF without delta unfolding of `DefVal`s or let-bound `FVar`s (`None` on error).
     pure fn whnf_core_k(inout self, e0 ExprId) Option[KExprId] {
         self.sync_cache_epoch()
         if !self.expr_in_bounds_and_valid(e0) {
@@ -640,101 +1096,29 @@ impl KernelState {
         if cached >= 0 {
             return Some(KExprId.from(cached))
         }
-        var cur = e0
-        var steps = 0
-        while steps < MAX_WHNF_STEPS {
-            steps = wrapping { steps + 1 }
-            let tag = self.exprs.tag_code(cur)
-            if tag == TAG_LET {
-                let val = ExprId.from(self.exprs.field_b(cur))
-                let body = ExprId.from(self.exprs.field_c(cur))
-                cur = self.expr_inst1(body, val)
-            } else if tag == TAG_PROJ {
-                let s_expr = ExprId.from(self.exprs.field_a(cur))
-                let tn = NameId.from(self.exprs.field_b(cur))
-                let pidx = self.exprs.field_c(cur)
-                let pr = self.reduce_proj_k(tn, pidx, s_expr)
-                match pr.status {
-                    RedErr => return None
-                    RedApplied => match pr.expr {
-                        Some(pe) => { cur = from_kexpr(pe) }
-                        None => return self.fail_expr(ParseError, "missing expr on proj reduction")
-                    }
-                    RedIrreducible | RedBlockDelta => {
-                        self.whnf_core_cache_set(e0.raw(), cur.raw())
-                        return Some(to_kexpr(cur))
-                    }
-                }
-            } else if tag == TAG_APP {
-                // Zero-allocation head check before unwinding args!
-                let head0 = self.exprs.app_head(cur)
-                let head = from_kexpr(self.whnf_core_k(head0) ?? return None)
-                let htag = self.exprs.tag_code(head)
-                if htag == TAG_LAM {
-                    // Single-arg beta fast path: zero list allocation!
-                    if ExprId.from(self.exprs.field_a(cur)) == head0 {
-                        let arg0 = ExprId.from(self.exprs.field_b(cur))
-                        cur = self.expr_inst1(ExprId.from(self.exprs.field_b(head)), arg0)
-                        continue
-                    }
-                    let args = self.exprs.unwind_app_args(cur)
-                    cur = self.apply_beta_or_apps(head, args)
-                    continue
-                }
-                if htag == TAG_CONST {
-                    let nm = NameId.from(self.exprs.field_a(head))
-                    let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
-                    let dk = if didx >= 0 { self.env.decl_kinds[didx] } else { 255u8 }
-                    if dk == DK_REC || dk == DK_QUOT {
-                        let args = self.exprs.unwind_app_args(cur)
-                        if dk == DK_REC {
-                            let decl = self.env.get_decl(didx)
-                            let rr = self.reduce_recursor_k(decl, head, args)
-                            match rr.status {
-                                RedErr => return None
-                                RedApplied => match rr.expr {
-                                    Some(re) => {
-                                        cur = from_kexpr(re)
-                                        continue
-                                    }
-                                    None => return self.fail_expr(ParseError, "missing expr on recursor reduction")
-                                }
-                                RedIrreducible | RedBlockDelta => {}
-                            }
-                        } else if dk == DK_QUOT {
-                            let decl = self.env.get_decl(didx)
-                            let qr = self.reduce_quot_k(decl.quot_kind, args)
-                            match qr.status {
-                                RedErr => return None
-                                RedApplied => match qr.expr {
-                                    Some(qe) => {
-                                        cur = from_kexpr(qe)
-                                        continue
-                                    }
-                                    None => return self.fail_expr(ParseError, "missing expr on quot reduction")
-                                }
-                                RedIrreducible | RedBlockDelta => {}
-                            }
-                        }
-                        let out = if head == head0 { cur } else { self.expr_mk_apps(head, args) }
-                        self.whnf_core_cache_set(e0.raw(), out.raw())
-                        return Some(to_kexpr(out))
-                    }
-                }
-                let out = if head == head0 {
-                    cur
-                } else {
-                    let args = self.exprs.unwind_app_args(cur)
-                    self.expr_mk_apps(head, args)
-                }
-                self.whnf_core_cache_set(e0.raw(), out.raw())
-                return Some(to_kexpr(out))
-            } else {
-                self.whnf_core_cache_set(e0.raw(), cur.raw())
-                return Some(to_kexpr(cur))
-            }
+        match self.whnf_core_fast_try(e0, false) {
+            Some(v) => return Some(v)
+            None => {}
         }
-        self.fail_expr(FuelExhausted, "whnf_core exceeded step limit")
+        self.whnf_machine_k(e0, false, false)
+    }
+
+    /// Lazy-projection `whnf_core` used inside `is_def_eq_core_k`: reduces beta/zeta/iota
+    /// and already-constructor projections without delta-unfolding projected structs (`proj-cheap-struct`).
+    pure fn whnf_core_lazy_proj_k(inout self, e0 ExprId) Option[KExprId] {
+        self.sync_cache_epoch()
+        if !self.expr_in_bounds_and_valid(e0) {
+            return self.fail_expr(ParseError, "out-of-bounds or unknown expr tag in whnf_core")
+        }
+        let t0 = self.exprs.tag_code(e0)
+        if t0 != TAG_APP && t0 != TAG_LET && t0 != TAG_PROJ {
+            return Some(to_kexpr(e0))
+        }
+        match self.whnf_core_fast_try(e0, true) {
+            Some(v) => return Some(v)
+            None => {}
+        }
+        self.whnf_machine_k(e0, false, true)
     }
 
     pub pure fn whnf_core(inout self, e0 ExprId) Result[ExprId, KernelError] {
@@ -745,31 +1129,14 @@ impl KernelState {
     }
 
     /// Zero-alloc niche full cached Weak-Head Normal Form (`None` on error).
-    @deny(wildcard_match)
     pure fn whnf_k(inout self, e0 ExprId) Option[KExprId] {
         self.sync_cache_epoch()
         if !self.expr_in_bounds_and_valid(e0) {
             return self.fail_expr(ParseError, "out-of-bounds or unknown expr tag in whnf")
         }
-        let t0 = self.exprs.tag_code(e0)
-        if t0.match(TAG_SORT | TAG_LAM | TAG_FORALL | TAG_BVAR | TAG_NAT_VAL | TAG_STR_VAL) {
-            return Some(to_kexpr(e0))
-        }
-        if t0 == TAG_FVAR {
-            let fv = FVarId.from(self.exprs.field_a(e0))
-            if !self.lctx.has_let_val(fv) {
-                return Some(to_kexpr(e0))
-            }
-        }
-        if t0 == TAG_CONST {
-            let nm = NameId.from(self.exprs.field_a(e0))
-            if self.env.lookup_kind_u8_lim(nm, self.env_visible_limit) != DK_DEF {
-                return Some(to_kexpr(e0))
-            }
-        }
-        let cached = self.whnf_cache.get(e0.raw())
-        if cached >= 0 {
-            return Some(KExprId.from(cached))
+        match self.whnf_fast_lookup(e0) {
+            Some(w) => return Some(w)
+            None => {}
         }
         if self.rec_depth > 4096 {
             return self.fail_expr(
@@ -780,47 +1147,9 @@ impl KernelState {
             )
         }
         self.rec_depth = wrapping { self.rec_depth + 1 }
-        var cur = e0
-        var steps = 0
-        while steps < MAX_WHNF_STEPS {
-            steps = wrapping { steps + 1 }
-            if steps > 1 {
-                let c2 = self.whnf_cache.get(cur.raw())
-                if c2 >= 0 {
-                    self.rec_depth = wrapping { self.rec_depth - 1 }
-                    self.whnf_cache_set(e0.raw(), c2)
-                    return Some(KExprId.from(c2))
-                }
-            }
-            let t = match self.whnf_core_k(cur) {
-                Some(v) => from_kexpr(v)
-                None => {
-                    self.rec_depth = wrapping { self.rec_depth - 1 }
-                    return None
-                }
-            }
-            let nxt = self.unfold_definition_step_k(t)
-            match nxt.status {
-                RedErr => {
-                    self.rec_depth = wrapping { self.rec_depth - 1 }
-                    return None
-                }
-                RedApplied => match nxt.expr {
-                    Some(ne) => { cur = from_kexpr(ne) }
-                    None => {
-                        self.rec_depth = wrapping { self.rec_depth - 1 }
-                        return self.fail_expr(ParseError, "missing expr on delta unfold")
-                    }
-                }
-                RedIrreducible | RedBlockDelta => {
-                    self.rec_depth = wrapping { self.rec_depth - 1 }
-                    self.whnf_cache_set(e0.raw(), t.raw())
-                    return Some(to_kexpr(t))
-                }
-            }
-        }
+        let res = self.whnf_machine_k(e0, true, false)
         self.rec_depth = wrapping { self.rec_depth - 1 }
-        self.fail_expr(FuelExhausted, "whnf exceeded step limit")
+        res
     }
 
     pub pure fn whnf(inout self, e0 ExprId) Result[ExprId, KernelError] {

@@ -1,0 +1,324 @@
+// lean_kernel/eta.taut
+// Lean 4.38 (PRs #15371–#15374, #16595, #16896) Extended Eta Rules:
+//   - Function eta (`try_eta_fn_k`)
+//   - Structure eta gated strictly on `IndInfo.has_eta` (`try_eta_struct_k`)
+//   - Memoized recursive unit-like eta across `Prop`, `ForallE`, and `has_eta` structures
+//     whose fields are all unit-like or proofs (`is_unit_like_type_k` / `try_unit_like_eta_k`)
+//   - Partial-application eta for constructors of `has_eta` structures and recursors
+//     with rule K or `has_eta` major premises (`try_eta_partial_k`)
+
+import taut_lean.formal_base.{NameId, ExprId, FVarId}
+
+impl KernelState {
+    pure fn try_eta_fn_k(inout self, lam_e ExprId, other_e ExprId) KernelBool {
+        let oty0 = from_kexpr(self.infer_type_k(other_e, true) ?? return KErr)
+        let oty = from_kexpr(self.whnf_k(oty0) ?? return KErr)
+        if self.exprs.tag_code(oty) != TAG_FORALL {
+            return KFalse
+        }
+        let dom = ExprId.from(self.exprs.field_a(oty))
+        let bnm = NameId.from(self.exprs.field_c(lam_e))
+        let bi = self.exprs.binder_info(lam_e)
+        let bv0 = self.exprs.mk_bvar(0)
+        let app_body = self.expr_mk_app(other_e, bv0)
+        let expanded = self.expr_mk_lam(bnm, dom, app_body, bi)
+        self.is_def_eq_binding_k(lam_e, expanded)
+    }
+
+    @deny(wildcard_match)
+    pure fn try_eta_struct_k(inout self, ctor_e ExprId, other_e ExprId) KernelBool {
+        let ch0 = self.exprs.app_head(ctor_e)
+        if self.exprs.tag_code(ch0) != TAG_CONST {
+            return KFalse
+        }
+        let cnm = NameId.from(self.exprs.field_a(ch0))
+        let cdidx = self.env.lookup_idx_lim(cnm, self.env_visible_limit)
+        if cdidx < 0 || self.env.decl_kinds[cdidx] != DK_CTOR {
+            return KFalse
+        }
+        let cdecl = self.env.get_decl(cdidx)
+        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        let ididx = self.env.lookup_idx_lim(cinfo.induct, self.env_visible_limit)
+        if ididx < 0 {
+            return KFalse
+        }
+        let iinfo = self.env.ind_infos[self.env.get_decl(ididx).aux_idx]
+        if !iinfo.has_eta {
+            return KFalse
+        }
+        let cargs = self.exprs.unwind_app_args(ctor_e)
+        if cargs.len() != wrapping { cinfo.num_params + cinfo.num_fields } {
+            return KFalse
+        }
+        // If `other_e` is already an application of the same constructor, structural `TAG_APP`
+        // comparison above already checked every field; re-checking via `Proj` is redundant
+        // and causes 3^d exponential blowup on nested structures (e.g. `CommRing`).
+        let och = self.exprs.app_head(other_e)
+        if self.exprs.tag_code(och) == TAG_CONST && NameId.from(self.exprs.field_a(och)) == cnm {
+            return KFalse
+        }
+        let oty0 = from_kexpr(self.infer_type_k(other_e, true) ?? return KErr)
+        let oty = from_kexpr(self.whnf_k(oty0) ?? return KErr)
+        let oh = self.exprs.app_head(oty)
+        if self.exprs.tag_code(oh) != TAG_CONST || NameId.from(self.exprs.field_a(oh)) != cinfo.induct {
+            return KFalse
+        }
+        let cty = from_kexpr(self.infer_type_k(ctor_e, true) ?? return KErr)
+        match self.is_def_eq_k(cty, oty) {
+            KTrue => {}
+            KFalse => return KFalse
+            KErr => return KErr
+        }
+        var j = 0
+        while j >= 0 && j < cinfo.num_fields {
+            let field_val = cargs[wrapping { cinfo.num_params + j }]
+            let proj = self.expr_mk_proj(cinfo.induct, j, other_e)
+            match self.is_def_eq_k(field_val, proj) {
+                KTrue => {}
+                KFalse => return KFalse
+                KErr => return KErr
+            }
+            j = wrapping { j + 1 }
+        }
+        KTrue
+    }
+
+    /// Memoized Lean 4.38 (PR #15372 / #16896) recursive unit-like type check:
+    ///   - `Prop` types are unit-like (proof irrelevance),
+    ///   - `ForallE (x : A), B` is unit-like iff `B` is unit-like,
+    ///   - `I p_1 ... p_k` with `IndInfo.has_eta == true` is unit-like iff every field
+    ///     of its single constructor (instantiated with `p_1 ... p_k`) is unit-like.
+    /// Memoized in `unit_like_cache` so deep binary-DAG unit structures (`S22`) run in O(N).
+    @deny(wildcard_match)
+    pure fn is_unit_like_type_k(inout self, ty0 ExprId, depth Int) KernelBool {
+        self.sync_cache_epoch()
+        let cached0 = self.unit_like_cache.get(ty0.raw())
+        if cached0 >= 0 {
+            return if cached0 != 0 { KTrue } else { KFalse }
+        }
+        if depth > 256 {
+            return KFalse
+        }
+        // Any `Prop` is trivially unit-like.
+        match self.is_prop_k(ty0) {
+            KTrue => {
+                self.unit_like_cache_set(ty0.raw(), 1)
+                return KTrue
+            }
+            KErr => return KErr
+            KFalse => {}
+        }
+        let ty = from_kexpr(self.whnf_k(ty0) ?? return KErr)
+        if ty != ty0 {
+            let cached1 = self.unit_like_cache.get(ty.raw())
+            if cached1 >= 0 {
+                self.unit_like_cache_set(ty0.raw(), cached1)
+                return if cached1 != 0 { KTrue } else { KFalse }
+            }
+        }
+        let tag = self.exprs.tag_code(ty)
+        let d1 = wrapping { depth + 1 }
+        if tag == TAG_FORALL {
+            let dom = ExprId.from(self.exprs.field_a(ty))
+            let body0 = ExprId.from(self.exprs.field_b(ty))
+            let fv = self.lctx_push_decl(dom)
+            let fv_e = self.expr_mk_fvar(fv)
+            let body = self.expr_inst1(body0, fv_e)
+            let res = self.is_unit_like_type_k(body, d1)
+            match res {
+                KTrue => {
+                    self.unit_like_cache_set(ty.raw(), 1)
+                    self.unit_like_cache_set(ty0.raw(), 1)
+                }
+                KFalse => {
+                    self.unit_like_cache_set(ty.raw(), 0)
+                    self.unit_like_cache_set(ty0.raw(), 0)
+                }
+                KErr => {}
+            }
+            return res
+        }
+        let ah = self.exprs.app_head(ty)
+        if self.exprs.tag_code(ah) != TAG_CONST {
+            self.unit_like_cache_set(ty0.raw(), 0)
+            return KFalse
+        }
+        let inm = NameId.from(self.exprs.field_a(ah))
+        let ididx = self.env.lookup_idx_lim(inm, self.env_visible_limit)
+        if ididx < 0 || self.env.decl_kinds[ididx] != DK_IND {
+            self.unit_like_cache_set(ty0.raw(), 0)
+            return KFalse
+        }
+        let idecl = self.env.get_decl(ididx)
+        let iinfo = self.env.ind_infos[idecl.aux_idx]
+        if !iinfo.has_eta || iinfo.ctors.len() != 1 {
+            self.unit_like_cache_set(ty0.raw(), 0)
+            return KFalse
+        }
+        if iinfo.is_unit_like {
+            self.unit_like_cache_set(ty.raw(), 1)
+            self.unit_like_cache_set(ty0.raw(), 1)
+            return KTrue
+        }
+        let cdidx = self.env.lookup_idx_lim(iinfo.ctors[0], self.env_visible_limit)
+        if cdidx < 0 || self.env.decl_kinds[cdidx] != DK_CTOR {
+            self.unit_like_cache_set(ty0.raw(), 0)
+            return KFalse
+        }
+        let cdecl = self.env.get_decl(cdidx)
+        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        let targs = self.exprs.unwind_app_args(ty)
+        if targs.len() != iinfo.num_params {
+            self.unit_like_cache_set(ty0.raw(), 0)
+            return KFalse
+        }
+        let lv_off = self.exprs.const_lv_off(ah)
+        let lv_len = self.exprs.const_lv_len(ah)
+        if lv_len != cdecl.level_params.len() {
+            self.unit_like_cache_set(ty0.raw(), 0)
+            return KFalse
+        }
+        var ctor_ty = self.expr_subst_lparams_slice(cdecl.ty, cdecl.level_params, lv_off, lv_len)
+        var p = 0
+        while p < iinfo.num_params {
+            ctor_ty = from_kexpr(self.whnf_k(ctor_ty) ?? return KErr)
+            if self.exprs.tag_code(ctor_ty) != TAG_FORALL {
+                self.unit_like_cache_set(ty0.raw(), 0)
+                return KFalse
+            }
+            ctor_ty = self.expr_inst1(ExprId.from(self.exprs.field_b(ctor_ty)), targs[p])
+            p = wrapping { p + 1 }
+        }
+        var f = 0
+        while f < cinfo.num_fields {
+            ctor_ty = from_kexpr(self.whnf_k(ctor_ty) ?? return KErr)
+            if self.exprs.tag_code(ctor_ty) != TAG_FORALL {
+                self.unit_like_cache_set(ty0.raw(), 0)
+                return KFalse
+            }
+            let fdom = ExprId.from(self.exprs.field_a(ctor_ty))
+            match self.is_unit_like_type_k(fdom, d1) {
+                KTrue => {}
+                KFalse => {
+                    self.unit_like_cache_set(ty.raw(), 0)
+                    self.unit_like_cache_set(ty0.raw(), 0)
+                    return KFalse
+                }
+                KErr => return KErr
+            }
+            let fbody = ExprId.from(self.exprs.field_b(ctor_ty))
+            if self.exprs.has_loose_bvars(fbody) {
+                let ffv = self.lctx_push_decl(fdom)
+                let ffv_e = self.expr_mk_fvar(ffv)
+                ctor_ty = self.expr_inst1(fbody, ffv_e)
+            } else {
+                ctor_ty = fbody
+            }
+            f = wrapping { f + 1 }
+        }
+        self.unit_like_cache_set(ty.raw(), 1)
+        self.unit_like_cache_set(ty0.raw(), 1)
+        KTrue
+    }
+
+    @deny(wildcard_match)
+    pure fn try_unit_like_eta_k(inout self, a ExprId, b ExprId) KernelBool {
+        let ta0 = from_kexpr(self.infer_type_k(a, true) ?? return KErr)
+        match self.is_unit_like_type_k(ta0, 0) {
+            KTrue => {
+                let tb0 = from_kexpr(self.infer_type_k(b, true) ?? return KErr)
+                self.is_def_eq_k(ta0, tb0)
+            }
+            KFalse => KFalse
+            KErr => KErr
+        }
+    }
+
+    /// Returns `true` iff `e` is a partially applied `has_eta` constructor or a partially
+    /// applied recursor (with rule K or `has_eta` major premise) eligible for Lean 4.38
+    /// partial-application eta expansion (PRs #15373 / #15374).
+    pure fn is_eta_expandable_partial(self, e ExprId) Bool {
+        let p = self.exprs.app_head_and_arity_packed(e)
+        let arity = (p >> 32) & DEFEQ_MASK_U32
+        let hd = ExprId.from(p & DEFEQ_MASK_U32)
+        if self.exprs.tag_code(hd) != TAG_CONST {
+            return false
+        }
+        let nm = NameId.from(self.exprs.field_a(hd))
+        let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+        if didx < 0 {
+            return false
+        }
+        let dk = self.env.decl_kinds[didx]
+        if dk == DK_CTOR {
+            let cinfo = self.env.ctor_infos[self.env.get_decl(didx).aux_idx]
+            if arity < cinfo.num_params || arity >= wrapping { cinfo.num_params + cinfo.num_fields } {
+                return false
+            }
+            let ididx = self.env.lookup_idx_lim(cinfo.induct, self.env_visible_limit)
+            if ididx < 0 || self.env.decl_kinds[ididx] != DK_IND {
+                return false
+            }
+            return self.env.ind_infos[self.env.get_decl(ididx).aux_idx].has_eta
+        }
+        if dk == DK_REC {
+            let rinfo = self.env.rec_infos[self.env.get_decl(didx).aux_idx]
+            if rinfo.rules.len() == 0 {
+                return false
+            }
+            let prefix_len = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors }
+            let major_idx = wrapping { prefix_len + rinfo.num_indices }
+            if arity < prefix_len || arity > major_idx {
+                return false
+            }
+            if rinfo.k {
+                return true
+            }
+            if rinfo.rules.len() == 1 && rinfo.all.len() >= 1 {
+                let cdidx = self.env.lookup_idx_lim(rinfo.rules[0].ctor, self.env_visible_limit)
+                if cdidx >= 0 && self.env.decl_kinds[cdidx] == DK_CTOR {
+                    let sind = self.env.ctor_infos[self.env.get_decl(cdidx).aux_idx].induct
+                    let ididx = self.env.lookup_idx_lim(sind, self.env_visible_limit)
+                    if ididx >= 0 && self.env.decl_kinds[ididx] == DK_IND {
+                        return self.env.ind_infos[self.env.get_decl(ididx).aux_idx].has_eta
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    @deny(wildcard_match)
+    pure fn try_eta_partial_k(inout self, a ExprId, b ExprId) KernelBool {
+        if !self.is_eta_expandable_partial(a) && !self.is_eta_expandable_partial(b) {
+            return KFalse
+        }
+        let ta0 = from_kexpr(self.infer_type_k(a, true) ?? return KErr)
+        let ta = from_kexpr(self.whnf_k(ta0) ?? return KErr)
+        if self.exprs.tag_code(ta) != TAG_FORALL {
+            return KFalse
+        }
+        let tb0 = from_kexpr(self.infer_type_k(b, true) ?? return KErr)
+        let tb = from_kexpr(self.whnf_k(tb0) ?? return KErr)
+        if self.exprs.tag_code(tb) != TAG_FORALL {
+            return KFalse
+        }
+        let dom_a = ExprId.from(self.exprs.field_a(ta))
+        let dom_b = ExprId.from(self.exprs.field_a(tb))
+        match self.is_def_eq_k(dom_a, dom_b) {
+            KTrue => {}
+            KFalse => return KFalse
+            KErr => return KErr
+        }
+        let fv = self.lctx_push_decl(dom_a)
+        let fv_e = self.expr_mk_fvar(fv)
+        let app_a = self.expr_mk_app(a, fv_e)
+        let app_b = self.expr_mk_app(b, fv_e)
+        self.eta_guard_a.push(a)
+        self.eta_guard_b.push(b)
+        let res = self.is_def_eq_k(app_a, app_b)
+        discard self.eta_guard_a.pop()
+        discard self.eta_guard_b.pop()
+        res
+    }
+}

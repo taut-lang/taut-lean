@@ -10,9 +10,42 @@
 import std.text
 import taut_lean.formal_base.{
     NameId, LevelId, ExprId, BinderInfo, ErrKind, KernelError, BigNat, JsonCursor,
+    validate_utf8_bytes, validate_utf8_text,
 }
 
 const LOADER_MASK_U32 Int = 4294967295
+
+/// Strict Lean Export 3.2.0 (PR #16917) lowercase hexadecimal decoder for `byteArrayVal`.
+/// Rejects odd lengths, uppercase `'A'..'F'`, `'0x'` prefixes, and any non-hex characters.
+pure fn decode_strict_lower_hex(s Text) Result[Bytes, KernelError] {
+    let n = s.len()
+    if (n & 1) != 0 {
+        return Err(parse_err("byteArrayVal hex string has odd length"))
+    }
+    var out = Bytes.with_capacity(n >> 1)
+    var i = 0
+    while i < n {
+        let b0 = s.byte_at(i)
+        let b1 = s.byte_at(wrapping { i + 1 })
+        let hi = if b0 >= 48 && b0 <= 57 {
+            wrapping { b0 - 48 }
+        } else if b0 >= 97 && b0 <= 102 {
+            wrapping { b0 - 87 }
+        } else {
+            return Err(parse_err("byteArrayVal contains invalid or non-lowercase hex digit"))
+        }
+        let lo = if b1 >= 48 && b1 <= 57 {
+            wrapping { b1 - 48 }
+        } else if b1 >= 97 && b1 <= 102 {
+            wrapping { b1 - 87 }
+        } else {
+            return Err(parse_err("byteArrayVal contains invalid or non-lowercase hex digit"))
+        }
+        out.push(wrapping { (hi << 4) | lo }.wrapping_as(UInt8))
+        i = wrapping { i + 2 }
+    }
+    Ok(out)
+}
 
 pure fn parse_decl_body(
     inout cur JsonCursor,
@@ -109,13 +142,15 @@ impl KernelState {
         inout maps ExportMaps,
         inout raw_decls List[RawDecl],
         inout raw_inds List[RawIndBlock],
+        inout raw_ind_flags List[List[IndFlags320]],
         inout fmt_ver Text,
     ) Result[Bool, KernelError] {
         if !cur.eat_byte(123) {
             return Err(parse_err("expected '{' at line " ++ text.from_int(cur.line)))
         }
         var rec_kind = 0 // 1=in_str, 2=in_num, 3=il_succ, 4=il_max, 5=il_imax, 6=il_param,
-        // 10=bvar, 11=sort, 12=const, 13=app, 14=lam, 15=forallE, 16=letE, 17=proj, 18=natVal, 19=strVal
+        // 10=bvar, 11=sort, 12=const, 13=app, 14=lam, 15=forallE, 16=letE, 17=proj,
+        // 18=natVal, 19=strVal, 20=byteArrayVal
         var raw_id = -1
         var a0 = -1
         var a1 = -1
@@ -418,6 +453,9 @@ impl KernelState {
                 } else if klen == 6 && kb0 == 115 && cur.span_eq(ks, ke, "strVal") {
                     rec_kind = 19
                     text_val = map_parse(cur.read_string())?
+                } else if klen == 12 && kb0 == 98 && cur.span_eq(ks, ke, "byteArrayVal") {
+                    rec_kind = 20
+                    text_val = map_parse(cur.read_string())?
                 } else if klen == 4 && kb0 == 115 && cur.span_eq(ks, ke, "succ") {
                     rec_kind = 3
                     a0 = cur.scan_nonneg_int()
@@ -456,9 +494,11 @@ impl KernelState {
                     let rd = parse_decl_body(cur, maps, DeclQuot)?
                     raw_decls.push(rd)
                 } else if klen == 9 && kb0 == 105 && cur.span_eq(ks, ke, "inductive") {
-                    let blk = parse_ind_block_obj(cur, maps)?
+                    let is_320 = fmt_ver.starts_with("3.2.")
+                    let (blk, fls) = parse_ind_block_obj(cur, maps, is_320)?
                     let bidx = raw_inds.len()
                     raw_inds.push(blk)
+                    raw_ind_flags.push(fls)
                     let empty_lp List[NameId] = []
                     raw_decls.push(RawDecl {
                             kind = DeclInd,
@@ -574,6 +614,10 @@ impl KernelState {
         } else if rec_kind == 19 {
             let e = self.exprs.mk_str_val(text_val)
             maps.set_ie(raw_id, e)
+        } else if rec_kind == 20 {
+            let bs = decode_strict_lower_hex(text_val)?
+            let e = self.exprs.mk_byte_array_val(bs)
+            maps.set_ie(raw_id, e)
         } else if rec_kind == 3 {
             let u = maps.get_il(a0)?
             let lv = self.levels.mk_succ(u)
@@ -601,6 +645,7 @@ impl KernelState {
         inout self,
         data Bytes,
     ) Result[(Text, Int, List[RawDecl], List[RawIndBlock]), KernelError] {
+        discard map_parse(validate_utf8_bytes(data))?
         var loader = BundleStreamLoader.new()
         discard loader.feed_text_chunk(self, data.to_text())?
         loader.finish(self)
@@ -625,7 +670,14 @@ impl KernelState {
                 self.check_def(raw)
             } else if kt == DK_IND {
                 let blk = raw_inds[raw.ind_idx]
-                self.check_inductive_block(blk)
+                if raw.ind_idx >= 0 && raw.ind_idx < self.pending_ind_flags.len()
+                    && self.pending_ind_flags[raw.ind_idx].len() > 0
+                {
+                    let fl = self.pending_ind_flags[raw.ind_idx]
+                    self.check_inductive_block_with_flags(blk, fl)
+                } else {
+                    self.check_inductive_block(blk)
+                }
             } else if kt == DK_AXIOM {
                 self.check_axiom(raw)
             } else if kt == DK_OPAQUE {
@@ -734,12 +786,13 @@ impl KernelState {
 /// Pure incremental NDJSON chunk loader: parses line-aligned UTF-8 chunks without holding
 /// the entire raw NDJSON file in memory, releasing temporary `ExportMaps` on `finish()`.
 pub record BundleStreamLoader {
-    maps      ExportMaps
-    raw_decls List[RawDecl]
-    raw_inds  List[RawIndBlock]
-    fmt_ver   Text
-    records   Int
-    line      Int
+    maps          ExportMaps
+    raw_decls     List[RawDecl]
+    raw_inds      List[RawIndBlock]
+    raw_ind_flags List[List[IndFlags320]]
+    fmt_ver       Text
+    records       Int
+    line          Int
 }
 
 impl BundleStreamLoader {
@@ -748,6 +801,7 @@ impl BundleStreamLoader {
             maps = ExportMaps.new(),
             raw_decls = [],
             raw_inds = [],
+            raw_ind_flags = [],
             fmt_ver = "",
             records = 0,
             line = 1,
@@ -760,20 +814,28 @@ impl BundleStreamLoader {
         inout ks KernelState,
         chunk Text,
     ) Result[Bool, KernelError] {
+        discard map_parse(validate_utf8_text(chunk))?
         var cur = JsonCursor.from_text_at_line(chunk, self.line)
         while true {
             cur.skip_ws()
             if cur.eof() {
                 break
             }
-            discard ks.parse_line(cur, self.maps, self.raw_decls, self.raw_inds, self.fmt_ver)?
+            discard ks.parse_line(
+                cur,
+                self.maps,
+                self.raw_decls,
+                self.raw_inds,
+                self.raw_ind_flags,
+                self.fmt_ver,
+            )?
             self.records = wrapping { self.records + 1 }
         }
         self.line = cur.line
         Ok(true)
     }
 
-    /// Validates format header, seals immutable base `ExprArena`, releases temporary
+    /// Validates format header, seals immutable base `ExprArena`/`LevelArena`, releases temporary
     /// `ExportMaps`, and returns parsed declaration queues.
     pub pure fn finish(
         inout self,
@@ -786,12 +848,16 @@ impl BundleStreamLoader {
         if self.fmt_ver.len() > 0 && !self.fmt_ver.starts_with("3.") {
             return Err(parse_err("unsupported Lean export format version: " ++ self.fmt_ver))
         }
+        ks.format_is_320 = self.fmt_ver.starts_with("3.2.")
+        ks.pending_ind_flags = self.raw_ind_flags
         ks.exprs.seal_base()
+        ks.levels.seal_base()
         let ver = if self.fmt_ver.len() > 0 { self.fmt_ver } else { "3.1.0" }
         let decls = self.raw_decls
         let inds = self.raw_inds
         self.raw_decls = []
         self.raw_inds = []
+        self.raw_ind_flags = []
         Ok((ver, self.records, decls, inds))
     }
 }

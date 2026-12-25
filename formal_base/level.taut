@@ -69,6 +69,10 @@ pub record LevelArena {
     hashes      List[Int]
     buckets     List[Int]
     bucket_mask Int
+    norm_cache  IntCache
+    geq_cache   IntPairCache
+    sealed      Bool
+    base_len    Int
 }
 
 impl LevelArena {
@@ -83,7 +87,78 @@ impl LevelArena {
             buckets.push(-1)
             i = wrapping { i + 1 }
         }
-        LevelArena { meta, ab, hashes, buckets, bucket_mask = cap - 1 }
+        LevelArena {
+            meta,
+            ab,
+            hashes,
+            buckets,
+            bucket_mask = cap - 1,
+            norm_cache = IntCache.with_cap(256, 8192),
+            geq_cache = IntPairCache.with_cap(256, 16384),
+            sealed = false,
+            base_len = 1,
+        }
+    }
+
+    /// Creates a thread-local copy sharing immutable base slices with fresh empty caches
+    /// so parallel workers never incur CoW cache contention.
+    pub pure fn with_fresh_caches(self) LevelArena {
+        LevelArena {
+            meta = self.meta,
+            ab = self.ab,
+            hashes = self.hashes,
+            buckets = self.buckets,
+            bucket_mask = self.bucket_mask,
+            norm_cache = IntCache.with_cap(256, 8192),
+            geq_cache = IntPairCache.with_cap(256, 16384),
+            sealed = self.sealed,
+            base_len = self.base_len,
+        }
+    }
+
+    /// Seals the immutable base level watermark after Phase-1 bundle loading.
+    pub pure fn seal_base(inout self) {
+        self.sealed = true
+        self.base_len = self.meta.len()
+    }
+
+    /// Reclaims transient level nodes created during level-heavy declarations (such as
+    /// multi-param `imax` case splits) so single-threaded checking never suffers unbounded
+    /// `LevelArena` growth or hash-table thrashing across declarations.
+    pub pure fn rollback_to_base(inout self) {
+        if !self.sealed {
+            return
+        }
+        let n = self.meta.len()
+        if wrapping { n - self.base_len } < 512 {
+            return
+        }
+        while self.meta.len() > self.base_len {
+            discard self.meta.pop()
+            discard self.ab.pop()
+            discard self.hashes.pop()
+        }
+        let blen = self.base_len
+        var new_cap = 256
+        while wrapping { new_cap * 7 } < wrapping { blen * 10 } && new_cap < 16777216 {
+            new_cap = wrapping { new_cap * 2 }
+        }
+        let new_mask = wrapping { new_cap - 1 }
+        var nb = List.filled(new_cap, -1)
+        var idx = 1
+        while idx < blen {
+            let h = self.hashes[idx]
+            var slot = h & new_mask
+            while nb[slot] >= 0 {
+                slot = wrapping { slot + 1 } & new_mask
+            }
+            nb[slot] = idx
+            idx = wrapping { idx + 1 }
+        }
+        self.buckets = nb
+        self.bucket_mask = new_mask
+        self.norm_cache.clear()
+        self.geq_cache.clear()
     }
 
     pub pure fn zero(self) LevelId {
@@ -326,9 +401,10 @@ impl LevelArena {
         self.mk_imax_raw(lhs, rhs)
     }
 
-    /// Structural ordering for canonical sorting of `Max` atoms.
-    pure fn atom_cmp(self, a LevelId, b LevelId) Int {
-        if a == b {
+    /// History-independent structural ordering for canonical sorting of `Max` atoms
+    /// (compares normalized level structure, never arbitrary `LevelId` allocation order).
+    pure fn atom_cmp_depth(self, a LevelId, b LevelId, depth Int) Int {
+        if a == b || depth > 64 {
             return 0
         }
         let ta = self.tag_code(a)
@@ -336,17 +412,41 @@ impl LevelArena {
         if ta != tb {
             return if ta < tb { -1 } else { 1 }
         }
-        let aa = self.field_a(a)
-        let ba = self.field_a(b)
-        if aa != ba {
-            return if aa < ba { -1 } else { 1 }
+        if ta == LVL_ZERO {
+            return 0
         }
-        let ab = self.field_b(a)
-        let bb = self.field_b(b)
-        if ab != bb {
-            return if ab < bb { -1 } else { 1 }
+        if ta == LVL_PARAM {
+            let aa = self.field_a(a)
+            let ba = self.field_a(b)
+            return if aa < ba { -1 } else if aa > ba { 1 } else { 0 }
         }
-        0
+        if ta == LVL_SUCC {
+            let (ba, ka) = self.peel_succ(a)
+            let (bb, kb) = self.peel_succ(b)
+            let c = self.atom_cmp_depth(ba, bb, wrapping { depth + 1 })
+            if c != 0 {
+                return c
+            }
+            return if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+        }
+        let d1 = wrapping { depth + 1 }
+        let c1 = self.atom_cmp_depth(
+            LevelId.from(self.field_a(a)),
+            LevelId.from(self.field_a(b)),
+            d1,
+        )
+        if c1 != 0 {
+            return c1
+        }
+        self.atom_cmp_depth(
+            LevelId.from(self.field_b(a)),
+            LevelId.from(self.field_b(b)),
+            d1,
+        )
+    }
+
+    pure fn atom_cmp(self, a LevelId, b LevelId) Int {
+        self.atom_cmp_depth(a, b, 0)
     }
 
     /// Pushes flattened `(atom, offset)` terms for `id + extra_k` into `atoms`/`offs`.
@@ -396,6 +496,22 @@ impl LevelArena {
                 self.push_max_args(nb, k, atoms, offs, wrapping { depth + 1 })
                 return
             }
+            // `imax(1, b) = b` (when b = 0 both are 0; when b >= 1 both are b).
+            let (na_b, na_k) = self.peel_succ(na)
+            if na_b.raw() == 0 && na_k <= 1 {
+                self.push_max_args(nb, k, atoms, offs, wrapping { depth + 1 })
+                return
+            }
+            // Flatten `imax(a, imax(b, c)) = max(imax(a, c), imax(b, c))`
+            if self.tag_code(nb) == LVL_IMAX {
+                let nb_a = LevelId.from(self.field_a(nb))
+                let nb_b = LevelId.from(self.field_b(nb))
+                let im1 = self.mk_imax_raw(na, nb_b)
+                let im2 = self.mk_imax_raw(nb_a, nb_b)
+                self.push_max_args(im1, k, atoms, offs, wrapping { depth + 1 })
+                self.push_max_args(im2, k, atoms, offs, wrapping { depth + 1 })
+                return
+            }
             // Distribute `imax(a, max(b1, b2)) = max(imax(a, b1), imax(a, b2))`
             if self.tag_code(nb) == LVL_MAX {
                 let im1 = self.mk_imax_raw(na, LevelId.from(self.field_a(nb)))
@@ -436,6 +552,10 @@ impl LevelArena {
             if bt == LVL_ZERO || bt == LVL_PARAM {
                 return id
             }
+        }
+        let cached = self.norm_cache.get(id.raw())
+        if cached >= 0 {
+            return LevelId.from(cached)
         }
         var atoms List[LevelId] = []
         var offs List[Int] = []
@@ -501,6 +621,7 @@ impl LevelArena {
             res = self.mk_max_raw(res, term)
             idx = wrapping { idx + 1 }
         }
+        self.norm_cache.set(id.raw(), res.raw())
         res
     }
 
@@ -657,9 +778,61 @@ impl LevelArena {
         None
     }
 
-    /// Exact universal `is_geq` on already-normalized levels (with `IMax` case-split).
+    /// Fast O(size) sound syntactic `l1 >= l2` check without any `IMax` case-splitting.
+    /// Exact when both sides are `IMax`-free; sound fast-path when `IMax` is present.
+    pure fn is_geq_fast(self, l1 LevelId, l2 LevelId, extra_k2 Int, depth Int) Bool {
+        if depth > 64 {
+            return false
+        }
+        if extra_k2 == 0 && (l1 == l2 || l2.raw() == 0) {
+            return true
+        }
+        let (b2, k2_0) = self.peel_succ(l2)
+        let k2 = wrapping { k2_0 + extra_k2 }
+        let t2 = self.tag_code(b2)
+        if t2 == LVL_MAX {
+            let d1 = wrapping { depth + 1 }
+            return self.is_geq_fast(l1, LevelId.from(self.field_a(b2)), k2, d1)
+                && self.is_geq_fast(l1, LevelId.from(self.field_b(b2)), k2, d1)
+        }
+        if t2 == LVL_IMAX {
+            // `imax(a, b) + k2 <= max(a + k2, b + k2)`: sufficient (non-splitting) check.
+            let d1 = wrapping { depth + 1 }
+            if self.is_geq_fast(l1, LevelId.from(self.field_a(b2)), k2, d1)
+                && self.is_geq_fast(l1, LevelId.from(self.field_b(b2)), k2, d1)
+            {
+                return true
+            }
+        }
+        let t1 = self.tag_code(l1)
+        if t1 == LVL_MAX {
+            let d1 = wrapping { depth + 1 }
+            return self.is_geq_fast(LevelId.from(self.field_a(l1)), b2, k2, d1)
+                || self.is_geq_fast(LevelId.from(self.field_b(l1)), b2, k2, d1)
+        }
+        let (b1, k1) = self.peel_succ(l1)
+        if b1 == b2 {
+            return k1 >= k2
+        }
+        if b2.raw() == 0 {
+            return k1 >= k2
+        }
+        false
+    }
+
+    /// Exact universal `is_geq` on already-normalized levels (memoized in `geq_cache`,
+    /// with O(size) `is_geq_fast` before `IMax` case-splitting and zero premature
+    /// exponential `Max`-LHS branching).
     pure fn is_geq_norm(inout self, l1 LevelId, l2 LevelId, depth Int) Bool {
         if l1 == l2 || l2.raw() == 0 {
+            return true
+        }
+        let cached = self.geq_cache.get(l1.raw(), l2.raw())
+        if cached >= 0 {
+            return cached != 0
+        }
+        if self.is_geq_fast(l1, l2, 0, 0) {
+            self.geq_cache.set(l1.raw(), l2.raw(), 1)
             return true
         }
         if depth > 48 {
@@ -667,21 +840,15 @@ impl LevelArena {
         }
         let t2 = self.tag_code(l2)
         if t2 == LVL_MAX {
-            return self.is_geq_norm(l1, LevelId.from(self.field_a(l2)), wrapping { depth + 1 })
+            let ok = self.is_geq_norm(l1, LevelId.from(self.field_a(l2)), wrapping { depth + 1 })
                 && self.is_geq_norm(l1, LevelId.from(self.field_b(l2)), wrapping { depth + 1 })
+            self.geq_cache.set(l1.raw(), l2.raw(), if ok { 1 } else { 0 })
+            return ok
         }
-        let t1 = self.tag_code(l1)
-        if t1 == LVL_MAX {
-            if self.is_geq_norm(LevelId.from(self.field_a(l1)), l2, wrapping { depth + 1 })
-                || self.is_geq_norm(LevelId.from(self.field_b(l1)), l2, wrapping { depth + 1 })
-            {
-                return true
-            }
-        }
-        // Case-split on any `Param` controlling an `IMax` in either `l1` or `l2`.
-        let split_opt = match self.find_imax_split_param(l1) {
+        // Case-split on a `Param` controlling an `IMax` (prefer `l2` first so RHS shrinks fastest).
+        let split_opt = match self.find_imax_split_param(l2) {
             Some(p) => Some(p)
-            None => self.find_imax_split_param(l2)
+            None => self.find_imax_split_param(l1)
         }
         match split_opt {
             Some(p) => {
@@ -692,6 +859,7 @@ impl LevelArena {
                 let s2_z = self.subst(l2, ps, z)
                 let l2_z = self.normalize(s2_z)
                 if !self.is_geq_norm(l1_z, l2_z, wrapping { depth + 1 }) {
+                    self.geq_cache.set(l1.raw(), l2.raw(), 0)
                     return false
                 }
                 let p_lvl = self.mk_param(p)
@@ -700,22 +868,14 @@ impl LevelArena {
                 let l1_s = self.normalize(s1_s)
                 let s2_s = self.subst(l2, ps, p_succ)
                 let l2_s = self.normalize(s2_s)
-                return self.is_geq_norm(l1_s, l2_s, wrapping { depth + 1 })
+                let ok = self.is_geq_norm(l1_s, l2_s, wrapping { depth + 1 })
+                self.geq_cache.set(l1.raw(), l2.raw(), if ok { 1 } else { 0 })
+                return ok
             }
             None => {}
         }
-        // Both sides are now IMax-free; `l2` is atomic `base2 + k2`.
-        if t1 == LVL_MAX {
-            return false
-        }
-        let (b1, k1) = self.peel_succ(l1)
-        let (b2, k2) = self.peel_succ(l2)
-        if b1 == b2 {
-            return k1 >= k2
-        }
-        if b2.raw() == 0 {
-            return k1 >= k2
-        }
+        // Both sides are now IMax-free; `is_geq_fast` above is exact and already returned false.
+        self.geq_cache.set(l1.raw(), l2.raw(), 0)
         false
     }
 
