@@ -1022,3 +1022,9 @@ theorem Array.size_pop_le {α : Type u} (xs : Array α) : xs.pop.size ≤ xs.siz
 theorem Array.getElem_pop {α : Type u} {xs : Array α} {i : Nat} (h : i < xs.pop.size) :
     xs.pop[i]'h = xs[i]'(Nat.lt_of_lt_of_le h (Array.size_pop_le xs)) :=
   List.getElem_take h
+
+theorem Int.lt_irrefl (a : Int) : ¬ (a < a) :=
+  Int.not_lt_self a
+
+theorem Int.lt_trans {a b c : Int} (h1 : a < b) (h2 : b < c) : a < c := by
+  omega

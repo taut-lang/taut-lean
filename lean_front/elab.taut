@@ -7,7 +7,7 @@
 //     `fun`/`∀`/`∃`, `match` -> `<Ind>.rec` / `ite`, and `by` tactic block bridge.
 
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat, IntCache}
 import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl, KernelState, AxiomAuditReport}
 import taut_lean.lean_meta.{
     MVarId, LMVarId, MetaLocalCtx, MetavarContext, Unifier, TypeclassEnv, InstanceSynth, DiscrTree,
@@ -179,6 +179,9 @@ pub record Elaborator {
     pub simp_allow_large_pow  Bool
     pub simp_in_omega_discharge Bool
     pub simp_beta_off           Bool
+    pub simp_no_reduce_add      Bool
+    pub simp_has_erased_rule    Bool
+    pub grind_no_fun_cc         Bool
     pub forcing_pending_tacs    Bool
     pub builtin_marks         List[BuiltinRangeMark]
 }
@@ -237,6 +240,9 @@ impl Elaborator {
             simp_allow_large_pow = false,
             simp_in_omega_discharge = false,
             simp_beta_off = false,
+            simp_no_reduce_add = false,
+            simp_has_erased_rule = false,
+            grind_no_fun_cc = false,
             forcing_pending_tacs = false,
             builtin_marks = [],
         }
@@ -590,7 +596,7 @@ impl Elaborator {
                 None => {}
             }
         }
-        None
+        self.resolve_const_lazy_opened(raw, is_root_qual)
     }
 
     pub pure fn elab_level_str(inout self, s Text) LevelId {
@@ -749,11 +755,19 @@ impl Elaborator {
     /// through transparent type abbreviations, while preserving registered class heads
     /// such as `DecidableEq`.
     pub pure fn unfold_abbrevs(inout self, e0 ExprId, depth Int) ExprId {
+        var memo = IntCache.new(64)
+        self.unfold_abbrevs_dag(e0, depth, memo)
+    }
+
+    pure fn unfold_abbrevs_dag(inout self, e0 ExprId, depth Int, inout memo IntCache) ExprId {
         if depth > 32 { return e0 }
+        let hit = memo.get(e0.raw())
+        if hit >= 0 { return ExprId.from(hit) }
         let e = self.mctx.instantiate_mvars(self.ks, e0)
         let d1 = wrapping { depth + 1 }
         let (hd, args) = self.ks.exprs.unwind_app(e)
         let hnd = self.ks.exprs.node(hd)
+        var out = e
         if hnd.tag == Const {
             let nm = NameId.from(hnd.a.as(Int))
             if !self.tc_env.is_class(nm) {
@@ -764,37 +778,42 @@ impl Elaborator {
                         match self.ks.unfold_definition_step(e) {
                             Some(u) => {
                                 let w = self.mctx.whnf_meta_core(self.ks, u, 0)
-                                return self.unfold_abbrevs(w, d1)
+                                let res = self.unfold_abbrevs_dag(w, d1, memo)
+                                memo.set(e0.raw(), res.raw())
+                                return res
                             }
                             None => {}
                         }
                     }
                 }
             }
-            if args.len() == 0 { return e }
-            var changed = false
-            var nargs List[ExprId] = []
-            for _, a in args {
-                let na = self.unfold_abbrevs(a, d1)
-                if na != a { changed = true }
-                nargs.push(na)
+            if args.len() > 0 {
+                var changed = false
+                var nargs List[ExprId] = []
+                for _, a in args {
+                    let na = self.unfold_abbrevs_dag(a, d1, memo)
+                    if na != a { changed = true }
+                    nargs.push(na)
+                }
+                if changed { out = self.ks.exprs.mk_apps(hd, nargs) }
             }
-            return if changed { self.ks.exprs.mk_apps(hd, nargs) } else { e }
+            memo.set(e0.raw(), out.raw())
+            return out
         }
         let nd = self.ks.exprs.node(e)
-        match nd.tag {
+        out = match nd.tag {
             App => {
                 let f = ExprId.from(nd.a.as(Int))
                 let a = ExprId.from(nd.b.as(Int))
-                let nf = self.unfold_abbrevs(f, d1)
-                let na = self.unfold_abbrevs(a, d1)
+                let nf = self.unfold_abbrevs_dag(f, d1, memo)
+                let na = self.unfold_abbrevs_dag(a, d1, memo)
                 if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
             }
             ForallE => {
                 let dom = ExprId.from(nd.a.as(Int))
                 let body = ExprId.from(nd.b.as(Int))
-                let ndom = self.unfold_abbrevs(dom, d1)
-                let nbody = self.unfold_abbrevs(body, d1)
+                let ndom = self.unfold_abbrevs_dag(dom, d1, memo)
+                let nbody = self.unfold_abbrevs_dag(body, d1, memo)
                 if ndom == dom && nbody == body {
                     e
                 } else {
@@ -803,10 +822,21 @@ impl Elaborator {
             }
             _ => e
         }
+        memo.set(e0.raw(), out.raw())
+        out
     }
 
     pure fn has_unassigned_mvar(self, e ExprId, depth Int) Bool {
-        if depth > 48 { return false }
+        if !self.ks.exprs.has_mvar(e) { return false }
+        var visited = IntCache.new(64)
+        self.has_unassigned_mvar_dag(e, depth, visited)
+    }
+
+    pure fn has_unassigned_mvar_dag(self, e ExprId, depth Int, inout visited IntCache) Bool {
+        if depth > 48 || !self.ks.exprs.has_mvar(e) { return false }
+        let ek = e.raw()
+        if visited.get(ek) >= 0 { return false }
+        visited.set(ek, 1)
         let nd = self.ks.exprs.node(e)
         let d1 = wrapping { depth + 1 }
         match nd.tag {
@@ -815,13 +845,13 @@ impl Elaborator {
                 None => false
             }
             App | Lam | ForallE =>
-            self.has_unassigned_mvar(ExprId.from(nd.a.as(Int)), d1)
-                || self.has_unassigned_mvar(ExprId.from(nd.b.as(Int)), d1)
+            self.has_unassigned_mvar_dag(ExprId.from(nd.a.as(Int)), d1, visited)
+                || self.has_unassigned_mvar_dag(ExprId.from(nd.b.as(Int)), d1, visited)
             LetE =>
-            self.has_unassigned_mvar(ExprId.from(nd.a.as(Int)), d1)
-                || self.has_unassigned_mvar(ExprId.from(nd.b.as(Int)), d1)
-                || self.has_unassigned_mvar(ExprId.from(nd.c.as(Int)), d1)
-            Proj => self.has_unassigned_mvar(ExprId.from(nd.a.as(Int)), d1)
+            self.has_unassigned_mvar_dag(ExprId.from(nd.a.as(Int)), d1, visited)
+                || self.has_unassigned_mvar_dag(ExprId.from(nd.b.as(Int)), d1, visited)
+                || self.has_unassigned_mvar_dag(ExprId.from(nd.c.as(Int)), d1, visited)
+            Proj => self.has_unassigned_mvar_dag(ExprId.from(nd.a.as(Int)), d1, visited)
             _ => false
         }
     }

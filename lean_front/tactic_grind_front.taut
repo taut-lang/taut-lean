@@ -8,7 +8,7 @@
 //   - Fails closed (`FrontTacticError`) whenever a goal cannot be completely proved.
 
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat, IntCache}
 import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind}
 import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, Unifier, MVAR_FVAR_BASE}
 
@@ -31,7 +31,7 @@ impl Elaborator {
             || ts.assumption(self.ks).is_ok()
             || ts.apply_const(self.ks, "True.intro").is_ok()
             || self.tac_contradiction_ext(ts, line, col).is_ok()
-            || ts.grind_cc_close(self.ks).is_ok()
+            || (!self.grind_no_fun_cc && ts.grind_cc_close(self.ks).is_ok())
             || ts.grind_order_close(self.ks).is_ok()
             || ts.grind_ac_close(self.ks).is_ok()
         {
@@ -335,6 +335,7 @@ impl Elaborator {
             for _, ld in lctx.decls {
                 if did >= 6 || ts.goals.len() == 0 { break }
                 let hty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+                if self.grind_no_fun_cc && self.is_fn_eq_prop(ts, hty) { continue }
                 match ts.mctx.extract_eq(self.ks, hty) {
                     Some((_, _, lhs, rhs)) => {
                         let lnd = self.ks.exprs.node(lhs)
@@ -387,11 +388,19 @@ impl Elaborator {
     /// (`LE.le`, `LT.lt`, `BEq.beq`, `HAdd.hAdd`, `HPow.hPow`, `OfNat.ofNat`, etc.) so `grind`
     /// theories (`order`, `ac`, `bool`, `simp`) still see their canonical heads!
     pure fn grind_unfold_user_abbrevs(inout self, e0 ExprId, depth Int) ExprId {
+        var memo = IntCache.new(64)
+        self.grind_unfold_user_abbrevs_dag(e0, depth, memo)
+    }
+
+    pure fn grind_unfold_user_abbrevs_dag(inout self, e0 ExprId, depth Int, inout memo IntCache) ExprId {
         if depth > 24 { return e0 }
+        let hit = memo.get(e0.raw())
+        if hit >= 0 { return ExprId.from(hit) }
         let e = self.mctx.instantiate_mvars(self.ks, e0)
         let d1 = wrapping { depth + 1 }
         let (hd, args) = self.ks.exprs.unwind_app(e)
         let hnd = self.ks.exprs.node(hd)
+        var out = e
         if hnd.tag == Const {
             let nm = NameId.from(hnd.a.as(Int))
             if !self.tc_env.is_class(nm) {
@@ -414,7 +423,9 @@ impl Elaborator {
                             match self.ks.unfold_definition_step(e) {
                                 Some(u) => {
                                     let w = self.mctx.whnf_meta_core(self.ks, u, 0)
-                                    return self.grind_unfold_user_abbrevs(w, d1)
+                                    let res = self.grind_unfold_user_abbrevs_dag(w, d1, memo)
+                                    memo.set(e0.raw(), res.raw())
+                                    return res
                                 }
                                 None => {}
                             }
@@ -422,30 +433,33 @@ impl Elaborator {
                     }
                 }
             }
-            if args.len() == 0 { return e }
-            var changed = false
-            var nargs List[ExprId] = []
-            for _, a in args {
-                let na = self.grind_unfold_user_abbrevs(a, d1)
-                if na != a { changed = true }
-                nargs.push(na)
+            if args.len() > 0 {
+                var changed = false
+                var nargs List[ExprId] = []
+                for _, a in args {
+                    let na = self.grind_unfold_user_abbrevs_dag(a, d1, memo)
+                    if na != a { changed = true }
+                    nargs.push(na)
+                }
+                if changed { out = self.ks.exprs.mk_apps(hd, nargs) }
             }
-            return if changed { self.ks.exprs.mk_apps(hd, nargs) } else { e }
+            memo.set(e0.raw(), out.raw())
+            return out
         }
         let nd = self.ks.exprs.node(e)
-        match nd.tag {
+        out = match nd.tag {
             App => {
                 let f = ExprId.from(nd.a.as(Int))
                 let a = ExprId.from(nd.b.as(Int))
-                let nf = self.grind_unfold_user_abbrevs(f, d1)
-                let na = self.grind_unfold_user_abbrevs(a, d1)
+                let nf = self.grind_unfold_user_abbrevs_dag(f, d1, memo)
+                let na = self.grind_unfold_user_abbrevs_dag(a, d1, memo)
                 if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
             }
             ForallE => {
                 let dom = ExprId.from(nd.a.as(Int))
                 let body = ExprId.from(nd.b.as(Int))
-                let ndom = self.grind_unfold_user_abbrevs(dom, d1)
-                let nbody = self.grind_unfold_user_abbrevs(body, d1)
+                let ndom = self.grind_unfold_user_abbrevs_dag(dom, d1, memo)
+                let nbody = self.grind_unfold_user_abbrevs_dag(body, d1, memo)
                 if ndom == dom && nbody == body {
                     e
                 } else {
@@ -454,6 +468,8 @@ impl Elaborator {
             }
             _ => e
         }
+        memo.set(e0.raw(), out.raw())
+        out
     }
 
     /// Reduces closed ground `Int` arithmetic subterms (e.g. `2 - 1` -> `1`) inside `e` via kernel WHNF (`Eq.refl` def-eq).
@@ -819,6 +835,19 @@ impl Elaborator {
 
     /// Top-level `grind` / `grind?` / `grind only [...]` / `grind => ...` tactic entry point.
     pub pure fn tac_grind(
+        inout self,
+        arena0 AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[Bool, FrontError] {
+        let saved_no_fcc = self.grind_no_fun_cc
+        self.grind_no_fun_cc = nd.name == "-funCC"
+        let gr_res = self.tac_grind_inner(arena0, nd, ts)
+        self.grind_no_fun_cc = saved_no_fcc
+        gr_res
+    }
+
+    pure fn tac_grind_inner(
         inout self,
         arena0 AstArena,
         nd TacNode,
