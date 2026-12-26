@@ -74,8 +74,19 @@ if [ "$REUSE_EXISTING" -eq 1 ] && [ -n "$BUILD_OUT" ] && [ -s "${OUT_DIR}/lin.to
   if "$BUILD_OUT" emit-prelude-cache --check; then
     exit 0
   fi
-  echo "info: cached ${OUT_DIR}/{lin,bv}.tolean failed --check; regenerating cleanly from source..." >&2
+  echo "info: cached ${OUT_DIR}/{lin,bv}.tolean failed --check; regenerating cleanly from source using freshly built CLI..." >&2
   rm -f "${OUT_DIR}/lin.tolean" "${OUT_DIR}/bv.tolean"
+  # `emit-prelude-cache` elaborates strictly from canonical embedded `.lean` sources and is
+  # independent of `PRELUDE_PRE_ASSETS`, so reuse `$BUILD_OUT` directly instead of compiling a
+  # redundant third binary (`$GEN_BIN`).
+  "$BUILD_OUT" emit-prelude-cache "$OUT_DIR"
+  if [ ! -s "${OUT_DIR}/lin.tolean" ] || [ ! -s "${OUT_DIR}/bv.tolean" ]; then
+    echo "error: expected non-empty ${OUT_DIR}/lin.tolean and ${OUT_DIR}/bv.tolean" >&2
+    exit 1
+  fi
+  "$TAUT_BIN" build --backend "$TAUT_BACKEND" --opt "$TAUT_OPT" cli/main.taut -o "$BUILD_OUT"
+  "$BUILD_OUT" emit-prelude-cache --check
+  exit 0
 fi
 
 "$TAUT_BIN" build --backend "$TAUT_BACKEND" --opt "$TAUT_OPT" cli/main.taut -o "$GEN_BIN"
