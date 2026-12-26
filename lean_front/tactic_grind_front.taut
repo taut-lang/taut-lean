@@ -1,11 +1,7 @@
 // lean_front/tactic_grind_front.taut
 // Layer-3 100% Kernel-Checked, 0-Axiom `grind`, `cbv`, `lia`, `native_decide`,
 // `fun_induction`/`fun_cases`, `guard_expr`, and `#check_simp` Tactic/Command Engines.
-//
-// Soundness Guarantee:
-//   - ZERO fake axioms, ZERO skipped typechecks, ZERO `sorry` acceptance.
-//   - Every closed goal produces a genuine kernel-verified proof term in `lean_kernel/`.
-//   - Fails closed (`FrontTacticError`) whenever a goal cannot be completely proved.
+// Soundness: zero fake axioms, zero skipped typechecks, fail-closed on unsolved goals.
 
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat, IntCache}
@@ -281,7 +277,7 @@ impl Elaborator {
             if !should_split { continue }
             tried = wrapping { tried + 1 }
             let snap_c = ts.save()
-            match ts.cases(self.ks, ld.fvar_id) {
+            match self.grind_cases_with_deps(ld.fvar_id, ts) {
                 Ok(n_br) => {
                     if n_br == 0 { return true }
                     if self.grind_solve_subgoals(arena, nd, eff_rules, ts, n_br, next_sp, d1, fuel) {
@@ -355,6 +351,11 @@ impl Elaborator {
                             rev = true
                         }
                         if ok_subst {
+                            if self.grind_try_cases_dep_eq(ts, ld.fvar_id) {
+                                did = wrapping { did + 1 }
+                                progress = true
+                                break
+                            }
                             let hfve = self.ks.exprs.mk_fvar(ld.fvar_id)
                             let hnm_self = self.ks.names.format(ld.user_name)
                             var any_rw = false
@@ -410,12 +411,13 @@ impl Elaborator {
                     if decl.kind == DeclDef
                         && (decl.hint_kind == HintAbbrev || self.ks.names.format(nm) == "SizeOf.sizeOf") {
                         let ns = self.ks.names.format(nm)
-                        let keep_head = ns.match(
+                        let keep_head = ns.starts_with("Lean.Grind.") || ns.match(
                             "LE.le" | "LT.lt" | "GE.ge" | "GT.gt" | "BEq.beq" | "OfNat.ofNat"
                             | "HAdd.hAdd" | "HSub.hSub" | "HMul.hMul" | "HDiv.hDiv" | "HMod.hMod"
-                            | "HPow.hPow" | "HAppend.hAppend" | "Add.add" | "Sub.sub" | "Mul.mul"
+                            | "HPow.hPow" | "HAppend.hAppend" | "HSMul.hSMul" | "Add.add" | "Sub.sub" | "Mul.mul"
                             | "Div.div" | "Mod.mod" | "Pow.pow" | "Neg.neg" | "Inv.inv"
-                            | "Append.append" | "GetElem.getElem"
+                            | "Append.append" | "GetElem.getElem" | "GetElem?.getElem?"
+                            | "Nat.cast" | "Int.cast" | "NatCast.natCast" | "IntCast.intCast"
                             | "Membership.mem" | "HasSubset.Subset" | "Dvd.dvd"
                             | "Zero.zero" | "One.one" | "CoeFun.coe" | "Coe.coe"
                         )
@@ -537,6 +539,7 @@ impl Elaborator {
         }
         discard ts.grind_norm_hyps(self.ks, 24)
         if ts.goals.len() == 0 { return true }
+        if ts.rfl(self.ks).is_ok() || ts.assumption(self.ks).is_ok() { if ts.goals.len() == 0 { return true } }
         discard ts.grind_propagate_bool_and_iff(self.ks, 16)
         if ts.goals.len() == 0 { return true }
         let inj_nd = AstArena.mk_tac_base(TcInjections, nd.line, nd.col)
@@ -625,7 +628,8 @@ impl Elaborator {
             }
         }
 
-        // Phase D2: 0-axiom `simp_all` with grind lemmas + local equalities (bounded to shallow depth)
+        // Phase D2: Pre-simp `List.take_length`/`drop_length` + 0-axiom `simp_all` with grind lemmas
+        if depth == 0 && self.grind_pre_simp_list_take_drop(ts, nd.line, nd.col) { return true }
         if depth <= 2 {
             let snap_s = ts.save()
             if self.tac_simp_main(arena, nd.flag, true, eff_rules, "*", None, nd.line, nd.col, ts).is_ok() {
@@ -698,8 +702,9 @@ impl Elaborator {
             }
         }
 
-        // Phase E4 (bounded depth <= 1; ring prover root-only): L3-4 0-axiom `grind` extensions
-        if depth <= 1 && self.grind_l3_4_phase(ts, depth, nd.line, nd.col) {
+        // Phase E4 (bounded depth <= 1; ring prover root-only): L3-4..L3-6 0-axiom `grind` extensions
+        if depth <= 1 && (self.grind_l3_4_phase(ts, depth, nd.line, nd.col)
+            || self.grind_l3_6_phase(arena, nd, ts, depth, nd.line, nd.col)) {
             return true
         }
 
@@ -1014,6 +1019,14 @@ impl Elaborator {
                 changed = true
             }
         }
+        match self.cbv_reduce_ctor_args(arena, ts, lctx, cbv_rules, cur, 0) {
+            Some((next_c, cpf)) => {
+                pf_opt = self.simp_chain_eq(ts, cur, next_c, pf_opt, cpf)
+                cur = next_c
+                changed = true
+            }
+            None => {}
+        }
         if !changed { return None }
         let pf = match pf_opt {
             Some(p) => p
@@ -1136,13 +1149,13 @@ impl Elaborator {
         let snap = ts.save()
         discard ts.intro_all(self.ks)
         discard ts.grind_norm_hyps(self.ks, 24)
-        match self.tac_omega_ext(ts, nd.line, nd.col, 0) {
-            Ok(b) => Ok(b)
-            Err(fe) => {
-                ts.restore(snap)
-                Err(fe)
-            }
+        if self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() { return Ok(true) }
+        if self.grind_lia_forward_imp_hyps(ts, nd.line, nd.col) > 0 {
+            if self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() { return Ok(true) }
         }
+        if self.lia_split_and_close(ts, nd.line, nd.col) { return Ok(true) }
+        ts.restore(snap)
+        Err(FrontError.new(FrontTacticError, "lia: failed to prove goal", nd.line, nd.col))
     }
 
     /// 100% 0-axiom `native_decide` (strictly kernel-checked `decide`; NEVER emits trust axioms).
@@ -1300,7 +1313,9 @@ impl Elaborator {
                 None => lhs
             }
             match self.simp_eq_term(arena, ts, lctx, ridx, unfold_nms, -1, lhs, true, None, nf_cache, 0) {
-                Some((next_e, _)) => if next_e != lhs && next_e != lhs_canon {
+                Some((next_e, _)) => if !front_expr_eq(self.ks, next_e, lhs, 0)
+                    && !front_expr_eq(self.ks, next_e, lhs_canon, 0)
+                {
                     return Err(FrontError.new(FrontTacticError, "#check_simp !~>: LHS unexpectedly simplified", dn.line, dn.col))
                 }
                 None => {}
@@ -1401,42 +1416,5 @@ impl Elaborator {
         }
         if dn.is_erase_simp { return Ok(true) }
         Err(FrontError.new(FrontTacticError, "#check_tactic: tactic did not close goal", dn.line, dn.col))
-    }
-
-    /// `#check_failure <term>`: elaborates `<term>` inside an isolated snapshot and FAILS CLOSED
-    /// if elaboration succeeds (ensuring negative tests actually fail as asserted!).
-    pub pure fn elab_hash_check_fail(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
-        let saved_elab = self
-        self.reset_decl_state()
-        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
-        var cfvs List[FVarId] = []
-        var cnms List[NameId] = []
-        var ctys List[ExprId] = []
-        var cbis List[BinderInfo] = []
-        self.push_scope_vars_for_decl(arena, dn, cfvs, cnms, ctys, cbis)
-        var c_unann List[MVarId] = []
-        self.push_header_auto_implicits(arena, dn, [], c_unann, cfvs, cnms, ctys, cbis)
-        let ok = match self.elab_term(arena, dn.val, None) {
-            Ok((e0, ty0)) => {
-                let s1 = self.solve_pending_insts().is_ok()
-                let s2 = if s1 { self.solve_pending_tacs(arena, true).is_ok() } else { false }
-                let s3 = if s2 { self.default_pending_ofnat_insts().is_ok() } else { false }
-                if s3 {
-                    self.default_unann_binder_mvars(c_unann)
-                    self.finalize_all_lmvars()
-                    self.finalize_decl_expr(e0, dn.line, dn.col).is_ok()
-                        && self.finalize_decl_expr(ty0, dn.line, dn.col).is_ok()
-                } else {
-                    false
-                }
-            }
-            // @allow(silent_err_swallow: #check_failure expects elaboration error as success)
-            Err(_) => false
-        }
-        self = saved_elab
-        if ok {
-            return Err(FrontError.new(FrontElabError, "#check_failure: term unexpectedly elaborated without error", dn.line, dn.col))
-        }
-        Ok(true)
     }
 }

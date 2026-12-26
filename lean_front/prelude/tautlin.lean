@@ -935,6 +935,12 @@ theorem Lean.Grind.Field.mul_inv_cancel_right {α : Type u} [inst : Lean.Grind.F
   rw [Lean.Grind.Field.mul_inv_cancel a h]
   rw [Lean.Grind.Semiring.mul_one]
 
+theorem Lean.Grind.Field.mul_inv_cancel_left {α : Type u} [inst : Lean.Grind.Field α] (a c : α) (h : a ≠ Zero.zero) :
+    Mul.mul a (Mul.mul (Inv.inv a) c) = c := by
+  rw [← Lean.Grind.Semiring.mul_assoc]
+  rw [Lean.Grind.Field.mul_inv_cancel a h]
+  rw [Lean.Grind.Semiring.one_mul]
+
 theorem Lean.Grind.Field.inv_mul_cancel_right {α : Type u} [inst : Lean.Grind.Field α] (b a : α) (h : a ≠ Zero.zero) :
     Mul.mul (Mul.mul b (Inv.inv a)) a = b := by
   rw [Lean.Grind.Semiring.mul_assoc]
@@ -1028,3 +1034,656 @@ theorem Int.lt_irrefl (a : Int) : ¬ (a < a) :=
 
 theorem Int.lt_trans {a b c : Int} (h1 : a < b) (h2 : b < c) : a < c := by
   omega
+
+-- =========================================================================
+-- L3-6 0-Axiom Standard Order, Lex, Grind Algebra, List & Array Theorems
+-- =========================================================================
+
+namespace Prod
+inductive Lex {α : Type u} {β : Type v} (ra : α → α → Prop) (rb : β → β → Prop) : Prod α β → Prod α β → Prop
+  | left {a₁ : α} (b₁ : β) {a₂ : α} (b₂ : β) (h : ra a₁ a₂) : Lex ra rb (a₁, b₁) (a₂, b₂)
+  | right (a : α) {b₁ b₂ : β} (h : rb b₁ b₂) : Lex ra rb (a, b₁) (a, b₂)
+end Prod
+
+theorem Prod.lex_def {α : Type u} {β : Type v} {ra : α → α → Prop} {rb : β → β → Prop} {p q : Prod α β} :
+    Prod.Lex ra rb p q ↔ ra p.1 q.1 ∨ (p.1 = q.1 ∧ rb p.2 q.2) := by
+  constructor
+  · intro h
+    cases h with
+    | left _ _ hra => exact Or.inl hra
+    | right _ hrb => exact Or.inr ⟨rfl, hrb⟩
+  · intro h
+    cases p with
+    | mk a₁ b₁ =>
+      cases q with
+      | mk a₂ b₂ =>
+        cases h with
+        | inl hra => exact Prod.Lex.left b₁ b₂ hra
+        | inr hrb =>
+          cases hrb with
+          | intro heq hb =>
+            cases heq
+            exact Prod.Lex.right a₁ hb
+
+class Std.ReflCmp {α : Type u} (cmp : α → α → Ordering) : Prop where
+  compare_self : ∀ {a : α}, cmp a a = Ordering.eq
+
+class Std.OrientedCmp {α : Type u} (cmp : α → α → Ordering) : Prop where
+  eq_swap : ∀ {a b : α}, cmp a b = (cmp b a).swap
+
+class Std.TransCmp {α : Type u} (cmp : α → α → Ordering) extends Std.OrientedCmp cmp : Prop where
+  isLE_trans : ∀ {a b c : α}, cmp a b ≠ Ordering.gt → cmp b c ≠ Ordering.gt → cmp a c ≠ Ordering.gt
+
+class Std.LawfulEqCmp {α : Type u} (cmp : α → α → Ordering) extends Std.ReflCmp cmp : Prop where
+  eq_of_compare : ∀ {a b : α}, cmp a b = Ordering.eq → a = b
+
+class Lean.Grind.OrderedAdd (α : Type u) [LE α] [Add α] : Prop where
+  add_le_left_iff : ∀ {a b : α} (c : α), a + c ≤ b + c ↔ a ≤ b
+
+theorem Lean.Grind.Semiring.pow_zero {α : Type u} [inst : Lean.Grind.Semiring α] (a : α) :
+    a ^ 0 = One.one := rfl
+
+theorem Lean.Grind.Semiring.pow_one {α : Type u} [inst : Lean.Grind.Semiring α] (a : α) :
+    a ^ 1 = a := by
+  rw [Lean.Grind.Semiring.pow_succ, Lean.Grind.Semiring.pow_zero, Lean.Grind.Semiring.one_mul]
+
+theorem Lean.Grind.Semiring.natCast_succ {α : Type u} [inst : Lean.Grind.Semiring α] (n : Nat) :
+    @NatCast.natCast α (@instNatCastOfSemiring α inst) (Nat.succ n) =
+      Add.add (@NatCast.natCast α (@instNatCastOfSemiring α inst) n) One.one :=
+  @Lean.Grind.Semiring.ofNat_succ α inst n
+
+theorem Lean.Grind.Ring.intCast_ofNat {α : Type u} [inst : Lean.Grind.Ring α] (n : Nat) :
+    @IntCast.intCast α (@instIntCastOfRing α inst) (Int.ofNat n) =
+      @OfNat.ofNat α n (@Lean.Grind.Ring.toOfNat α inst n) := rfl
+
+theorem Lean.Grind.NatModule.nsmul_zero {α : Type u} [inst : Lean.Grind.NatModule α] (n : Nat) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) n Zero.zero = Zero.zero := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    change Add.add (@HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) k Zero.zero) Zero.zero = Zero.zero
+    rw [ih, Lean.Grind.NatModule.add_zero]
+
+instance Lean.Grind.instNatModuleNat : Lean.Grind.NatModule Nat where
+  toAdd := instAddNat
+  toZero := ⟨0⟩
+  add_zero := Nat.add_zero
+  zero_add := Nat.zero_add
+  add_assoc := Nat.add_assoc
+  add_comm := Nat.add_comm
+
+instance Lean.Grind.instSemiringNat : Lean.Grind.Semiring Nat where
+  toNatModule := Lean.Grind.instNatModuleNat
+  toMul := instMulNat
+  toOne := ⟨1⟩
+  toOfNat := fun n => ⟨n⟩
+  mul_assoc := Nat.mul_assoc
+  one_mul := Nat.one_mul
+  mul_one := Nat.mul_one
+  zero_mul := Nat.zero_mul
+  mul_zero := Nat.mul_zero
+  left_distrib := Nat.mul_add
+  right_distrib := Nat.add_mul
+  ofNat_zero := rfl
+  ofNat_one := rfl
+  ofNat_succ := fun _ => rfl
+
+instance Lean.Grind.instCommSemiringNat : Lean.Grind.CommSemiring Nat where
+  toSemiring := Lean.Grind.instSemiringNat
+  mul_comm := Nat.mul_comm
+
+instance Lean.Grind.instNatModuleInt : Lean.Grind.NatModule Int where
+  toAdd := instAddInt
+  toZero := ⟨Int.ofNat 0⟩
+  add_zero := Int.add_zero
+  zero_add := Int.zero_add
+  add_assoc := Int.add_assoc
+  add_comm := Int.add_comm
+
+instance Lean.Grind.instIntModuleInt : Lean.Grind.IntModule Int where
+  toNatModule := Lean.Grind.instNatModuleInt
+  toNeg := instNegInt
+  toSub := instSubInt
+  sub_eq_add_neg := fun _ _ => rfl
+  neg_add_cancel := Int.neg_add_cancel
+  add_neg_cancel := Int.add_neg_cancel
+
+instance Lean.Grind.instSemiringInt : Lean.Grind.Semiring Int where
+  toNatModule := Lean.Grind.instNatModuleInt
+  toMul := instMulInt
+  toOne := ⟨Int.ofNat 1⟩
+  toOfNat := fun n => ⟨Int.ofNat n⟩
+  mul_assoc := Int.mul_assoc
+  one_mul := Int.one_mul
+  mul_one := Int.mul_one
+  zero_mul := Int.zero_mul
+  mul_zero := Int.mul_zero
+  left_distrib := Int.mul_add
+  right_distrib := Int.add_mul
+  ofNat_zero := rfl
+  ofNat_one := rfl
+  ofNat_succ := fun _ => rfl
+
+instance Lean.Grind.instRingInt : Lean.Grind.Ring Int where
+  toSemiring := Lean.Grind.instSemiringInt
+  toSub := instSubInt
+  toNeg := instNegInt
+  sub_eq_add_neg := fun _ _ => rfl
+  neg_add_cancel := Int.neg_add_cancel
+  add_neg_cancel := Int.add_neg_cancel
+
+instance Lean.Grind.instCommRingInt : Lean.Grind.CommRing Int where
+  toRing := Lean.Grind.instRingInt
+  mul_comm := Int.mul_comm
+
+instance Lean.Grind.instOrderedRingInt : Lean.Grind.OrderedRing Int where
+  toRing := Lean.Grind.instRingInt
+  toLE := instLEInt
+  toLT := instLTInt
+  add_le_left := fun a b c h => Int.add_le_add_right h c
+  mul_nonneg := fun a b ha hb => Int.mul_nonneg ha hb
+
+theorem Int.natCast_add (a b : Nat) : Int.ofNat (Nat.add a b) = Int.add (Int.ofNat a) (Int.ofNat b) := rfl
+
+theorem Int.natCast_pow (a n : Nat) : Int.ofNat (Nat.pow a n) = Int.pow (Int.ofNat a) n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    change Int.ofNat (Nat.mul (Nat.pow a k) a) = Int.mul (Int.pow (Int.ofNat a) k) (Int.ofNat a)
+    rw [Int.natCast_mul, ih]
+
+theorem Int.natCast_shiftLeft (a s : Nat) : Int.ofNat (Nat.shl a s) = Int.shiftLeft (Int.ofNat a) s := by
+  dsimp only [Int.shiftLeft]
+  revert a
+  induction s with
+  | zero =>
+    intro a
+    change Int.ofNat a = Int.mul (Int.ofNat a) (Int.ofNat 1)
+    rw [Int.mul_one]
+  | succ k ih =>
+    intro a
+    change Int.ofNat (Nat.shl (Nat.mul 2 a) k) = Int.mul (Int.ofNat a) (Int.ofNat (Nat.mul (Nat.pow 2 k) 2))
+    rw [ih (Nat.mul 2 a), Int.natCast_mul, Int.natCast_mul]
+    rw [Int.mul_comm (Int.ofNat 2) (Int.ofNat a), Int.mul_assoc, Int.mul_comm (Int.ofNat 2) (Int.ofNat (Nat.pow 2 k))]
+
+theorem Int.natCast_inj {a b : Nat} : Int.ofNat a = Int.ofNat b ↔ a = b := by
+  constructor
+  · intro h; injection h
+  · intro h; rw [h]
+
+theorem List.getElem?_cons {α : Type u} {a : α} {l : List α} {i : Nat} :
+    List.getElem? (List.cons a l) i = match i with | 0 => Option.some a | Nat.succ k => List.getElem? l k := by
+  cases i <;> rfl
+
+theorem List.getElem_cons {α : Type u} {a : α} {l : List α} {i : Nat} (h : Nat.lt i (List.cons a l).length) :
+    (List.cons a l)[i]'h = match i, h with | 0, _ => a | Nat.succ k, hk => l[k]'(Nat.le_of_succ_le_succ hk) := by
+  cases i <;> rfl
+
+theorem List.drop_length {α : Type u} (l : List α) : List.drop l.length l = List.nil := by
+  induction l with
+  | nil => rfl
+  | cons _ tl ih => exact ih
+
+theorem List.eq_nil_of_length_eq_zero {α : Type u} {l : List α} (h : l.length = 0) : l = List.nil := by
+  cases l with
+  | nil => rfl
+  | cons _ tl => exfalso; exact Nat.succ_ne_zero tl.length h
+
+theorem TautLin.list_take_eq_self_iff {α : Type u} (l : List α) {n : Nat} : List.take n l = l ↔ l.length ≤ n := by
+  revert n
+  induction l with
+  | nil =>
+    intro n
+    constructor
+    · intro _; exact Nat.zero_le n
+    · intro _; cases n <;> rfl
+  | cons a tl ih =>
+    intro n
+    cases n with
+    | zero =>
+      constructor
+      · intro h; exfalso; exact Nat.succ_ne_zero tl.length (Eq.symm (congrArg List.length h))
+      · intro h; exfalso; exact Bool.false_ne_true h
+    | succ k =>
+      constructor
+      · intro h
+        have htl : List.take k tl = tl := (List.cons.inj h).2
+        exact Nat.succ_le_succ ((ih (n := k)).mp htl)
+      · intro h
+        have htl := (ih (n := k)).mpr (Nat.le_of_succ_le_succ h)
+        exact congrArg (List.cons a) htl
+
+theorem List.length_reverseAux {α : Type u} (as bs : List α) :
+    (List.reverseAux as bs).length = as.length + bs.length := by
+  revert bs
+  induction as with
+  | nil => intro bs; dsimp only [List.reverseAux, List.length]; omega
+  | cons a tl ih =>
+    intro bs
+    dsimp only [List.reverseAux, List.length]
+    rw [ih (List.cons a bs)]
+    dsimp only [List.length]
+    omega
+
+theorem List.length_reverse {α : Type u} (as : List α) : as.reverse.length = as.length := by
+  dsimp only [List.reverse]
+  rw [List.length_reverseAux]
+  dsimp only [List.length]
+  omega
+
+theorem List.reverseAux_eq_append {α : Type u} (as bs : List α) :
+    List.reverseAux as bs = List.append (List.reverse as) bs := by
+  revert bs
+  induction as with
+  | nil => intro bs; rfl
+  | cons a tl ih =>
+    intro bs
+    change List.reverseAux tl (List.cons a bs) = List.append (List.reverseAux tl [a]) bs
+    rw [ih (List.cons a bs), ih [a]]
+    exact Eq.symm (List.append_assoc tl.reverse [a] bs)
+
+theorem List.reverse_cons {α : Type u} (a : α) (as : List α) :
+    (List.cons a as).reverse = List.append as.reverse [a] :=
+  List.reverseAux_eq_append as [a]
+
+theorem List.getElem_congr_list {α : Type u} {l₁ l₂ : List α} (hl : l₁ = l₂) {i : Nat} (h : Nat.lt i l₁.length) :
+    l₁[i]'h = l₂[i]'(by rw [← hl]; exact h) := by
+  cases hl
+  rfl
+
+theorem List.getElem_reverse {α : Type u} {l : List α} {i : Nat} (h : Nat.lt i l.reverse.length) :
+    l.reverse[i]'h = l[Nat.sub (Nat.sub l.length 1) i]'(by rw [List.length_reverse] at h; omega) := by
+  revert i
+  induction l with
+  | nil => intro i h; exfalso; exact Bool.false_ne_true h
+  | cons a tl ih =>
+    intro i h
+    have hrev : (List.cons a tl).reverse = List.append tl.reverse [a] := List.reverse_cons a tl
+    have hlen : (List.cons a tl).reverse.length = Nat.succ tl.length := by rw [List.length_reverse]; rfl
+    have hi_le : Nat.le i tl.length := by rw [hlen] at h; omega
+    by_cases hlt : Nat.lt i tl.length
+    · have hlt_rev : Nat.lt i tl.reverse.length := by rw [List.length_reverse]; exact hlt
+      have h1 := List.getElem_congr_list hrev h
+      rw [h1, List.getElem_append_left hlt_rev, ih hlt_rev]
+      have hidx : Nat.sub (Nat.sub (List.cons a tl).length 1) i = Nat.succ (Nat.sub (Nat.sub tl.length 1) i) := by
+        dsimp only [List.length]; omega
+      exact Eq.symm (List.getElem_congr_idx hidx (by rw [List.length_reverse] at h; omega))
+    · have heq : i = tl.length := by omega
+      have hge : Nat.le tl.reverse.length i := by rw [List.length_reverse]; omega
+      have h1 := List.getElem_congr_list hrev h
+      rw [h1, List.getElem_append_right hge]
+      have hz1 : Nat.sub i tl.reverse.length = 0 := by rw [List.length_reverse]; omega
+      have hz2 : Nat.sub (Nat.sub (List.cons a tl).length 1) i = 0 := by dsimp only [List.length]; omega
+      have h2 := @List.getElem_congr_idx α [a] (Nat.sub i tl.reverse.length) 0 hz1 (by dsimp only [List.length]; rw [List.length_reverse]; omega)
+      have h3 := @List.getElem_congr_idx α (List.cons a tl) (Nat.sub (Nat.sub (List.cons a tl).length 1) i) 0 hz2 (by dsimp only [List.length]; omega)
+      exact Eq.trans h2 (Eq.symm h3)
+
+theorem Array.size_reverse {α : Type u} (xs : Array α) : xs.reverse.size = xs.size :=
+  List.length_reverse xs.toList
+
+theorem Array.getElem_reverse {α : Type u} {xs : Array α} {i : Nat} (h : Nat.lt i xs.reverse.size) :
+    xs.reverse[i]'h = xs[Nat.sub (Nat.sub xs.size 1) i]'(by rw [Array.size_reverse] at h; omega) :=
+  List.getElem_reverse h
+
+theorem Array.eq_empty_of_append_eq_empty {α : Type u} {xs ys : Array α} (h : xs ++ ys = #[]) :
+    xs = #[] ∧ ys = #[] := by
+  cases xs with
+  | mk as =>
+    cases ys with
+    | mk bs =>
+      have hlist : List.append as bs = List.nil := congrArg Array.toList h
+      cases as with
+      | nil =>
+        cases bs with
+        | nil => exact ⟨rfl, rfl⟩
+        | cons b bt => exfalso; exact Nat.succ_ne_zero bt.length (congrArg List.length hlist)
+      | cons a at_ => exfalso; exact Nat.succ_ne_zero (List.append at_ bs).length (congrArg List.length hlist)
+
+theorem List.dropLast_singleton {α : Type u} (a : α) : List.dropLast [a] = List.nil := rfl
+
+theorem Nat.two_mul (n : Nat) : 2 * n = n + n := by omega
+
+theorem List.dropLast_append_cons {α : Type u} (l₁ : List α) (a : α) (l₂ : List α) :
+    List.dropLast (List.append l₁ (List.cons a l₂)) = List.append l₁ (List.dropLast (List.cons a l₂)) := by
+  induction l₁ with
+  | nil => rfl
+  | cons x xs ih =>
+    cases xs with
+    | nil => rfl
+    | cons y ys =>
+      change List.cons x (List.dropLast (List.append (List.cons y ys) (List.cons a l₂))) =
+        List.cons x (List.append (List.cons y ys) (List.dropLast (List.cons a l₂)))
+      rw [ih]
+
+theorem List.foldr_append {α : Type u} {β : Type v} (f : α → β → β) (b : β) (l₁ l₂ : List α) :
+    List.foldr f b (List.append l₁ l₂) = List.foldr f (List.foldr f b l₂) l₁ := by
+  induction l₁ with
+  | nil => rfl
+  | cons x xs ih =>
+    change f x (List.foldr f b (List.append xs l₂)) = f x (List.foldr f (List.foldr f b l₂) xs)
+    rw [ih]
+
+theorem List.foldr_reverse {α : Type u} {β : Type v} (f : α → β → β) (b : β) (l : List α) :
+    List.foldr f b l.reverse = List.foldl (fun x y => f y x) b l := by
+  revert b
+  induction l with
+  | nil => intro b; rfl
+  | cons x xs ih =>
+    intro b
+    rw [List.reverse_cons, List.foldr_append]
+    exact ih (f x b)
+
+theorem Lean.Grind.NatModule.smul_zero {α : Type u} [inst : Lean.Grind.NatModule α] (n : Nat) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) n (@Zero.zero α (@Lean.Grind.NatModule.toZero α inst)) =
+      @Zero.zero α (@Lean.Grind.NatModule.toZero α inst) := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    change @Add.add α (@Lean.Grind.NatModule.toAdd α inst)
+      (@HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) k (@Zero.zero α (@Lean.Grind.NatModule.toZero α inst)))
+      (@Zero.zero α (@Lean.Grind.NatModule.toZero α inst)) =
+      @Zero.zero α (@Lean.Grind.NatModule.toZero α inst)
+    rw [ih]
+    exact @Lean.Grind.NatModule.add_zero α inst _
+
+def Nat.noConfusionType.{u} (P : Sort u) (v1 v2 : Nat) : Sort u :=
+  Nat.casesOn v1
+    (Nat.casesOn v2 (P → P) (fun _ => P))
+    (fun n1 => Nat.casesOn v2 P (fun n2 => (n1 = n2 → P) → P))
+
+def Nat.noConfusion.{u} {P : Sort u} {v1 v2 : Nat} (h : v1 = v2) : Nat.noConfusionType P v1 v2 :=
+  @Eq.rec Nat v1 (fun x _ => Nat.noConfusionType P v1 x)
+    (@Nat.rec (fun n => Nat.noConfusionType P n n) (fun p => p) (fun n _ k => k rfl) v1)
+    v2 h
+
+def Nat.foldM.{u, v} {m : Type u → Type v} [Monad m] {α : Type u}
+    (n : Nat) (f : (i : Nat) → i < n → α → m α) (init : α) : m α :=
+  @Nat.rec (fun k => k ≤ n → α → m α)
+    (fun _ a => pure a)
+    (fun k ih hk a => bind (f (n - (k + 1)) (by omega) a) (fun a' => ih (by omega) a'))
+    n (Nat.le_refl n) init
+
+theorem Fin.ext_iff {n : Nat} {a b : Fin n} : a = b ↔ a.val = b.val :=
+  Iff.intro (fun h => congrArg Fin.val h) (fun h => Fin.eq_of_val_eq h)
+
+theorem List.drop_append {α : Type u} (i : Nat) (l₁ l₂ : List α) :
+    List.drop i (List.append l₁ l₂) = List.append (List.drop i l₁) (List.drop (Nat.sub i l₁.length) l₂) := by
+  revert i
+  induction l₁ with
+  | nil =>
+    intro i
+    rw [List.drop_nil]
+    rw [Nat.sub_zero]
+    rfl
+  | cons a tl ih =>
+    intro i
+    cases i with
+    | zero =>
+      rw [Nat.zero_sub]
+      rfl
+    | succ k =>
+      have h1 : Nat.sub (Nat.succ k) (List.cons a tl).length = Nat.sub k tl.length := Nat.sub_succ_succ k tl.length
+      rw [h1]
+      exact ih k
+
+theorem List.drop_eq_nil_of_le {α : Type u} {i : Nat} {l : List α} (h : l.length ≤ i) :
+    List.drop i l = List.nil := by
+  revert i
+  induction l with
+  | nil => intro i _; cases i <;> rfl
+  | cons a tl ih =>
+    intro i h
+    cases i with
+    | zero =>
+      simp at h
+      omega
+    | succ k =>
+      have hk : tl.length ≤ k := by
+        simp at h
+        omega
+      exact ih hk
+
+theorem List.take_of_length_le {α : Type u} {i : Nat} {l : List α} (h : l.length ≤ i) :
+    List.take i l = l := by
+  revert i
+  induction l with
+  | nil => intro i _; cases i <;> rfl
+  | cons a tl ih =>
+    intro i h
+    cases i with
+    | zero =>
+      simp at h
+      omega
+    | succ k =>
+      have hk : tl.length ≤ k := by
+        simp at h
+        omega
+      change List.cons a (List.take k tl) = List.cons a tl
+      rw [ih hk]
+
+theorem Array.getElem_mem {α : Type u} {xs : Array α} {i : Nat} (h : i < xs.size) :
+    xs[i]'h ∈ xs := by
+  cases xs with
+  | mk l => exact List.getElem_mem h
+
+theorem Lean.Grind.OrderedAdd.add_le_add_right {α : Type u} [LE α] [Add α] [Lean.Grind.OrderedAdd α]
+    {a b : α} (c : α) (h : a ≤ b) : a + c ≤ b + c :=
+  (Lean.Grind.OrderedAdd.add_le_left_iff c).2 h
+
+theorem Lean.Grind.OrderedAdd.add_le_add_left {α : Type u} [Lean.Grind.NatModule α] [LE α] [Lean.Grind.OrderedAdd α]
+    {a b : α} (c : α) (h : a ≤ b) : c + a ≤ c + b := by
+  have h1 : c + a = a + c := Lean.Grind.NatModule.add_comm c a
+  have h2 : c + b = b + c := Lean.Grind.NatModule.add_comm c b
+  rw [h1, h2]
+  exact (Lean.Grind.OrderedAdd.add_le_left_iff c).2 h
+
+theorem Lean.Grind.OrderedAdd.add_le_add {α : Type u} [Lean.Grind.NatModule α] [LE α] [Std.IsPreorder α]
+    [Lean.Grind.OrderedAdd α] {a b c d : α} (h1 : a ≤ b) (h2 : c ≤ d) : a + c ≤ b + d :=
+  Std.IsPreorder.le_trans (a + c) (b + c) (b + d)
+    (Lean.Grind.OrderedAdd.add_le_add_right c h1)
+    (Lean.Grind.OrderedAdd.add_le_add_left b h2)
+
+theorem Lean.Grind.IntModule.sub_eq_zero_of_eq {α : Type u} [Lean.Grind.IntModule α]
+    {a b : α} (h : a = b) : Sub.sub a b = Zero.zero := by
+  rw [h]
+  exact Lean.Grind.IntModule.sub_self b
+
+theorem Lean.Grind.IntModule.neg_eq_zero_of_eq_zero {α : Type u} [Lean.Grind.IntModule α]
+    {a : α} (h : a = Zero.zero) : Neg.neg a = Zero.zero := by
+  rw [h]
+  exact Lean.Grind.IntModule.neg_zero
+
+theorem Lean.Grind.Field.mul_inv_cancel_of_ofNat {α : Type u} [inst : Lean.Grind.Field α]
+    (a : α) (h : a ≠ @OfNat.ofNat α 0 (@instOfNatZero α (@Lean.Grind.NatModule.toZero α (@Lean.Grind.Semiring.toNatModule α (@Lean.Grind.Ring.toSemiring α (@Lean.Grind.CommRing.toRing α (@Lean.Grind.Field.toCommRing α inst))))))) :
+    Mul.mul a (Inv.inv a) = One.one :=
+  Lean.Grind.Field.mul_inv_cancel a h
+
+theorem Lean.Grind.Field.mul_inv_cancel_left_of_ofNat {α : Type u} [inst : Lean.Grind.Field α]
+    (a c : α) (h : a ≠ @OfNat.ofNat α 0 (@instOfNatZero α (@Lean.Grind.NatModule.toZero α (@Lean.Grind.Semiring.toNatModule α (@Lean.Grind.Ring.toSemiring α (@Lean.Grind.CommRing.toRing α (@Lean.Grind.Field.toCommRing α inst))))))) :
+    Mul.mul a (Mul.mul (Inv.inv a) c) = c :=
+  Lean.Grind.Field.mul_inv_cancel_left a c h
+
+theorem Lean.Grind.Ring.intCast_neg {α : Type u} [inst : Lean.Grind.Ring α] (n : Nat) :
+    @IntCast.intCast α (@instIntCastOfRing α inst) (Int.neg (Int.ofNat (Nat.succ n))) =
+      Neg.neg (@NatCast.natCast α (@instNatCastOfSemiring α (@Lean.Grind.Ring.toSemiring α inst)) (Nat.succ n)) :=
+  Lean.Grind.Ring.intCast_negSucc n
+
+theorem Lean.Grind.NatModule.ofNat_zero {α : Type u} [inst : Lean.Grind.NatModule α] :
+    @OfNat.ofNat α 0 (@instOfNatZero α (@Lean.Grind.NatModule.toZero α inst)) =
+      @Zero.zero α (@Lean.Grind.NatModule.toZero α inst) := rfl
+
+theorem Lean.Grind.NatModule.zero_nsmul {α : Type u} [inst : Lean.Grind.NatModule α] (a : α) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) 0 a =
+      @Zero.zero α (@Lean.Grind.NatModule.toZero α inst) := rfl
+
+theorem Lean.Grind.NatModule.nsmul_succ {α : Type u} [inst : Lean.Grind.NatModule α] (n : Nat) (a : α) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) (Nat.succ n) a =
+      @Add.add α (@Lean.Grind.NatModule.toAdd α inst)
+        (@HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) n a) a := rfl
+
+theorem Lean.Grind.NatModule.nsmul_eq_zero_of_eq_zero {α : Type u} [inst : Lean.Grind.NatModule α]
+    (n : Nat) {a : α} (h : a = Zero.zero) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α inst) n a = Zero.zero := by
+  rw [h]
+  exact @Lean.Grind.NatModule.nsmul_zero α inst n
+
+theorem Lean.Grind.Semiring.nsmul_eq_ofNat_mul {α : Type u} [inst : Lean.Grind.Semiring α]
+    (n : Nat) (x : α) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α (@Lean.Grind.Semiring.toNatModule α inst)) n x =
+      Mul.mul (@OfNat.ofNat α n (@Lean.Grind.Semiring.toOfNat α inst n)) x := by
+  induction n with
+  | zero =>
+    change Zero.zero = Mul.mul (@OfNat.ofNat α 0 (@Lean.Grind.Semiring.toOfNat α inst 0)) x
+    rw [Lean.Grind.Semiring.ofNat_zero, Lean.Grind.Semiring.zero_mul]
+  | succ k ih =>
+    change Add.add (@HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α (@Lean.Grind.Semiring.toNatModule α inst)) k x) x =
+      Mul.mul (@OfNat.ofNat α (Nat.succ k) (@Lean.Grind.Semiring.toOfNat α inst (Nat.succ k))) x
+    rw [ih, Lean.Grind.Semiring.ofNat_succ, Lean.Grind.Semiring.right_distrib, Lean.Grind.Semiring.one_mul]
+
+theorem Lean.Grind.IsCharP.nsmul_eq_zero {α : Type u} [inst : Lean.Grind.Semiring α]
+    (p : Nat) [cp : Lean.Grind.IsCharP α p] (x : α) :
+    @HSMul.hSMul Nat α α (@instHSMulNatOfNatModule α (@Lean.Grind.Semiring.toNatModule α inst)) p x = Zero.zero := by
+  rw [Lean.Grind.Semiring.nsmul_eq_ofNat_mul]
+  have hpp : Nat.mod p p = Nat.mod 0 p := by
+    cases p with
+    | zero => rfl
+    | succ k =>
+      have hpos : Nat.lt 0 (Nat.succ k) := rfl
+      have hdiv : Nat.div (Nat.succ k) (Nat.succ k) = 1 := by
+        have h1 : Nat.div (Nat.mul 1 (Nat.succ k)) (Nat.succ k) = 1 := Nat.mul_div_cancel 1 hpos
+        rw [Nat.one_mul] at h1
+        exact h1
+      rw [Nat.zero_mod]
+      dsimp only [Nat.mod]
+      rw [hdiv, Nat.mul_one, Nat.sub_self]
+  have hp0 : @OfNat.ofNat α p (@Lean.Grind.Semiring.toOfNat α inst p) =
+      @OfNat.ofNat α 0 (@Lean.Grind.Semiring.toOfNat α inst 0) :=
+    (@Lean.Grind.IsCharP.ofNat_ext_iff α inst p cp p 0).mpr hpp
+  rw [hp0, Lean.Grind.Semiring.ofNat_zero, Lean.Grind.Semiring.zero_mul]
+
+inductive Lean.Grind.Ring.OfSemiring.Q (α : Type u) [Lean.Grind.Semiring α] : Type u
+  | ofNat (n : α) : Lean.Grind.Ring.OfSemiring.Q α
+  | negSucc (n : α) : Lean.Grind.Ring.OfSemiring.Q α
+
+def Lean.Grind.Ring.OfSemiring.Q.toInt : Lean.Grind.Ring.OfSemiring.Q Nat → Int
+  | Lean.Grind.Ring.OfSemiring.Q.ofNat n => Int.ofNat n
+  | Lean.Grind.Ring.OfSemiring.Q.negSucc n => Int.negSucc n
+
+def Lean.Grind.Ring.OfSemiring.Q.ofInt : Int → Lean.Grind.Ring.OfSemiring.Q Nat
+  | Int.ofNat n => Lean.Grind.Ring.OfSemiring.Q.ofNat n
+  | Int.negSucc n => Lean.Grind.Ring.OfSemiring.Q.negSucc n
+
+theorem Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt (x : Int) :
+    Lean.Grind.Ring.OfSemiring.Q.toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt x) = x := by
+  cases x <;> rfl
+
+theorem Lean.Grind.Ring.OfSemiring.Q.ofInt_toInt (x : Lean.Grind.Ring.OfSemiring.Q Nat) :
+    Lean.Grind.Ring.OfSemiring.Q.ofInt (Lean.Grind.Ring.OfSemiring.Q.toInt x) = x := by
+  cases x <;> rfl
+
+instance Lean.Grind.Ring.OfSemiring.instAddQNat : Add (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  add a b := Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt b.toInt)
+
+instance Lean.Grind.Ring.OfSemiring.instZeroQNat : Zero (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  zero := Lean.Grind.Ring.OfSemiring.Q.ofNat 0
+
+instance Lean.Grind.Ring.OfSemiring.instNegQNat : Neg (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  neg a := Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.neg a.toInt)
+
+instance Lean.Grind.Ring.OfSemiring.instSubQNat : Sub (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  sub a b := Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt (Int.neg b.toInt))
+
+instance Lean.Grind.Ring.OfSemiring.instMulQNat : Mul (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  mul a b := Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt b.toInt)
+
+instance Lean.Grind.Ring.OfSemiring.instOneQNat : One (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  one := Lean.Grind.Ring.OfSemiring.Q.ofNat 1
+
+instance Lean.Grind.Ring.OfSemiring.instLEQNat : LE (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  le a b := Int.le a.toInt b.toInt
+
+instance Lean.Grind.Ring.OfSemiring.instLTQNat : LT (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  lt a b := Int.lt a.toInt b.toInt
+
+instance Lean.Grind.Ring.OfSemiring.instNatModuleQNat :
+    Lean.Grind.NatModule (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  toAdd := Lean.Grind.Ring.OfSemiring.instAddQNat
+  toZero := Lean.Grind.Ring.OfSemiring.instZeroQNat
+  add_zero := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt (Int.ofNat 0)) = a
+    rw [Int.add_zero, Lean.Grind.Ring.OfSemiring.Q.ofInt_toInt]
+  zero_add := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add (Int.ofNat 0) a.toInt) = a
+    rw [Int.zero_add, Lean.Grind.Ring.OfSemiring.Q.ofInt_toInt]
+  add_assoc := fun a b c => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt b.toInt)).toInt c.toInt) =
+      Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add b.toInt c.toInt)).toInt)
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Int.add_assoc]
+  add_comm := fun a b => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt b.toInt) =
+      Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add b.toInt a.toInt)
+    rw [Int.add_comm]
+
+instance Lean.Grind.Ring.OfSemiring.instSemiringQNat :
+    Lean.Grind.Semiring (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  toNatModule := Lean.Grind.Ring.OfSemiring.instNatModuleQNat
+  toMul := Lean.Grind.Ring.OfSemiring.instMulQNat
+  toOne := Lean.Grind.Ring.OfSemiring.instOneQNat
+  toOfNat := fun n => ⟨Lean.Grind.Ring.OfSemiring.Q.ofNat n⟩
+  mul_assoc := fun a b c => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt b.toInt)).toInt c.toInt) =
+      Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul b.toInt c.toInt)).toInt)
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Int.mul_assoc]
+  one_mul := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul (Int.ofNat 1) a.toInt) = a
+    rw [Int.one_mul, Lean.Grind.Ring.OfSemiring.Q.ofInt_toInt]
+  mul_one := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt (Int.ofNat 1)) = a
+    rw [Int.mul_one, Lean.Grind.Ring.OfSemiring.Q.ofInt_toInt]
+  zero_mul := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul (Int.ofNat 0) a.toInt) = Lean.Grind.Ring.OfSemiring.Q.ofNat 0
+    rw [Int.zero_mul]; rfl
+  mul_zero := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt (Int.ofNat 0)) = Lean.Grind.Ring.OfSemiring.Q.ofNat 0
+    rw [Int.mul_zero]; rfl
+  left_distrib := fun a b c => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add b.toInt c.toInt)).toInt) =
+      Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt b.toInt)).toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt c.toInt)).toInt)
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Int.mul_add]
+  right_distrib := fun a b c => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt b.toInt)).toInt c.toInt) =
+      Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt c.toInt)).toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul b.toInt c.toInt)).toInt)
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Int.add_mul]
+  ofNat_zero := rfl
+  ofNat_one := rfl
+  ofNat_succ := fun _ => rfl
+
+instance Lean.Grind.Ring.OfSemiring.instRingQNat :
+    Lean.Grind.Ring (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  toSemiring := Lean.Grind.Ring.OfSemiring.instSemiringQNat
+  toSub := Lean.Grind.Ring.OfSemiring.instSubQNat
+  toNeg := Lean.Grind.Ring.OfSemiring.instNegQNat
+  sub_eq_add_neg := fun a b => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt (Int.neg b.toInt)) =
+      Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.neg b.toInt)).toInt)
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt]
+  neg_add_cancel := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.neg a.toInt)).toInt a.toInt) = Lean.Grind.Ring.OfSemiring.Q.ofNat 0
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Int.neg_add_cancel]; rfl
+  add_neg_cancel := fun a => by
+    change Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.neg a.toInt)).toInt) = Lean.Grind.Ring.OfSemiring.Q.ofNat 0
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Int.add_neg_cancel]; rfl
+
+instance Lean.Grind.Ring.OfSemiring.instOrderedRingQNat :
+    Lean.Grind.OrderedRing (Lean.Grind.Ring.OfSemiring.Q Nat) where
+  toRing := Lean.Grind.Ring.OfSemiring.instRingQNat
+  toLE := Lean.Grind.Ring.OfSemiring.instLEQNat
+  toLT := Lean.Grind.Ring.OfSemiring.instLTQNat
+  add_le_left := fun a b c h => by
+    change Int.le (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add a.toInt c.toInt)).toInt (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.add b.toInt c.toInt)).toInt
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt, Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt]
+    exact Int.add_le_add_right h c.toInt
+  mul_nonneg := fun a b ha hb => by
+    change Int.le (Int.ofNat 0) (Lean.Grind.Ring.OfSemiring.Q.ofInt (Int.mul a.toInt b.toInt)).toInt
+    rw [Lean.Grind.Ring.OfSemiring.Q.toInt_ofInt]
+    exact Int.mul_nonneg ha hb

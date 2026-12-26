@@ -11,7 +11,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag, DeclKind, HintKind, DefSafety, QuotKind, RawDecl}
-import taut_lean.lean_meta.{MVarId, MetavarContext, TacticState, InstanceSynth}
+import taut_lean.lean_meta.{MVarId, MetavarContext, TacticState, InstanceSynth, Unifier}
 
 record NestedListCtx {
     dn            DeclNode
@@ -783,6 +783,10 @@ impl Elaborator {
     ///   `P (n : Nat) := ∀ params..., M < n → Ret`
     ///   `f params... := Nat.rec P base step (Nat.succ M) params... (Nat.lt_succ_self M)`.
     pub pure fn elab_wf_nat_decl(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
+        let tb0_nd = arena.term(dn.term_by)
+        if tb0_nd.kind == TmTuple && tb0_nd.args.len() == 2 {
+            return self.elab_wf_lex2_decl(arena, dn)
+        }
         self.reset_decl_state()
         let full_name = self.qualify_name(dn.name)
         let nm = self.ks.names.intern_dotted(full_name)
@@ -861,9 +865,33 @@ impl Elaborator {
             eff_val = eff_arena.add_term(mn)
         }
         let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
-        let (meas_e0, _) = self.elab_term(eff_arena, dn.term_by, Some(nat_c))?
+        let (meas_raw0, meas_raw_ty0) = self.elab_term(eff_arena, dn.term_by, None)?
         discard self.solve_pending_insts()?
-        let meas_e = self.mctx.instantiate_mvars(self.ks, meas_e0)
+        var meas_e = self.mctx.instantiate_mvars(self.ks, meas_raw0)
+        let meas_raw_ty1 = self.mctx.instantiate_mvars(self.ks, meas_raw_ty0)
+        let meas_ty = self.mctx.whnf_meta(self.ks, meas_raw_ty1)
+        if Unifier.unify(self.mctx, self.ks, meas_ty, nat_c).is_err() {
+            // Coerce non-Nat `termination_by t` measures via Lean 4's `SizeOf.sizeOf`
+            let mu = self.ensure_sort_u(meas_ty)?
+            let sz_cls = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SizeOf"), [mu], self.ks.levels)
+            let sz_goal = self.ks.exprs.mk_app(sz_cls, meas_ty)
+            let sz_lctx = self.build_lctx_named()
+            var sz_synth = InstanceSynth.default()
+            match sz_synth.synth(self.tc_env, self.mctx, self.ks, sz_lctx, sz_goal) {
+                Ok(sz_inst) => {
+                    let sz_fn = self.ks.exprs.mk_const(
+                        self.ks.names.intern_dotted("SizeOf.sizeOf"),
+                        [mu],
+                        self.ks.levels
+                    )
+                    meas_e = self.ks.exprs.mk_apps(sz_fn, [meas_ty, sz_inst, meas_e])
+                }
+                Err(_) => {
+                    let (ce, _) = self.coerce_to_expected(meas_e, meas_ty, Some(nat_c), dn.line, dn.col)?
+                    meas_e = ce
+                }
+            }
+        }
 
         let ret_u = self.ensure_sort_u(ret_ty)?
         let lt_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Nat.lt"))
@@ -922,22 +950,50 @@ impl Elaborator {
         for _, lv in saved_lv { self.local_vars.push(lv) }
         self.local_vars.push(LocalVarEntry { name = "_wf_bound", fv = bnd_fv, ty = lt_msk, bi = Default, has_val = false, val = ExprId.from(0) })
 
+        let is_eq_match1 = !dn.has_val && dn.eq_alts.len() > 0 && eff_arena.term(eff_val).kind == TmMatch
+        var elab_val1 = eff_val
+        var elab_exp1 = ret_ty
+        if is_eq_match1 {
+            let mnd1 = eff_arena.term(eff_val)
+            var wrapped_alts1 List[MatchAlt] = []
+            for _, alt in mnd1.match_alts {
+                let b1_id = eff_arena.add_binder(BinderNode {
+                        names = ["_wf_bound"], has_ty = false, ty = TermId.from(0), bi = Default, line = dn.line, col = dn.col,
+                })
+                var lnd1 = AstArena.mk_term_base(TmLam, dn.line, dn.col)
+                lnd1.binders = [b1_id]
+                lnd1.a = alt.rhs
+                wrapped_alts1.push(MatchAlt { pats = alt.pats, rhs = eff_arena.add_term(lnd1) })
+            }
+            var mn_w1 = mnd1
+            mn_w1.match_alts = wrapped_alts1
+            elab_val1 = eff_arena.add_term(mn_w1)
+            let bnd_nm1 = self.ks.names.intern_dotted("_wf_bound")
+            elab_exp1 = self.ks.exprs.mk_forall(bnd_nm1, lt_msk, ret_ty, Default)
+        }
+
         self.wf_rec_active = true
         self.wf_rec_name = dn.name
         self.wf_rec_ih = ih_e
         self.wf_rec_has_dec_by = dn.has_dec_by
         self.wf_rec_dec_by = dn.dec_by_tac
-        let body_res = self.elab_term(eff_arena, eff_val, Some(ret_ty))
+        let body_res = self.elab_term(eff_arena, elab_val1, Some(elab_exp1))
         self.wf_rec_active = false
         self.wf_rec_has_dec_by = false
         self.local_vars = saved_lv
-        let (step_body0, _) = match body_res {
+        let (step_raw, _) = match body_res {
             Ok(p) => p
             Err(fe) => {
                 let ln = if fe.line > 0 { fe.line } else { dn.line }
                 let cl = if fe.line > 0 { fe.col } else { dn.col }
                 return Err(FrontError.with_open_goals(fe.kind, full_name ++ ": " ++ fe.detail, ln, cl, fe.open_goals))
             }
+        }
+        let step_body0 = if is_eq_match1 {
+            let bnd_e1 = self.ks.exprs.mk_fvar(bnd_fv)
+            self.ks.exprs.mk_app(step_raw, bnd_e1)
+        } else {
+            step_raw
         }
         discard self.solve_pending_insts()?
         discard self.solve_pending_tacs(arena, true)?
@@ -1033,9 +1089,46 @@ impl Elaborator {
         if self.wf_rec_has_dec_by {
             let saved_wf = self.wf_rec_active
             self.wf_rec_active = false
-            let dec_res = self.exec_tactic(arena, self.wf_rec_dec_by, ts)
+            // Try user `decreasing_by` directly on `M' < k`, OR on Lean 4's `M' < M` chained with `_wf_bound : M < k + 1`!
+            let snap_dec = ts.save()
+            let direct_ok = self.exec_tactic(arena, self.wf_rec_dec_by, ts).is_ok() && ts.goals.len() == 0
+            if !direct_ok {
+                ts.restore(snap_dec)
+                var bridged = false
+                match self.find_local("_wf_bound") {
+                    Some(blv) => {
+                        let bty = self.mctx.instantiate_mvars(self.ks, blv.ty)
+                        let (bh, ba) = self.ks.exprs.unwind_app(bty)
+                        let (gh, ga) = self.ks.exprs.unwind_app(gt)
+                        if ba.len() == 2 && ga.len() == 2 {
+                            // `bty = Nat.lt M (k + 1)`, `gt = Nat.lt M' k` -> prove `Nat.lt M' M` via user `decreasing_by`
+                            let m_cur = ba[0]
+                            let m_next = ga[0]
+                            let lt_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Nat.lt"))
+                            let step_goal = self.ks.exprs.mk_apps(lt_c, [m_next, m_cur])
+                            let snap_br = ts.save()
+                            if ts.have_stmt(self.ks, "_wf_step_dec", step_goal).is_ok() && ts.goals.len() >= 2 {
+                                let g0 = ts.goals[0]
+                                let g1 = ts.goals[1]
+                                ts.goals = [g0]
+                                if self.exec_tactic(arena, self.wf_rec_dec_by, ts).is_ok() && ts.goals.len() == 0 {
+                                    ts.goals = [g1]
+                                    if self.tac_omega_ext(ts, line, col, 0).is_ok() && ts.goals.len() == 0 {
+                                        bridged = true
+                                    }
+                                }
+                            }
+                            if !bridged { ts.restore(snap_br) }
+                        }
+                    }
+                    None => {}
+                }
+                if !bridged {
+                    self.wf_rec_active = saved_wf
+                    return Err(FrontError.new(FrontTacticError, "failed to prove `termination_by` decrease obligation", line, col))
+                }
+            }
             self.wf_rec_active = saved_wf
-            discard dec_res?
         } else {
             discard self.tac_omega_ext(ts, line, col, 0)?
         }
@@ -1060,6 +1153,10 @@ impl Elaborator {
     ) Result[Option[(ExprId, ExprId)], FrontError] {
         if !self.wf_rec_active || !Elaborator.rec_fn_name_matches(self.wf_rec_name, fn_name_str) {
             return Ok(None)
+        }
+        if self.wf_rec_is_lex2 {
+            let pair = self.try_elab_wf_lex2_call(arena, line, col, args, expected)?
+            return Ok(Some(pair))
         }
         var cur_e = match self.find_local("_wf_ih") {
             Some(lv) => self.ks.exprs.mk_fvar(lv.fv)
@@ -1198,6 +1295,11 @@ impl Elaborator {
         // 3. `True` -> `True.intro`
         if nd.tag == Const && self.ks.names.format(NameId.from(nd.a.as(Int))) == "True" {
             return Ok(self.ks.exprs.mk_const0(self.ks.names.intern_dotted("True.intro")))
+        }
+        // 3b. Builtin 0-axiom containers (`PUnit`/`Unit`/`Option`/`List`/`Array`/`Except`/`EStateM`/`Sum`)
+        match self.try_synth_container_witness(ty, line, col, wrapping { depth + 1 }) {
+            Some(cw) => return Ok(cw)
+            None => {}
         }
         // 4. `Inhabited.{u}` (`Sort u`) typeclass synthesis
         let ty_u = self.ensure_sort_u(ty)?

@@ -243,6 +243,11 @@ impl Elaborator {
                     Some(res_sm) => return Ok(res_sm)
                     None => {}
                 }
+                // NatCast (`Nat -> R`) and IntCast (`Int -> R`) coercions
+                match self.try_coerce_nat_int_cast(e, tw, exp, ew) {
+                    Some(res_ni) => return Ok(res_ni)
+                    None => {}
+                }
                 // General Lean 4 `Coe` / `CoeOut` / `CoeTail` / `CoeHead` / `CoeTC` synthesis
                 match self.try_synth_coe(e, tw, ew) {
                     Some(res_c) => return Ok(res_c)
@@ -381,6 +386,9 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
+        if nd.text_aux == "let_rec" && nd.args.len() > 0 {
+            return self.elab_let_rec_wf(arena, nd, expected)
+        }
         let ann_ty = if nd.flag {
             let (te, _) = self.elab_term(arena, nd.a, None)?
             Some(te)
@@ -391,10 +399,47 @@ impl Elaborator {
         let mctx_snap = self.mctx.save()
         let saved_pending = self.pending_insts
         let (val_e0, val_ty0) = self.elab_term(arena, nd.b, ann_ty)?
+        discard self.solve_pending_insts()?
         let saved_len = self.local_vars.len()
         let saved_recs = self.rec_rules.len()
         var val_e = self.mctx.instantiate_mvars(self.ks, val_e0)
         var val_ty = self.mctx.instantiate_mvars(self.ks, val_ty0)
+        // Lift closed `let rec` declarations into the kernel environment as `<cur_decl>.<name>` (`letRecTheorem.lean`)
+        if nd.text_aux == "let_rec" && self.cur_decl_name.len() > 0 && nd.text_val.len() > 0 && nd.text_val != "_" {
+            discard self.solve_pending_insts()?
+            discard self.solve_pending_tacs(arena, false)?
+            val_e = self.mctx.instantiate_mvars(self.ks, val_e)
+            val_ty = self.mctx.instantiate_mvars(self.ks, val_ty)
+            if !self.ks.exprs.has_fvar(val_e) && !self.ks.exprs.has_mvar(val_e)
+                && !self.ks.exprs.has_fvar(val_ty) && !self.ks.exprs.has_mvar(val_ty)
+            {
+                let lr_full = self.cur_decl_name ++ "." ++ nd.text_val
+                let lr_nm = self.ks.names.intern_dotted(lr_full)
+                if !self.ks.env.has_decl(lr_nm) {
+                    let is_prop_lr = match self.ensure_sort_u(val_ty) {
+                        Ok(lu) => {
+                            let lu_n = self.ks.levels.normalize(lu)
+                            self.ks.levels.is_zero(lu_n)
+                        }
+                        // @allow(silent_err_swallow: speculative Prop classification defaults to non-Prop DeclDef registration)
+                        Err(_) => false
+                    }
+                    if is_prop_lr {
+                        discard IndBuilder.register_thm(self.ks, lr_full, self.active_lparams, val_ty, val_e)
+                    } else {
+                        discard IndBuilder.register_def(
+                            self.ks,
+                            lr_full,
+                            self.active_lparams,
+                            val_ty,
+                            val_e,
+                            HintRegular,
+                            2
+                        )
+                    }
+                }
+            }
+        }
         var fv = self.push_local_let(nd.text_val, val_ty, val_e)
         self.propagate_rec_rule_alias(val_e, fv)
         let (body_e0, body_ty0) = self.elab_term(arena, nd.c, expected)?
@@ -812,57 +857,12 @@ impl Elaborator {
             None => return Err(FrontError.new(FrontElabError, "unknown structure `" ++ snm_str ++ "`", line, col))
         }
         let us = self.ks.exprs.const_levels(eh)
-        // Special Lean 4 default-method elaboration for `instance : Monad M where pure := ...; bind := ...`
-        if snm_str == "Monad" && eargs.len() == 1 && !Elaborator.struct_inits_has(inits, "toApplicative")
-            && Elaborator.struct_inits_has(inits, "pure") && Elaborator.struct_inits_has(inits, "bind")
-        {
-            let m_e = eargs[0]
-            let pure_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Pure"), us, self.ks.levels)
-            let pure_ty = self.ks.exprs.mk_app(pure_c, m_e)
-            let bind_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Bind"), us, self.ks.levels)
-            let bind_ty = self.ks.exprs.mk_app(bind_c, m_e)
-            let (pure_e, _) = self.elab_struct_inits_ext(arena, inits, pure_ty, false, line, col, wrapping { depth + 1 })?
-            let (bind_e, _) = self.elab_struct_inits_ext(arena, inits, bind_ty, false, line, col, wrapping { depth + 1 })?
-            let fn_e = if Elaborator.struct_inits_has(inits, "map") {
-                let fn_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Functor"), us, self.ks.levels)
-                let fn_ty = self.ks.exprs.mk_app(fn_c, m_e)
-                let (fe, _) = self.elab_struct_inits_ext(arena, inits, fn_ty, false, line, col, wrapping { depth + 1 })?
-                fe
-            } else {
-                let fop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Functor.ofPureBind"), us, self.ks.levels)
-                self.ks.exprs.mk_apps(fop, [m_e, pure_e, bind_e])
+        // Special Lean 4 default-method elaboration for `instance : Monad M where ...` / `:= {}`
+        if snm_str == "Monad" && eargs.len() == 1 && !Elaborator.struct_inits_has(inits, "toApplicative") {
+            match self.try_elab_monad_struct_init(arena, inits, us, eargs[0], ew, line, col, depth)? {
+                Some(pair) => return Ok(pair)
+                None => {}
             }
-            let sq_e = if Elaborator.struct_inits_has(inits, "seq") {
-                let sq_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Seq"), us, self.ks.levels)
-                let sq_ty = self.ks.exprs.mk_app(sq_c, m_e)
-                let (se, _) = self.elab_struct_inits_ext(arena, inits, sq_ty, false, line, col, wrapping { depth + 1 })?
-                se
-            } else {
-                let sop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Seq.ofPureBind"), us, self.ks.levels)
-                self.ks.exprs.mk_apps(sop, [m_e, pure_e, bind_e])
-            }
-            let sl_e = if Elaborator.struct_inits_has(inits, "seqLeft") {
-                let sl_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqLeft"), us, self.ks.levels)
-                let sl_ty = self.ks.exprs.mk_app(sl_c, m_e)
-                let (se, _) = self.elab_struct_inits_ext(arena, inits, sl_ty, false, line, col, wrapping { depth + 1 })?
-                se
-            } else {
-                let slop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqLeft.ofPureBind"), us, self.ks.levels)
-                self.ks.exprs.mk_apps(slop, [m_e, pure_e, bind_e])
-            }
-            let sr_e = if Elaborator.struct_inits_has(inits, "seqRight") {
-                let sr_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqRight"), us, self.ks.levels)
-                let sr_ty = self.ks.exprs.mk_app(sr_c, m_e)
-                let (se, _) = self.elab_struct_inits_ext(arena, inits, sr_ty, false, line, col, wrapping { depth + 1 })?
-                se
-            } else {
-                let srop = self.ks.exprs.mk_const(self.ks.names.intern_dotted("SeqRight.ofBind"), us, self.ks.levels)
-                self.ks.exprs.mk_apps(srop, [m_e, bind_e])
-            }
-            let ap_mk = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Applicative.mk"), us, self.ks.levels)
-            let ap_e = self.ks.exprs.mk_apps(ap_mk, [m_e, fn_e, pure_e, sq_e, sl_e, sr_e])
-            let mo_mk = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Monad.mk"), us, self.ks.levels)
-            return Ok((self.ks.exprs.mk_apps(mo_mk, [m_e, ap_e, bind_e]), ew))
         }
         let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(smap.ctor_name))
         var cur_e = self.ks.exprs.mk_const(smap.ctor_name, us, self.ks.levels)
@@ -1037,6 +1037,23 @@ impl Elaborator {
                             None => {}
                         }
                     }
+                }
+                // 1c. Omitted implicit `{x : T}` or instance `[C]` structure fields (`783.lean`, etc.)
+                let fbi_cur = self.ks.exprs.binder_info(cw)
+                if !filled && fbi_cur == InstImplicit {
+                    let lctx = self.build_lctx_named()
+                    let fnm_id = self.ks.names.intern_dotted(fname)
+                    let (mid, me) = self.mctx.mk_mvar(self.ks, fnm_id, lctx, dom)
+                    self.pending_insts.push(PendingInst { mvar = mid, lctx })
+                    fe = me
+                    filled = true
+                }
+                if !filled && (fbi_cur == Implicit || fbi_cur == StrictImplicit) {
+                    let lctx = self.build_lctx_named()
+                    let fnm_id = self.ks.names.intern_dotted(fname)
+                    let (_, me) = self.mctx.mk_mvar(self.ks, fnm_id, lctx, dom)
+                    fe = me
+                    filled = true
                 }
                 // 2. Trailing `..` wildcard fills remaining omitted fields with metavariables (fails closed if unresolved)
                 if !filled && allow_dotdot {
@@ -1328,17 +1345,7 @@ impl Elaborator {
         nd TermNode,
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
-        let (ty_e, _) = self.elab_term(arena, nd.a, None)?
-        let (val_e, _) = self.elab_term(arena, nd.b, Some(ty_e))?
-        let u = self.ensure_sort_u(ty_e)?
-        let id_nm = self.ks.names.intern_dotted("id")
-        let res_e = if self.ks.env.has_decl(id_nm) {
-            let id_c = self.ks.exprs.mk_const(id_nm, [u], self.ks.levels)
-            self.ks.exprs.mk_apps(id_c, [ty_e, val_e])
-        } else {
-            val_e
-        }
-        self.coerce_to_expected(res_e, ty_e, expected, nd.line, nd.col)
+        self.elab_show_l3_6(arena, nd, expected)
     }
 
     pure fn elab_arrow(

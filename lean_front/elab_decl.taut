@@ -309,6 +309,8 @@ impl Elaborator {
             discard self.solve_pending_insts()?
             discard self.default_pending_ofnat_insts()?
             self.default_unann_binder_mvars(unann_mvars)
+            self.generalize_sig_mvars(n_scope_params, pfvs, pnms, ptys, pbis, [ty_e])
+            all_fvs = pfvs; all_nms = pnms; all_tys = ptys; all_bis = pbis
             self.finalize_all_lmvars()
             var cur_ty = self.finalize_decl_expr(ty_e, dn.line, dn.col)?
             var ig = 0
@@ -390,6 +392,7 @@ impl Elaborator {
         discard IndBuilder.register_inductive(self.ks, ind_spec)?
         self.register_ctor_inj_theorems(ind_spec)
         self.register_user_sizeof_inst(ind_spec)
+        self.register_ind_ctor_idx_and_sizeof_spec(ind_spec)
         self.user_inds = wrapping { self.user_inds + 1 }
         self.user_decls.push(full_name)
         discard self.apply_deriving_clauses(full_name, params.len(), ctors, dn.deriving_cls, dn.line, dn.col)?
@@ -526,7 +529,7 @@ impl Elaborator {
             let fu_n = self.ks.levels.normalize(fu)
             let is_p = self.ks.levels.is_zero(fu_n)
             let fv = self.push_local(fl.name, fty)
-            raw_fields.push(FieldSpec { name = self.ks.names.intern_dotted(fl.name), ty = fty, fv, bi = Default, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [] })
+            raw_fields.push(FieldSpec { name = self.ks.names.intern_dotted(fl.name), ty = fty, fv, bi = fl.bi, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [] })
             field_names.push(fl.name)
         }
         // Remove temporary parent-field aliases from `local_vars` while keeping real field FVars
@@ -697,6 +700,18 @@ impl Elaborator {
         if dn.where_decls.len() > 0 {
             return self.elab_def_with_where(arena, dn)
         }
+        if dn.is_partial && dn.kind.match(DkDef | DkAbbrev) && dn.has_ty {
+            let snap_p = self
+            var non_partial = dn
+            non_partial.is_partial = false
+            match self.elab_value_decl_inner(arena, non_partial) {
+                Ok(b) => return Ok(b)
+                Err(_) => {
+                    self = snap_p
+                    return self.elab_partial_def(arena, dn)
+                }
+            }
+        }
         if dn.has_term_by {
             return self.elab_wf_nat_decl(arena, dn)
         }
@@ -709,6 +724,7 @@ impl Elaborator {
             dn.name
         }
         let full_name = self.qualify_name(base_nm)
+        self.cur_decl_name = full_name
         let nm = self.ks.names.intern_dotted(full_name)
         let lps = self.collect_decl_lparams_for(arena, dn)
         self.active_lparams = lps
@@ -739,6 +755,7 @@ impl Elaborator {
             }
             exp_ret = Some(self.mctx.instantiate_mvars(self.ks, te))
             self.refresh_local_binder_types(fvs, tys)
+            self.topo_sort_implicits(n_scope_fvs, fvs, nms, tys, bis)
         }
         if dn.kind == DkAxiom {
             self.default_unann_binder_mvars(unann_mvars)
@@ -816,13 +833,18 @@ impl Elaborator {
                     pbi = wrapping { pbi - 1 }
                 }
             }
-            // Check structural recursion on `def f (prefix...) (x : Ind) (rest...) : Ret := match x[, y...] with ...`
-            let vnd = eff_arena.term(eff_val)
-            var did_rec = false
+            // Desugar top-level `:= by match ...` into `:= match ... | p => by ...` ONLY for recursive decls (`grind_11930.lean`)
             let short_dn = short_ctor_name(dn.name)
-            if dn.kind.match(DkDef | DkAbbrev) && vnd.kind == TmMatch && vnd.args.len() >= 1
+            let is_self_rec_val = dn.kind.match(DkDef | DkAbbrev | DkTheorem)
                 && (eff_arena.term_mentions_ident(eff_val, dn.name, 0)
                 || (short_dn != dn.name && eff_arena.term_mentions_ident(eff_val, short_dn, 0)))
+            if is_self_rec_val {
+                eff_val = Elaborator.desugar_top_by_match(eff_arena, eff_val)
+            }
+            // Check structural recursion on `def`/`theorem` `f (prefix...) (x : Ind) (rest...) : Ret := match x[, y...] with ...`
+            let vnd = eff_arena.term(eff_val)
+            var did_rec = false
+            if is_self_rec_val && vnd.kind == TmMatch && vnd.args.len() >= 1
             {
                 let snd = eff_arena.term(vnd.args[0])
                 if snd.kind == TmIdent {
@@ -995,6 +1017,7 @@ impl Elaborator {
             if dn.is_grind { self.user_grind_lemmas.push(full_name) }
             if dn.is_cbv { self.user_cbv_lemmas.push(full_name) }
             if dn.is_ext { self.user_ext_lemmas.push(full_name) }
+            if dn.is_symm { self.user_symm_lemmas.push(full_name) }
             self.user_thms.push(full_name)
             self.user_decls.push(full_name)
             return Ok(true)
@@ -1033,7 +1056,7 @@ impl Elaborator {
             Err(ke) => return Err(FrontError.new(FrontKernelError, "def `" ++ full_name ++ "`: " ++ ke.format(), dn.line, dn.col))
         }
         if is_inst {
-            match self.tc_env.add_instance(self.ks, nm, 100) {
+            match self.tc_env.add_instance(self.ks, nm, dn.inst_priority) {
                 Ok(_) => {}
                 Err(me) => return Err(FrontError.from_meta(me))
             }
@@ -1051,6 +1074,7 @@ impl Elaborator {
         }
         if dn.is_cbv { self.user_cbv_lemmas.push(full_name) }
         if dn.is_ext { self.user_ext_lemmas.push(full_name) }
+        if dn.is_symm { self.user_symm_lemmas.push(full_name) }
         self.user_defs = wrapping { self.user_defs + 1 }
         self.user_decls.push(full_name)
         if dn.deriving_cls.len() > 0 {
@@ -1234,6 +1258,7 @@ impl Elaborator {
                     if dn.is_grind { self.user_grind_lemmas.push(resolved) }
                     if dn.is_cbv { self.user_cbv_lemmas.push(resolved) }
                     if dn.is_ext { self.user_ext_lemmas.push(resolved) }
+                    if dn.is_symm { self.user_symm_lemmas.push(resolved) }
                     if dn.is_instance {
                         match res_nm_opt {
                             Some(inm) => { discard self.tc_env.add_instance(self.ks, inm, 100) }
@@ -1245,6 +1270,7 @@ impl Elaborator {
             }
             DkResetGrindAttrs => {
                 self.user_grind_lemmas = []
+                self.grind_attrs_reset = true
                 Ok(true)
             }
             DkGrindPattern => {
