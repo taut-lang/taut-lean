@@ -152,11 +152,28 @@ fi
 make_wrapper() {
   local name="$1"
   local real="$2"
-  if [ -n "$NIX_LD" ]; then
+  # Prefer direct execution whenever host glibc already runs the binary cleanly
+  # (e.g. `kova v1.4.0` requires <= GLIBC_2.34, so Ubuntu 22.04 runs it directly
+  # without injecting `--library-path` into /proc/self/cmdline).
+  if "$real" --version >/dev/null 2>&1; then
     cat > "$TC/wrappers/$name" <<EOF
+#!/bin/sh
+exec "$real" "\$@"
+EOF
+  elif [ -n "$NIX_LD" ]; then
+    if command -v patchelf >/dev/null 2>&1 && \
+       patchelf --set-interpreter "$NIX_LD" --set-rpath "$NIX_LIB_PATH" "$real" 2>/dev/null && \
+       "$real" --version >/dev/null 2>&1; then
+      cat > "$TC/wrappers/$name" <<EOF
+#!/bin/sh
+exec "$real" "\$@"
+EOF
+    else
+      cat > "$TC/wrappers/$name" <<EOF
 #!/bin/sh
 exec "$NIX_LD" --library-path "$NIX_LIB_PATH" "$real" "\$@"
 EOF
+    fi
   else
     cat > "$TC/wrappers/$name" <<EOF
 #!/bin/sh
