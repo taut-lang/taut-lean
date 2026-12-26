@@ -1,0 +1,281 @@
+// lean_front/tactic_conv_l3_6.taut
+// Wave L3-6 `conv` pattern navigation, congruence frame unwinding, and `simpa` projection helpers.
+
+import taut_lean.formal_base.{NameId, ExprId}
+import taut_lean.lean_meta.{MetaLocalCtx, TacticState, Unifier}
+
+impl Elaborator {
+    pure fn conv_find_pattern_path(
+        inout self,
+        inout ts TacticState,
+        cur_e ExprId,
+        pat_e ExprId,
+        inout path_out List[Int],
+        depth Int,
+    ) Bool {
+        if depth > 24 { return false }
+        let snap = ts.mctx.save()
+        if Unifier.unify(ts.mctx, self.ks, cur_e, pat_e).is_ok() {
+            ts.mctx.restore(snap)
+            return true
+        }
+        ts.mctx.restore(snap)
+        let target_e = ts.mctx.instantiate_mvars(self.ks, cur_e)
+        let (hd_p, args) = self.ks.exprs.unwind_app(target_e)
+        let n = args.len()
+        if n == 0 { return false }
+        // Also try matching partial-application prefixes (`conv in (Function.comp _)` on `Function.comp id id`)!
+        var pk = wrapping { n - 1 }
+        while pk >= 1 {
+            var pfx_a List[ExprId] = []
+            var pi = 0
+            while pi < pk {
+                pfx_a.push(args[pi])
+                pi = wrapping { pi + 1 }
+            }
+            let pfx_e = self.ks.exprs.mk_apps(hd_p, pfx_a)
+            let snap_p = ts.mctx.save()
+            if Unifier.unify(ts.mctx, self.ks, pfx_e, pat_e).is_ok() {
+                ts.mctx.restore(snap_p)
+                path_out.push(wrapping { -10000 - pk })
+                return true
+            }
+            ts.mctx.restore(snap_p)
+            pk = wrapping { pk - 1 }
+        }
+        var ai = 0
+        while ai < n {
+            // Focus positional argument `ai` using negative offset `ai - n` (exact index `n + (ai - n) = ai`)
+            let neg_mode = wrapping { ai - n }
+            path_out.push(neg_mode)
+            if self.conv_find_pattern_path(ts, args[ai], pat_e, path_out, wrapping { depth + 1 }) {
+                return true
+            }
+            discard path_out.pop()
+            ai = wrapping { ai + 1 }
+        }
+        false
+    }
+
+    pure fn conv_unwind_frames(
+        inout self,
+        inout ts TacticState,
+        frames List[ConvFrame],
+        leaf_end ExprId,
+        leaf_pf ExprId,
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        var cur_end = leaf_end
+        var cur_pf = leaf_pf
+        var i = wrapping { frames.len() - 1 }
+        while i >= 0 {
+            let fr = frames[i]
+            if fr.is_lam {
+                let abs_end = self.ks.exprs.abstract_fvars(cur_end, [fr.lam_fv])
+                let next_lam = self.ks.exprs.mk_lam(fr.lam_bnm, fr.lam_dom, abs_end, fr.lam_bi)
+                let orig_lam = fr.lam_orig
+                let lam_ty = match ts.mctx.infer_type_meta(self.ks, orig_lam) {
+                    Ok(t) => t
+                    Err(me) => return Err(FrontError.from_meta(me))
+                }
+                let u_lam = match ts.mctx.ensure_sort_meta(self.ks, lam_ty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                // @allow(silent_err_swallow: speculative def-eq check falls back to funext congruence)
+                let lifted_lam = if match self.ks.is_def_eq(orig_lam, next_lam) { Ok(b) => b Err(_) => false } {
+                    let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_lam], self.ks.levels)
+                    self.ks.exprs.mk_apps(refl_c, [lam_ty, orig_lam])
+                } else {
+                    discard self.ensure_quot_funext()?
+                    let u_dom = match ts.mctx.ensure_sort_meta(self.ks, fr.lam_dom) {
+                        Ok(lv) => lv
+                        Err(me) => return Err(FrontError.from_meta(me))
+                    }
+                    let bod_ty = match ts.mctx.infer_type_meta(self.ks, fr.orig_child) {
+                        Ok(t) => t
+                        Err(me) => return Err(FrontError.from_meta(me))
+                    }
+                    let u_cod = match ts.mctx.ensure_sort_meta(self.ks, bod_ty) {
+                        Ok(lv) => lv
+                        Err(me) => return Err(FrontError.from_meta(me))
+                    }
+                    let abs_bty = self.ks.exprs.abstract_fvars(bod_ty, [fr.lam_fv])
+                    let beta_fn = self.ks.exprs.mk_lam(fr.lam_bnm, fr.lam_dom, abs_bty, Default)
+                    let abs_pf = self.ks.exprs.abstract_fvars(cur_pf, [fr.lam_fv])
+                    let h_lam = self.ks.exprs.mk_lam(fr.lam_bnm, fr.lam_dom, abs_pf, Default)
+                    let fn_c = self.ks.exprs.mk_const(
+                        self.ks.names.intern_dotted("funext"),
+                        [u_dom, u_cod],
+                        self.ks.levels
+                    )
+                    self.ks.exprs.mk_apps(fn_c, [fr.lam_dom, beta_fn, orig_lam, next_lam, h_lam])
+                }
+                cur_pf = self.simp_chain_eq(ts, fr.prefix_mid, next_lam, fr.prefix_pf, lifted_lam) ?? lifted_lam
+                cur_end = next_lam
+                i = wrapping { i - 1 }
+                continue
+            }
+            if fr.is_let {
+                let abs_end = self.ks.exprs.abstract_fvars(cur_end, [fr.lam_fv])
+                let next_let = self.ks.exprs.mk_let(fr.lam_bnm, fr.lam_dom, fr.let_val, abs_end, false)
+                let abs_pf = self.ks.exprs.abstract_fvars(cur_pf, [fr.lam_fv])
+                let lifted_let = self.ks.exprs.mk_let(fr.lam_bnm, fr.lam_dom, fr.let_val, abs_pf, false)
+                cur_pf = self.simp_chain_eq(ts, fr.prefix_mid, next_let, fr.prefix_pf, lifted_let) ?? lifted_let
+                cur_end = next_let
+                i = wrapping { i - 1 }
+                continue
+            }
+            if fr.is_forall {
+                let abs_end = self.ks.exprs.abstract_fvars(cur_end, [fr.lam_fv])
+                let next_pi = self.ks.exprs.mk_forall(fr.lam_bnm, fr.lam_dom, abs_end, fr.lam_bi)
+                let orig_pi = fr.lam_orig
+                let pi_ty = match ts.mctx.infer_type_meta(self.ks, orig_pi) {
+                    Ok(t) => t
+                    Err(me) => return Err(FrontError.from_meta(me))
+                }
+                let u_pi = match ts.mctx.ensure_sort_meta(self.ks, pi_ty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                // @allow(silent_err_swallow: speculative def-eq check falls back to propext congruence)
+                let lifted_pi = if match self.ks.is_def_eq(orig_pi, next_pi) { Ok(b) => b Err(_) => false } {
+                    let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_pi], self.ks.levels)
+                    self.ks.exprs.mk_apps(refl_c, [pi_ty, orig_pi])
+                } else {
+                    discard self.ensure_propext()?
+                    let anon = self.ks.names.anon()
+                    let u0 = self.ks.levels.zero()
+                    let xe = self.ks.exprs.mk_fvar(fr.lam_fv)
+                    let hfv = self.ks.lctx.push_decl(orig_pi)
+                    let he = self.ks.exprs.mk_fvar(hfv)
+                    let he_x = self.ks.exprs.mk_app(he, xe)
+                    let mp_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.mp"), [u0], self.ks.levels)
+                    let step_fwd = self.ks.exprs.mk_apps(mp_c, [fr.orig_child, cur_end, cur_pf, he_x])
+                    let fwd_in = self.ks.exprs.abstract_fvars(step_fwd, [fr.lam_fv])
+                    let fwd_x = self.ks.exprs.mk_lam(fr.lam_bnm, fr.lam_dom, fwd_in, fr.lam_bi)
+                    let fwd_ab = self.ks.exprs.abstract_fvars(fwd_x, [hfv])
+                    let fwd = self.ks.exprs.mk_lam(anon, orig_pi, fwd_ab, Default)
+                    let h2fv = self.ks.lctx.push_decl(next_pi)
+                    let h2e = self.ks.exprs.mk_fvar(h2fv)
+                    let h2e_x = self.ks.exprs.mk_app(h2e, xe)
+                    let mpr_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Eq.mpr"), [u0], self.ks.levels)
+                    let step_bwd = self.ks.exprs.mk_apps(mpr_c, [fr.orig_child, cur_end, cur_pf, h2e_x])
+                    let bwd_in = self.ks.exprs.abstract_fvars(step_bwd, [fr.lam_fv])
+                    let bwd_x = self.ks.exprs.mk_lam(fr.lam_bnm, fr.lam_dom, bwd_in, fr.lam_bi)
+                    let bwd_ab = self.ks.exprs.abstract_fvars(bwd_x, [h2fv])
+                    let bwd = self.ks.exprs.mk_lam(anon, next_pi, bwd_ab, Default)
+                    let iff_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.intro"))
+                    let iff_pf = self.ks.exprs.mk_apps(iff_c, [orig_pi, next_pi, fwd, bwd])
+                    let pext_c = self.ks.exprs.mk_const0(self.ks.wk.propext)
+                    self.ks.exprs.mk_apps(pext_c, [orig_pi, next_pi, iff_pf])
+                }
+                cur_pf = self.simp_chain_eq(ts, fr.prefix_mid, next_pi, fr.prefix_pf, lifted_pi) ?? lifted_pi
+                cur_end = next_pi
+                i = wrapping { i - 1 }
+                continue
+            }
+            match self.simp_congr_arg(ts, fr.parent_fn, fr.orig_child, cur_end, cur_pf) {
+                Some(lifted) => {
+                    let lnd = self.ks.exprs.node(fr.parent_fn)
+                    let next_end = if lnd.tag == Lam {
+                        self.ks.exprs.instantiate1(ExprId.from(lnd.b.as(Int)), cur_end)
+                    } else {
+                        self.ks.exprs.mk_app(fr.parent_fn, cur_end)
+                    }
+                    cur_pf = self.simp_chain_eq(ts, fr.prefix_mid, next_end, fr.prefix_pf, lifted) ?? lifted
+                    cur_end = next_end
+                }
+                None => return Err(FrontError.new(FrontTacticError, "conv: failed to lift congruence proof", line, col))
+            }
+            i = wrapping { i - 1 }
+        }
+        Ok((cur_end, cur_pf))
+    }
+
+    /// Pre-pass helper for `simp_prop_term`: checks if a root `Iff` rule directly collapses `cur`
+    /// to `True` or `False` before descending into sub-terms.
+    pure fn simp_try_root_to_bool_prop(
+        inout self,
+        arena AstArena,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        ridx SimpRuleIndex,
+        skip_fv Int,
+        p0 ExprId,
+        cur ExprId,
+        pf_opt Option[ExprId],
+        disch_tac Option[TacId],
+    ) Option[(ExprId, ExprId)] {
+        match self.simp_try_rules_at_root(arena, ts, lctx, ridx, true, skip_fv, cur, disch_tac) {
+            Some((next_e, step_pf)) => {
+                let nnd = self.ks.exprs.node(next_e)
+                if nnd.tag == Const && self.ks.names.format(NameId.from(nnd.a.as(Int))).match("True" | "False") {
+                    let pf_f = match pf_opt { Some(pp) => self.simp_mk_iff_trans(p0, cur, next_e, pp, step_pf) None => step_pf }
+                    return Some((next_e, pf_f))
+                }
+                None
+            }
+            None => None
+        }
+    }
+
+    /// Recursively reduces `Proj(S, i, f args)` over constructor-returning `DeclDef`s.
+    pure fn simpa_reduce_proj_defs_in_expr(inout self, e ExprId, depth Int) ExprId {
+        if depth > 48 { return e }
+        let nd = self.ks.exprs.node(e)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            Proj => {
+                let s_nm = NameId.from(nd.b.as(Int)); let pidx = nd.c.as(Int)
+                let inner = ExprId.from(nd.a.as(Int))
+                let ni = self.simpa_reduce_proj_defs_in_expr(inner, d1)
+                let p1 = if ni == inner { e } else { self.ks.exprs.mk_proj(s_nm, pidx, ni) }
+                let red = self.reduce_proj_def_head(p1, false)
+                if red != p1 { self.simpa_reduce_proj_defs_in_expr(red, d1) } else { p1 }
+            }
+            App => {
+                let f = ExprId.from(nd.a.as(Int)); let a = ExprId.from(nd.b.as(Int))
+                let nf = self.simpa_reduce_proj_defs_in_expr(f, d1)
+                let na = self.simpa_reduce_proj_defs_in_expr(a, d1)
+                if nf == f && na == a { e } else { self.ks.exprs.mk_app(nf, na) }
+            }
+            Lam | ForallE => {
+                let dom = ExprId.from(nd.a.as(Int)); let body = ExprId.from(nd.b.as(Int))
+                let ndom = self.simpa_reduce_proj_defs_in_expr(dom, d1)
+                let fv = self.ks.lctx.push_decl(ndom); let fve = self.ks.exprs.mk_fvar(fv)
+                let bo = self.ks.exprs.instantiate1(body, fve)
+                let nbo = self.simpa_reduce_proj_defs_in_expr(bo, d1)
+                if ndom == dom && nbo == bo { return e }
+                let nb = self.ks.exprs.abstract_fvars(nbo, [fv])
+                let bn = NameId.from(nd.c.as(Int)); let bi = self.ks.exprs.binder_info(e)
+                if nd.tag == Lam { self.ks.exprs.mk_lam(bn, ndom, nb, bi) } else { self.ks.exprs.mk_forall(bn, ndom, nb, bi) }
+            }
+            LetE => {
+                let ty = ExprId.from(nd.a.as(Int)); let val = ExprId.from(nd.b.as(Int))
+                let body = ExprId.from(nd.c.as(Int))
+                let nty = self.simpa_reduce_proj_defs_in_expr(ty, d1)
+                let nval = self.simpa_reduce_proj_defs_in_expr(val, d1)
+                let fv = self.ks.lctx.push_decl(nty); let fve = self.ks.exprs.mk_fvar(fv)
+                let bo = self.ks.exprs.instantiate1(body, fve)
+                let nbo = self.simpa_reduce_proj_defs_in_expr(bo, d1)
+                if nty == ty && nval == val && nbo == bo { return e }
+                let nb = self.ks.exprs.abstract_fvars(nbo, [fv])
+                self.ks.exprs.mk_let(NameId.from(nd.d.as(Int)), nty, nval, nb, self.ks.exprs.is_nondep(e))
+            }
+            _ => e
+        }
+    }
+
+    /// Fallback for `simpa using h`: definitionally reduces `Proj(S, i, f args)` over constructor-
+    /// returning `DeclDef`s in `_simpa_h`, re-runs the user `simp` rules on it, and retries `exact`.
+    pub pure fn simpa_retry_proj_def_unfold(inout self, arena AstArena, nd TacNode, inout ts TacticState) Bool {
+        // @allow(silent_err_swallow: optional simpa fallback returns false when _simpa_h is absent)
+        let fv = match ts.hyp_fvar(self.ks, "_simpa_h") { Ok(f) => f Err(_) => return false }
+        // @allow(silent_err_swallow: optional simpa fallback returns false when no active goal)
+        let d = match ts.goal_decl() { Ok(v) => v Err(_) => return false }
+        let ld = match d.lctx.find_by_fvar(fv) { Some(v) => v None => return false }
+        let hty1 = self.simpa_reduce_proj_defs_in_expr(ld.ty, 0)
+        if hty1 == ld.ty { return false }
+        if ts.have_stmt(self.ks, "_simpa_h2", hty1).is_err() || ts.exact_name(self.ks, "_simpa_h").is_err() {
+            return false
+        }
+        discard self.tac_simp_core(arena, nd.flag, false, nd.rw_rules, "_simpa_h2", None, false, ts)
+        ts.goals.len() == 0 || (ts.exact_name(self.ks, "_simpa_h2").is_ok() && ts.goals.len() == 0)
+    }
+}
