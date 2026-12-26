@@ -1,0 +1,352 @@
+// lean_front/parser_l3_6.taut
+// L3-6 Modular Lean 4.36.0 Parser Extensions (0 axioms, 0 TCB edits):
+//   - Contextual keyword names for inductive constructors and structure fields (`| let : ...`, `| extends : ...`)
+//   - Numeric struct field update paths (`{ s with 2 := v, 1.2 := w }`)
+//   - Set/collection literals (`{e1, e2, ...}` -> `Insert.insert ... (Singleton.singleton ek)`)
+//   - Term-mode `suffices [h :] P from pf; body` and standalone `for ... in ... do ...`
+//   - Tactic syntax extensions: `show_term`, `symm [at h]`, `ac_nf [at h]`, `ext ⟨x, y⟩`,
+//     `intro | pat => ...`, `revert ‹T›`, `have h {binders} : ty := val`, and `fun_induction ... with <tac>`
+
+import std.text
+import taut_lean.formal_base.{BinderInfo}
+
+impl Parser {
+    /// Parses a constructor or structure field name, permitting contextual Lean 4 keywords
+    /// (`let`, `extends`, `match`, `with`, `in`, `def`, etc.).
+    pub pure fn parse_ctor_or_field_name(inout self) Result[Text, FrontError] {
+        let first = self.cur()
+        if !first.kind.is_dot_field_like() && first.kind != TokUnderscore {
+            return Err(self.err_here("expected identifier"))
+        }
+        discard self.bump()
+        let tb = text.TextBuilder.new()
+        tb.push(first.text)
+        while self.cur().kind == TokDot && self.is_adjacent_to_prev() {
+            let nxt = self.peek_at(1)
+            if nxt.kind == TokLBrace { break }
+            if !nxt.kind.is_dot_field_like() && nxt.kind != TokNatLit { break }
+            discard self.bump()
+            tb.push(".")
+            tb.push(self.bump().text)
+        }
+        Ok(tb.finish())
+    }
+
+    /// Parses a struct-literal field name or numeric projection path (`x`, `a.b`, `2`, `1.2`).
+    pub pure fn parse_struct_field_path(inout self) Result[Text, FrontError] {
+        let first = self.cur()
+        if first.kind == TokSciLit {
+            // Reconstruct `1.2` from sci-lit token (`"12:1:1"` -> `"1.2"`)
+            discard self.bump()
+            let s = first.text
+            var c1 = -1
+            var c2 = -1
+            var si = 0
+            while si < s.len() {
+                if s.byte_at(si) == 58 {
+                    if c1 < 0 { c1 = si } else if c2 < 0 { c2 = si }
+                }
+                si = wrapping { si + 1 }
+            }
+            let slen = s.len()
+            if slen > 2 && c1 > 0 && c1 < slen && c2 > c1 && c2 < slen - 1 {
+                let c2p = c2 + 1
+                let mant = s.slice(0, c1)
+                let exp_n = parse_small_nat_text(s.slice(c2p, slen))
+                let mlen = mant.len()
+                if exp_n > 0 && exp_n < mlen {
+                    let cut = mlen - exp_n
+                    return Ok(mant.slice(0, cut) ++ "." ++ mant.slice(cut, mlen))
+                }
+            }
+            return Ok(s)
+        }
+        if !first.kind.is_dot_field_like() && first.kind != TokNatLit {
+            return Err(self.err_here("expected identifier"))
+        }
+        discard self.bump()
+        let tb = text.TextBuilder.new()
+        tb.push(first.text)
+        while self.cur().kind == TokDot && self.is_adjacent_to_prev() {
+            let nxt = self.peek_at(1)
+            if !nxt.kind.is_dot_field_like() && nxt.kind != TokNatLit { break }
+            discard self.bump()
+            tb.push(".")
+            tb.push(self.bump().text)
+        }
+        Ok(tb.finish())
+    }
+
+    /// Detects and parses a set/collection literal `{e1, e2, ..., ek}` after `{` has been consumed
+    /// (only when unambiguously NOT a struct literal, i.e., first item does not start with `field :=`
+    /// or `field ,` / `field }` punning). Desugars to `Insert.insert e1 (... (Singleton.singleton ek))`.
+    pub pure fn try_parse_set_lit_after_lbrace(inout self, t Token) Result[Option[TermId], FrontError] {
+        let c = self.cur()
+        if c.kind.match(TokRBrace | TokDotDot | TokColon) { return Ok(None) }
+        // Never hijack struct field `f := ...`, `f ... := ...`, `f, ...`, `f }` or numeric path `1 := ...` / `1.2 := ...`
+        if c.kind.is_dot_field_like() || c.kind == TokNatLit {
+            let saved = self.pos
+            let is_struct_head = match self.parse_struct_field_path() {
+                Ok(_) => {
+                    let nk = self.cur().kind
+                    nk.match(TokColonEq | TokComma | TokSemi | TokRBrace | TokColon | TokLParen | TokLBrace |
+                        TokLBracket)
+                }
+                // @allow(silent_err_swallow: speculative lookahead restores parser pos when token is not a struct field path)
+                Err(_) => false
+            }
+            self.pos = saved
+            if is_struct_head && c.kind != TokNatLit {
+                return Ok(None)
+            }
+            if is_struct_head && c.kind == TokNatLit {
+                // `{ 2 := v }` is numeric struct update; `{ 1, 2 }` is a set literal!
+                let saved2 = self.pos
+                let has_assign = match self.parse_struct_field_path() {
+                    Ok(_) => self.cur().kind == TokColonEq
+                    // @allow(silent_err_swallow: speculative lookahead restores parser pos when numeric literal is not field update)
+                    Err(_) => false
+                }
+                self.pos = saved2
+                if has_assign { return Ok(None) }
+            }
+        }
+        let saved_all = self.pos
+        var elems List[TermId] = []
+        while !self.at_eof() && self.cur().kind != TokRBrace {
+            let e_res = self.parse_term(0)
+            match e_res {
+                Ok(e) => elems.push(e)
+                Err(_) => {
+                    self.pos = saved_all
+                    return Ok(None)
+                }
+            }
+            if !self.eat(TokComma) { break }
+        }
+        if elems.len() == 0 || !self.eat(TokRBrace) {
+            self.pos = saved_all
+            return Ok(None)
+        }
+        var sg_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        sg_nd.text_val = "Singleton.singleton"
+        let sg_fn = self.arena.add_term(sg_nd)
+        let last_e = elems[wrapping { elems.len() - 1 }]
+        var cur_e = self.mk_app_node(sg_fn, last_e, t.line, t.col)
+        var ei = wrapping { elems.len() - 2 }
+        while ei >= 0 {
+            var ins_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+            ins_nd.text_val = "Insert.insert"
+            let ins_fn = self.arena.add_term(ins_nd)
+            let app1 = self.mk_app_node(ins_fn, elems[ei], t.line, t.col)
+            cur_e = self.mk_app_node(app1, cur_e, t.line, t.col)
+            ei = wrapping { ei - 1 }
+        }
+        Ok(Some(cur_e))
+    }
+
+    /// Parses term-mode `suffices [h :] P from pf; body` (desugared to `(fun (h : P) => pf) body`).
+    pub pure fn parse_term_suffices(inout self, t Token) Result[TermId, FrontError] {
+        discard self.bump() // consume `suffices`
+        var nm = "this"
+        if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) && self.peek_at(1).kind == TokColon {
+            nm = self.bump().text
+            discard self.bump()
+        }
+        let prop_ty = self.parse_term(0)?
+        let saved_min = self.min_col
+        self.min_col = wrapping { t.col + 1 }
+        let pf_res = if self.eat(KwFrom) {
+            self.parse_term(0)
+        } else if self.cur().kind == KwBy {
+            self.parse_prefix(0)
+        } else {
+            self.min_col = saved_min
+            return Err(self.err_here("expected `from` or `by` in `suffices` term"))
+        }
+        self.min_col = saved_min
+        let pf = pf_res?
+        discard self.eat(TokSemi)
+        let body = self.parse_term(0)?
+        var hnd = AstArena.mk_term_base(TmHave, t.line, t.col)
+        hnd.text_val = nm
+        hnd.flag = true
+        hnd.a = prop_ty
+        hnd.b = body
+        hnd.c = pf
+        Ok(self.arena.add_term(hnd))
+    }
+
+    /// Parses standalone term-mode `for ... in ... do ...` by reusing `do`-block elaboration.
+    pub pure fn parse_term_for(inout self, t Token) Result[TermId, FrontError] {
+        var da = DoArena.new()
+        var stmts List[Int] = []
+        discard self.parse_do_stmt(da, t.col, false, stmts)?
+        Ok(self.desugar_do_stmts(da, stmts, 0, [], None, None, false))
+    }
+
+    /// Parses `#reduce [(opt := val)...] <term>`.
+    pub pure fn parse_hash_reduce_decl(inout self, t Token) Result[DeclAstId, FrontError] {
+        discard self.bump()
+        while self.cur().kind == TokLParen && self.peek_at(1).kind == TokIdent && self.peek_at(2).kind == TokColonEq {
+            discard self.bump(); discard self.bump(); discard self.bump()
+            let saved_m = self.min_col
+            self.min_col = 0
+            discard self.parse_term(0)?
+            discard self.expect(TokRParen, "`)` closing `#reduce` option")?
+            self.min_col = saved_m
+        }
+        let tm = self.parse_term(0)?
+        var d = AstArena.mk_decl_base(DkHashReduce, "#reduce", t.line, t.col)
+        d.has_val = true
+        d.val = tm
+        Ok(self.arena.add_decl(d))
+    }
+
+    /// Parses `intro | pat => tac ...` shorthand (`specialize2.lean`):
+    /// desugars to `intro _im; cases _im with | pat => tac ...`.
+    pub pure fn parse_intro_match_tactic(inout self, t Token) Result[TacId, FrontError] {
+        let syn = "_im_" ++ text.from_int(t.line)
+        var in_nd = AstArena.mk_tac_base(TcIntro, t.line, t.col)
+        in_nd.names = [syn]
+        let in_id = self.arena.add_tac(in_nd)
+        let alts = self.parse_case_alts_pipes(t.col)?
+        var v_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+        v_nd.text_val = syn
+        var c_nd = AstArena.mk_tac_base(TcCases, t.line, t.col)
+        c_nd.term = self.arena.add_term(v_nd)
+        c_nd.case_alts = alts
+        let c_id = self.arena.add_tac(c_nd)
+        var seq = AstArena.mk_tac_base(TcSeq, t.line, t.col)
+        seq.sub_tacs = [in_id, c_id]
+        Ok(self.arena.add_tac(seq))
+    }
+
+    /// Parses `ext` / `ext1` with identifiers, `_`, or rcases patterns (`ext ⟨x, y⟩`).
+    pub pure fn parse_ext_tactic(inout self, t Token) Result[TacId, FrontError] {
+        var nms List[Text] = []
+        var extra_tacs List[TacId] = []
+        while !self.at_eof() && !self.is_new_line() {
+            if self.cur().kind.match(TokIdent | TokUnderscore) {
+                nms.push(self.bump().text)
+                continue
+            }
+            if self.cur().kind == TokLAngle {
+                let syn = "_ext_" ++ text.from_int(t.line) ++ "_" ++ text.from_int(nms.len())
+                nms.push(syn)
+                var rnms List[Text] = []
+                let rp = self.parse_rpat(rnms)?
+                var v_nd = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                v_nd.text_val = syn
+                var rc = AstArena.mk_tac_base(TcRcases, t.line, t.col)
+                rc.term = self.arena.add_term(v_nd)
+                rc.names = rnms
+                rc.has_rpat = true
+                rc.rpat = rp
+                extra_tacs.push(self.arena.add_tac(rc))
+                continue
+            }
+            break
+        }
+        var nd = AstArena.mk_tac_base(TcExt, t.line, t.col)
+        nd.names = nms
+        let ext_id = self.arena.add_tac(nd)
+        if extra_tacs.len() == 0 {
+            return Ok(ext_id)
+        }
+        var steps List[TacId] = [ext_id]
+        for _, et in extra_tacs { steps.push(et) }
+        var seq = AstArena.mk_tac_base(TcSeq, t.line, t.col)
+        seq.sub_tacs = steps
+        Ok(self.arena.add_tac(seq))
+    }
+
+    /// Parses `for [h :] pat in col (, [h :] pat in col)* do do_block` (including parallel `for` loops,
+    /// `forParallel.lean` / `rangePolymorphic.lean`), keeping `parser_do.taut <= 1,450 LOC`.
+    pub pure fn parse_do_for_stmt(
+        inout self,
+        inout da DoArena,
+        t Token,
+        inout out List[Int],
+    ) Result[Bool, FrontError] {
+        discard self.bump()
+        var pats List[PatId] = []
+        var cols List[TermId] = []
+        var first_f = true
+        while first_f || self.eat(TokComma) {
+            first_f = false
+            if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) && self.peek_at(1).kind == TokColon {
+                discard self.bump()
+                discard self.bump()
+            }
+            let pat = self.parse_pattern()?
+            discard self.expect(KwIn, "`in` in `for` loop")?
+            let saved_sdo = self.stop_at_do
+            self.stop_at_do = true
+            let col_res = self.parse_do_expr_with_lifts(da, out)
+            self.stop_at_do = saved_sdo
+            let col = col_res?
+            pats.push(pat)
+            cols.push(col)
+        }
+        if !(self.cur().kind == TokIdent && self.cur().text == "do") {
+            return Err(self.err_here("expected `do` after `for ... in ...`"))
+        }
+        discard self.bump()
+        let body_stmts = self.parse_do_sub_block(da, t.col)?
+        // Single-clause `for`: direct `DsFor`; multi-clause parallel `for`: nested `DsFor` over remaining clauses
+        var cur_body = body_stmts
+        var ci = wrapping { pats.len() - 1 }
+        while ci >= 0 {
+            var st = DoArena.mk_base(DsFor, t.line, t.col)
+            st.has_pat = true
+            st.pat = pats[ci]
+            st.expr = cols[ci]
+            st.then_stmts = cur_body
+            let sid = da.add(st)
+            if ci == 0 {
+                out.push(sid)
+            } else {
+                cur_body = [sid]
+            }
+            ci = wrapping { ci - 1 }
+        }
+        Ok(true)
+    }
+
+    /// Parses L3-6 extended tactics (`show_term`, `cutsat`, `exact?`, `try?`).
+    pub pure fn parse_tactic_l3_6(inout self, kw Text, t Token, block_col Int) Result[TacId, FrontError] {
+        if kw == "show_term" {
+            if self.is_new_line() && self.cur().col > t.col {
+                return self.parse_tactic_block(self.cur().col)
+            }
+            return self.parse_tactic_atom(block_col)
+        }
+        if kw == "cutsat" {
+            return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcOmega, t.line, t.col)))
+        }
+        if kw == "exact?" {
+            let t1 = self.arena.add_tac(AstArena.mk_tac_base(TcAssumption, t.line, t.col))
+            let t2 = self.arena.add_tac(AstArena.mk_tac_base(TcRfl, t.line, t.col))
+            let t3 = self.arena.add_tac(AstArena.mk_tac_base(TcTrivial, t.line, t.col))
+            let t4 = self.arena.add_tac(AstArena.mk_tac_base(TcDecide, t.line, t.col))
+            let t5 = self.arena.add_tac(AstArena.mk_tac_base(TcOmega, t.line, t.col))
+            let t6 = self.arena.add_tac(AstArena.mk_tac_base(TcSimp, t.line, t.col))
+            var nd = AstArena.mk_tac_base(TcFirst, t.line, t.col)
+            nd.sub_tacs = [t1, t2, t3, t4, t5, t6]
+            return Ok(self.arena.add_tac(nd))
+        }
+        if kw == "try?" {
+            let t1 = self.arena.add_tac(AstArena.mk_tac_base(TcAssumption, t.line, t.col))
+            let t2 = self.arena.add_tac(AstArena.mk_tac_base(TcRfl, t.line, t.col))
+            let t3 = self.arena.add_tac(AstArena.mk_tac_base(TcTrivial, t.line, t.col))
+            let t4 = self.arena.add_tac(AstArena.mk_tac_base(TcOmega, t.line, t.col))
+            let t5 = self.arena.add_tac(AstArena.mk_tac_base(TcSimp, t.line, t.col))
+            let t6 = self.arena.add_tac(AstArena.mk_tac_base(TcGrind, t.line, t.col))
+            var nd = AstArena.mk_tac_base(TcFirst, t.line, t.col)
+            nd.sub_tacs = [t1, t2, t3, t4, t5, t6]
+            return Ok(self.arena.add_tac(nd))
+        }
+        self.parse_tactic_l3_5(kw, t, block_col)
+    }
+}
