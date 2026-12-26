@@ -1,0 +1,1092 @@
+// lean_exec/fragment.taut
+// P5b Verified Package Loader, Strict Executable Fragment Classifier, Audited Primitive
+// Correspondence Gate (`is_nat_op_verified`), and Theorem-to-`ensures` Eligibility Filter.
+// Operates EXCLUSIVELY on kernel-verified P5a packages (`.tlpkg` directory sealed with
+// `lean-pkg.json` + `export.ndjson` + `stubs/`), failing closed on any missing/tampered digest.
+
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, BinderInfo, fast_sha256_hex}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, DeclEntry, DeclKind, DefSafety, HintKind,
+    DK_AXIOM, DK_DEF, DK_THM, DK_OPAQUE, DK_QUOT, DK_IND, DK_CTOR, DK_REC,
+    TAG_BVAR, TAG_FVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL,
+    TAG_LET, TAG_PROJ, TAG_NAT_VAL, TAG_STR_VAL, TAG_BYTE_ARRAY_VAL,
+}
+import taut_lean.lean_pkg.{
+    LeanPkgManifest, StubFile, VerifyLibOptions, LeanPkgVerifier,
+    sha256_bytes_hex, is_std_lean_axiom, sort_dedup_pkg_texts, pkg_json_escape,
+}
+
+// =========================================================================
+// 1. Verified Package Environment (`VerifiedPkgEnv`)
+// =========================================================================
+
+pub record VerifiedPkgEnv {
+    pub pkg_dir       Text
+    pub pkg_name      Text
+    pub pkg_version   Text
+    pub pkg_sha256    Text
+    pub export_sha256 Text
+    pub strict_mode   Bool
+    pub manifest      LeanPkgManifest
+    pub ks            KernelState
+}
+
+fn exec_reject_symlink(path Text) Result[Bool, ExecError] {
+    match fs.readlink(path) {
+        Ok(_) => Err(ExecError.new(ExecPkgInvalid, "symlinks forbidden in sealed package: `" ++ path ++ "`"))
+        Err(_) => Ok(true)
+    }
+}
+
+pure fn replay_verified_kernel(
+    export_bytes Bytes,
+    manifest LeanPkgManifest,
+    eff_strict Bool,
+) Result[KernelState, ExecError] {
+    let extra_ax = if eff_strict { [] } else { manifest.allowed_axioms }
+    let empty_roots List[Text] = []
+    let opts = CheckOptions {
+        strict_mode = eff_strict,
+        explicit_strict = eff_strict,
+        allow_axioms = extra_ax,
+        roots = empty_roots,
+    }
+    var ks = KernelState.new()
+    match ks.check_bundle_with_options(export_bytes, opts) {
+        Ok(_) => Ok(ks)
+        Err(ke) => Err(ExecError.new(ExecKernelRejected, ke.format()))
+    }
+}
+
+impl VerifiedPkgEnv {
+    /// Loads and cryptographically + kernel-replays a sealed P5a `.tlpkg` directory.
+    /// Fails closed if `lean-pkg.json`, `export.ndjson`, or `stubs/` is missing or tampered.
+    pub fn load_dir(pkg_dir Text, strict_pkg Bool) Result[VerifiedPkgEnv, ExecError] {
+        if pkg_dir.len() == 0 || !fs.is_dir(pkg_dir) {
+            return Err(ExecError.new(
+                    ExecPkgInvalid,
+                    "sealed .tlpkg package directory not found: `" ++ pkg_dir ++ "`",
+            ))
+        }
+        discard exec_reject_symlink(pkg_dir)?
+        let vopts = VerifyLibOptions { strict_mode = strict_pkg }
+        let vrep = LeanPkgVerifier.new(vopts).verify_dir(pkg_dir)
+        if !vrep.is_verified() {
+            return Err(ExecError.new(
+                    ExecPkgInvalid,
+                    "refusing to execute unverified or tampered package `" ++ pkg_dir ++ "`: " ++ vrep.error,
+            ))
+        }
+        let mf_path = pkg_dir ++ "/lean-pkg.json"
+        discard exec_reject_symlink(mf_path)?
+        let mf_raw = match fs.read(mf_path) {
+            Ok(s) => s
+            Err(e) => return Err(ExecError.new(ExecIoError, "failed to read manifest: " ++ e.message()))
+        }
+        let manifest = match LeanPkgManifest.parse_json(mf_raw) {
+            Ok(m) => m
+            Err(e) => return Err(ExecError.new(ExecPkgInvalid, e.format()))
+        }
+        let exp_path = pkg_dir ++ "/" ++ manifest.export_file
+        discard exec_reject_symlink(exp_path)?
+        let exp_bytes = match fs.read_bytes(exp_path) {
+            Ok(b) => b
+            Err(e) => return Err(ExecError.new(ExecIoError, "failed to read export.ndjson: " ++ e.message()))
+        }
+        let actual_sha = sha256_bytes_hex(exp_bytes)
+        if actual_sha != manifest.export_sha256 {
+            return Err(ExecError.new(ExecPkgInvalid, "export.ndjson SHA-256 changed after verification"))
+        }
+        let eff_strict = strict_pkg || manifest.strict_mode
+        let ks = replay_verified_kernel(exp_bytes, manifest, eff_strict)?
+        Ok(VerifiedPkgEnv {
+                pkg_dir,
+                pkg_name = manifest.pkg_name,
+                pkg_version = manifest.pkg_version,
+                pkg_sha256 = manifest.bundle_sha256,
+                export_sha256 = manifest.export_sha256,
+                strict_mode = eff_strict,
+                manifest,
+                ks,
+        })
+    }
+
+    /// Pure in-memory verified package loader (replays full `LeanPkgVerifier` + `lean_kernel`).
+    pub pure fn load_in_memory(
+        manifest_json Text,
+        export_bytes Bytes,
+        disk_stubs List[StubFile],
+        disk_dep_toml Option[Text],
+        strict_pkg Bool,
+    ) Result[VerifiedPkgEnv, ExecError] {
+        let vopts = VerifyLibOptions { strict_mode = strict_pkg }
+        let vrep = LeanPkgVerifier.new(vopts).verify_in_memory(
+            manifest_json,
+            export_bytes,
+            disk_stubs,
+            disk_dep_toml,
+        )
+        if !vrep.is_verified() {
+            return Err(ExecError.new(ExecPkgInvalid, "in-memory package verification failed: " ++ vrep.error))
+        }
+        let manifest = match LeanPkgManifest.parse_json(manifest_json) {
+            Ok(m) => m
+            Err(e) => return Err(ExecError.new(ExecPkgInvalid, e.format()))
+        }
+        let eff_strict = strict_pkg || manifest.strict_mode
+        let ks = replay_verified_kernel(export_bytes, manifest, eff_strict)?
+        Ok(VerifiedPkgEnv {
+                pkg_dir = "<memory>",
+                pkg_name = manifest.pkg_name,
+                pkg_version = manifest.pkg_version,
+                pkg_sha256 = manifest.bundle_sha256,
+                export_sha256 = manifest.export_sha256,
+                strict_mode = eff_strict,
+                manifest,
+                ks,
+        })
+    }
+}
+
+// =========================================================================
+// 2. Canonical Lossless Body Digest & Kernel Spine Utilities
+// =========================================================================
+
+pure fn exec_binder_info_str(bi BinderInfo) Text {
+    match bi {
+        Default => "default"
+        Implicit => "implicit"
+        StrictImplicit => "strictImplicit"
+        InstImplicit => "instImplicit"
+    }
+}
+
+pure fn exec_push_expr_sexp(ks KernelState, e ExprId, depth Int, tb text.TextBuilder) {
+    if depth > 192 {
+        tb.push("(depth-limit)")
+        return
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        tb.push("(bvar ")
+        tb.push_int(ks.exprs.field_a(e))
+        tb.push(")")
+    } else if tag == TAG_FVAR {
+        tb.push("(fvar ")
+        tb.push_int(ks.exprs.field_a(e))
+        tb.push(")")
+    } else if tag == TAG_SORT {
+        tb.push("(sort ")
+        tb.push(ks.levels.format(LevelId.from(ks.exprs.field_a(e)), ks.names))
+        tb.push(")")
+    } else if tag == TAG_CONST {
+        tb.push("(const ")
+        tb.push(ks.names.format(NameId.from(ks.exprs.field_a(e))))
+        let lvs = ks.exprs.const_levels(e)
+        tb.push(" [")
+        var i = 0
+        while i < lvs.len() {
+            if i > 0 { tb.push(" ") }
+            tb.push(ks.levels.format(lvs[i], ks.names))
+            i = wrapping { i + 1 }
+        }
+        tb.push("])")
+    } else if tag == TAG_APP {
+        tb.push("(app ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, tb)
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { depth + 1 }, tb)
+        tb.push(")")
+    } else if tag == TAG_LAM || tag == TAG_FORALL {
+        tb.push(if tag == TAG_LAM { "(lam " } else { "(forallE " })
+        tb.push(exec_binder_info_str(ks.exprs.binder_info(e)))
+        tb.push(" ")
+        tb.push(ks.names.format(NameId.from(ks.exprs.field_c(e))))
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, tb)
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { depth + 1 }, tb)
+        tb.push(")")
+    } else if tag == TAG_LET {
+        tb.push("(letE ")
+        tb.push(if ks.exprs.is_nondep(e) { "nondep " } else { "dep " })
+        tb.push(ks.names.format(NameId.from(ks.exprs.field_d(e))))
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, tb)
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { depth + 1 }, tb)
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_c(e)), wrapping { depth + 1 }, tb)
+        tb.push(")")
+    } else if tag == TAG_PROJ {
+        tb.push("(proj ")
+        tb.push(ks.names.format(NameId.from(ks.exprs.field_b(e))))
+        tb.push(" ")
+        tb.push_int(ks.exprs.field_c(e))
+        tb.push(" ")
+        exec_push_expr_sexp(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, tb)
+        tb.push(")")
+    } else if tag == TAG_NAT_VAL {
+        tb.push("(natVal ")
+        tb.push(ks.exprs.nat_val(e).to_decimal())
+        tb.push(")")
+    } else if tag == TAG_STR_VAL {
+        tb.push("(strVal ")
+        tb.push(pkg_json_escape(ks.exprs.str_val(e)))
+        tb.push(")")
+    } else if tag == TAG_BYTE_ARRAY_VAL {
+        tb.push("(byteArrayVal ")
+        tb.push_int(ks.exprs.byte_array_val(e).len())
+        tb.push(")")
+    } else {
+        tb.push("(unknown)")
+    }
+}
+
+pub pure fn compute_decl_body_sha256(ks KernelState, decl DeclEntry) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("taut-lean-exec-body-v1\n")
+    tb.push(ks.names.format(decl.name))
+    tb.push("\nlparams:")
+    var i = 0
+    while i < decl.level_params.len() {
+        tb.push(" ")
+        tb.push(ks.names.format(decl.level_params[i]))
+        i = wrapping { i + 1 }
+    }
+    tb.push("\nsafety:")
+    tb.push_int(decl.safety.tag().as(Int))
+    tb.push(" unsafe:")
+    tb.push(if decl.is_unsafe { "1" } else { "0" })
+    tb.push(" hint:")
+    tb.push_int(decl.hint_kind.tag().as(Int))
+    tb.push("\nty:")
+    exec_push_expr_sexp(ks, decl.ty, 0, tb)
+    tb.push("\nval:")
+    if decl.has_val {
+        exec_push_expr_sexp(ks, decl.val, 0, tb)
+    } else {
+        tb.push("(none)")
+    }
+    tb.push("\n")
+    fast_sha256_hex(tb.finish())
+}
+
+pub pure fn exec_unfold_app(ks KernelState, e ExprId) (ExprId, List[ExprId]) {
+    var rev List[ExprId] = []
+    var cur = e
+    var guard = 0
+    while ks.exprs.tag_code(cur) == TAG_APP && guard < 128 {
+        rev.push(ExprId.from(ks.exprs.field_b(cur)))
+        cur = ExprId.from(ks.exprs.field_a(cur))
+        guard = wrapping { guard + 1 }
+    }
+    var args List[ExprId] = []
+    var i = wrapping { rev.len() - 1 }
+    while i >= 0 {
+        args.push(rev[i])
+        i = wrapping { i - 1 }
+    }
+    (cur, args)
+}
+
+pub pure fn exec_uses_bvar(ks KernelState, e ExprId, target Int, depth Int) Bool {
+    if depth > 192 || !ks.exprs.has_loose_bvars(e) {
+        return false
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        return ks.exprs.field_a(e) == target
+    }
+    if tag == TAG_APP {
+        return exec_uses_bvar(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 })
+            || exec_uses_bvar(ks, ExprId.from(ks.exprs.field_b(e)), target, wrapping { depth + 1 })
+    }
+    if tag == TAG_LAM || tag == TAG_FORALL {
+        return exec_uses_bvar(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 })
+            || exec_uses_bvar(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { target + 1 }, wrapping { depth + 1 })
+    }
+    if tag == TAG_LET {
+        return exec_uses_bvar(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 })
+            || exec_uses_bvar(ks, ExprId.from(ks.exprs.field_b(e)), target, wrapping { depth + 1 })
+            || exec_uses_bvar(ks, ExprId.from(ks.exprs.field_c(e)), wrapping { target + 1 }, wrapping { depth + 1 })
+    }
+    if tag == TAG_PROJ {
+        return exec_uses_bvar(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 })
+    }
+    false
+}
+
+pub pure fn exec_is_builtin_runtime_type(nm Text) Bool {
+    if nm.match("Bool" | "Unit" | "PUnit" | "Nat" | "Int" | "String") {
+        return true
+    }
+    if nm.match("UInt8" | "UInt16" | "UInt32" | "UInt64" | "Int64") {
+        return true
+    }
+    nm.match("Option" | "List" | "Prod" | "PProd" | "Sum" | "PSum" | "Fin")
+}
+
+pub pure fn exec_is_prop_type_name(ks KernelState, nm_id NameId, nm Text) Bool {
+    if nm.match("True" | "False" | "And" | "Or" | "Not" | "Iff" | "Eq" | "HEq" | "Exists" | "Nonempty") {
+        return true
+    }
+    if nm.match("Nat.le" | "Nat.lt" | "LE.le" | "LT.lt" | "Acc" | "WellFounded") {
+        return true
+    }
+    let didx = ks.env.lookup_idx(nm_id)
+    if didx >= 0 && ks.env.decl_kinds[didx] == DK_IND {
+        return ks.env.ind_infos[ks.env.get_decl(didx).aux_idx].is_prop
+    }
+    false
+}
+
+pub pure fn exec_expr_is_prop_type(ks KernelState, e ExprId, prop_bvars List[Bool], depth Int) Bool {
+    if depth > 64 {
+        return false
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        let idx = ks.exprs.field_a(e)
+        let n = prop_bvars.len()
+        if idx >= 0 && idx < n {
+            return prop_bvars[wrapping { n - 1 - idx }]
+        }
+        return false
+    }
+    if tag == TAG_FORALL {
+        var next = prop_bvars
+        next.push(false)
+        return exec_expr_is_prop_type(ks, ExprId.from(ks.exprs.field_b(e)), next, wrapping { depth + 1 })
+    }
+    let (hd, _) = exec_unfold_app(ks, e)
+    if ks.exprs.tag_code(hd) == TAG_CONST {
+        let nm_id = NameId.from(ks.exprs.field_a(hd))
+        let nm = ks.names.format(nm_id)
+        return exec_is_prop_type_name(ks, nm_id, nm)
+    }
+    false
+}
+
+// =========================================================================
+// 3. Audited Primitive Verification & Identifier Sanitization
+// =========================================================================
+
+pub pure fn exec_is_forbidden_extern_name(nm Text) Bool {
+    if nm.contains("_implemented_by") || nm.contains("implemented_by") || nm.contains("extern") {
+        return true
+    }
+    if nm.starts_with("IO.") || nm.starts_with("ST.") || nm.starts_with("EIO.") || nm.starts_with("BaseIO.") {
+        return true
+    }
+    if nm.starts_with("System.") || nm.starts_with("Lean.Meta.") || nm.starts_with("Lean.Elab.") {
+        return true
+    }
+    nm.match("unsafeCast" | "lcProof" | "lcErased" | "panic" | "panicCore" | "sorryAx")
+}
+
+pub pure fn exec_is_float_name(nm Text) Bool {
+    nm == "Float" || nm == "Float32" || nm.starts_with("Float.") || nm.starts_with("Float32.")
+}
+
+/// Looks up an audited primitive and verifies its correspondence in `ks`.
+/// For all 14 `Nat.*` primitives (`Nat.add`, `Nat.sub`, `Nat.mul`, `Nat.div`, `Nat.mod`,
+/// `Nat.beq`, `Nat.ble`, etc.), substitution is STRICTLY GATED on `ks.is_nat_op_verified(nm_id)`!
+pub pure fn verify_audited_prim(
+    inout ks KernelState,
+    nm_id NameId,
+    nm Text,
+    mode NumericMode,
+) Option[PrimOpKind] {
+    let op = PrimOpKind.from_lean_name(nm) ?? return None
+    if mode == MachineInt && op.is_nat_op() {
+        return None
+    }
+    if op.requires_kernel_nat_verify() {
+        if !ks.is_nat_op_verified(nm_id) {
+            return None
+        }
+        return Some(op)
+    }
+    let didx = ks.env.lookup_idx(nm_id)
+    if didx < 0 {
+        return None
+    }
+    let dk = ks.env.decl_kinds[didx]
+    if dk != DK_DEF {
+        return None
+    }
+    let decl = ks.env.get_decl(didx)
+    if decl.is_unsafe || decl.safety != SafetySafe || decl.hint_kind == HintOpaque {
+        return None
+    }
+    Some(op)
+}
+
+pure fn exec_is_taut_kw(s Text) Bool {
+    if s.match("fn" | "let" | "var" | "pub" | "pure" | "ghost" | "proof" | "if" | "else" | "while" | "for" | "in") {
+        return true
+    }
+    if s.match("match" | "return" | "break" | "continue" | "record" | "enum" | "trait" | "impl" | "type" | "alias") {
+        return true
+    }
+    if s.match("const" | "import" | "as" | "true" | "false" | "self" | "inout" | "unsafe" | "async" | "comptime") {
+        return true
+    }
+    if s.match("requires" | "ensures" | "where" | "decreases" | "invariant" | "assert" | "discard" | "wrapping") {
+        return true
+    }
+    if s.match("Some" | "None" | "Ok" | "Err" | "Int" | "Bool" | "Text" | "Bytes" | "List" | "Option" | "Result") {
+        return true
+    }
+    s.match("Float" | "Float32" | "Float64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Int8" | "Int16" | "Int32" |
+        "Int64" | "USize" | "ISize" | "Char" | "Any")
+}
+
+pub pure fn exec_sanitize_ident(raw Text, prefix Text) Text {
+    let tb = text.TextBuilder.new()
+    var i = 0
+    while i < raw.len() {
+        let b = raw.byte_at(i)
+        let is_alnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if is_alnum {
+            tb.push_byte(b)
+        } else {
+            tb.push_byte(95)
+        }
+        i = wrapping { i + 1 }
+    }
+    let s = tb.finish()
+    if s.len() == 0 || s == "_" {
+        return prefix ++ "anon"
+    }
+    let b0 = s.byte_at(0)
+    if (b0 >= 48 && b0 <= 57) || exec_is_taut_kw(s) {
+        return prefix ++ s
+    }
+    s
+}
+
+pub pure fn exec_sanitize_type_name(raw Text) Text {
+    let s = exec_sanitize_ident(raw, "Lean_")
+    let b0 = s.byte_at(0)
+    if b0 >= 97 && b0 <= 122 {
+        let tb = text.TextBuilder.new()
+        tb.push_byte(wrapping { b0 - 32 })
+        if s.len() > 1 { tb.push(s[1..]) }
+        let up = tb.finish()
+        if exec_is_taut_kw(up) { "Lean_" ++ up } else { up }
+    } else if b0 == 95 {
+        "Lean" ++ s
+    } else {
+        s
+    }
+}
+
+pub pure fn exec_sanitize_fn_name(raw Text) Text {
+    let s = exec_sanitize_ident(raw, "lean_")
+    let b0 = s.byte_at(0)
+    if b0 >= 65 && b0 <= 90 {
+        let tb = text.TextBuilder.new()
+        tb.push_byte(wrapping { b0 + 32 })
+        if s.len() > 1 { tb.push(s[1..]) }
+        let lo = tb.finish()
+        if exec_is_taut_kw(lo) { "lean_" ++ lo } else { lo }
+    } else if b0 == 95 {
+        "lean" ++ s
+    } else {
+        s
+    }
+}
+
+// =========================================================================
+// 4. Executable Type & Inductive Validation
+// =========================================================================
+
+record TypeCheckResult {
+    ok               Bool
+    reason           ExecUnsupportedReason
+    detail           Text
+    uses_nat         Bool
+    uses_machine_int Bool
+}
+
+impl TypeCheckResult {
+    pure fn pass(uses_nat Bool, uses_machine_int Bool) TypeCheckResult {
+        TypeCheckResult { ok = true, reason = ReasonNone, detail = "", uses_nat, uses_machine_int }
+    }
+
+    pure fn fail(reason ExecUnsupportedReason, detail Text) TypeCheckResult {
+        TypeCheckResult { ok = false, reason, detail, uses_nat = false, uses_machine_int = false }
+    }
+}
+
+pub pure fn is_exec_custom_inductive(ks KernelState, didx Int) Bool {
+    if didx < 0 || ks.env.decl_kinds[didx] != DK_IND {
+        return false
+    }
+    let decl = ks.env.get_decl(didx)
+    let nm = ks.names.format(decl.name)
+    if exec_is_builtin_runtime_type(nm) || exec_is_float_name(nm) || exec_is_forbidden_extern_name(nm)
+        || exec_is_prop_type_name(ks, decl.name, nm)
+    {
+        return false
+    }
+    if decl.is_unsafe {
+        return false
+    }
+    let info = ks.env.ind_infos[decl.aux_idx]
+    !info.is_prop
+        && info.num_indices == 0
+        && info.num_nested == 0
+        && !info.is_reflexive
+        && info.all.len() == 1
+        && info.ctors.len() > 0
+}
+
+pure fn check_exec_value_type(
+    ks KernelState,
+    e ExprId,
+    type_bvars List[Bool],
+    opts ExecOptions,
+    depth Int,
+) TypeCheckResult {
+    if depth > 64 {
+        return TypeCheckResult.fail(ReasonUnsupportedType, "type nesting depth exceeded")
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_SORT {
+        return TypeCheckResult.fail(ReasonNonComputableProp, "Sort/Type/Prop value is not runtime-executable")
+    }
+    if tag == TAG_BVAR {
+        let idx = ks.exprs.field_a(e)
+        let n = type_bvars.len()
+        if idx >= 0 && idx < n && type_bvars[wrapping { n - 1 - idx }] {
+            return TypeCheckResult.pass(false, false)
+        }
+        return TypeCheckResult.fail(ReasonUnsupportedType, "dependent non-type bound variable in type")
+    }
+    if tag == TAG_FORALL {
+        let dom = ExprId.from(ks.exprs.field_a(e))
+        let body = ExprId.from(ks.exprs.field_b(e))
+        if exec_uses_bvar(ks, body, 0, 0) {
+            return TypeCheckResult.fail(ReasonUnsupportedType, "dependent function type in value position")
+        }
+        let dr = check_exec_value_type(ks, dom, type_bvars, opts, wrapping { depth + 1 })
+        if !dr.ok { return dr }
+        var next = type_bvars
+        next.push(false)
+        let br = check_exec_value_type(ks, body, next, opts, wrapping { depth + 1 })
+        if !br.ok { return br }
+        return TypeCheckResult.pass(dr.uses_nat || br.uses_nat, dr.uses_machine_int || br.uses_machine_int)
+    }
+    let (hd, args) = exec_unfold_app(ks, e)
+    if ks.exprs.tag_code(hd) != TAG_CONST {
+        return TypeCheckResult.fail(ReasonUnsupportedType, "non-constant head in executable value type")
+    }
+    let nm_id = NameId.from(ks.exprs.field_a(hd))
+    let nm = ks.names.format(nm_id)
+    if exec_is_float_name(nm) && !opts.allow_float_non_rfl {
+        return TypeCheckResult.fail(ReasonFloatExactness, "Float rejected without explicit non-rfl opt-out")
+    }
+    if exec_is_forbidden_extern_name(nm) {
+        return TypeCheckResult.fail(ReasonOpaqueOrExtern, "forbidden runtime/extern type `" ++ nm ++ "`")
+    }
+    if exec_is_prop_type_name(ks, nm_id, nm) {
+        return TypeCheckResult.fail(ReasonNonComputableProp, "Prop type `" ++ nm ++ "` is not runtime-executable")
+    }
+    if nm == "Nat" && args.len() == 0 {
+        if opts.numeric_mode == MachineInt {
+            return TypeCheckResult.fail(
+                ReasonNumericModeMismatch,
+                "unbounded `Nat` requires ExactBigNat or CheckedInt64NonNeg mode",
+            )
+        }
+        return TypeCheckResult.pass(true, false)
+    }
+    if nm == "Int" && args.len() == 0 {
+        return TypeCheckResult.pass(opts.numeric_mode == ExactBigNat, opts.numeric_mode != ExactBigNat)
+    }
+    if nm.match("Bool" | "Unit" | "PUnit" | "String") && args.len() == 0 {
+        return TypeCheckResult.pass(false, false)
+    }
+    if nm.match("UInt8" | "UInt16" | "UInt32" | "UInt64" | "Int64") && args.len() == 0 {
+        return TypeCheckResult.pass(false, true)
+    }
+    if nm == "Fin" && args.len() == 1 {
+        return TypeCheckResult.pass(false, true)
+    }
+    if (nm == "Option" || nm == "List") && args.len() == 1 {
+        return check_exec_value_type(ks, args[0], type_bvars, opts, wrapping { depth + 1 })
+    }
+    if nm.match("Prod" | "PProd" | "Sum" | "PSum") && args.len() == 2 {
+        let a = check_exec_value_type(ks, args[0], type_bvars, opts, wrapping { depth + 1 })
+        if !a.ok { return a }
+        let b = check_exec_value_type(ks, args[1], type_bvars, opts, wrapping { depth + 1 })
+        if !b.ok { return b }
+        return TypeCheckResult.pass(a.uses_nat || b.uses_nat, a.uses_machine_int || b.uses_machine_int)
+    }
+    let didx = ks.env.lookup_idx(nm_id)
+    if is_exec_custom_inductive(ks, didx) {
+        let info = ks.env.ind_infos[ks.env.get_decl(didx).aux_idx]
+        if args.len() != info.num_params {
+            return TypeCheckResult.fail(ReasonUnsupportedType, "inductive param arity mismatch on `" ++ nm ++ "`")
+        }
+        var u_nat = false
+        var u_mi = false
+        var i = 0
+        while i < args.len() {
+            let ar = check_exec_value_type(ks, args[i], type_bvars, opts, wrapping { depth + 1 })
+            if !ar.ok { return ar }
+            if ar.uses_nat { u_nat = true }
+            if ar.uses_machine_int { u_mi = true }
+            i = wrapping { i + 1 }
+        }
+        return TypeCheckResult.pass(u_nat, u_mi)
+    }
+    TypeCheckResult.fail(ReasonUnsupportedType, "unsupported type `" ++ nm ++ "` in executable fragment")
+}
+
+pure fn check_def_signature(ks KernelState, ty ExprId, opts ExecOptions) TypeCheckResult {
+    var type_bvars List[Bool] = []
+    var prop_bvars List[Bool] = []
+    var cur = ty
+    var u_nat = false
+    var u_mi = false
+    var steps = 0
+    while ks.exprs.tag_code(cur) == TAG_FORALL && steps < 64 {
+        let dom = ExprId.from(ks.exprs.field_a(cur))
+        let body = ExprId.from(ks.exprs.field_b(cur))
+        if ks.exprs.tag_code(dom) == TAG_SORT {
+            let is_prop_s = ks.levels.is_zero(LevelId.from(ks.exprs.field_a(dom)))
+            type_bvars.push(!is_prop_s)
+            prop_bvars.push(is_prop_s)
+        } else if exec_expr_is_prop_type(ks, dom, prop_bvars, 0) {
+            type_bvars.push(false)
+            prop_bvars.push(false)
+        } else {
+            let dr = check_exec_value_type(ks, dom, type_bvars, opts, 0)
+            if !dr.ok { return dr }
+            if dr.uses_nat { u_nat = true }
+            if dr.uses_machine_int { u_mi = true }
+            type_bvars.push(false)
+            prop_bvars.push(false)
+        }
+        cur = body
+        steps = wrapping { steps + 1 }
+    }
+    let rr = check_exec_value_type(ks, cur, type_bvars, opts, 0)
+    if !rr.ok { return rr }
+    TypeCheckResult.pass(u_nat || rr.uses_nat, u_mi || rr.uses_machine_int)
+}
+
+// =========================================================================
+// 5. Transitive Body Purity & Primitive Scanner
+// =========================================================================
+
+record BodyScanState {
+    pub ok               Bool
+    pub reason           ExecUnsupportedReason
+    pub detail           Text
+    pub is_struct_rec    Bool
+    pub uses_nat         Bool
+    pub uses_machine_int Bool
+    pub prims_used       List[Text]
+    pub visited_decls    List[UInt8]
+}
+
+impl BodyScanState {
+    pure fn new(n_decls Int) BodyScanState {
+        BodyScanState {
+            ok = true,
+            reason = ReasonNone,
+            detail = "",
+            is_struct_rec = false,
+            uses_nat = false,
+            uses_machine_int = false,
+            prims_used = [],
+            visited_decls = List.filled(n_decls, 0u8),
+        }
+    }
+
+    pure fn fail(inout self, reason ExecUnsupportedReason, detail Text) {
+        if self.ok {
+            self.ok = false
+            self.reason = reason
+            self.detail = detail
+        }
+    }
+}
+
+pure fn scan_const_ref(
+    inout ks KernelState,
+    nm_id NameId,
+    opts ExecOptions,
+    depth Int,
+    inout st BodyScanState,
+) {
+    if !st.ok { return }
+    let nm = ks.names.format(nm_id)
+    if exec_is_float_name(nm) && !opts.allow_float_non_rfl {
+        st.fail(ReasonFloatExactness, "body references Float primitive `" ++ nm ++ "`")
+        return
+    }
+    if exec_is_forbidden_extern_name(nm) {
+        let r = if nm == "sorryAx" { ReasonCustomAxiom } else { ReasonOpaqueOrExtern }
+        st.fail(r, "body references forbidden extern/unsafe symbol `" ++ nm ++ "`")
+        return
+    }
+    if nm.match("Quot" | "Quot.mk" | "Quot.lift" | "Quot.ind") {
+        st.fail(ReasonQuotient, "body references non-computational quotient `" ++ nm ++ "`")
+        return
+    }
+    let didx = ks.env.lookup_idx(nm_id)
+    if didx < 0 {
+        st.fail(ReasonUnsupportedTerm, "unknown constant `" ++ nm ++ "`")
+        return
+    }
+    let dk = ks.env.decl_kinds[didx]
+    if dk == DK_AXIOM {
+        let r = if is_std_lean_axiom(nm) { ReasonClassicalAxiom } else { ReasonCustomAxiom }
+        st.fail(r, "computational body depends on axiom `" ++ nm ++ "`")
+        return
+    }
+    if dk == DK_QUOT {
+        st.fail(ReasonQuotient, "computational body depends on quotient `" ++ nm ++ "`")
+        return
+    }
+    if dk == DK_OPAQUE {
+        st.fail(ReasonOpaqueOrExtern, "computational body depends on opaque declaration `" ++ nm ++ "`")
+        return
+    }
+    if dk == DK_IND {
+        if nm == "Nat" { st.uses_nat = true }
+        if nm.match("UInt8" | "UInt16" | "UInt32" | "UInt64" | "Int64" | "Fin") { st.uses_machine_int = true }
+        return
+    }
+    if dk == DK_CTOR {
+        if nm == "Nat.zero" || nm == "Nat.succ" { st.uses_nat = true }
+        return
+    }
+    if dk == DK_REC {
+        let rinfo = ks.env.rec_infos[ks.env.get_decl(didx).aux_idx]
+        if rinfo.all.len() != 1 || rinfo.num_indices != 0 {
+            st.fail(ReasonUnsupportedTerm, "unsupported mutual/indexed recursor `" ++ nm ++ "`")
+            return
+        }
+        let ind_didx = ks.env.lookup_idx(rinfo.all[0])
+        if ind_didx >= 0 && ks.env.decl_kinds[ind_didx] == DK_IND {
+            let iinfo = ks.env.ind_infos[ks.env.get_decl(ind_didx).aux_idx]
+            if iinfo.is_prop {
+                st.fail(ReasonNonComputableProp, "Prop recursor `" ++ nm ++ "` cannot compute runtime values")
+                return
+            }
+            if iinfo.is_rec {
+                st.is_struct_rec = true
+            }
+        }
+        return
+    }
+    if dk == DK_THM {
+        return
+    }
+    if dk == DK_DEF {
+        match PrimOpKind.from_lean_name(nm) {
+            Some(cand_op) => {
+                if opts.numeric_mode == MachineInt && cand_op.is_nat_op() {
+                    st.fail(ReasonNumericModeMismatch, "unbounded Nat primitive `" ++ nm ++ "` rejected under MachineInt mode")
+                    return
+                }
+                if cand_op.requires_kernel_nat_verify() && !ks.is_nat_op_verified(nm_id) {
+                    st.fail(ReasonUnverifiedPrimitive, "Nat primitive `" ++ nm ++ "` failed kernel Peano specification verification")
+                    return
+                }
+            }
+            None => {}
+        }
+        match verify_audited_prim(ks, nm_id, nm, opts.numeric_mode) {
+            Some(op) => {
+                st.prims_used.push(op.lean_name())
+                if op.is_nat_op() { st.uses_nat = true } else { st.uses_machine_int = true }
+                return
+            }
+            None => {}
+        }
+        let cdecl = ks.env.get_decl(didx)
+        if cdecl.is_unsafe || cdecl.safety != SafetySafe {
+            st.fail(ReasonUnsafeOrPartial, "callee `" ++ nm ++ "` is unsafe or partial")
+            return
+        }
+        if cdecl.hint_kind == HintOpaque {
+            st.fail(ReasonOpaqueOrExtern, "callee `" ++ nm ++ "` is marked opaque/extern")
+            return
+        }
+        if didx < st.visited_decls.len() && st.visited_decls[didx] == 0u8 {
+            st.visited_decls[didx] = 1u8
+            scan_expr_body(ks, cdecl.val, opts, wrapping { depth + 1 }, st)
+        }
+    }
+}
+
+pure fn scan_expr_body(
+    inout ks KernelState,
+    e ExprId,
+    opts ExecOptions,
+    depth Int,
+    inout st BodyScanState,
+) {
+    if !st.ok || depth > 256 {
+        if depth > 256 {
+            st.fail(ReasonUnsupportedTerm, "expression recursion depth limit exceeded")
+        }
+        return
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_CONST {
+        scan_const_ref(ks, NameId.from(ks.exprs.field_a(e)), opts, depth, st)
+    } else if tag == TAG_NAT_VAL {
+        if opts.numeric_mode == MachineInt {
+            st.fail(ReasonNumericModeMismatch, "Nat literal requires ExactBigNat or CheckedInt64NonNeg mode")
+            return
+        }
+        st.uses_nat = true
+    } else if tag == TAG_APP {
+        scan_expr_body(ks, ExprId.from(ks.exprs.field_a(e)), opts, wrapping { depth + 1 }, st)
+        scan_expr_body(ks, ExprId.from(ks.exprs.field_b(e)), opts, wrapping { depth + 1 }, st)
+    } else if tag == TAG_LAM {
+        scan_expr_body(ks, ExprId.from(ks.exprs.field_b(e)), opts, wrapping { depth + 1 }, st)
+    } else if tag == TAG_LET {
+        let ldom = ExprId.from(ks.exprs.field_a(e))
+        if !exec_expr_is_prop_type(ks, ldom, [], 0) && ks.exprs.tag_code(ldom) != TAG_SORT {
+            scan_expr_body(ks, ExprId.from(ks.exprs.field_b(e)), opts, wrapping { depth + 1 }, st)
+        }
+        scan_expr_body(ks, ExprId.from(ks.exprs.field_c(e)), opts, wrapping { depth + 1 }, st)
+    } else if tag == TAG_PROJ {
+        scan_expr_body(ks, ExprId.from(ks.exprs.field_a(e)), opts, wrapping { depth + 1 }, st)
+    } else if tag == TAG_FVAR {
+        st.fail(ReasonUnsupportedTerm, "free variable in closed definition body")
+    }
+}
+
+// =========================================================================
+// 6. Top-Level Fragment Classifier (`ExecClassifier`)
+// =========================================================================
+
+pub record ClassificationReport {
+    pub decls     List[ClassifiedDecl]
+    pub adt_decls List[Int]
+    pub thm_decls List[Int]
+}
+
+impl ClassificationReport {
+    pub pure fn find_by_lean_name(self, lean_name Text) Option[ClassifiedDecl] {
+        var i = 0
+        while i < self.decls.len() {
+            if self.decls[i].lean_name == lean_name {
+                return Some(self.decls[i])
+            }
+            i = wrapping { i + 1 }
+        }
+        None
+    }
+}
+
+pub record ExecClassifier {
+    pub opts ExecOptions
+}
+
+impl ExecClassifier {
+    pub pure fn new(opts ExecOptions) ExecClassifier {
+        ExecClassifier { opts }
+    }
+
+    pub pure fn classify_one_def(
+        self,
+        inout ks KernelState,
+        didx Int,
+        taut_name Text,
+    ) ClassifiedDecl {
+        let decl = ks.env.get_decl(didx)
+        let lnm = ks.names.format(decl.name)
+        let bsha = compute_decl_body_sha256(ks, decl)
+        let axs = match ks.audit_axioms([lnm]) {
+            Ok(rep) => if rep.per_root.len() > 0 { rep.per_root[0].axioms } else { [] }
+            Err(_) => ["<axiom-audit-error>"]
+        }
+        if decl.is_unsafe || decl.safety != SafetySafe {
+            return ClassifiedDecl {
+                decl_idx = didx,
+                lean_name = lnm,
+                taut_name,
+                support = ExecUnsupported,
+                reason = ReasonUnsafeOrPartial,
+                detail = "definition `" ++ lnm ++ "` is unsafe or partial",
+                lean_body_sha256 = bsha,
+                primitives_used = [],
+                axioms_used = axs,
+                uses_nat = false,
+                uses_machine_int = false,
+            }
+        }
+        if decl.hint_kind == HintOpaque || exec_is_forbidden_extern_name(lnm) {
+            return ClassifiedDecl {
+                decl_idx = didx,
+                lean_name = lnm,
+                taut_name,
+                support = ExecUnsupported,
+                reason = ReasonOpaqueOrExtern,
+                detail = "definition `" ++ lnm ++ "` is opaque, extern, or implemented_by",
+                lean_body_sha256 = bsha,
+                primitives_used = [],
+                axioms_used = axs,
+                uses_nat = false,
+                uses_machine_int = false,
+            }
+        }
+        if axs.len() > 0 {
+            var has_custom = false
+            var ai = 0
+            while ai < axs.len() {
+                if !is_std_lean_axiom(axs[ai]) { has_custom = true }
+                ai = wrapping { ai + 1 }
+            }
+            let r = if has_custom { ReasonCustomAxiom } else { ReasonClassicalAxiom }
+            return ClassifiedDecl {
+                decl_idx = didx,
+                lean_name = lnm,
+                taut_name,
+                support = ExecUnsupported,
+                reason = r,
+                detail = "definition `" ++ lnm ++ "` transitively depends on non-computational axiom `" ++ axs[0] ++ "`",
+                lean_body_sha256 = bsha,
+                primitives_used = [],
+                axioms_used = axs,
+                uses_nat = false,
+                uses_machine_int = false,
+            }
+        }
+        let sig_chk = check_def_signature(ks, decl.ty, self.opts)
+        if !sig_chk.ok {
+            return ClassifiedDecl {
+                decl_idx = didx,
+                lean_name = lnm,
+                taut_name,
+                support = ExecUnsupported,
+                reason = sig_chk.reason,
+                detail = "definition `" ++ lnm ++ "`: " ++ sig_chk.detail,
+                lean_body_sha256 = bsha,
+                primitives_used = [],
+                axioms_used = axs,
+                uses_nat = false,
+                uses_machine_int = false,
+            }
+        }
+        var st = BodyScanState.new(ks.env.decls.len())
+        st.visited_decls[didx] = 1u8
+        scan_expr_body(ks, decl.val, self.opts, 0, st)
+        if !st.ok {
+            return ClassifiedDecl {
+                decl_idx = didx,
+                lean_name = lnm,
+                taut_name,
+                support = ExecUnsupported,
+                reason = st.reason,
+                detail = "definition `" ++ lnm ++ "`: " ++ st.detail,
+                lean_body_sha256 = bsha,
+                primitives_used = [],
+                axioms_used = axs,
+                uses_nat = false,
+                uses_machine_int = false,
+            }
+        }
+        let sup = if st.is_struct_rec { ExecStructRec } else { ExecPureTotal }
+        ClassifiedDecl {
+            decl_idx = didx,
+            lean_name = lnm,
+            taut_name,
+            support = sup,
+            reason = ReasonNone,
+            detail = "",
+            lean_body_sha256 = bsha,
+            primitives_used = sort_dedup_pkg_texts(st.prims_used),
+            axioms_used = [],
+            uses_nat = sig_chk.uses_nat || st.uses_nat,
+            uses_machine_int = sig_chk.uses_machine_int || st.uses_machine_int,
+        }
+    }
+
+    pub pure fn classify_all(self, inout env VerifiedPkgEnv) ClassificationReport {
+        var decls List[ClassifiedDecl] = []
+        var adt_decls List[Int] = []
+        var thm_decls List[Int] = []
+        var i = 0
+        while i < env.ks.env.decls.len() {
+            let dk = env.ks.env.decl_kinds[i]
+            let decl = env.ks.env.get_decl(i)
+            let lnm = env.ks.names.format(decl.name)
+            if dk == DK_IND {
+                if is_exec_custom_inductive(env.ks, i) {
+                    adt_decls.push(i)
+                    decls.push(ClassifiedDecl {
+                            decl_idx = i,
+                            lean_name = lnm,
+                            taut_name = exec_sanitize_type_name(lnm),
+                            support = ExecAdtType,
+                            reason = ReasonNone,
+                            detail = "",
+                            lean_body_sha256 = compute_decl_body_sha256(env.ks, decl),
+                            primitives_used = [],
+                            axioms_used = [],
+                            uses_nat = false,
+                            uses_machine_int = false,
+                    })
+                }
+            } else if dk == DK_THM {
+                thm_decls.push(i)
+                decls.push(ClassifiedDecl {
+                        decl_idx = i,
+                        lean_name = lnm,
+                        taut_name = exec_sanitize_fn_name(lnm),
+                        support = ExecPropTheorem,
+                        reason = ReasonNonComputableProp,
+                        detail = "Prop theorem is never emitted as runtime fn; eligible as verified ensures contract only",
+                        lean_body_sha256 = compute_decl_body_sha256(env.ks, decl),
+                        primitives_used = [],
+                        axioms_used = [],
+                        uses_nat = false,
+                        uses_machine_int = false,
+                })
+            } else if dk == DK_DEF {
+                let cd = self.classify_one_def(env.ks, i, exec_sanitize_fn_name(lnm))
+                decls.push(cd)
+            } else if dk.match(DK_AXIOM | DK_OPAQUE | DK_QUOT) {
+                let r = if dk == DK_QUOT {
+                    ReasonQuotient
+                } else if dk == DK_OPAQUE {
+                    ReasonOpaqueOrExtern
+                } else if is_std_lean_axiom(lnm) {
+                    ReasonClassicalAxiom
+                } else {
+                    ReasonCustomAxiom
+                }
+                decls.push(ClassifiedDecl {
+                        decl_idx = i,
+                        lean_name = lnm,
+                        taut_name = exec_sanitize_fn_name(lnm),
+                        support = ExecUnsupported,
+                        reason = r,
+                        detail = "declaration `" ++ lnm ++ "` is non-computational (" ++ r.label() ++ ")",
+                        lean_body_sha256 = compute_decl_body_sha256(env.ks, decl),
+                        primitives_used = [],
+                        axioms_used = if dk == DK_AXIOM { [lnm] } else { [] },
+                        uses_nat = false,
+                        uses_machine_int = false,
+                })
+            }
+            i = wrapping { i + 1 }
+        }
+        ClassificationReport { decls, adt_decls, thm_decls }
+    }
+}
