@@ -609,6 +609,202 @@ theorem thm_isGeqFast_sound (depth : Nat) (l1 l2 : LvlExpr) (k2 : Nat)
         | param p =>
           have := hleaf l1 (.param p) (k2_0 + k2) h; omega
 
+-- =========================================================================
+-- 6. Kernel Arena / Mathlib Perf Optimization Soundness Invariants
+--    (`lean_kernel/kcache.taut`, `lean_kernel/expr.taut`,
+--     `lean_kernel/typecheck_iter.taut`, `lean_kernel/env.taut`)
+-- =========================================================================
+
+/-- Exact 31-bit non-negative pair packing used by `FastPairCache` (`(a <<< 32) ||| b`). -/
+def packPairU31 (a b : Nat) : Nat :=
+  a * 2^32 + b
+
+theorem thm_fast_pair_key_injective (a1 b1 a2 b2 : Nat)
+    (hb1 : b1 < 2^31) (hb2 : b2 < 2^31)
+    (heq : packPairU31 a1 b1 = packPairU31 a2 b2) :
+    a1 = a2 ∧ b1 = b2 := by
+  unfold packPairU31 at heq
+  omega
+
+/-- Packed 63-bit hash-consing slot word used by `ExprArena.alloc_packed`:
+    `((gen & 19b) << 44) | ((tag16) << 28) | (id & 28b)`. -/
+def packHcEntry (gen tag16 id28 : Nat) : Nat :=
+  (gen * 2^16 + tag16) * 2^28 + id28
+
+def hcEntryHi (entry : Nat) : Nat := entry / 2^28
+def hcEntryGen (entry : Nat) : Nat := entry / 2^44
+def hcEntryId (entry : Nat) : Nat := entry % 2^28
+
+theorem thm_hc_entry_fingerprint_sound (g1 t1 id1 g2 t2 id2 : Nat)
+    (ht1 : t1 < 2^16) (ht2 : t2 < 2^16)
+    (hid1 : id1 < 2^28) (hid2 : id2 < 2^28) :
+    (hcEntryHi (packHcEntry g1 t1 id1) = hcEntryHi (packHcEntry g2 t2 id2) → g1 = g2 ∧ t1 = t2) ∧
+    (hcEntryGen (packHcEntry g1 t1 id1) = g1) ∧
+    (hcEntryId (packHcEntry g1 t1 id1) = id1) := by
+  unfold packHcEntry hcEntryHi hcEntryGen hcEntryId
+  refine ⟨?_, ?_, ?_⟩ <;> omega
+
+/-- Abstract state of the monotonic `FVarId` allocator and active open-binder stack
+    (`LocalCtx` + `subst` in `lean_kernel/typecheck_iter.taut`). -/
+structure FVarStackState where
+  nextId : Nat
+  active : List Nat
+  history : Nat → Option (List Nat)
+
+/-- Soundness invariant: every allocated `FVarId < nextId`, every unallocated `id ≥ nextId`
+    has empty history, and every active stack prefix is permanently anchored by its top `FVarId`. -/
+def FVarStackInv (st : FVarStackState) : Prop :=
+  (∀ x, x ∈ st.active → x < st.nextId) ∧
+  (∀ id, id ≥ st.nextId → st.history id = none) ∧
+  (∀ top tail, st.active = top :: tail → st.history top = some (top :: tail))
+
+def FVarStackState.init : FVarStackState :=
+  { nextId := 0, active := [], history := fun _ => none }
+
+def FVarStackState.pushBinder (st : FVarStackState) : FVarStackState :=
+  let fv := st.nextId
+  let newActive := fv :: st.active
+  { nextId := fv + 1
+    active := newActive
+    history := fun k => if k = fv then some newActive else st.history k }
+
+def FVarStackState.popBinder (st : FVarStackState) : FVarStackState :=
+  match st.active with
+  | [] => st
+  | _ :: tail => { st with active := tail }
+
+theorem thm_fvar_stack_init_inv : FVarStackInv FVarStackState.init := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro x hx; cases hx
+  · intro _ _; rfl
+  · intro _ _ h; cases h
+
+theorem thm_fvar_stack_push_inv (st : FVarStackState) (h : FVarStackInv st) :
+    FVarStackInv st.pushBinder ∧
+    (∀ k v, st.history k = some v → st.pushBinder.history k = some v) := by
+  rcases h with ⟨hact, hnone, hhist⟩
+  refine ⟨⟨?_, ?_, ?_⟩, ?_⟩
+  · intro x hx
+    simp only [FVarStackState.pushBinder, List.mem_cons] at hx
+    rcases hx with rfl | hmem
+    · simp [FVarStackState.pushBinder]
+    · have := hact x hmem; simp [FVarStackState.pushBinder]; omega
+  · intro id hid
+    simp only [FVarStackState.pushBinder] at hid ⊢
+    have hne : id ≠ st.nextId := by omega
+    simp [hne, hnone id (by omega)]
+  · intro top tail heq
+    simp only [FVarStackState.pushBinder] at heq ⊢
+    injection heq with h1 h2
+    subst h1; subst h2
+    simp
+  · intro k v hkv
+    simp only [FVarStackState.pushBinder]
+    by_cases hkeq : k = st.nextId
+    · subst hkeq
+      have hcontra := hnone st.nextId (Nat.le_refl _)
+      rw [hcontra] at hkv
+      cases hkv
+    · simp [hkeq, hkv]
+
+/-- Unique Monotonic `FVarId` Stack Top Theorem: if two states along any push/pop trace share
+    the same top `FVarId`, their ENTIRE active `subst` stacks are identical (`zero cache poisoning`
+    for `open_check_cache`, `open_infer_cache`, and `open_inst_cache`). -/
+theorem thm_fvar_stack_top_injective
+    (s1 s2 : FVarStackState)
+    (hinv1 : FVarStackInv s1) (hinv2 : FVarStackInv s2)
+    (hmono : ∀ k v, s1.history k = some v → s2.history k = some v)
+    (top : Nat) (tail1 tail2 : List Nat)
+    (h1 : s1.active = top :: tail1) (h2 : s2.active = top :: tail2) :
+    s1.active = s2.active := by
+  have hrec1 : s1.history top = some (top :: tail1) := hinv1.2.2 top tail1 h1
+  have hrec2a : s2.history top = some (top :: tail1) := hmono top (top :: tail1) hrec1
+  have hrec2b : s2.history top = some (top :: tail2) := hinv2.2.2 top tail2 h2
+  rw [hrec2a] at hrec2b
+  injection hrec2b with heq
+  rw [h1, h2, heq]
+
+/-- Minimal De Bruijn expression fragment proving `lbr(e) ≤ subst.len` guarantees closed
+    materialization (`lbr(instRev e 0 subst) = 0`) in `infer_type_env_iter_k`. -/
+inductive DbExpr where
+  | bvar (idx : Nat)
+  | fvar (id : Nat)
+  | app (f a : DbExpr)
+  | lam (ty body : DbExpr)
+
+def DbExpr.lbr : DbExpr → Nat
+  | .bvar i => i + 1
+  | .fvar _ => 0
+  | .app f a => max f.lbr a.lbr
+  | .lam ty body => max ty.lbr (body.lbr - 1)
+
+def DbExpr.instRev (e : DbExpr) (offset : Nat) (subst : List DbExpr) : DbExpr :=
+  match e with
+  | .bvar idx =>
+    if idx < offset then
+      .bvar idx
+    else
+      let rel := idx - offset
+      if h : rel < subst.length then
+        subst[subst.length - 1 - rel]'(by omega)
+      else
+        .bvar (idx - subst.length)
+  | .fvar id => .fvar id
+  | .app f a => .app (f.instRev offset subst) (a.instRev offset subst)
+  | .lam ty body => .lam (ty.instRev offset subst) (body.instRev (offset + 1) subst)
+
+theorem thm_instRev_lbr_bound (e : DbExpr) (offset : Nat) (subst : List DbExpr)
+    (hclosed : ∀ v ∈ subst, v.lbr = 0)
+    (hlbr : e.lbr ≤ offset + subst.length) :
+    (e.instRev offset subst).lbr ≤ offset := by
+  induction e generalizing offset with
+  | fvar id =>
+    simp [DbExpr.instRev, DbExpr.lbr]
+  | bvar idx =>
+    simp only [DbExpr.lbr] at hlbr
+    unfold DbExpr.instRev
+    split
+    · rename_i hlt
+      simp only [DbExpr.lbr]
+      omega
+    · rename_i hge
+      have hrel : idx - offset < subst.length := by omega
+      simp only [hrel, ↓reduceDIte]
+      have hmem : subst[subst.length - 1 - (idx - offset)]'(by omega) ∈ subst :=
+        List.getElem_mem _
+      rw [hclosed _ hmem]
+      omega
+  | app f a ihf iha =>
+    simp only [DbExpr.lbr, Nat.max_le] at hlbr
+    simp only [DbExpr.instRev, DbExpr.lbr, Nat.max_le]
+    exact ⟨ihf offset hlbr.1, iha offset hlbr.2⟩
+  | lam ty body iht ihb =>
+    simp only [DbExpr.lbr, Nat.max_le] at hlbr
+    simp only [DbExpr.instRev, DbExpr.lbr, Nat.max_le]
+    refine ⟨iht offset hlbr.1, ?_⟩
+    have hb := ihb (offset + 1) (by omega)
+    omega
+
+theorem thm_materialize_closed_sound (e : DbExpr) (subst : List DbExpr)
+    (hclosed : ∀ v ∈ subst, v.lbr = 0)
+    (hlbr : e.lbr ≤ subst.length) :
+    (e.instRev 0 subst).lbr = 0 := by
+  have h := thm_instRev_lbr_bound e 0 subst hclosed (by omega)
+  omega
+
+/-- Transitive argument-discard soundness (`compute_def_discards_arity`): if `f` ignores all `m`
+    arguments and `g` forwards `m` computed subexpressions of its `k` arguments to `f`, then
+    `g` is constant in all `k` arguments. -/
+theorem thm_discard_chain_transitive_sound {α β : Type}
+    (m k : Nat)
+    (f : List α → β)
+    (argMap : List α → List α)
+    (hf : ∀ xs ys, xs.length = m → ys.length = m → f xs = f ys)
+    (hmap : ∀ xs, xs.length = k → (argMap xs).length = m) :
+    ∀ xs ys, xs.length = k → ys.length = k → f (argMap xs) = f (argMap ys) := by
+  intro xs ys hxs hys
+  exact hf (argMap xs) (argMap ys) (hmap xs hxs) (hmap ys hys)
+
 end ArenaKernelSoundness
 
 -- Axiom audit (strictly standard Lean axioms only, 0 sorry):
@@ -634,3 +830,11 @@ end ArenaKernelSoundness
 #print axioms ArenaKernelSoundness.thm_imax_dist_max_left
 #print axioms ArenaKernelSoundness.thm_imax_case_split_sound_complete
 #print axioms ArenaKernelSoundness.thm_isGeqFast_sound
+#print axioms ArenaKernelSoundness.thm_fast_pair_key_injective
+#print axioms ArenaKernelSoundness.thm_hc_entry_fingerprint_sound
+#print axioms ArenaKernelSoundness.thm_fvar_stack_init_inv
+#print axioms ArenaKernelSoundness.thm_fvar_stack_push_inv
+#print axioms ArenaKernelSoundness.thm_fvar_stack_top_injective
+#print axioms ArenaKernelSoundness.thm_instRev_lbr_bound
+#print axioms ArenaKernelSoundness.thm_materialize_closed_sound
+#print axioms ArenaKernelSoundness.thm_discard_chain_transitive_sound

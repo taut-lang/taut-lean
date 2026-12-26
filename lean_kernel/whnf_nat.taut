@@ -88,6 +88,69 @@ impl KernelState {
         self.exprs.mk_app(ctor_c, acc)
     }
 
+    /// Bounded-step `expr_to_bignat` used by speculative `peel_nat_offset`: stops cleanly
+    /// returning `Ok(None)` if reduction exceeds `step_budget` so expensive closed `Nat`
+    /// terms (e.g. `g 19 0` in `unfold-before-literal-fallback`) are never eagerly evaluated.
+    pure fn expr_to_bignat_bounded(
+        inout self,
+        e0 ExprId,
+        step_budget Int,
+    ) Result[Option[BigNat], KernelError] {
+        var cur = e0
+        var succs = 0
+        while succs >= 0 && succs < 64 {
+            let w_opt = self.whnf_bounded_k(cur, step_budget)
+            let w = match w_opt {
+                Some(v) => from_kexpr(v)
+                None => {
+                    if self.has_err {
+                        return Err(self.take_err())
+                    }
+                    return Ok(None)
+                }
+            }
+            let wt = self.exprs.tag_code(w)
+            if wt == TAG_NAT_VAL {
+                var v = self.exprs.nat_val(w)
+                if succs > 0 {
+                    v = v.add(BigNat.from_int(succs))
+                }
+                return Ok(Some(v))
+            }
+            if wt == TAG_CONST && NameId.from(self.exprs.field_a(w)) == self.wk.nat_zero {
+                return Ok(Some(BigNat.from_int(succs)))
+            }
+            if wt == TAG_APP {
+                let f = ExprId.from(self.exprs.field_a(w))
+                if self.exprs.tag_code(f) == TAG_CONST && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ {
+                    cur = ExprId.from(self.exprs.field_b(w))
+                    succs = wrapping { succs + 1 }
+                    continue
+                }
+            }
+            return Ok(None)
+        }
+        Ok(None)
+    }
+
+    /// Evaluates a verified Nat-valued binary arithmetic primitive directly to a raw `BigNat`
+    /// without allocating an `ExprId` or retaining huge intermediate limbs in `ExprArena.ext_nats`.
+    pure fn eval_nat_prim_direct_bignat(self, nm NameId, a BigNat, b BigNat) Option[BigNat] {
+        if nm == self.wk.nat_add { return Some(a.add(b)) }
+        if nm == self.wk.nat_sub { return Some(a.sub(b)) }
+        if nm == self.wk.nat_mul { return Some(a.mul(b)) }
+        if nm == self.wk.nat_div { return Some(a.div_val(b)) }
+        if nm == self.wk.nat_mod { return Some(a.mod_val(b)) }
+        if nm == self.wk.nat_gcd { return Some(a.gcd(b)) }
+        if nm == self.wk.nat_land { return Some(a.bit_and(b)) }
+        if nm == self.wk.nat_lor { return Some(a.bit_or(b)) }
+        if nm == self.wk.nat_xor { return Some(a.bit_xor(b)) }
+        if nm == self.wk.nat_shr { return Some(a.shift_right(b)) }
+        if nm == self.wk.nat_pow { return a.pow(b) }
+        if nm == self.wk.nat_shl { return a.shift_left(b) }
+        None
+    }
+
     pure fn expr_to_bignat(inout self, e0 ExprId) Result[Option[BigNat], KernelError] {
         var cur = e0
         var succs = 0
@@ -358,7 +421,9 @@ impl KernelState {
             }
         }
         if t == TAG_APP {
-            let h = self.exprs.app_head(e)
+            let fn0 = ExprId.from(self.exprs.field_a(e))
+            let fnt = self.exprs.tag_code(fn0)
+            let h = if fnt != TAG_APP { fn0 } else { self.exprs.app_head(fn0) }
             let ht = self.exprs.tag_code(h)
             if ht == TAG_CONST {
                 let nm = NameId.from(self.exprs.field_a(h))
@@ -384,8 +449,77 @@ impl KernelState {
         None
     }
 
-    /// Zero-allocation fast-path `whnf_core` prefix: resolves flat `LetE`, beta, and
-    /// already-irreducible `App`/`Proj` without allocating CEK trampoline lists.
+    /// Batches consecutive `LetE` and `App(Lam, arg)` redexes (`beta-ladder`) into a single
+    /// `instantiate_rev` pass so an N-deep beta/let ladder executes in O(N) instead of O(N²).
+    pure fn reduce_beta_let_ladder(inout self, e0 ExprId) ExprId {
+        let t0 = self.exprs.tag_code(e0)
+        // Fast single-step path (no list allocation when not a nested ladder).
+        if t0 == TAG_LET {
+            let b0 = ExprId.from(self.exprs.field_c(e0))
+            let bt0 = self.exprs.tag_code(b0)
+            let is_ladder = bt0 == TAG_LET
+                || (bt0 == TAG_APP && self.exprs.tag_code(ExprId.from(self.exprs.field_a(b0))) == TAG_LAM)
+            if !is_ladder {
+                return self.expr_inst1(b0, ExprId.from(self.exprs.field_b(e0)))
+            }
+        } else if t0 == TAG_APP {
+            let f0 = ExprId.from(self.exprs.field_a(e0))
+            if self.exprs.tag_code(f0) == TAG_LAM {
+                let b0 = ExprId.from(self.exprs.field_b(f0))
+                let bt0 = self.exprs.tag_code(b0)
+                let is_ladder = bt0 == TAG_LET
+                    || (bt0 == TAG_APP && self.exprs.tag_code(ExprId.from(self.exprs.field_a(b0))) == TAG_LAM)
+                if !is_ladder {
+                    return self.expr_inst1(b0, ExprId.from(self.exprs.field_b(e0)))
+                }
+            }
+        }
+        var subst List[ExprId] = []
+        var cur = e0
+        while true {
+            let t = self.exprs.tag_code(cur)
+            if t == TAG_LET {
+                let v0 = ExprId.from(self.exprs.field_b(cur))
+                if self.exprs.lbr(v0) > subst.len() {
+                    break
+                }
+                let v = if subst.len() > 0 && self.exprs.has_loose_bvars(v0) {
+                    self.expr_inst_rev(v0, subst)
+                } else {
+                    v0
+                }
+                subst.push(v)
+                cur = ExprId.from(self.exprs.field_c(cur))
+                continue
+            }
+            if t == TAG_APP {
+                let f = ExprId.from(self.exprs.field_a(cur))
+                if self.exprs.tag_code(f) == TAG_LAM {
+                    let a0 = ExprId.from(self.exprs.field_b(cur))
+                    if self.exprs.lbr(a0) > subst.len() {
+                        break
+                    }
+                    let a = if subst.len() > 0 && self.exprs.has_loose_bvars(a0) {
+                        self.expr_inst_rev(a0, subst)
+                    } else {
+                        a0
+                    }
+                    subst.push(a)
+                    cur = ExprId.from(self.exprs.field_b(f))
+                    continue
+                }
+            }
+            break
+        }
+        if subst.len() == 0 {
+            e0
+        } else {
+            self.expr_inst_rev(cur, subst)
+        }
+    }
+
+    /// Zero-allocation fast-path `whnf_core` prefix: resolves flat `LetE`, beta/let ladders,
+    /// and already-irreducible `App`/`Proj` without allocating CEK trampoline lists.
     /// Returns `Some(res)` when finished, or `None` to fall back to `whnf_machine_k`.
     pure fn whnf_core_fast_try(inout self, e0 ExprId, lazy_proj Bool) Option[KExprId] {
         var cur = e0
@@ -393,38 +527,48 @@ impl KernelState {
         while fsteps < 64 {
             let t = self.exprs.tag_code(cur)
             if t == TAG_LET {
-                cur = self.expr_inst1(ExprId.from(self.exprs.field_c(cur)), ExprId.from(self.exprs.field_b(cur)))
+                cur = self.reduce_beta_let_ladder(cur)
                 fsteps = wrapping { fsteps + 1 }
                 continue
             }
             if t == TAG_APP {
-                let h0 = self.exprs.app_head(cur)
+                let fn0 = ExprId.from(self.exprs.field_a(cur))
+                let fnt = self.exprs.tag_code(fn0)
+                if fnt == TAG_LAM {
+                    cur = self.reduce_beta_let_ladder(cur)
+                    fsteps = wrapping { fsteps + 1 }
+                    continue
+                }
+                let h0 = if fnt != TAG_APP { fn0 } else { self.exprs.app_head(fn0) }
                 let ht = self.exprs.tag_code(h0)
                 if ht == TAG_CONST {
                     let nm = NameId.from(self.exprs.field_a(h0))
                     let dk = self.env.lookup_kind_u8_lim(nm, self.env_visible_limit)
                     if dk != DK_REC && dk != DK_QUOT {
-                        if !lazy_proj && cur != e0 {
-                            self.whnf_core_cache_set(e0.raw(), cur.raw())
+                        if cur != e0 {
+                            if lazy_proj {
+                                self.whnf_lazy_cache_set(e0.raw(), cur.raw())
+                            } else {
+                                self.whnf_core_cache_set(e0.raw(), cur.raw())
+                            }
                         }
                         return Some(to_kexpr(cur))
                     }
                     return None
                 }
                 if ht == TAG_LAM {
-                    if ExprId.from(self.exprs.field_a(cur)) == h0 {
-                        cur = self.expr_inst1(ExprId.from(self.exprs.field_b(h0)), ExprId.from(self.exprs.field_b(cur)))
-                        fsteps = wrapping { fsteps + 1 }
-                        continue
-                    }
                     let args = self.exprs.unwind_app_args(cur)
                     cur = self.apply_beta_or_apps(h0, args)
                     fsteps = wrapping { fsteps + 1 }
                     continue
                 }
                 if ht != TAG_LET && ht != TAG_PROJ {
-                    if !lazy_proj && cur != e0 {
-                        self.whnf_core_cache_set(e0.raw(), cur.raw())
+                    if cur != e0 {
+                        if lazy_proj {
+                            self.whnf_lazy_cache_set(e0.raw(), cur.raw())
+                        } else {
+                            self.whnf_core_cache_set(e0.raw(), cur.raw())
+                        }
                     }
                     return Some(to_kexpr(cur))
                 }
@@ -440,8 +584,12 @@ impl KernelState {
                 }
                 return None
             }
-            if !lazy_proj && cur != e0 {
-                self.whnf_core_cache_set(e0.raw(), cur.raw())
+            if cur != e0 {
+                if lazy_proj {
+                    self.whnf_lazy_cache_set(e0.raw(), cur.raw())
+                } else {
+                    self.whnf_core_cache_set(e0.raw(), cur.raw())
+                }
             }
             return Some(to_kexpr(cur))
         }

@@ -50,6 +50,9 @@ pub const FLAG_HAS_MVAR_I   Int = 32
 const FLAG_PROPAGATE_MASK   Int = 35
 const EXPR_MASK_U32         Int = 4294967295
 const EXPR_MASK_GEN         Int = 2147483647
+const HC_ID_MASK            Int = 268435455
+const HC_HI_MASK            Int = -268435456
+const HC_MAX_GEN            Int = 524287
 
 /// Materialized expression node view (allocated only when `ExprArena.node` is called).
 pub record ExprNode {
@@ -143,7 +146,7 @@ pub record ExprArena {
     split_nats     Int
     split_strs     Int
     split_bytes    Int
-    /// Packed 1-word hash-cons table: `((gen & u32) << 32) | (node_id & u32)`.
+    /// Packed 1-word hash-cons table: `((gen & 19b) << 44) | ((tag16) << 28) | (node_id & 28b)`.
     hc_table       List[Int]
     hc_mask        Int
     hc_gen         Int
@@ -153,11 +156,12 @@ pub record ExprArena {
     memo_mask      Int
     memo_gen       Int
     memo_count     Int
+    memo_work      Int
 }
 
 impl ExprArena {
     pub pure fn new() ExprArena {
-        let hc_cap = 65536
+        let hc_cap = 131072
         let m_cap = 4096
         ExprArena {
             nodes_raw = [],
@@ -192,6 +196,7 @@ impl ExprArena {
             memo_mask = wrapping { m_cap - 1 },
             memo_gen = 1,
             memo_count = 0,
+            memo_work = 0,
         }
     }
 
@@ -455,7 +460,7 @@ impl ExprArena {
             self.ext_bytes.clear()
         }
         self.hc_gen = wrapping { self.hc_gen + 1 }
-        if self.hc_gen <= 0 || self.hc_gen >= EXPR_MASK_GEN {
+        if self.hc_gen <= 0 || self.hc_gen >= HC_MAX_GEN {
             let n = self.hc_table.len()
             var i = 0
             while i < n {
@@ -556,63 +561,92 @@ impl ExprArena {
         }
     }
 
+    pure fn hc_node_eq(self, c Int, m Int, p Int, q Int, h Int) Bool {
+        let sp = self.split_nodes
+        if c < sp {
+            let cb = wrapping { c << 2 }
+            self.nodes_raw[wrapping { cb + 3 }] == h && self.nodes_raw[cb] == m
+                && self.nodes_raw[wrapping { cb + 1 }] == p && self.nodes_raw[wrapping { cb + 2 }] == q
+        } else {
+            let cb = wrapping { (c - sp) << 2 }
+            self.ext_raw[wrapping { cb + 3 }] == h && self.ext_raw[cb] == m
+                && self.ext_raw[wrapping { cb + 1 }] == p && self.ext_raw[wrapping { cb + 2 }] == q
+        }
+    }
+
     pure fn alloc_packed(inout self, m Int, p Int, q Int, h Int) ExprId {
         if self.hc_enabled {
-            let mask = self.hc_mask
             let gen = self.hc_gen
-            let s0 = h & mask
+            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            // 4-way same-cache-line bucket (4 * 8B = 32B) with 16-bit hash fingerprint:
+            // rejects 99.9985% of collisions without touching `nodes_raw`/`ext_raw`.
+            let bmask = wrapping { self.hc_mask - 3 }
+            let s0 = (h ^ (h >> 17)) & bmask
             let cur_n = self.num_nodes
             let e0 = self.hc_table[s0]
-            if ((e0 >> 32) & EXPR_MASK_U32) != gen {
+            if (e0 >> 44) != gen {
                 let id = self.push_node(m, p, q, h)
-                self.hc_table[s0] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+                if id <= HC_ID_MASK {
+                    self.hc_table[s0] = wrapping { want_hi | id }
+                }
                 return ExprId.from(id)
             }
-            let c0 = e0 & EXPR_MASK_U32
-            if c0 < cur_n {
-                if c0 < self.split_nodes {
-                    let cb = wrapping { c0 << 2 }
-                    if self.nodes_raw[wrapping { cb + 3 }] == h && self.nodes_raw[cb] == m
-                        && self.nodes_raw[wrapping { cb + 1 }] == p && self.nodes_raw[wrapping { cb + 2 }] == q
-                    {
-                        return ExprId.from(c0)
-                    }
-                } else {
-                    let cb = wrapping { (c0 - self.split_nodes) << 2 }
-                    if self.ext_raw[wrapping { cb + 3 }] == h && self.ext_raw[cb] == m
-                        && self.ext_raw[wrapping { cb + 1 }] == p && self.ext_raw[wrapping { cb + 2 }] == q
-                    {
-                        return ExprId.from(c0)
-                    }
+            if (e0 & HC_HI_MASK) == want_hi {
+                let c0 = e0 & HC_ID_MASK
+                if c0 < cur_n && self.hc_node_eq(c0, m, p, q, h) {
+                    return ExprId.from(c0)
                 }
             }
-            let s1 = wrapping { s0 + 1 } & mask
+            let s1 = wrapping { s0 + 1 }
             let e1 = self.hc_table[s1]
-            if ((e1 >> 32) & EXPR_MASK_U32) != gen {
+            if (e1 >> 44) != gen {
                 let id = self.push_node(m, p, q, h)
-                self.hc_table[s1] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+                if id <= HC_ID_MASK {
+                    self.hc_table[s1] = wrapping { want_hi | id }
+                }
                 return ExprId.from(id)
             }
-            let c1 = e1 & EXPR_MASK_U32
-            if c1 < cur_n {
-                if c1 < self.split_nodes {
-                    let cb = wrapping { c1 << 2 }
-                    if self.nodes_raw[wrapping { cb + 3 }] == h && self.nodes_raw[cb] == m
-                        && self.nodes_raw[wrapping { cb + 1 }] == p && self.nodes_raw[wrapping { cb + 2 }] == q
-                    {
-                        return ExprId.from(c1)
-                    }
-                } else {
-                    let cb = wrapping { (c1 - self.split_nodes) << 2 }
-                    if self.ext_raw[wrapping { cb + 3 }] == h && self.ext_raw[cb] == m
-                        && self.ext_raw[wrapping { cb + 1 }] == p && self.ext_raw[wrapping { cb + 2 }] == q
-                    {
-                        return ExprId.from(c1)
-                    }
+            if (e1 & HC_HI_MASK) == want_hi {
+                let c1 = e1 & HC_ID_MASK
+                if c1 < cur_n && self.hc_node_eq(c1, m, p, q, h) {
+                    return ExprId.from(c1)
+                }
+            }
+            let s2 = wrapping { s0 + 2 }
+            let e2 = self.hc_table[s2]
+            if (e2 >> 44) != gen {
+                let id = self.push_node(m, p, q, h)
+                if id <= HC_ID_MASK {
+                    self.hc_table[s2] = wrapping { want_hi | id }
+                }
+                return ExprId.from(id)
+            }
+            if (e2 & HC_HI_MASK) == want_hi {
+                let c2 = e2 & HC_ID_MASK
+                if c2 < cur_n && self.hc_node_eq(c2, m, p, q, h) {
+                    return ExprId.from(c2)
+                }
+            }
+            let s3 = wrapping { s0 + 3 }
+            let e3 = self.hc_table[s3]
+            if (e3 >> 44) != gen {
+                let id = self.push_node(m, p, q, h)
+                if id <= HC_ID_MASK {
+                    self.hc_table[s3] = wrapping { want_hi | id }
+                }
+                return ExprId.from(id)
+            }
+            if (e3 & HC_HI_MASK) == want_hi {
+                let c3 = e3 & HC_ID_MASK
+                if c3 < cur_n && self.hc_node_eq(c3, m, p, q, h) {
+                    return ExprId.from(c3)
                 }
             }
             let id = self.push_node(m, p, q, h)
-            self.hc_table[s0] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            if id <= HC_ID_MASK {
+                let vic = wrapping { s0 + (h & 3) }
+                self.hc_table[vic] = wrapping { want_hi | id }
+            }
             return ExprId.from(id)
         }
         ExprId.from(self.push_node(m, p, q, h))
@@ -658,24 +692,27 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let base_slot = h & mask
+            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let base_slot = (h ^ (h >> 17)) & mask
             let cur_n = self.num_nodes
             var probe = 0
             while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
                 let entry = self.hc_table[slot]
-                if ((entry >> 32) & EXPR_MASK_U32) != gen {
+                if (entry >> 44) != gen {
                     break
                 }
-                let cand = entry & EXPR_MASK_U32
-                if cand < cur_n && self.raw_at(cand, 3) == h
-                    && (self.raw_at(cand, 0) & 255) == TAG_CONST
-                    && (self.raw_at(cand, 1) & EXPR_MASK_U32) == nr
-                    && (self.raw_at(cand, 2) & EXPR_MASK_U32) == 1
-                {
-                    let off0 = (self.raw_at(cand, 1) >> 32) & EXPR_MASK_U32
-                    if self.lv_at(off0) == u0 {
-                        return ExprId.from(cand)
+                if (entry & HC_HI_MASK) == want_hi {
+                    let cand = entry & HC_ID_MASK
+                    if cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_CONST
+                        && (self.raw_at(cand, 1) & EXPR_MASK_U32) == nr
+                        && (self.raw_at(cand, 2) & EXPR_MASK_U32) == 1
+                    {
+                        let off0 = (self.raw_at(cand, 1) >> 32) & EXPR_MASK_U32
+                        if self.lv_at(off0) == u0 {
+                            return ExprId.from(cand)
+                        }
                     }
                 }
                 probe = wrapping { probe + 1 }
@@ -683,8 +720,10 @@ impl ExprArena {
             let off = self.num_lvs
             self.push_lv(u0)
             let id = self.push_node(m, pack_pair(nr, off), pack_pair(1, 0), h)
-            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
-            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            if id <= HC_ID_MASK {
+                let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                self.hc_table[slot] = wrapping { want_hi | id }
+            }
             return ExprId.from(id)
         }
         let off = self.num_lvs
@@ -716,33 +755,36 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let base_slot = h & mask
+            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let base_slot = (h ^ (h >> 17)) & mask
             let cur_n = self.num_nodes
             var probe = 0
             while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
                 let entry = self.hc_table[slot]
-                if ((entry >> 32) & EXPR_MASK_U32) != gen {
+                if (entry >> 44) != gen {
                     break
                 }
-                let cand = entry & EXPR_MASK_U32
-                if cand < cur_n && self.raw_at(cand, 3) == h
-                    && (self.raw_at(cand, 0) & 255) == TAG_CONST
-                    && (self.raw_at(cand, 1) & EXPR_MASK_U32) == nr
-                    && (self.raw_at(cand, 2) & EXPR_MASK_U32) == n
-                {
-                    let off0 = (self.raw_at(cand, 1) >> 32) & EXPR_MASK_U32
-                    var eq = true
-                    var k = 0
-                    while k < n {
-                        if self.lv_at(wrapping { off0 + k }) != us[k] {
-                            eq = false
-                            break
+                if (entry & HC_HI_MASK) == want_hi {
+                    let cand = entry & HC_ID_MASK
+                    if cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_CONST
+                        && (self.raw_at(cand, 1) & EXPR_MASK_U32) == nr
+                        && (self.raw_at(cand, 2) & EXPR_MASK_U32) == n
+                    {
+                        let off0 = (self.raw_at(cand, 1) >> 32) & EXPR_MASK_U32
+                        var eq = true
+                        var k = 0
+                        while k < n {
+                            if self.lv_at(wrapping { off0 + k }) != us[k] {
+                                eq = false
+                                break
+                            }
+                            k = wrapping { k + 1 }
                         }
-                        k = wrapping { k + 1 }
-                    }
-                    if eq {
-                        return ExprId.from(cand)
+                        if eq {
+                            return ExprId.from(cand)
+                        }
                     }
                 }
                 probe = wrapping { probe + 1 }
@@ -754,8 +796,10 @@ impl ExprArena {
                 i = wrapping { i + 1 }
             }
             let id = self.push_node(m, pack_pair(nr, off), pack_pair(n, 0), h)
-            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
-            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            if id <= HC_ID_MASK {
+                let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                self.hc_table[slot] = wrapping { want_hi | id }
+            }
             return ExprId.from(id)
         }
         let off = self.num_lvs
@@ -771,10 +815,28 @@ impl ExprArena {
         let fi = func.raw()
         let ai = arg.raw()
         let sp = self.split_nodes
-        let mf = if fi < sp { self.nodes_raw[wrapping { fi << 2 }] } else { self.ext_raw[wrapping { (fi - sp) << 2 }] }
-        let hf = if fi < sp { self.nodes_raw[wrapping { (fi << 2) + 3 }] } else { self.ext_raw[wrapping { ((fi - sp) << 2) + 3 }] }
-        let ma = if ai < sp { self.nodes_raw[wrapping { ai << 2 }] } else { self.ext_raw[wrapping { (ai - sp) << 2 }] }
-        let ha = if ai < sp { self.nodes_raw[wrapping { (ai << 2) + 3 }] } else { self.ext_raw[wrapping { ((ai - sp) << 2) + 3 }] }
+        var mf = 0
+        var hf = 0
+        if fi < sp {
+            let fb = wrapping { fi << 2 }
+            mf = self.nodes_raw[fb]
+            hf = self.nodes_raw[wrapping { fb + 3 }]
+        } else {
+            let fb = wrapping { (fi - sp) << 2 }
+            mf = self.ext_raw[fb]
+            hf = self.ext_raw[wrapping { fb + 3 }]
+        }
+        var ma = 0
+        var ha = 0
+        if ai < sp {
+            let ab = wrapping { ai << 2 }
+            ma = self.nodes_raw[ab]
+            ha = self.nodes_raw[wrapping { ab + 3 }]
+        } else {
+            let ab = wrapping { (ai - sp) << 2 }
+            ma = self.ext_raw[ab]
+            ha = self.ext_raw[wrapping { ab + 3 }]
+        }
         let fl = ((mf | ma) >> 8) & FLAG_PROPAGATE_MASK
         let lbr = max_int((mf >> 16) & EXPR_MASK_U32, (ma >> 16) & EXPR_MASK_U32)
         self.alloc_packed(pack_meta(TAG_APP, fl, lbr), pack_pair(fi, ai), 0, hash_expr3(TAG_APP, hf, ha))
@@ -862,28 +924,33 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let base_slot = h & mask
+            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let base_slot = (h ^ (h >> 17)) & mask
             let cur_n = self.num_nodes
             var probe = 0
             while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
                 let entry = self.hc_table[slot]
-                if ((entry >> 32) & EXPR_MASK_U32) != gen {
+                if (entry >> 44) != gen {
                     break
                 }
-                let cand = entry & EXPR_MASK_U32
-                if cand < cur_n && self.raw_at(cand, 3) == h
-                    && (self.raw_at(cand, 0) & 255) == TAG_NAT_VAL
-                    && self.nat_at(self.raw_at(cand, 1) & EXPR_MASK_U32).eq(v)
-                {
-                    return ExprId.from(cand)
+                if (entry & HC_HI_MASK) == want_hi {
+                    let cand = entry & HC_ID_MASK
+                    if cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_NAT_VAL
+                        && self.nat_at(self.raw_at(cand, 1) & EXPR_MASK_U32).eq(v)
+                    {
+                        return ExprId.from(cand)
+                    }
                 }
                 probe = wrapping { probe + 1 }
             }
             let pid = self.push_nat(v)
             let id = self.push_node(m, pack_pair(pid, 0), 0, h)
-            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
-            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            if id <= HC_ID_MASK {
+                let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                self.hc_table[slot] = wrapping { want_hi | id }
+            }
             return ExprId.from(id)
         }
         let pid = self.push_nat(v)
@@ -902,28 +969,33 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let base_slot = h & mask
+            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let base_slot = (h ^ (h >> 17)) & mask
             let cur_n = self.num_nodes
             var probe = 0
             while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
                 let entry = self.hc_table[slot]
-                if ((entry >> 32) & EXPR_MASK_U32) != gen {
+                if (entry >> 44) != gen {
                     break
                 }
-                let cand = entry & EXPR_MASK_U32
-                if cand < cur_n && self.raw_at(cand, 3) == h
-                    && (self.raw_at(cand, 0) & 255) == TAG_STR_VAL
-                    && self.str_at(self.raw_at(cand, 1) & EXPR_MASK_U32) == s
-                {
-                    return ExprId.from(cand)
+                if (entry & HC_HI_MASK) == want_hi {
+                    let cand = entry & HC_ID_MASK
+                    if cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_STR_VAL
+                        && self.str_at(self.raw_at(cand, 1) & EXPR_MASK_U32) == s
+                    {
+                        return ExprId.from(cand)
+                    }
                 }
                 probe = wrapping { probe + 1 }
             }
             let pid = self.push_str(s)
             let id = self.push_node(m, pack_pair(pid, 0), 0, h)
-            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
-            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            if id <= HC_ID_MASK {
+                let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                self.hc_table[slot] = wrapping { want_hi | id }
+            }
             return ExprId.from(id)
         }
         let pid = self.push_str(s)
@@ -962,28 +1034,33 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let base_slot = h & mask
+            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let base_slot = (h ^ (h >> 17)) & mask
             let cur_n = self.num_nodes
             var probe = 0
             while probe < 2 {
                 let slot = wrapping { base_slot + probe } & mask
                 let entry = self.hc_table[slot]
-                if ((entry >> 32) & EXPR_MASK_U32) != gen {
+                if (entry >> 44) != gen {
                     break
                 }
-                let cand = entry & EXPR_MASK_U32
-                if cand < cur_n && self.raw_at(cand, 3) == h
-                    && (self.raw_at(cand, 0) & 255) == TAG_BYTE_ARRAY_VAL
-                    && ExprArena.bytes_eq(self.bytes_at(self.raw_at(cand, 1) & EXPR_MASK_U32), bs)
-                {
-                    return ExprId.from(cand)
+                if (entry & HC_HI_MASK) == want_hi {
+                    let cand = entry & HC_ID_MASK
+                    if cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_BYTE_ARRAY_VAL
+                        && ExprArena.bytes_eq(self.bytes_at(self.raw_at(cand, 1) & EXPR_MASK_U32), bs)
+                    {
+                        return ExprId.from(cand)
+                    }
                 }
                 probe = wrapping { probe + 1 }
             }
             let pid = self.push_bytes(bs)
             let id = self.push_node(m, pack_pair(pid, 0), 0, h)
-            let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
-            self.hc_table[slot] = wrapping { ((gen & EXPR_MASK_U32) << 32) | (id & EXPR_MASK_U32) }
+            if id <= HC_ID_MASK {
+                let slot = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                self.hc_table[slot] = wrapping { want_hi | id }
+            }
             return ExprId.from(id)
         }
         let pid = self.push_bytes(bs)

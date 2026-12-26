@@ -55,6 +55,7 @@ impl KernelState {
         }
     }
 
+    /// Closed-expression type inference (`subst = []`).
     pure fn infer_type_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
         self.sync_cache_epoch()
         if !self.expr_in_bounds_and_valid(e) {
@@ -72,7 +73,8 @@ impl KernelState {
             }
         }
         if self.infer_depth >= 16 {
-            return self.infer_type_iter_k(e, infer_only)
+            var empty_subst List[ExprId] = []
+            return self.infer_type_env_iter_k(e, empty_subst, infer_only)
         }
         self.infer_depth = wrapping { self.infer_depth + 1 }
         let res_opt = self.infer_type_uncached_k(e, infer_only)
@@ -83,6 +85,24 @@ impl KernelState {
             self.check_cache_set(e.raw(), res.raw())
         }
         Some(res)
+    }
+
+    /// Memoized open-term instantiation under `subst`, keyed collision-free by `(e.raw(), top_fv)`.
+    pure fn inst_under_subst_k(inout self, e ExprId, subst List[ExprId]) ExprId {
+        if subst.len() == 0 || !self.exprs.has_loose_bvars(e) {
+            return e
+        }
+        if self.exprs.lbr(e) > subst.len() {
+            return self.expr_inst_rev(e, subst)
+        }
+        let top_fv = self.exprs.field_a(subst[wrapping { subst.len() - 1 }])
+        let c = self.open_inst_cache.get(e.raw(), top_fv)
+        if c >= 0 {
+            return ExprId.from(c)
+        }
+        let res = self.expr_inst_rev(e, subst)
+        self.open_inst_cache_set(e.raw(), top_fv, res.raw())
+        res
     }
 
     pure fn infer_type_uncached_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
@@ -96,17 +116,17 @@ impl KernelState {
             if didx < 0 {
                 return self.fail_expr(UnknownConst, "unknown constant: " ++ self.names.format(nm))
             }
-            let decl = self.env.get_decl(didx)
             let lv_len = self.exprs.const_lv_len(e)
-            if lv_len != decl.level_params.len() {
+            if lv_len != self.env.decl_lparam_lens[didx] {
                 return self.fail_expr(
                     UniverseError,
                     "universe level arity mismatch for " ++ self.names.format(nm),
                 )
             }
             if lv_len == 0 {
-                return Some(to_kexpr(decl.ty))
+                return Some(to_kexpr(self.env.decl_tys[didx]))
             }
+            let decl = self.env.get_decl(didx)
             let lv_off = self.exprs.const_lv_off(e)
             if !infer_only {
                 var i = 0
@@ -131,13 +151,13 @@ impl KernelState {
             return self.fail_expr(UnknownFVar, "unknown local fvar " ++ text.from_int(idx))
         }
         if tag == TAG_LAM {
-            return self.infer_lam_k(e, infer_only)
+            return self.infer_lam_eager_k(e, infer_only)
         }
         if tag == TAG_FORALL {
-            return self.infer_forall_k(e, infer_only)
+            return self.infer_forall_eager_k(e, infer_only)
         }
         if tag == TAG_LET {
-            return self.infer_let_k(e, infer_only)
+            return self.infer_let_eager_k(e, infer_only)
         }
         if tag == TAG_SORT {
             let u = LevelId.from(self.exprs.field_a(e))
@@ -176,10 +196,13 @@ impl KernelState {
 
     @deny(wildcard_match)
     pure fn infer_app_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
-        // Zero-allocation fast path for single-argument application `App(head, arg)`
-        let fn0 = ExprId.from(self.exprs.field_a(e))
-        if self.exprs.tag_code(fn0) != TAG_APP {
-            let arg0 = ExprId.from(self.exprs.field_b(e))
+        // Zero-allocation fast paths for 1-argument `App(head, arg0)` and 2-argument
+        // `App(App(head, arg0), arg1)` applications (dominates `Init`/`Std`/`mathlib`).
+        let ab0 = self.exprs.ab_of(e)
+        let fn0 = ExprId.from(ab0 & 4294967295)
+        let fn0_tag = self.exprs.tag_code(fn0)
+        if fn0_tag != TAG_APP {
+            let arg0 = ExprId.from((ab0 >> 32) & 4294967295)
             var f_ty = from_kexpr(self.infer_type_k(fn0, infer_only) ?? return None)
             if self.exprs.tag_code(f_ty) != TAG_FORALL {
                 f_ty = from_kexpr(self.whnf_k(f_ty) ?? return None)
@@ -191,8 +214,9 @@ impl KernelState {
                     )
                 }
             }
+            let fab = self.exprs.ab_of(f_ty)
             if !infer_only {
-                let dom = ExprId.from(self.exprs.field_a(f_ty))
+                let dom = ExprId.from(fab & 4294967295)
                 let arg_ty = from_kexpr(self.infer_type_k(arg0, false) ?? return None)
                 match self.is_def_eq_k(arg_ty, dom) {
                     KTrue => {}
@@ -206,8 +230,80 @@ impl KernelState {
                     )
                 }
             }
-            let body = ExprId.from(self.exprs.field_b(f_ty))
+            let body = ExprId.from((fab >> 32) & 4294967295)
             return Some(to_kexpr(self.expr_inst1(body, arg0)))
+        }
+        let ab1 = self.exprs.ab_of(fn0)
+        let head1 = ExprId.from(ab1 & 4294967295)
+        if self.exprs.tag_code(head1) != TAG_APP {
+            let arg0 = ExprId.from((ab1 >> 32) & 4294967295)
+            let arg1 = ExprId.from((ab0 >> 32) & 4294967295)
+            var f_ty = from_kexpr(self.infer_type_k(head1, infer_only) ?? return None)
+            if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                f_ty = from_kexpr(self.whnf_k(f_ty) ?? return None)
+                if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                    return self.fail_expr(
+                        ExpectedForall,
+                        "application to non-function of type "
+                        ++ self.exprs.format_short(f_ty, self.names, self.levels, 0),
+                    )
+                }
+            }
+            let fab0 = self.exprs.ab_of(f_ty)
+            if !infer_only {
+                let dom0 = ExprId.from(fab0 & 4294967295)
+                let arg_ty0 = from_kexpr(self.infer_type_k(arg0, false) ?? return None)
+                match self.is_def_eq_k(arg_ty0, dom0) {
+                    KTrue => {}
+                    KErr => return None
+                    KFalse => return self.fail_expr(
+                        TypeMismatch,
+                        "application argument type mismatch: expected "
+                        ++ self.exprs.format_short(dom0, self.names, self.levels, 0)
+                        ++ ", got "
+                        ++ self.exprs.format_short(arg_ty0, self.names, self.levels, 0),
+                    )
+                }
+            }
+            var f_ty1 = ExprId.from((fab0 >> 32) & 4294967295)
+            var inst0_done = false
+            if self.exprs.tag_code(f_ty1) != TAG_FORALL {
+                f_ty1 = self.expr_inst1(f_ty1, arg0)
+                inst0_done = true
+                f_ty1 = from_kexpr(self.whnf_k(f_ty1) ?? return None)
+                if self.exprs.tag_code(f_ty1) != TAG_FORALL {
+                    return self.fail_expr(
+                        ExpectedForall,
+                        "application to non-function of type "
+                        ++ self.exprs.format_short(f_ty1, self.names, self.levels, 0),
+                    )
+                }
+            }
+            let fab1 = self.exprs.ab_of(f_ty1)
+            if !infer_only {
+                let dom1_raw = ExprId.from(fab1 & 4294967295)
+                let dom1 = if !inst0_done { self.expr_inst1(dom1_raw, arg0) } else { dom1_raw }
+                let arg_ty1 = from_kexpr(self.infer_type_k(arg1, false) ?? return None)
+                match self.is_def_eq_k(arg_ty1, dom1) {
+                    KTrue => {}
+                    KErr => return None
+                    KFalse => return self.fail_expr(
+                        TypeMismatch,
+                        "application argument type mismatch: expected "
+                        ++ self.exprs.format_short(dom1, self.names, self.levels, 0)
+                        ++ ", got "
+                        ++ self.exprs.format_short(arg_ty1, self.names, self.levels, 0),
+                    )
+                }
+            }
+            let body1 = ExprId.from((fab1 >> 32) & 4294967295)
+            if inst0_done {
+                return Some(to_kexpr(self.expr_inst1(body1, arg1)))
+            }
+            if !self.exprs.has_loose_bvars(body1) {
+                return Some(to_kexpr(body1))
+            }
+            return Some(to_kexpr(self.expr_inst_rev(body1, [arg0, arg1])))
         }
         let head = self.exprs.app_head(e)
         let args = self.exprs.unwind_app_args(e)
@@ -265,18 +361,17 @@ impl KernelState {
         }
     }
 
-    pure fn infer_lam_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
-        // Fast single-lambda path avoids 5 list allocations when body is not another `Lam`.
+    pure fn infer_lam_eager_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
+        let dom0 = ExprId.from(self.exprs.field_a(e))
         let body0 = ExprId.from(self.exprs.field_b(e))
         if self.exprs.tag_code(body0) != TAG_LAM {
-            let dom0 = ExprId.from(self.exprs.field_a(e))
             if !infer_only {
                 discard self.ensure_type_k(dom0, false) ?? return None
             }
             let fv = self.lctx_push_decl(dom0)
             let fv_e = self.expr_mk_fvar(fv)
-            let body = self.expr_inst1(body0, fv_e)
-            let body_ty = from_kexpr(self.infer_type_k(body, infer_only) ?? return None)
+            let body_inst = self.expr_inst1(body0, fv_e)
+            let body_ty = from_kexpr(self.infer_type_k(body_inst, infer_only) ?? return None)
             let abs = if self.exprs.has_fvar(body_ty) {
                 self.exprs.abstract_fvar1(body_ty, fv)
             } else {
@@ -293,88 +388,149 @@ impl KernelState {
                 ),
             )
         }
-        var cur = e
         var fvars List[FVarId] = []
-        var fvar_exprs List[ExprId] = []
-        var bnames List[NameId] = []
-        var btys List[ExprId] = []
-        var bbis List[BinderInfo] = []
+        var fv_exprs List[ExprId] = []
+        var names_l List[NameId] = []
+        var doms_l List[ExprId] = []
+        var bis_l List[BinderInfo] = []
+        var cur = e
         while self.exprs.tag_code(cur) == TAG_LAM {
-            let dom0 = ExprId.from(self.exprs.field_a(cur))
-            let dom = self.expr_inst_rev(dom0, fvar_exprs)
+            let d0 = ExprId.from(self.exprs.field_a(cur))
+            let dom = if fv_exprs.len() > 0 && self.exprs.has_loose_bvars(d0) {
+                self.expr_inst_rev(d0, fv_exprs)
+            } else {
+                d0
+            }
             if !infer_only {
                 discard self.ensure_type_k(dom, false) ?? return None
             }
             let fv = self.lctx_push_decl(dom)
-            let fv_e = self.expr_mk_fvar(fv)
             fvars.push(fv)
-            fvar_exprs.push(fv_e)
-            bnames.push(NameId.from(self.exprs.field_c(cur)))
-            btys.push(dom0)
-            bbis.push(self.exprs.binder_info(cur))
+            fv_exprs.push(self.expr_mk_fvar(fv))
+            names_l.push(NameId.from(self.exprs.field_c(cur)))
+            doms_l.push(dom)
+            bis_l.push(self.exprs.binder_info(cur))
             cur = ExprId.from(self.exprs.field_b(cur))
         }
-        let body = self.expr_inst_rev(cur, fvar_exprs)
-        let body_ty = from_kexpr(self.infer_type_k(body, infer_only) ?? return None)
-        var res = self.expr_abstract_fvars(body_ty, fvars)
-        var i = wrapping { bnames.len() - 1 }
+        let body_inst = self.expr_inst_rev(cur, fv_exprs)
+        var res = from_kexpr(self.infer_type_k(body_inst, infer_only) ?? return None)
+        let k = fvars.len()
+        res = self.expr_abstract_fvars(res, fvars)
+        var i = wrapping { k - 1 }
         while i >= 0 {
-            res = self.expr_mk_forall(bnames[i], btys[i], res, bbis[i])
+            let abs_dom = if i > 0 {
+                var prefix List[FVarId] = []
+                var j = 0
+                while j < i {
+                    prefix.push(fvars[j])
+                    j = wrapping { j + 1 }
+                }
+                self.expr_abstract_fvars(doms_l[i], prefix)
+            } else {
+                doms_l[0]
+            }
+            res = self.expr_mk_forall(names_l[i], abs_dom, res, bis_l[i])
             i = wrapping { i - 1 }
         }
         Some(to_kexpr(res))
     }
 
-    pure fn infer_forall_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
-        // Fast single-forall path avoids 2 list allocations when body is not another `ForallE`.
+    pure fn infer_forall_eager_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
+        let dom0 = ExprId.from(self.exprs.field_a(e))
         let body0 = ExprId.from(self.exprs.field_b(e))
         if self.exprs.tag_code(body0) != TAG_FORALL {
-            let dom0 = ExprId.from(self.exprs.field_a(e))
             let u0 = from_klevel(self.ensure_type_k(dom0, infer_only) ?? return None)
             let fv = self.lctx_push_decl(dom0)
             let fv_e = self.expr_mk_fvar(fv)
-            let body = self.expr_inst1(body0, fv_e)
-            let u1 = from_klevel(self.ensure_type_k(body, infer_only) ?? return None)
+            let body_inst = self.expr_inst1(body0, fv_e)
+            let u1 = from_klevel(self.ensure_type_k(body_inst, infer_only) ?? return None)
             let res_u = self.level_mk_imax(u0, u1)
             return Some(to_kexpr(self.expr_mk_sort(res_u)))
         }
+        var us List[LevelId] = []
+        var fv_exprs List[ExprId] = []
         var cur = e
-        var fvar_exprs List[ExprId] = []
-        var dom_levels List[LevelId] = []
         while self.exprs.tag_code(cur) == TAG_FORALL {
-            let dom0 = ExprId.from(self.exprs.field_a(cur))
-            let dom = self.expr_inst_rev(dom0, fvar_exprs)
+            let d0 = ExprId.from(self.exprs.field_a(cur))
+            let dom = if fv_exprs.len() > 0 && self.exprs.has_loose_bvars(d0) {
+                self.expr_inst_rev(d0, fv_exprs)
+            } else {
+                d0
+            }
             let u = from_klevel(self.ensure_type_k(dom, infer_only) ?? return None)
-            dom_levels.push(u)
+            us.push(u)
             let fv = self.lctx_push_decl(dom)
-            let fv_e = self.expr_mk_fvar(fv)
-            fvar_exprs.push(fv_e)
+            fv_exprs.push(self.expr_mk_fvar(fv))
             cur = ExprId.from(self.exprs.field_b(cur))
         }
-        let body = self.expr_inst_rev(cur, fvar_exprs)
-        var res_u = from_klevel(self.ensure_type_k(body, infer_only) ?? return None)
-        var i = wrapping { dom_levels.len() - 1 }
+        let body_inst = self.expr_inst_rev(cur, fv_exprs)
+        var res_u = from_klevel(self.ensure_type_k(body_inst, infer_only) ?? return None)
+        var i = wrapping { us.len() - 1 }
         while i >= 0 {
-            res_u = self.level_mk_imax(dom_levels[i], res_u)
+            res_u = self.level_mk_imax(us[i], res_u)
             i = wrapping { i - 1 }
         }
         Some(to_kexpr(self.expr_mk_sort(res_u)))
     }
 
     @deny(wildcard_match)
-    pure fn infer_let_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
-        var cur = e
+    pure fn infer_let_eager_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
+        let ty0 = ExprId.from(self.exprs.field_a(e))
+        let val0 = ExprId.from(self.exprs.field_b(e))
+        let body0 = ExprId.from(self.exprs.field_c(e))
+        if self.exprs.tag_code(body0) != TAG_LET {
+            if !infer_only {
+                discard self.ensure_type_k(ty0, false) ?? return None
+                let val_ty = from_kexpr(self.infer_type_k(val0, false) ?? return None)
+                match self.is_def_eq_k(val_ty, ty0) {
+                    KTrue => {}
+                    KErr => return None
+                    KFalse => return self.fail_expr(TypeMismatch, "let value type mismatch")
+                }
+            }
+            let fv = self.lctx_push_let(ty0, val0)
+            let fv_e = self.expr_mk_fvar(fv)
+            let body_inst = self.expr_inst1(body0, fv_e)
+            let body_ty = from_kexpr(self.infer_type_k(body_inst, infer_only) ?? return None)
+            if !self.exprs.has_fvar(body_ty) {
+                return Some(to_kexpr(body_ty))
+            }
+            let abs = self.exprs.abstract_fvar1(body_ty, fv)
+            if abs == body_ty {
+                return Some(to_kexpr(body_ty))
+            }
+            return Some(
+                to_kexpr(
+                    self.expr_mk_let(
+                        NameId.from(self.exprs.field_d(e)),
+                        ty0,
+                        val0,
+                        abs,
+                        self.exprs.is_nondep(e),
+                    ),
+                ),
+            )
+        }
         var fvars List[FVarId] = []
-        var fvar_exprs List[ExprId] = []
-        var bnames List[NameId] = []
-        var btys List[ExprId] = []
-        var bvals List[ExprId] = []
-        var bnondeps List[Bool] = []
+        var fv_exprs List[ExprId] = []
+        var names_l List[NameId] = []
+        var tys_l List[ExprId] = []
+        var vals_l List[ExprId] = []
+        var nds_l List[Bool] = []
+        var cur = e
         while self.exprs.tag_code(cur) == TAG_LET {
-            let ty0 = ExprId.from(self.exprs.field_a(cur))
-            let val0 = ExprId.from(self.exprs.field_b(cur))
-            let ty = self.expr_inst_rev(ty0, fvar_exprs)
-            let val = self.expr_inst_rev(val0, fvar_exprs)
+            let t0 = ExprId.from(self.exprs.field_a(cur))
+            let v0 = ExprId.from(self.exprs.field_b(cur))
+            let ty = if fv_exprs.len() > 0 && self.exprs.has_loose_bvars(t0) {
+                self.expr_inst_rev(t0, fv_exprs)
+            } else {
+                t0
+            }
+            let val = if fv_exprs.len() > 0 && self.exprs.has_loose_bvars(v0) {
+                self.expr_inst_rev(v0, fv_exprs)
+            } else {
+                v0
+            }
             if !infer_only {
                 discard self.ensure_type_k(ty, false) ?? return None
                 let val_ty = from_kexpr(self.infer_type_k(val, false) ?? return None)
@@ -385,24 +541,27 @@ impl KernelState {
                 }
             }
             let fv = self.lctx_push_let(ty, val)
-            let fv_e = self.expr_mk_fvar(fv)
             fvars.push(fv)
-            fvar_exprs.push(fv_e)
-            bnames.push(NameId.from(self.exprs.field_d(cur)))
-            btys.push(ty0)
-            bvals.push(val0)
-            bnondeps.push(self.exprs.is_nondep(cur))
+            fv_exprs.push(self.expr_mk_fvar(fv))
+            names_l.push(NameId.from(self.exprs.field_d(cur)))
+            tys_l.push(ty)
+            vals_l.push(val)
+            nds_l.push(self.exprs.is_nondep(cur))
             cur = ExprId.from(self.exprs.field_c(cur))
         }
-        let body = self.expr_inst_rev(cur, fvar_exprs)
-        let body_ty = from_kexpr(self.infer_type_k(body, infer_only) ?? return None)
-        if !self.exprs.has_fvar(body_ty) {
-            return Some(to_kexpr(body_ty))
+        let body_inst = self.expr_inst_rev(cur, fv_exprs)
+        var res = from_kexpr(self.infer_type_k(body_inst, infer_only) ?? return None)
+        if !self.exprs.has_fvar(res) {
+            return Some(to_kexpr(res))
         }
-        var res = self.expr_abstract_fvars(body_ty, fvars)
-        var i = wrapping { bnames.len() - 1 }
+        var i = wrapping { fvars.len() - 1 }
         while i >= 0 {
-            res = self.expr_mk_let(bnames[i], btys[i], bvals[i], res, bnondeps[i])
+            if self.exprs.has_fvar(res) {
+                let abs = self.exprs.abstract_fvar1(res, fvars[i])
+                if abs != res {
+                    res = self.expr_mk_let(names_l[i], tys_l[i], vals_l[i], abs, nds_l[i])
+                }
+            }
             i = wrapping { i - 1 }
         }
         Some(to_kexpr(res))
@@ -423,8 +582,7 @@ impl KernelState {
         if self.env.decl_kinds[ididx] != DK_IND {
             return self.fail_expr(InvalidProj, "projection on non-inductive " ++ self.names.format(tn))
         }
-        let idecl = self.env.get_decl(ididx)
-        let iinfo = self.env.ind_infos[idecl.aux_idx]
+        let iinfo = self.env.ind_infos[self.env.decl_aux[ididx]]
         if !iinfo.has_projections || iinfo.ctors.len() != 1 || iinfo.num_indices != 0 {
             return self.fail_expr(InvalidProj, "projection requires inductive with hasProjections")
         }
@@ -432,8 +590,7 @@ impl KernelState {
         if cdidx < 0 || self.env.decl_kinds[cdidx] != DK_CTOR {
             return self.fail_expr(InvalidProj, "missing constructor for projection")
         }
-        let cdecl = self.env.get_decl(cdidx)
-        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        let cinfo = self.env.ctor_infos[self.env.decl_aux[cdidx]]
         if cinfo.induct != tn || idx < 0 || idx >= cinfo.num_fields {
             return self.fail_expr(InvalidProj, "projection index out of range")
         }
@@ -446,10 +603,15 @@ impl KernelState {
         }
         let lv_off = self.exprs.const_lv_off(sh)
         let lv_len = self.exprs.const_lv_len(sh)
-        if lv_len != cdecl.level_params.len() {
+        if lv_len != self.env.decl_lparam_lens[cdidx] {
             return self.fail_expr(InvalidProj, "projection universe level arity mismatch")
         }
-        var ctor_ty = self.expr_subst_lparams_slice(cdecl.ty, cdecl.level_params, lv_off, lv_len)
+        var ctor_ty = if lv_len == 0 {
+            self.env.decl_tys[cdidx]
+        } else {
+            let cdecl = self.env.get_decl(cdidx)
+            self.expr_subst_lparams_slice(cdecl.ty, cdecl.level_params, lv_off, lv_len)
+        }
         var p = 0
         while p < iinfo.num_params {
             ctor_ty = from_kexpr(self.whnf_k(ctor_ty) ?? return None)
@@ -524,8 +686,7 @@ impl KernelState {
         if self.env.decl_kinds[ididx] != DK_IND {
             return self.fail_expr(InvalidProj, "projection on non-inductive " ++ self.names.format(tn))
         }
-        let idecl = self.env.get_decl(ididx)
-        let iinfo = self.env.ind_infos[idecl.aux_idx]
+        let iinfo = self.env.ind_infos[self.env.decl_aux[ididx]]
         if !iinfo.has_projections || iinfo.ctors.len() != 1 || iinfo.num_indices != 0 {
             return self.fail_expr(InvalidProj, "projection requires inductive with hasProjections")
         }
@@ -533,8 +694,7 @@ impl KernelState {
         if cdidx < 0 || self.env.decl_kinds[cdidx] != DK_CTOR {
             return self.fail_expr(InvalidProj, "missing constructor for projection")
         }
-        let cdecl = self.env.get_decl(cdidx)
-        let cinfo = self.env.ctor_infos[cdecl.aux_idx]
+        let cinfo = self.env.ctor_infos[self.env.decl_aux[cdidx]]
         if cinfo.induct != tn || idx < 0 || idx >= cinfo.num_fields {
             return self.fail_expr(InvalidProj, "projection index out of range")
         }
