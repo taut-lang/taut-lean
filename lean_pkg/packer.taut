@@ -1,0 +1,386 @@
+// lean_pkg/packer.taut
+// P5a Offline Lean 4 Library Packager (`taut-lean pack-lib`).
+// Verifies a Lean 4 Export 3.1.0/3.2.0 NDJSON bundle through `lean_kernel` from scratch,
+// collects exact kernel-derived transitive axioms per exported declaration, translates
+// supported Lean theorems & inductives into Layer-3 Pure-Taut stubs, emits `[lean_deps]`
+// lock metadata (`taut_lean_dep.toml`), and writes a SHA-256-sealed `lean-pkg.json`.
+
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{ErrKind, KernelError}
+import taut_lean.lean_kernel.{KernelState, CheckOptions, DK_THM, DK_IND}
+
+pub record PackOptions {
+    pub pkg_name        Text
+    pub pkg_version     Text
+    pub module_prefix   Text
+    pub out_dir         Text
+    pub strict_mode     Bool
+    pub explicit_strict Bool
+    pub allow_axioms    List[Text]
+}
+
+impl PackOptions {
+    pub pure fn new(pkg_name Text, out_dir Text) PackOptions {
+        PackOptions {
+            pkg_name,
+            pkg_version = "0.1.0",
+            module_prefix = "",
+            out_dir,
+            strict_mode = true,
+            explicit_strict = false,
+            allow_axioms = [],
+        }
+    }
+
+    pub pure fn with_version(self, pkg_version Text) PackOptions {
+        PackOptions {
+            pkg_name = self.pkg_name,
+            pkg_version,
+            module_prefix = self.module_prefix,
+            out_dir = self.out_dir,
+            strict_mode = self.strict_mode,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = self.allow_axioms,
+        }
+    }
+
+    pub pure fn with_module_prefix(self, module_prefix Text) PackOptions {
+        PackOptions {
+            pkg_name = self.pkg_name,
+            pkg_version = self.pkg_version,
+            module_prefix,
+            out_dir = self.out_dir,
+            strict_mode = self.strict_mode,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = self.allow_axioms,
+        }
+    }
+
+    pub pure fn with_strict(self, strict_mode Bool) PackOptions {
+        PackOptions {
+            pkg_name = self.pkg_name,
+            pkg_version = self.pkg_version,
+            module_prefix = self.module_prefix,
+            out_dir = self.out_dir,
+            strict_mode,
+            explicit_strict = strict_mode,
+            allow_axioms = self.allow_axioms,
+        }
+    }
+
+    pub pure fn with_allow_axioms(self, allow_axioms List[Text]) PackOptions {
+        let strict = if allow_axioms.len() > 0 { false } else { self.strict_mode }
+        PackOptions {
+            pkg_name = self.pkg_name,
+            pkg_version = self.pkg_version,
+            module_prefix = self.module_prefix,
+            out_dir = self.out_dir,
+            strict_mode = strict,
+            explicit_strict = self.explicit_strict,
+            allow_axioms,
+        }
+    }
+
+    pub pure fn validate(self) Result[Bool, PkgError] {
+        discard validate_pkg_name(self.pkg_name)?
+        discard validate_pkg_version(self.pkg_version)?
+        discard validate_module_prefix(self.module_prefix)?
+        if self.explicit_strict && self.allow_axioms.len() > 0 {
+            return Err(PkgError.new(
+                    PkgAxiomViolation,
+                    "--strict cannot be combined with --allow-axiom",
+            ))
+        }
+        var i = 0
+        while i < self.allow_axioms.len() {
+            discard validate_axiom_name(self.allow_axioms[i])?
+            i = wrapping { i + 1 }
+        }
+        Ok(true)
+    }
+}
+
+pub record PackResult {
+    pub manifest          LeanPkgManifest
+    pub stub_files        List[StubFile]
+    pub dep_toml          Text
+    pub out_dir           Text
+    pub transitive_axioms List[Text]
+}
+
+impl PackResult {
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"status\": \"PACKED\"")
+        tb.push(", \"pkg_name\": ")
+        tb.push(pkg_json_escape(self.manifest.pkg_name))
+        tb.push(", \"pkg_version\": ")
+        tb.push(pkg_json_escape(self.manifest.pkg_version))
+        tb.push(", \"export_format\": ")
+        tb.push(pkg_json_escape(self.manifest.export_format))
+        tb.push(", \"strict_mode\": ")
+        tb.push(if self.manifest.strict_mode { "true" } else { "false" })
+        tb.push(", \"verified_decl_count\": ")
+        tb.push_int(self.manifest.verified_decl_count)
+        tb.push(", \"exported_theorem_count\": ")
+        tb.push_int(self.manifest.exported_theorems.len())
+        tb.push(", \"stub_file_count\": ")
+        tb.push_int(self.stub_files.len())
+        tb.push(", \"export_sha256\": ")
+        tb.push(pkg_json_escape(self.manifest.export_sha256))
+        tb.push(", \"stubs_sha256\": ")
+        tb.push(pkg_json_escape(self.manifest.stubs_sha256))
+        tb.push(", \"bundle_sha256\": ")
+        tb.push(pkg_json_escape(self.manifest.bundle_sha256))
+        tb.push(", \"transitive_axioms\": ")
+        tb.push(pkg_json_str_list(self.transitive_axioms))
+        tb.push(", \"out_dir\": ")
+        tb.push(pkg_json_escape(self.out_dir))
+        tb.push("}")
+        tb.finish()
+    }
+
+    pub pure fn format_summary(self) Text {
+        let mode_str = if self.manifest.strict_mode { "strict" } else { "compatible" }
+        "PACKED " ++ self.manifest.pkg_name ++ "@" ++ self.manifest.pkg_version
+            ++ " [leanexport " ++ self.manifest.export_format ++ ", mode=" ++ mode_str ++ "] "
+            ++ "decls=" ++ text.from_int(self.manifest.verified_decl_count)
+            ++ " exported=" ++ text.from_int(self.manifest.exported_theorems.len())
+            ++ " stubs=" ++ text.from_int(self.stub_files.len())
+            ++ " axioms=" ++ pkg_json_str_list(self.transitive_axioms)
+            ++ " bundle_sha256=" ++ self.manifest.bundle_sha256
+    }
+}
+
+pure fn map_kernel_err(ke KernelError) PkgError {
+    if ke.kind == UnpermittedAxiom {
+        PkgError.new(PkgAxiomViolation, ke.format())
+    } else {
+        PkgError.new(PkgKernelRejected, ke.format())
+    }
+}
+
+/// Shared pure kernel-replay + re-derivation core used identically by BOTH `pack-lib`
+/// AND `verify-lib` (single source of truth; zero divergence between pack and verify!).
+pub pure fn derive_verified_package(
+    export_bytes Bytes,
+    pkg_name Text,
+    pkg_version Text,
+    module_prefix Text,
+    export_file Text,
+    strict_mode Bool,
+    allow_axioms List[Text],
+    out_dir Text,
+) Result[PackResult, PkgError] {
+    discard validate_pkg_name(pkg_name)?
+    discard validate_pkg_version(pkg_version)?
+    discard validate_module_prefix(module_prefix)?
+    discard validate_rel_file_path(export_file)?
+    if export_file.contains("/") {
+        return Err(PkgError.new(PkgPathTraversal, "export_file must not contain subdirectories: `" ++ export_file ++ "`"))
+    }
+    var ai = 0
+    while ai < allow_axioms.len() {
+        discard validate_axiom_name(allow_axioms[ai])?
+        if strict_mode && !is_std_lean_axiom(allow_axioms[ai]) {
+            return Err(PkgError.new(
+                    PkgAxiomViolation,
+                    "non-standard axiom `" ++ allow_axioms[ai] ++ "` forbidden in strict mode",
+            ))
+        }
+        ai = wrapping { ai + 1 }
+    }
+
+    let export_sha = sha256_bytes_hex(export_bytes)
+    let eff_extra = if strict_mode { [] } else { allow_axioms }
+    let empty_roots List[Text] = []
+    let check_opts = CheckOptions {
+        strict_mode,
+        explicit_strict = strict_mode,
+        allow_axioms = eff_extra,
+        roots = empty_roots,
+    }
+
+    // Phase 1 & 2: Full independent `lean_kernel` verification + whole-bundle axiom check.
+    var ks = KernelState.new()
+    let summary = match ks.check_bundle_with_options(export_bytes, check_opts) {
+        Ok(s) => s
+        Err(ke) => return Err(map_kernel_err(ke))
+    }
+
+    // Collect every verified `DK_IND` and `DK_THM` directly from `ks.env.decls`.
+    var decl_indices List[Int] = []
+    var root_names List[Text] = []
+    var di = 0
+    while di < ks.env.decls.len() {
+        let dk = ks.env.decl_kinds[di]
+        if dk == DK_IND || dk == DK_THM {
+            let d = ks.env.get_decl(di)
+            decl_indices.push(di)
+            root_names.push(ks.names.format(d.name))
+        }
+        di = wrapping { di + 1 }
+    }
+    if decl_indices.len() == 0 {
+        return Err(PkgError.new(PkgEmptyExport, "verified bundle contains zero theorems or inductives to export"))
+    }
+
+    // Compute exact per-declaration transitive axioms directly from the verified kernel environment.
+    let per_decl_report = match ks.audit_axioms(root_names) {
+        Ok(r) => r
+        Err(ke) => return Err(map_kernel_err(ke))
+    }
+    if per_decl_report.per_root.len() != decl_indices.len() {
+        return Err(PkgError.new(PkgKernelRejected, "internal axiom audit count mismatch"))
+    }
+    var decl_axioms List[List[Text]] = []
+    var ri = 0
+    while ri < per_decl_report.per_root.len() {
+        decl_axioms.push(per_decl_report.per_root[ri].axioms)
+        ri = wrapping { ri + 1 }
+    }
+
+    let translator = LeanTranslator.new(pkg_name, pkg_version, module_prefix, summary.format_version)
+    let trans = translator.translate_verified_env(ks, decl_indices, decl_axioms)?
+    let approved = ks.approved_axiom_names()
+
+    let manifest = LeanPkgManifest {
+        schema_version = LEAN_PKG_SCHEMA_VERSION,
+        pkg_name,
+        pkg_version,
+        module_prefix,
+        export_format = summary.format_version,
+        export_file,
+        export_sha256 = export_sha,
+        strict_mode,
+        allowed_axioms = approved,
+        verified_decl_count = summary.decls_checked,
+        exported_theorems = trans.exported_theorems,
+        stubs_sha256 = trans.stubs_sha256,
+        bundle_sha256 = "",
+    }.sealed()
+
+    discard manifest.verify_seal()?
+    let dep_toml = manifest.to_lean_deps_toml()
+    let union_axs = sort_dedup_pkg_texts(summary.axiom_report.union_axioms)
+    Ok(PackResult {
+            manifest,
+            stub_files = trans.stub_files,
+            dep_toml,
+            out_dir,
+            transitive_axioms = union_axs,
+    })
+}
+
+pure fn parent_dir_rel(path Text) Text {
+    var i = wrapping { path.len() - 1 }
+    while i >= 0 {
+        if path.byte_at(i) == 47 {
+            return path[0..i]
+        }
+        i = wrapping { i - 1 }
+    }
+    ""
+}
+
+pub record LeanPkgPacker {
+    pub opts PackOptions
+}
+
+impl LeanPkgPacker {
+    pub pure fn new(opts PackOptions) LeanPkgPacker {
+        LeanPkgPacker { opts }
+    }
+
+    /// Pure in-memory packing: verifies `export_bytes` via `lean_kernel`, translates stubs,
+    /// and seals `LeanPkgManifest` without performing any filesystem I/O.
+    pub pure fn pack_bytes(self, export_bytes Bytes) Result[PackResult, PkgError] {
+        discard self.opts.validate()?
+        let is_strict = self.opts.strict_mode || self.opts.explicit_strict
+        let extras = if is_strict { [] } else { self.opts.allow_axioms }
+        derive_verified_package(
+            export_bytes,
+            self.opts.pkg_name,
+            self.opts.pkg_version,
+            self.opts.module_prefix,
+            "export.ndjson",
+            is_strict,
+            extras,
+            self.opts.out_dir,
+        )
+    }
+
+    /// Writes a sealed P5a package directory (`export.ndjson`, `stubs/<mod>.taut`,
+    /// `taut_lean_dep.toml`, `lean-pkg.json`) to `self.opts.out_dir` from `export_bytes`.
+    pub fn write_bundle_bytes(self, export_bytes Bytes) Result[PackResult, PkgError] {
+        if self.opts.out_dir.len() == 0 {
+            return Err(PkgError.new(PkgIoError, "missing --out directory"))
+        }
+        let res = self.pack_bytes(export_bytes)?
+        let out_dir = self.opts.out_dir
+        if !fs.is_dir(out_dir) {
+            if !fs.mkdir_all(out_dir) {
+                return Err(PkgError.new(PkgIoError, "failed to create output directory `" ++ out_dir ++ "`"))
+            }
+        }
+        let stubs_root = out_dir ++ "/stubs"
+        if fs.exists(stubs_root) {
+            discard fs.remove_dir_all(stubs_root)
+        }
+        if !fs.mkdir_all(stubs_root) {
+            return Err(PkgError.new(PkgIoError, "failed to create stubs directory `" ++ stubs_root ++ "`"))
+        }
+
+        // Write `export.ndjson` verbatim (exact bytes hashed into `export_sha256`).
+        let exp_out = out_dir ++ "/export.ndjson"
+        match fs.write_bytes(exp_out, export_bytes) {
+            Ok(_) => {}
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to write `" ++ exp_out ++ "`: " ++ e.message()))
+        }
+
+        // Write every generated Layer-3 `.taut` stub file.
+        var si = 0
+        while si < res.stub_files.len() {
+            let sf = res.stub_files[si]
+            discard sf.validate()?
+            let full_path = out_dir ++ "/" ++ sf.rel_path
+            let pdir = parent_dir_rel(full_path)
+            if pdir.len() > 0 && !fs.is_dir(pdir) {
+                if !fs.mkdir_all(pdir) {
+                    return Err(PkgError.new(PkgIoError, "failed to create stub dir `" ++ pdir ++ "`"))
+                }
+            }
+            match fs.write(full_path, sf.content) {
+                Ok(_) => {}
+                Err(e) => return Err(PkgError.new(PkgIoError, "failed to write `" ++ full_path ++ "`: " ++ e.message()))
+            }
+            si = wrapping { si + 1 }
+        }
+
+        // Write deterministic `[lean_deps]` lock snippet.
+        let toml_path = out_dir ++ "/taut_lean_dep.toml"
+        match fs.write(toml_path, res.dep_toml) {
+            Ok(_) => {}
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to write `" ++ toml_path ++ "`: " ++ e.message()))
+        }
+
+        // Write sealed `lean-pkg.json` last.
+        let mf_path = out_dir ++ "/lean-pkg.json"
+        match fs.write(mf_path, res.manifest.to_json()) {
+            Ok(_) => {}
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to write `" ++ mf_path ++ "`: " ++ e.message()))
+        }
+        Ok(res)
+    }
+
+    /// Reads `<export_path>`, verifies through `lean_kernel`, and writes the sealed package to `--out`.
+    pub fn pack_file(self, export_path Text) Result[PackResult, PkgError] {
+        let data = match fs.read_bytes(export_path) {
+            Ok(b) => b
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to read `" ++ export_path ++ "`: " ++ e.message()))
+        }
+        self.write_bundle_bytes(data)
+    }
+}
