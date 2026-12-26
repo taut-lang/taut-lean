@@ -37,9 +37,10 @@ theorem Nat.div_eq_of_lt {a b : Nat} (h : Nat.lt a b) : Nat.div a b = 0 := by
   have h2 : Nat.le (Nat.div a b) 0 := Nat.le_of_succ_le_succ h1
   exact Nat.le_antisymm h2 (Nat.zero_le (Nat.div a b))
 
+theorem Nat.mod_eq_sub (a b : Nat) : Nat.mod a b = Nat.sub a (Nat.mul b (Nat.div a b)) := rfl
+
 theorem Nat.mod_eq_of_lt {a b : Nat} (h : Nat.lt a b) : Nat.mod a b = a := by
-  dsimp only [Nat.mod]
-  rw [Nat.div_eq_of_lt h, Nat.mul_zero, Nat.sub_zero]
+  rw [Nat.mod_eq_sub, Nat.div_eq_of_lt h, Nat.mul_zero, Nat.sub_zero]
 
 theorem Nat.div_lt_iff_lt_mul {a b c : Nat} (hb : Nat.lt 0 b) : Iff (Nat.lt (Nat.div a b) c) (Nat.lt a (Nat.mul c b)) := by
   constructor
@@ -71,7 +72,7 @@ theorem Nat.add_mul_mod_self_left (x y z : Nat) : Nat.mod (Nat.add x (Nat.mul z 
   | zero => rw [Nat.zero_mul, Nat.add_zero]
   | succ k =>
     have hz : Nat.lt 0 (Nat.succ k) := rfl
-    dsimp only [Nat.mod]
+    rw [Nat.mod_eq_sub, Nat.mod_eq_sub]
     rw [Nat.add_mul_div_left x y hz, Nat.mul_add]
     have hle : Nat.le (Nat.mul (Nat.succ k) (Nat.div x (Nat.succ k))) x := Nat.div_mul_le x (Nat.succ k)
     have h1 : Nat.add (Nat.sub x (Nat.mul (Nat.succ k) (Nat.div x (Nat.succ k)))) (Nat.add (Nat.mul (Nat.succ k) (Nat.div x (Nat.succ k))) (Nat.mul (Nat.succ k) y)) = Nat.add x (Nat.mul (Nat.succ k) y) := by
@@ -679,7 +680,7 @@ theorem Nat.dvd_gcdFuel (fuel a b d : Nat) (hfb : Nat.le b fuel) (ha : Nat.dvd d
           cases hb with
           | intro kb hkb =>
             refine ⟨Nat.sub ka (Nat.mul kb (Nat.div a (Nat.succ b'))), ?_⟩
-            rw [Nat.mul_sub, ← Nat.mul_assoc, ← hka, ← hkb]
+            rw [Nat.mod_eq_sub, Nat.mul_sub, ← Nat.mul_assoc, ← hka, ← hkb]
       exact ih (Nat.succ b') (Nat.mod a (Nat.succ b')) hfk hb hrm
 
 theorem Nat.dvd_gcd {d a b : Nat} (ha : Nat.dvd d a) (hb : Nat.dvd d b) : Nat.dvd d (Nat.gcd a b) :=
@@ -872,3 +873,9 @@ theorem Nat.testBit_one (i : Nat) : Nat.testBit 1 i = decide (i = 0) := by
     rfl
 
 theorem Nat.div_one (n : Nat) : Nat.div n 1 = n := by omega
+
+theorem Nat.and_assoc (a b c : Nat) : Nat.land (Nat.land a b) c = Nat.land a (Nat.land b c) := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_land, Nat.testBit_land, Nat.testBit_land, Nat.testBit_land]
+  exact Bool.and_assoc (Nat.testBit a i) (Nat.testBit b i) (Nat.testBit c i)

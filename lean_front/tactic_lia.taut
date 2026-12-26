@@ -13,7 +13,7 @@
 
 import std.text
 import taut_lean.formal_base.{
-    NameId, LevelId, ExprId, FVarId, VarId, BinderInfo, BigNat, BigInt,
+    NameId, LevelId, ExprId, FVarId, VarId, BinderInfo, BigNat, BigInt, ErrKind,
 }
 import taut_lean.formal_core.{LinearTerm, OmegaProblem, OmegaResult, OmegaSolver}
 import taut_lean.lean_kernel.{
@@ -431,7 +431,7 @@ impl Elaborator {
             }
         }
         var progress = false
-        let (rec_prog, plain_nms) = self.try_unfold_rec_eqs_at(arena, nms, at_target, ts)
+        let (rec_prog, plain_nms) = self.try_unfold_rec_eqs_at(arena, nms, at_target, !do_zeta, ts)
         if rec_prog { progress = true }
         let (at_hyps, at_inc_goal, at_star) = split_at_targets(at_target)
         if at_inc_goal || at_star {
@@ -452,6 +452,39 @@ impl Elaborator {
             if thm_rules.len() > 0 && ts.goals.len() > 0 {
                 if self.tac_simp_core(arena, true, false, thm_rules, at_target, None, false, ts).is_ok() {
                     progress = true
+                }
+            }
+            // Lean 4 `dsimp` applies user `@[simp]` theorems whose proof is definitional (`Eq.refl` / def-eq, `dsimpNatLitIssue.lean`).
+            if do_zeta && rules.len() == 0 && extra_names.len() == 0 && ts.goals.len() > 0
+                && self.user_simp_lemmas.len() > 0
+            {
+                var rfl_ar = AstArena.new()
+                var rfl_rules List[RwRule] = []
+                for _, unm in self.user_simp_lemmas {
+                    let uid = self.ks.names.intern_dotted(unm)
+                    let udidx = self.ks.env.lookup_idx(uid)
+                    if udidx < 0 { continue }
+                    let udecl = self.ks.env.get_decl(udidx)
+                    var body_v = udecl.val
+                    var bg = 0
+                    while bg < 32 {
+                        let bv_nd = self.ks.exprs.node(body_v)
+                        if bv_nd.tag != Lam { break }
+                        body_v = ExprId.from(bv_nd.b.as(Int))
+                        bg = wrapping { bg + 1 }
+                    }
+                    let (vh, _) = self.ks.exprs.unwind_app(body_v)
+                    let vhnd = self.ks.exprs.node(vh)
+                    if vhnd.tag == Const && NameId.from(vhnd.a.as(Int)) == self.ks.wk.eq_refl {
+                        var idn = AstArena.mk_term_base(TmIdent, 0, 0)
+                        idn.text_val = unm
+                        rfl_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = rfl_ar.add_term(idn) })
+                    }
+                }
+                if rfl_rules.len() > 0 {
+                    if self.tac_simp_core(rfl_ar, true, false, rfl_rules, at_target, None, false, ts).is_ok() {
+                        progress = true
+                    }
                 }
             }
             if auto_close && ts.goals.len() > 0 {
@@ -552,6 +585,7 @@ impl Elaborator {
         var cur_ty = match ts.mctx.infer_type_meta(self.ks, le) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
         var arg_mvars List[MVarId] = []
         var arg_exprs List[ExprId] = []
+        var arg_bis List[BinderInfo] = []
         var guard = 0
         while guard < 64 {
             let w = ts.mctx.whnf_meta_core(self.ks, cur_ty, 0)
@@ -560,6 +594,7 @@ impl Elaborator {
             let (am, ae) = ts.mctx.mk_mvar(self.ks, NameId.from(nd.c.as(Int)), decl.lctx, ExprId.from(nd.a.as(Int)))
             arg_mvars.push(am)
             arg_exprs.push(ae)
+            arg_bis.push(self.ks.exprs.binder_info(w))
             cur_ty = self.ks.exprs.instantiate1(ExprId.from(nd.b.as(Int)), ae)
             guard = wrapping { guard + 1 }
         }
@@ -619,14 +654,38 @@ impl Elaborator {
                 return Err(FrontError.at0(FrontTacticError, "rw at: lemma is not an equality"))
             }
         }
-        let h_ty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+        var h_ty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
         let from_pat = if reverse { b_orig0 } else { a_orig0 }
         let to_pat = if reverse { a_orig0 } else { b_orig0 }
-        let hit = match ts.mctx.find_matching_subterm(self.ks, h_ty, from_pat, 0) {
+        var hit_opt = ts.mctx.find_matching_subterm(self.ks, h_ty, from_pat, 0)
+        if hit_opt.is_none() {
+            let h_ty_b = zeta_unfold_lctx_opts(ts.mctx, self.ks, self.tc_env, decl.lctx, h_ty, [], false, 0)
+            if h_ty_b != h_ty {
+                h_ty = h_ty_b
+                hit_opt = ts.mctx.find_matching_subterm(self.ks, h_ty, from_pat, 0)
+            }
+        }
+        let hit = match hit_opt {
             Some(h) => h
             None => {
                 ts.restore(snap0)
                 return Err(FrontError.at0(FrontTacticError, "rw at `" ++ hnm ++ "`: pattern not found"))
+            }
+        }
+        // Synthesize any pending `InstImplicit` metavariables on the rewrite lemma (`270.lean`)!
+        for ai_rw, am in arg_mvars {
+            if arg_bis[ai_rw] == InstImplicit && !ts.mctx.is_mvar_assigned(am) {
+                match ts.mctx.get_decl(am) {
+                    Some(ad) => {
+                        var synth = InstanceSynth.default()
+                        let aty = ts.mctx.instantiate_mvars(self.ks, ad.ty)
+                        match synth.synth(self.tc_env, ts.mctx, self.ks, decl.lctx, aty) {
+                            Ok(ie) => { discard ts.mctx.assign_mvar(self.ks, am, ie) }
+                            Err(_) => {}
+                        }
+                    }
+                    None => {}
+                }
             }
         }
         let u = ts.mctx.instantiate_level_mvars(self.ks, u0)
@@ -673,9 +732,13 @@ impl Elaborator {
         var extra_goals List[MVarId] = []
         for _, am in arg_mvars { if !ts.mctx.is_mvar_assigned(am) { extra_goals.push(am) } }
         if extra_goals.len() == 0 && !self.ks.exprs.has_mvar(motive) {
-            match self.ks.infer_type_check(motive) {
+            let saved_lps = self.ks.active_lparams
+            self.ks.active_lparams = ts.level_params
+            let chk_res = self.ks.infer_type_check(motive)
+            self.ks.active_lparams = saved_lps
+            match chk_res {
                 Ok(_) => {}
-                Err(_) => {
+                Err(ke) => if ke.kind == TypeMismatch {
                     ts.restore(snap0)
                     return Err(FrontError.at0(FrontTacticError, "rw at `" ++ hnm ++ "`: motive is not well-typed"))
                 }

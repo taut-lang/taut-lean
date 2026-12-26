@@ -9,7 +9,7 @@
 //      `[Std.Associative op]` (`op a (op b b) = c → op c c = op (op a b) (op b c)`).
 
 import std.text
-import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
 import taut_lean.lean_meta.{MVarId, MetaLocalCtx, TacticState, InstanceSynth, Unifier}
 
@@ -118,12 +118,16 @@ impl Elaborator {
             }
         }
         let r_ty = match carrier_opt { Some(t) => t None => return false }
-        // Skip concrete `Nat`/`Int` (already handled faster by `omega`) unless needed
         let r_w = ts.mctx.whnf_meta(self.ks, r_ty)
         let r_nd = self.ks.exprs.node(r_w)
         if r_nd.tag == Const
-            && self.ks.names.format(NameId.from(r_nd.a.as(Int))).match("Nat" | "Int" | "Bool" | "Prop") {
+            && self.ks.names.format(NameId.from(r_nd.a.as(Int))).match("Bool" | "Prop") {
             return false
+        }
+        // Ensure `lin.tolean` is loaded so `CommSemiring Nat`, `CommRing Int`, and derived ring theorems exist!
+        if !self.lin_prelude_loaded {
+            discard self.ensure_lin_prelude()
+            ts.tc_env = self.tc_env
         }
         let nm_inst = match self.grind_has_class_inst(ts, lctx0, "Lean.Grind.NatModule", r_ty) {
             Some(i) => i
@@ -153,11 +157,45 @@ impl Elaborator {
         let has_rg = rg_opt.is_some()
         let has_fl = fl_opt.is_some()
 
-        // Normalize `HAdd`/`HSub`/`HMul`/`HDiv`/`HPow`/`HSMul`/`OfNat` wrappers in goal & hyps
-        // definitionally (0-axiom `try_def_eq_meta` + `ts.change`) down to canonical class ops!
-        // @allow(silent_err_swallow: speculative grind ring solver aborts cleanly if carrier sort unavailable)
+        // Pre-pass: reduce `[IsCharP R p]` literals FIRST (before `ofNat` expansion!), then fire
+        // high-level `HMul`/`HAdd`/`HSMul` module/ring rewrites (WITHOUT `ofNat_two..five`, which
+        // would corrupt `Nat` scalar multipliers inside `2 • b`!).
+        // @allow(silent_err_swallow: speculative ring closer returns false when carrier sort is unavailable)
         let u_s_r = match ts.mctx.ensure_sort_meta(self.ks, r_ty) { Ok(lv) => self.ks.levels.normalize(lv) Err(_) => return false }
         let u_r = self.grind_pred_level(u_s_r)
+        match sr_opt {
+            Some(sr_i) => { discard self.grind_char_p_reduce_goal(ts, r_ty, u_r, sr_i, line, col) }
+            None => {}
+        }
+        {
+            var pre_a = AstArena.new()
+            var pre_rules List[RwRule] = []
+            for _, rn in [
+                "Lean.Grind.NatModule.ofNat_zero",
+                "Lean.Grind.NatModule.smul_zero",
+                "Lean.Grind.NatModule.nsmul_zero",
+                "Lean.Grind.IntModule.sub_eq_add_neg",
+                "Lean.Grind.IntModule.neg_neg",
+                "Lean.Grind.IntModule.neg_zero",
+                "Lean.Grind.IntModule.neg_add",
+                "Lean.Grind.Ring.mul_neg",
+                "Lean.Grind.Ring.neg_mul",
+                "Lean.Grind.Semiring.left_distrib",
+                "Lean.Grind.Semiring.right_distrib",
+            ] {
+                if self.ks.env.has_decl(self.ks.names.intern_dotted(rn)) {
+                    var tn = AstArena.mk_term_base(TmIdent, line, col)
+                    tn.text_val = rn
+                    pre_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = pre_a.add_term(tn) })
+                }
+            }
+            if pre_rules.len() > 0 {
+                discard self.tac_simp_core(pre_a, true, false, pre_rules, "", None, true, ts)
+                if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
+            }
+        }
+        // Normalize `HAdd`/`HSub`/`HMul`/`HDiv`/`HPow`/`HSMul`/`OfNat` wrappers in goal & hyps
+        // definitionally (0-axiom `try_def_eq_meta` + `ts.change`) down to canonical class ops!
         let gt_cur_u = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => gt0 }
         let gt_u = self.grind_norm_alg_ops(ts, r_ty, u_r, nm_inst, im_opt, sr_opt, fl_opt, gt_cur_u, 0)
         if gt_u != gt_cur_u { discard ts.change(self.ks, gt_u) }
@@ -176,6 +214,10 @@ impl Elaborator {
         // Substitute any simple variable equalities (`c = b`, `a = 2 * b`) before ring expansion
         discard self.grind_subst_var_eqs(ts)
         if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
+        // Re-normalize goal after `grind_subst_var_eqs` (original unnormalized hyps like `h : Int.cast (-2) = a` may substitute raw casts!)
+        let gt_post_s = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => gt0 }
+        let gt_post_u = self.grind_norm_alg_ops(ts, r_ty, u_r, nm_inst, im_opt, sr_opt, fl_opt, gt_post_s, 0)
+        if gt_post_u != gt_post_s { discard ts.change(self.ks, gt_post_u) }
         if ts.goals.len() == 1 && (ts.rfl(self.ks).is_ok() || ts.grind_cc_close(self.ks).is_ok())
             && ts.goals.len() == 0 && ts.certs.len() == pre_certs
         {
@@ -337,8 +379,11 @@ impl Elaborator {
             for _, rn in [
                 "Lean.Grind.Field.div_eq_mul_inv",
                 "Lean.Grind.Semiring.natCast_zero", "Lean.Grind.Semiring.natCast_one",
-                "Lean.Grind.Ring.intCast_zero", "Lean.Grind.Ring.intCast_one", "Lean.Grind.Ring.intCast_negSucc",
-                "Lean.Grind.Semiring.pow_succ",
+                "Lean.Grind.Semiring.natCast_succ",
+                "Lean.Grind.Ring.intCast_zero", "Lean.Grind.Ring.intCast_one",
+                "Lean.Grind.Ring.intCast_ofNat", "Lean.Grind.Ring.intCast_negSucc",
+                "Lean.Grind.Semiring.pow_zero", "Lean.Grind.Semiring.pow_one", "Lean.Grind.Semiring.pow_succ",
+                "Lean.Grind.NatModule.nsmul_zero",
                 "Lean.Grind.Semiring.ofNat_zero", "Lean.Grind.Semiring.ofNat_one",
                 "Lean.Grind.Semiring.one_mul", "Lean.Grind.Semiring.mul_one",
                 "Lean.Grind.Semiring.zero_mul", "Lean.Grind.Semiring.mul_zero",
@@ -377,6 +422,150 @@ impl Elaborator {
                     }
                     ts.restore(snap_c)
                 }
+                // Multi-factor field cancellation (`a * (b / a) / b = 1`): assert `x * x⁻¹ = 1` for every `x ≠ 0` hyp + AC sort!
+                if has_cs && ts.goals.len() == 1 {
+                    let lc_fl = match ts.goal_lctx() { Ok(lc) => lc Err(_) => lctx0 }
+                    let mic_nm = self.ks.names.intern_dotted("Lean.Grind.Field.mul_inv_cancel")
+                    let fl_i = match fl_opt { Some(v) => v None => ExprId.from(0) }
+                    let sr_i = match sr_opt { Some(v) => v None => ExprId.from(0) }
+                    if fl_i.raw() > 0 && sr_i.raw() > 0 && self.ks.env.has_decl(mic_nm) {
+                        var added_fc = 0
+                        let mul_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Mul.mul"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let to_mul = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Lean.Grind.Semiring.toMul"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let mul_i = self.ks.exprs.mk_apps(to_mul, [r_ty, sr_i])
+                        let inv_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Inv.inv"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let to_inv = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Lean.Grind.Field.toInv"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let inv_i = self.ks.exprs.mk_apps(to_inv, [r_ty, fl_i])
+                        let one_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("One.one"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let to_one = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Lean.Grind.Semiring.toOne"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let one_i = self.ks.exprs.mk_apps(to_one, [r_ty, sr_i])
+                        let one_e = self.ks.exprs.mk_apps(one_c, [r_ty, one_i])
+                        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_s_r], self.ks.levels)
+                        let mic_c = self.ks.exprs.mk_const(mic_nm, [u_r], self.ks.levels)
+                        let ne_unfs = [self.ks.names.intern_dotted("Ne"), self.ks.names.intern_dotted("Not")]
+                        for fi, ld in lc_fl.decls {
+                            let ltw = zeta_unfold_rec(ts.mctx, self.ks, self.tc_env, ld.ty, ne_unfs, 0)
+                            let lnd = self.ks.exprs.node(ltw)
+                            if lnd.tag == ForallE {
+                                let bnd = self.ks.exprs.node(ExprId.from(lnd.b.as(Int)))
+                                if bnd.tag == Const && self.ks.names.format(NameId.from(bnd.a.as(Int))) == "False" {
+                                    let (dh, da) = self.ks.exprs.unwind_app(ExprId.from(lnd.a.as(Int)))
+                                    let dhnd = self.ks.exprs.node(dh)
+                                    if dhnd.tag == Const && NameId.from(dhnd.a.as(Int)) == self.ks.wk.eq_ty
+                                        && da.len() == 3 {
+                                        let (zh, za) = self.ks.exprs.unwind_app(da[2])
+                                        let zhnd = self.ks.exprs.node(zh)
+                                        let is_z = zhnd.tag == Const
+                                            && (self.ks.names.format(NameId.from(zhnd.a.as(Int))) == "Zero.zero"
+                                            || (self.ks.names.format(NameId.from(zhnd.a.as(Int))) == "OfNat.ofNat"
+                                                && za.len() == 3 && self.grind_expr_to_small_nat(ts, za[1], 0) == 0))
+                                        if is_z {
+                                            let x_e = da[1]
+                                            let inv_x = self.ks.exprs.mk_apps(inv_c, [r_ty, inv_i, x_e])
+                                            let prod_e = self.ks.exprs.mk_apps(mul_c, [r_ty, mul_i, x_e, inv_x])
+                                            let eq_t = self.ks.exprs.mk_apps(eq_c, [r_ty, prod_e, one_e])
+                                            let h_fve = self.ks.exprs.mk_fvar(ld.fvar_id)
+                                            let is_ofn_z = self.ks.names.format(NameId.from(zhnd.a.as(Int))) == "OfNat.ofNat"
+                                            let use_mic = if is_ofn_z
+                                                && self.ks.env.has_decl(self.ks.names.intern_dotted("Lean.Grind.Field.mul_inv_cancel_of_ofNat")) {
+                                                self.ks.exprs.mk_const(
+                                                    self.ks.names.intern_dotted("Lean.Grind.Field.mul_inv_cancel_of_ofNat"),
+                                                    [u_r],
+                                                    self.ks.levels
+                                                )
+                                            } else { mic_c }
+                                            let pf = self.ks.exprs.mk_apps(use_mic, [r_ty, fl_i, x_e, h_fve])
+                                            let hnm = "_gfc_" ++ text.from_int(fi)
+                                            if ts.have_stmt(self.ks, hnm, eq_t).is_ok()
+                                                && ts.exact(self.ks, pf).is_ok() {
+                                                added_fc = wrapping { added_fc + 1 }
+                                            }
+                                            let micl_nm = if is_ofn_z
+                                                && self.ks.env.has_decl(self.ks.names.intern_dotted("Lean.Grind.Field.mul_inv_cancel_left_of_ofNat")) {
+                                                self.ks.names.intern_dotted("Lean.Grind.Field.mul_inv_cancel_left_of_ofNat")
+                                            } else {
+                                                self.ks.names.intern_dotted("Lean.Grind.Field.mul_inv_cancel_left")
+                                            }
+                                            if self.ks.env.has_decl(micl_nm) {
+                                                let c_fv = self.ks.lctx.push_decl(r_ty)
+                                                let c_e = self.ks.exprs.mk_fvar(c_fv)
+                                                let inv_x_c = self.ks.exprs.mk_apps(mul_c, [r_ty, mul_i, inv_x, c_e])
+                                                let rhs_l = self.ks.exprs.mk_apps(mul_c, [r_ty, mul_i, x_e, inv_x_c])
+                                                let eq_cl = self.ks.exprs.mk_apps(eq_c, [r_ty, rhs_l, c_e])
+                                                let abs_cl = self.ks.exprs.abstract_fvars(eq_cl, [c_fv])
+                                                let c_nm = self.ks.names.intern_dotted("c")
+                                                let pi_cl = self.ks.exprs.mk_forall(c_nm, r_ty, abs_cl, Default)
+                                                let micl_c = self.ks.exprs.mk_const(micl_nm, [u_r], self.ks.levels)
+                                                let pf_l_b = self.ks.exprs.mk_apps(micl_c, [r_ty, fl_i, x_e, c_e, h_fve])
+                                                let abs_pf_l = self.ks.exprs.abstract_fvars(pf_l_b, [c_fv])
+                                                let pf_l = self.ks.exprs.mk_lam(c_nm, r_ty, abs_pf_l, Default)
+                                                let hnm_l = "_gfcl_" ++ text.from_int(fi)
+                                                if ts.have_stmt(self.ks, hnm_l, pi_cl).is_ok()
+                                                    && ts.exact(self.ks, pf_l).is_ok() {
+                                                    added_fc = wrapping { added_fc + 1 }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if added_fc > 0 {
+                            var mc_a = AstArena.new()
+                            var mc_rules List[RwRule] = []
+                            for _, mn in [
+                                "Lean.Grind.Semiring.mul_assoc", "Lean.Grind.CommSemiring.mul_comm",
+                                "Lean.Grind.Semiring.one_mul", "Lean.Grind.Semiring.mul_one",
+                            ] {
+                                if self.ks.env.has_decl(self.ks.names.intern_dotted(mn)) {
+                                    var tn = AstArena.mk_term_base(TmIdent, line, col)
+                                    tn.text_val = mn
+                                    mc_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = mc_a.add_term(tn) })
+                                }
+                            }
+                            let lc_fc = match ts.goal_lctx() { Ok(lc) => lc Err(_) => lctx0 }
+                            for _, ld_fc in lc_fc.decls {
+                                let fnm = self.ks.names.format(ld_fc.user_name)
+                                if fnm.starts_with("_gfc_") || fnm.starts_with("_gfcl_") {
+                                    var tn = AstArena.mk_term_base(TmIdent, line, col)
+                                    tn.text_val = fnm
+                                    mc_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = mc_a.add_term(tn) })
+                                }
+                            }
+                            if self.grind_ring_ac_normalize_goal(ts, r_ty, true, mc_a, mc_rules, line, col)
+                                && ts.goals.len() == 0 && ts.certs.len() == pre_certs
+                            {
+                                return true
+                            }
+                            discard self.tac_simp_core(mc_a, false, true, mc_rules, "*", None, true, ts)
+                            if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
+                        }
+                    }
+                }
             }
             ts.restore(snap_fl)
         }
@@ -385,9 +574,14 @@ impl Elaborator {
         var exp_a = AstArena.new()
         var exp_rules List[RwRule] = []
         var rule_names List[Text] = [
+            "Lean.Grind.NatModule.ofNat_zero",
+            "Lean.Grind.NatModule.nsmul_zero",
+            "Lean.Grind.NatModule.zero_nsmul",
+            "Lean.Grind.NatModule.nsmul_succ",
             "Lean.Grind.NatModule.add_zero",
             "Lean.Grind.NatModule.zero_add",
             "Lean.Grind.NatModule.add_assoc",
+            "Lean.Grind.NatModule.smul_zero",
         ]
         if has_im {
             rule_names.push("Lean.Grind.IntModule.sub_eq_add_neg")
@@ -402,6 +596,9 @@ impl Elaborator {
         if has_sr {
             rule_names.push("Lean.Grind.Semiring.natCast_zero")
             rule_names.push("Lean.Grind.Semiring.natCast_one")
+            rule_names.push("Lean.Grind.Semiring.natCast_succ")
+            rule_names.push("Lean.Grind.Semiring.pow_zero")
+            rule_names.push("Lean.Grind.Semiring.pow_one")
             rule_names.push("Lean.Grind.Semiring.pow_succ")
             rule_names.push("Lean.Grind.Semiring.ofNat_zero")
             rule_names.push("Lean.Grind.Semiring.ofNat_one")
@@ -418,8 +615,11 @@ impl Elaborator {
             rule_names.push("Lean.Grind.Semiring.right_distrib")
         }
         if has_rg {
+            rule_names.push("Int.reduceNeg")
+            rule_names.push("Lean.Grind.Ring.intCast_neg")
             rule_names.push("Lean.Grind.Ring.intCast_zero")
             rule_names.push("Lean.Grind.Ring.intCast_one")
+            rule_names.push("Lean.Grind.Ring.intCast_ofNat")
             rule_names.push("Lean.Grind.Ring.intCast_negSucc")
             rule_names.push("Lean.Grind.Ring.mul_neg")
             rule_names.push("Lean.Grind.Ring.neg_mul")
@@ -438,16 +638,37 @@ impl Elaborator {
                 exp_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = exp_a.add_term(tn) })
             }
         }
+        match sr_opt {
+            Some(sr_i) => { discard self.grind_char_p_reduce_goal(ts, r_ty, u_r, sr_i, line, col) }
+            None => {}
+        }
         discard self.tac_simp_core(exp_a, false, false, exp_rules, "", None, true, ts)
         if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
 
         // Apply 0-axiom AC bubble-sort on `Add.add` (and `Mul.mul` if commutative!)
-        // + re-cancel `a + (-a) = 0` via `simp`!
+        // + re-cancel `a + (-a) = 0` and `[IsCharP R p]` `p`-fold runs via `simp`!
         if ts.goals.len() == 1 {
             if self.grind_ring_ac_normalize_goal(ts, r_ty, has_cs, exp_a, exp_rules, line, col)
                 && ts.goals.len() == 0 && ts.certs.len() == pre_certs
             {
                 return true
+            }
+            match sr_opt {
+                Some(sr_i) => if ts.goals.len() == 1
+                    && self.grind_char_p_cancel_runs(ts, r_ty, u_r, sr_i, has_cs, exp_a, exp_rules, line, col)
+                    && ts.goals.len() == 0 && ts.certs.len() == pre_certs
+                {
+                    return true
+                }
+                None => {}
+            }
+            match im_opt {
+                Some(im_i) => if self.grind_module_linear_rel_close(ts, r_ty, u_r, im_i, has_cs, exp_a, exp_rules, line, col)
+                    && ts.goals.len() == 0 && ts.certs.len() == pre_certs
+                {
+                    return true
+                }
+                None => {}
             }
         }
         ts.restore(snap0)
@@ -489,7 +710,7 @@ impl Elaborator {
         let mul_as_id = self.ks.names.intern_dotted("Lean.Grind.Semiring.mul_assoc")
 
         var pass = 0
-        while pass < 8 && ts.goals.len() == 1 {
+        while pass < 20 && ts.goals.len() == 1 {
             if ts.rfl(self.ks).is_ok() || ts.grind_cc_close(self.ks).is_ok() {
                 if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
             }
@@ -535,7 +756,7 @@ impl Elaborator {
     ) Bool {
         var any_prog = false
         var steps = 0
-        while steps < 12 && ts.goals.len() == 1 {
+        while steps < 48 && ts.goals.len() == 1 {
             let gt = match ts.goal_target(self.ks) { Ok(t) => ts.mctx.instantiate_mvars(self.ks, t) Err(_) => break }
             match self.grind_find_ac_inversion(gt, op_name, 0) {
                 Some((is_lc, a, b, c)) => {
@@ -627,7 +848,9 @@ impl Elaborator {
     pure fn grind_ac_atom_key(self, e ExprId) Text {
         let (hd, args) = self.ks.exprs.unwind_app(e)
         let hnd = self.ks.exprs.node(hd)
-        if hnd.tag == Const && self.ks.names.format(NameId.from(hnd.a.as(Int))) == "Neg.neg" && args.len() == 3 {
+        if hnd.tag == Const && args.len() == 3
+            && self.ks.names.format(NameId.from(hnd.a.as(Int))).match("Neg.neg" | "Inv.inv")
+        {
             return self.ks.exprs.format_short(args[2], self.ks.names, self.ks.levels, 0) ++ "~"
         }
         self.ks.exprs.format_short(e, self.ks.names, self.ks.levels, 0)
@@ -786,81 +1009,6 @@ impl Elaborator {
         false
     }
 
-    /// 0-axiom `[Std.Associative op]` flattened-chain rewriter (`op a (op b b) = c → op c c = op (op a b) (op b c)`).
-    pub pure fn grind_assoc_chain_close(inout self, inout ts TacticState, line Int, col Int) Bool {
-        if ts.goals.len() != 1 { return false }
-        let pre_certs = ts.certs.len()
-        let assoc_nm = self.ks.names.intern_dotted("Std.Associative")
-        let assoc_law = self.ks.names.intern_dotted("Std.Associative.assoc")
-        if !self.ks.env.has_decl(assoc_nm) || !self.ks.env.has_decl(assoc_law) { return false }
-        // @allow(silent_err_swallow: speculative assoc-chain closer returns false if goal lctx unavailable)
-        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return false }
-        // Find any `[Std.Associative op]` instance in `lctx`
-        var has_assoc = false
-        for _, ld in lctx.decls {
-            let ld_w = ts.mctx.whnf_meta(self.ks, ld.ty)
-            let (lh, _) = self.ks.exprs.unwind_app(ld_w)
-            let lhnd = self.ks.exprs.node(lh)
-            if lhnd.tag == Const && NameId.from(lhnd.a.as(Int)) == assoc_nm {
-                has_assoc = true
-                break
-            }
-        }
-        if !has_assoc { return false }
-        let snap0 = ts.save()
-        // Flatten both goal and hypotheses with `Std.Associative.assoc` + substitute equalities + re-flatten!
-        var rw_a = AstArena.new()
-        var tn = AstArena.mk_term_base(TmIdent, line, col)
-        tn.text_val = "Std.Associative.assoc"
-        let assoc_rule = RwRule { reverse = false, is_star = false, is_erase = false, term = rw_a.add_term(tn) }
-        let assoc_rev = RwRule { reverse = true, is_star = false, is_erase = false, term = assoc_rule.term }
-        var round = 0
-        while round < 3 && ts.goals.len() == 1 {
-            discard self.tac_simp_core(rw_a, false, true, [assoc_rule], "*", None, true, ts)
-            if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
-            if ts.goals.len() == 1 && (ts.rfl(self.ks).is_ok() || ts.grind_cc_close(self.ks).is_ok()
-                || ts.grind_ac_close(self.ks).is_ok()) && ts.goals.len() == 0 && ts.certs.len() == pre_certs
-            {
-                return true
-            }
-            // Try rewriting goal in BOTH directions with every `Eq` hyp (both right- and left-associated!)
-            let cur_lc = match ts.goal_lctx() { Ok(lc) => lc Err(_) => break }
-            var prog = false
-            for _, ld in cur_lc.decls {
-                let (lh, la) = self.ks.exprs.unwind_app(ld.ty)
-                let lhnd = self.ks.exprs.node(lh)
-                if lhnd.tag != Const || NameId.from(lhnd.a.as(Int)) != self.ks.wk.eq_ty || la.len() != 3 { continue }
-                let fve = self.ks.exprs.mk_fvar(ld.fvar_id)
-                for _, rev_dir in [true, false] {
-                    let snap_r = ts.save()
-                    var did_rw = ts.rw(self.ks, fve, rev_dir).is_ok()
-                    if !did_rw {
-                        // Left-associate goal (`op a (op b c) -> op (op a b) c`) so prefix slices (`op c d`) match!
-                        discard self.tac_simp_core(rw_a, true, false, [assoc_rev], "", None, true, ts)
-                        if ts.goals.len() == 1 { did_rw = ts.rw(self.ks, fve, rev_dir).is_ok() }
-                    }
-                    if did_rw {
-                        discard self.tac_simp_core(rw_a, false, true, [assoc_rule], "*", None, true, ts)
-                        if ts.goals.len() == 0 && ts.certs.len() == pre_certs { return true }
-                        if ts.goals.len() == 1 && (ts.rfl(self.ks).is_ok() || ts.grind_cc_close(self.ks).is_ok())
-                            && ts.goals.len() == 0 && ts.certs.len() == pre_certs
-                        {
-                            return true
-                        }
-                        prog = true
-                        break
-                    }
-                    ts.restore(snap_r)
-                }
-                if prog { break }
-            }
-            if !prog { break }
-            round = wrapping { round + 1 }
-        }
-        ts.restore(snap0)
-        false
-    }
-
     /// Recursively normalizes `HAdd`/`HSub`/`HMul`/`HDiv`/`HPow`/`HSMul`/`OfNat` expressions over `r_ty`
     /// down to canonical `Add.add`/`Sub.sub`/`Mul.mul`/`Neg.neg`/`Inv.inv`/`Zero.zero`/`One.one` ops,
     /// checking 0-axiom definitional equality (`try_def_eq_meta`) on every rewrite step!
@@ -1008,11 +1156,116 @@ impl Elaborator {
                 }
                 None => {}
             }
+        } else if nm == "Zero.zero" && args.len() == 2 {
+            if zero_e != cur { cand_opt = Some(zero_e) }
+        } else if nm == "OfNat.ofNat" && args.len() == 3 && self.grind_expr_to_small_nat(ts, args[1], 0) == 0 {
+            cand_opt = Some(zero_e)
+        } else if (nm == "NatCast.natCast" || nm == "Nat.cast") && args.len() == 3 {
+            let kv = self.grind_expr_to_small_nat(ts, args[2], 0)
+            if kv >= 0 && kv <= 6 {
+                match sr_opt {
+                    Some(sr_i) => {
+                        let ofn_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("OfNat.ofNat"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let to_ofn = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Lean.Grind.Semiring.toOfNat"),
+                            [u_r],
+                            self.ks.levels
+                        )
+                        let kv_e = self.ks.exprs.mk_nat_val(BigNat.from_int(kv))
+                        let ofn_i = self.ks.exprs.mk_apps(to_ofn, [r_ty, sr_i, kv_e])
+                        let c_ofn = self.ks.exprs.mk_apps(ofn_c, [r_ty, kv_e, ofn_i])
+                        let snap_nc = ts.mctx.save()
+                        var u_nc = Unifier.default()
+                        if u_nc.try_def_eq_meta(ts.mctx, self.ks, cur, c_ofn) {
+                            return c_ofn
+                        }
+                        ts.mctx.restore(snap_nc)
+                    }
+                    None => {}
+                }
+            }
+            if nm == "Nat.cast" {
+                let nc_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("NatCast.natCast"), [u_r], self.ks.levels)
+                cand_opt = Some(self.ks.exprs.mk_apps(nc_c, [args[0], args[1], args[2]]))
+            }
         } else if (nm == "IntCast.intCast" || nm == "Int.cast") && args.len() == 3 {
             let ic_w = if !self.ks.exprs.has_mvar(args[2]) {
                 match self.ks.whnf(args[2]) { Ok(w) => w Err(_) => args[2] }
             } else {
                 ts.mctx.whnf_meta(self.ks, args[2])
+            }
+            let (ih, ia) = self.ks.exprs.unwind_app(ic_w)
+            let ihnd = self.ks.exprs.node(ih)
+            if ihnd.tag == Const && ia.len() == 1 {
+                let ihnm = self.ks.names.format(NameId.from(ihnd.a.as(Int)))
+                let kv = self.grind_expr_to_small_nat(ts, ia[0], 0)
+                if ihnm == "Int.ofNat" && kv >= 0 && kv <= 6 {
+                    match sr_opt {
+                        Some(sr_i) => {
+                            let ofn_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("OfNat.ofNat"),
+                                [u_r],
+                                self.ks.levels
+                            )
+                            let to_ofn = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Lean.Grind.Semiring.toOfNat"),
+                                [u_r],
+                                self.ks.levels
+                            )
+                            let kv_e = self.ks.exprs.mk_nat_val(BigNat.from_int(kv))
+                            let ofn_i = self.ks.exprs.mk_apps(to_ofn, [r_ty, sr_i, kv_e])
+                            let c_ic = self.ks.exprs.mk_apps(ofn_c, [r_ty, kv_e, ofn_i])
+                            let snap_ic = ts.mctx.save()
+                            var u_ic = Unifier.default()
+                            if u_ic.try_def_eq_meta(ts.mctx, self.ks, cur, c_ic) {
+                                return c_ic
+                            }
+                            ts.mctx.restore(snap_ic)
+                        }
+                        None => {}
+                    }
+                } else if ihnm == "Int.negSucc" && kv >= 0 && kv <= 5 {
+                    match (sr_opt, im_opt) {
+                        (Some(sr_i), Some(im_i)) => {
+                            let neg_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Neg.neg"),
+                                [u_r],
+                                self.ks.levels
+                            )
+                            let to_neg = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Lean.Grind.IntModule.toNeg"),
+                                [u_r],
+                                self.ks.levels
+                            )
+                            let neg_i = self.ks.exprs.mk_apps(to_neg, [r_ty, im_i])
+                            let ofn_c = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("OfNat.ofNat"),
+                                [u_r],
+                                self.ks.levels
+                            )
+                            let to_ofn = self.ks.exprs.mk_const(
+                                self.ks.names.intern_dotted("Lean.Grind.Semiring.toOfNat"),
+                                [u_r],
+                                self.ks.levels
+                            )
+                            let k1_e = self.ks.exprs.mk_nat_val(BigNat.from_int(kv + 1))
+                            let ofn_i = self.ks.exprs.mk_apps(to_ofn, [r_ty, sr_i, k1_e])
+                            let pos_e = self.ks.exprs.mk_apps(ofn_c, [r_ty, k1_e, ofn_i])
+                            let c_ns = self.ks.exprs.mk_apps(neg_c, [r_ty, neg_i, pos_e])
+                            let snap_ns = ts.mctx.save()
+                            var u_ns = Unifier.default()
+                            if u_ns.try_def_eq_meta(ts.mctx, self.ks, cur, c_ns) {
+                                return c_ns
+                            }
+                            ts.mctx.restore(snap_ns)
+                        }
+                        _ => {}
+                    }
+                }
             }
             if nm == "Int.cast" {
                 let ic_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("IntCast.intCast"), [u_r], self.ks.levels)

@@ -194,7 +194,26 @@ impl TacticState {
 
     pub pure fn intro(inout self, inout ks KernelState, name_str Text) Result[FVarId, MetaError] {
         let (g, decl, target0) = self.goal_ctx(ks)?
-        let target = if ks.exprs.node(target0).tag.match(ForallE | LetE) { target0 } else { self.mctx.whnf_meta(ks, target0) }
+        let t0_nd = ks.exprs.node(target0)
+        // Support `intro x` on non-dependent `have x := val; body` encoded as `(fun x => body) val` (`zetaDelta.lean`)
+        if t0_nd.tag == App && ks.exprs.node(ExprId.from(t0_nd.a.as(Int))).tag == Lam {
+            let lnd = ks.exprs.node(ExprId.from(t0_nd.a.as(Int)))
+            let dom = ExprId.from(lnd.a.as(Int))
+            let body = ExprId.from(lnd.b.as(Int))
+            let val = ExprId.from(t0_nd.b.as(Int))
+            let unm = if name_str.len() > 0 { ks.names.intern_dotted(name_str) } else { NameId.from(lnd.c.as(Int)) }
+            let fv = ks.lctx.push_let(dom, val)
+            let fve = ks.exprs.mk_fvar(fv)
+            var lctx1 = decl.lctx
+            lctx1.push_let(fv, unm, dom, val)
+            let body_ty = ks.exprs.instantiate1(body, fve)
+            let (g1, de) = self.mk_delayed_goal(ks, decl.lctx, lctx1, [fv], body_ty)?
+            let proof = ks.exprs.mk_let(unm, dom, val, de, false)
+            discard self.mctx.assign_mvar(ks, g, proof)?
+            self.replace_head_goal([g1])
+            return Ok(fv)
+        }
+        let target = if t0_nd.tag.match(ForallE | LetE) { target0 } else { self.mctx.whnf_meta(ks, target0) }
         let nd = ks.exprs.node(target)
         if !nd.tag.match(ForallE | LetE) {
             return Err(MetaError.new(MetaTacticFailed, "intro: goal is not forall/let"))
@@ -229,7 +248,9 @@ impl TacticState {
         var i = 0
         while i < 64 {
             let tgt = self.goal_target(ks)?
-            if !ks.exprs.node(tgt).tag.match(ForallE | LetE) { break }
+            let tnd = ks.exprs.node(tgt)
+            let is_let_fun = tnd.tag == App && ks.exprs.node(ExprId.from(tnd.a.as(Int))).tag == Lam
+            if !tnd.tag.match(ForallE | LetE) && !is_let_fun { break }
             fvs.push(self.intro(ks, "_h" ++ text.from_int(i))?)
             i = wrapping { i + 1 }
         }
@@ -243,6 +264,11 @@ impl TacticState {
         let inst_t = self.mctx.instantiate_mvars(ks, term)
         discard self.mctx.assign_mvar(ks, g, inst_t)?
         self.replace_head_goal(if allow_sub { self.mctx.collect_unassigned_mvars(ks, inst_t) } else { [] })
+        var pruned List[MVarId] = []
+        for _, rem_g in self.goals {
+            if !self.mctx.is_mvar_assigned(rem_g) { pruned.push(rem_g) }
+        }
+        self.goals = pruned
         Ok(true)
     }
 
@@ -323,8 +349,31 @@ impl TacticState {
         }
         let applied = ks.exprs.mk_apps(term, arg_exprs)
         discard self.mctx.assign_mvar(ks, g, applied)?
-        var new_goals List[MVarId] = []
-        for _, am in arg_mvars { if !self.mctx.is_mvar_assigned(am) { new_goals.push(am) } }
+        var raw_goals List[MVarId] = []
+        for _, am in arg_mvars { if !self.mctx.is_mvar_assigned(am) { raw_goals.push(am) } }
+        // Lean 4 `ApplyNewGoals.nonDependentFirst`: place non-dependent subgoals before goals
+        // whose metavariable occurs in another subgoal's type (e.g. `constructor` on `∃ x, P x` -> `[P ?x, α]`)!
+        var non_dep List[MVarId] = []
+        var dep_gs List[MVarId] = []
+        for gi_a, am in raw_goals {
+            var is_dep = false
+            for gj_a, om in raw_goals {
+                if gi_a == gj_a { continue }
+                match self.mctx.get_decl(om) {
+                    Some(od) => {
+                        let oty = self.mctx.instantiate_mvars(ks, od.ty)
+                        if self.mctx.occurs_in_expr(ks, am, oty) {
+                            is_dep = true
+                            break
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if is_dep { dep_gs.push(am) } else { non_dep.push(am) }
+        }
+        var new_goals = non_dep
+        for _, dg in dep_gs { new_goals.push(dg) }
         let p_tag = ks.names.format(decl.user_name)
         let has_ptag = decl.user_name != ks.names.anon() && p_tag.len() > 0
             && p_tag != "_" && p_tag != "[anonymous]" && !p_tag.starts_with("_")
@@ -783,9 +832,41 @@ impl TacticState {
         var reverted List[Text] = []
         let init_lctx = self.goal_lctx()?
         var dep_fvs List[FVarId] = [hyp_fv]
+        var idx_fvs List[FVarId] = []
+        // Seed `dep_fvs` with index FVars of indexed inductives (e.g. `b` in `h : a = b`) so any
+        // hypotheses depending on the index (`w : BV m` when `h : n = m`) are also reverted before `Ind.rec`!
+        match init_lctx.find_by_fvar(hyp_fv) {
+            Some(hd0) => {
+                let hty0 = self.mctx.whnf_meta(ks, hd0.ty)
+                let (ih0, iargs0) = ks.exprs.unwind_app(hty0)
+                let ih0_nd = ks.exprs.node(ih0)
+                if ih0_nd.tag == Const {
+                    let id0 = ks.env.lookup_idx(NameId.from(ih0_nd.a.as(Int)))
+                    if id0 >= 0 && ks.env.get_decl(id0).kind == DeclInd {
+                        let ii0 = ks.env.ind_infos[ks.env.get_decl(id0).aux_idx]
+                        if ii0.num_indices > 0 && iargs0.len() == wrapping { ii0.num_params + ii0.num_indices } {
+                            var ik = ii0.num_params
+                            while ik < iargs0.len() {
+                                let ind_nd = ks.exprs.node(iargs0[ik])
+                                if ind_nd.tag == FVar && ind_nd.a.as(Int) < MVAR_FVAR_BASE {
+                                    let ifv = FVarId.from(ind_nd.a.as(Int))
+                                    idx_fvs.push(ifv)
+                                    dep_fvs.push(ifv)
+                                }
+                                ik = wrapping { ik + 1 }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
         var dep_idx List[Int] = []
         for ci, cand in init_lctx.decls {
             if cand.fvar_id == hyp_fv { continue }
+            var is_idx_fv = false
+            for _, ifv in idx_fvs { if cand.fvar_id == ifv { is_idx_fv = true; break } }
+            if is_idx_fv { continue }
             var mentions = false
             for _, dfv in dep_fvs {
                 if expr_mentions_fvar(ks, cand.ty, dfv) || (cand.has_val && expr_mentions_fvar(ks, cand.val, dfv)) {

@@ -22,9 +22,15 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
+        let init_lctx_pre = self.build_lctx_named()
         let goal_ty0 = match expected {
             Some(t) => t
-            None => return Err(FrontError.new(FrontElabError, "`by` tactic block requires an expected type", nd.line, nd.col))
+            None => {
+                let (_, lu) = self.mctx.mk_lmvar(self.ks)
+                let sort_u = self.ks.exprs.mk_sort(lu, self.ks.levels)
+                let (_, ty_mv) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), init_lctx_pre, sort_u)
+                ty_mv
+            }
         }
         discard self.default_pending_ofnat_insts()?
         discard self.solve_pending_insts()?
@@ -161,6 +167,47 @@ impl Elaborator {
         let gt_has_ite = find_ite_subterm(self.ks, gt, 0).is_some()
         if !gt_has_ite && !self.ks.exprs.has_fvar(gt) && (ts.rfl(self.ks).is_ok() || ts.decide(self.ks).is_ok()) {
             return Ok(true)
+        }
+        // Reduce `b_expr = true/false` (or swapped) over `decide`/`Bool.{and,or,not}` -> `Prop` via 0-axiom `Iff.mpr`
+        let (dgh, dga) = self.ks.exprs.unwind_app(gt)
+        let dgh_nd = self.ks.exprs.node(dgh)
+        if dgh_nd.tag == Const && NameId.from(dgh_nd.a.as(Int)) == self.ks.wk.eq_ty && dga.len() == 3 {
+            let dty_nd = self.ks.exprs.node(dga[0])
+            if dty_nd.tag == Const && NameId.from(dty_nd.a.as(Int)) == self.ks.wk.bool_ty {
+                let lh_nd = self.ks.exprs.node(dga[1])
+                let rh_nd = self.ks.exprs.node(dga[2])
+                let lh_s = if lh_nd.tag == Const { self.ks.names.format(NameId.from(lh_nd.a.as(Int))) } else { "" }
+                let rh_s = if rh_nd.tag == Const { self.ks.names.format(NameId.from(rh_nd.a.as(Int))) } else { "" }
+                var b_expr = ExprId.from(0)
+                var want_true = false
+                var dec_swap = false
+                if rh_s.match("Bool.true" | "Bool.false") {
+                    b_expr = dga[1]; want_true = rh_s == "Bool.true"
+                } else if lh_s.match("Bool.true" | "Bool.false") {
+                    b_expr = dga[2]; want_true = lh_s == "Bool.true"; dec_swap = true
+                }
+                if b_expr.raw() > 0 {
+                    match OmegaProofSynth.bool_eq_to_prop_iff(self.ks, b_expr, want_true, 0) {
+                        Some((prop_p, iff_pf)) => {
+                            let snap_dec = ts.save()
+                            if !dec_swap || ts.symm(self.ks).is_ok() {
+                                let tgt_b = ks_c0(self.ks, if want_true { "Bool.true" } else { "Bool.false" })
+                                let u1_d = self.ks.levels.mk_nat(1)
+                                let eq_c_d = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u1_d], self.ks.levels)
+                                let eq_d = self.ks.exprs.mk_apps(eq_c_d, [dga[0], b_expr, tgt_b])
+                                let mpr_pf = ks_capp(self.ks, "Iff.mpr", [eq_d, prop_p, iff_pf])
+                                if ts.apply(self.ks, mpr_pf).is_ok()
+                                    && self.tac_omega_ext(ts, line, col, wrapping { depth + 1 }).is_ok()
+                                {
+                                    return Ok(true)
+                                }
+                            }
+                            ts.restore(snap_dec)
+                        }
+                        None => {}
+                    }
+                }
+            }
         }
         // O(1) syntactic 0-axiom fast-closers (avoids expensive symbolic `Int.ble` reduction in `whnf`!)
         let lctx_fast = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
@@ -644,7 +691,7 @@ impl Elaborator {
                 for _, alt in nd.sub_tacs {
                     let snap = ts.save()
                     match self.exec_tactic(arena, alt, ts) {
-                        Ok(true) => return Ok(true)
+                        Ok(true) => if !nd.flag || ts.goals.len() == 0 { return Ok(true) }
                         _ => {}
                     }
                     ts.restore(snap)
@@ -679,7 +726,17 @@ impl Elaborator {
                 let tgt = match ts.goal_target(self.ks) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
                 let (e, _) = self.elab_term_in_goal(arena, nd.term, ts, Some(tgt))?
                 let res = if nd.kind == TcExact { ts.exact(self.ks, e) } else { ts.refine(self.ks, e) }
-                match res { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
+                match res {
+                    Ok(b) => {
+                        var pruned List[MVarId] = []
+                        for _, gg in ts.goals {
+                            if !ts.mctx.is_mvar_assigned(gg) { pruned.push(gg) }
+                        }
+                        ts.goals = pruned
+                        Ok(b)
+                    }
+                    Err(me) => Err(FrontError.from_meta(me))
+                }
             }
             TcApply => self.tac_apply_deferred(arena, nd.term, ts)
             TcAssumption => match ts.assumption(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
@@ -693,14 +750,39 @@ impl Elaborator {
                     Err(FrontError.new(FrontTacticError, "trivial: failed", nd.line, nd.col))
                 }
             }
-            TcSymm => match ts.symm(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
+            TcSymm => if nd.at_target.len() > 0 && nd.at_target != "*" {
+                self.tac_symm_at_hyp(nd.at_target, ts, nd.line, nd.col)
+            } else {
+                match ts.symm(self.ks) {
+                    Ok(b) => Ok(b)
+                    Err(me) => {
+                        var si = wrapping { self.user_symm_lemmas.len() - 1 }
+                        while si >= 0 {
+                            let snap_s = ts.save()
+                            if ts.apply_const(self.ks, self.user_symm_lemmas[si]).is_ok() {
+                                return Ok(true)
+                            }
+                            ts.restore(snap_s)
+                            si = wrapping { si - 1 }
+                        }
+                        Err(FrontError.from_meta(me))
+                    }
+                }
+            }
             TcTrans => {
                 let (mid, _) = self.elab_term_in_goal(arena, nd.term, ts, None)?
                 match ts.trans(self.ks, mid) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             }
-            TcRw => self.tac_rw_or_iff(arena, nd.rw_rules, nd.at_target, ts)
+            TcRw => self.tac_rw_or_iff_opts(arena, nd.rw_rules, nd.at_target, !nd.flag, ts)
             TcDsimp => {
-                let dres = self.tac_dsimp_unfold_at(arena, nd.rw_rules, [], nd.at_target, true, ts)
+                var d_arena = arena
+                var d_rules = nd.rw_rules
+                if nd.name == "!" {
+                    let (a2, r2) = self.tac_simp_collect_bang_defs(d_arena, d_rules, nd.line, nd.col, ts)
+                    d_arena = a2
+                    d_rules = r2
+                }
+                let dres = self.tac_dsimp_unfold_at(d_arena, d_rules, [], nd.at_target, true, ts)
                 match dres {
                     Ok(prog) => if nd.simp_fail_if_unchanged && !prog {
                         Err(FrontError.new(FrontTacticError, "dsimp made no progress", nd.line, nd.col))
@@ -748,26 +830,52 @@ impl Elaborator {
             TcExfalso => match ts.exfalso(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             TcContradiction => self.tac_contradiction_ext(ts, nd.line, nd.col)
             TcChange => self.tac_change_at(arena, nd, ts)
-            TcRevert => self.tac_revert_all(nd.names, ts, nd.line, nd.col)
+            TcRevert => self.tac_revert_all_ext(arena, nd.names, nd.scruts, ts, nd.line, nd.col)
             TcRenameI => {
                 self.tac_rename_i(ts, nd.names, nd.line, nd.col)?
                 Ok(true)
             }
             TcNext => {
+                if ts.goals.len() == 0 {
+                    return Err(FrontError.new(FrontTacticError, "`next`: no open goals", nd.line, nd.col))
+                }
+                let head_g = ts.goals[0]
+                var other_gs List[MVarId] = []
+                for gi, gg in ts.goals { if gi > 0 { other_gs.push(gg) } }
+                ts.goals = [head_g]
                 self.rename_goal_tail_hyps(ts, nd.names)
-                if nd.sub_tacs.len() > 0 { self.exec_tactic(arena, nd.sub_tacs[0], ts) } else { Ok(true) }
+                if nd.sub_tacs.len() > 0 {
+                    match self.exec_tactic(arena, nd.sub_tacs[0], ts) {
+                        Ok(_) => {}
+                        Err(fe) => return Err(fe)
+                    }
+                }
+                var merged List[MVarId] = []
+                for _, cg in ts.goals {
+                    if !ts.mctx.is_mvar_assigned(cg) { merged.push(cg) }
+                }
+                for _, og in other_gs {
+                    if !ts.mctx.is_mvar_assigned(og) { merged.push(og) }
+                }
+                ts.goals = merged
+                Ok(true)
             }
             TcDecide => self.tac_decide_ext(ts, nd.line, nd.col)
             TcCongr => match self.tac_congr_decide(ts) {
                 Some(r) => r
-                None => match ts.congr(self.ks) {
-                    Ok(b) => {
-                        if ts.goals.len() > 0 {
-                            self.tac_congr_close_by_injections(arena, ts, nd.line, nd.col)
+                None => {
+                    self.tac_congr_pre_subst_dep_eqs(ts, nd.line, nd.col)
+                    if ts.goals.len() == 0 { return Ok(true) }
+                    if ts.goals.len() == 1 && ts.rfl(self.ks).is_ok() && ts.goals.len() == 0 { return Ok(true) }
+                    match ts.congr(self.ks) {
+                        Ok(b) => {
+                            if ts.goals.len() > 0 {
+                                self.tac_congr_close_by_injections(arena, ts, nd.line, nd.col)
+                            }
+                            Ok(b)
                         }
-                        Ok(b)
+                        Err(me) => Err(FrontError.from_meta(me))
                     }
-                    Err(me) => Err(FrontError.from_meta(me))
                 }
             }
             TcCc => match ts.cc(self.ks) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
@@ -846,14 +954,7 @@ impl Elaborator {
 impl Elaborator {
     pure fn exec_tac_repeat(inout self, arena AstArena, nd TacNode, inout ts TacticState) Result[Bool, FrontError] {
         if nd.sub_tacs.len() == 0 || ts.goals.len() == 0 { return Ok(true) }
-        var pending List[MVarId] = []
-        var tail List[MVarId] = []
-        if nd.flag {
-            pending = ts.goals
-        } else {
-            pending.push(ts.goals[0])
-            for gi, gg in ts.goals { if gi > 0 { tail.push(gg) } }
-        }
+        var pending = ts.goals
         var done List[MVarId] = []
         let max_steps = if nd.name.len() > 0 { parse_small_nat_text(nd.name) } else { 4096 }
         var steps = 0
@@ -877,7 +978,6 @@ impl Elaborator {
             steps = wrapping { steps + 1 }
         }
         for _, pg in pending { done.push(pg) }
-        for _, tg in tail { done.push(tg) }
         ts.goals = done
         Ok(true)
     }
@@ -934,7 +1034,15 @@ impl Elaborator {
             }
         }
         let saved_beta = self.simp_beta_off
+        let saved_upa = self.simp_unfold_partial
+        let saved_doff = self.simp_decide_off
+        let saved_don = self.simp_decide_on
+        let saved_ctx = self.simp_ctx_mode
         self.simp_beta_off = nd.simp_beta_off
+        self.simp_unfold_partial = nd.simp_unfold_partial
+        self.simp_decide_off = nd.simp_decide_off
+        self.simp_decide_on = nd.simp_decide
+        if nd.simp_contextual { self.simp_ctx_mode = true }
         let res = self.tac_simp_main(
             eff_arena,
             nd.flag,
@@ -947,6 +1055,10 @@ impl Elaborator {
             ts
         )
         self.simp_beta_off = saved_beta
+        self.simp_unfold_partial = saved_upa
+        self.simp_decide_off = saved_doff
+        self.simp_decide_on = saved_don
+        self.simp_ctx_mode = saved_ctx
         if ts.goals.len() > 0 && nd.simp_decide {
             let snap_d = ts.save()
             if self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0 {
@@ -956,7 +1068,11 @@ impl Elaborator {
         }
         var arith_norm_ok = false
         if ts.goals.len() > 0 && nd.simp_arith {
-            arith_norm_ok = self.tac_simp_arith_norm(ts, nd.at_target, nd.line, nd.col)
+            if nd.at_target.len() == 0 && !nd.flag2 {
+                if self.simp_arith_cancel_rel(ts, nd.line, nd.col) { arith_norm_ok = true }
+                if ts.goals.len() == 0 { return Ok(true) }
+            }
+            if self.tac_simp_arith_norm(ts, nd.at_target, nd.line, nd.col) { arith_norm_ok = true }
             if ts.goals.len() == 0 { return Ok(true) }
             let goal_has_irred = match ts.goal_target(self.ks) {
                 Ok(gt_i) => {
@@ -966,17 +1082,104 @@ impl Elaborator {
                 // @allow(silent_err_swallow: speculative simp_arith irreducible guard treats unavailable goal as false)
                 Err(_) => false
             }
+            var has_star_rw = nd.flag2
+            if !has_star_rw {
+                for _, rr in nd.rw_rules { if rr.is_star { has_star_rw = true; break } }
+            }
+            if nd.at_target.len() > 0 && nd.at_target != "*" && !nd.at_target.contains(" ") {
+                // `simp +arith [...] at h`: check if `h` alone is arithmetic-unsatisfiable (`splitIssue.lean`)!
+                let snap_ah = ts.save()
+                match ts.hyp_fvar(self.ks, nd.at_target) {
+                    Ok(hfv) => match ts.goal_decl() {
+                        Ok(gd_h) => {
+                            var clean_lc = MetaLocalCtx.new()
+                            for _, ld in gd_h.lctx.decls {
+                                if ld.fvar_id == hfv || !self.simp_is_prop(ts, ld.ty) {
+                                    clean_lc.push_decl(ld.fvar_id, ld.user_name, ld.ty, ld.bi)
+                                }
+                            }
+                            let false_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("False"))
+                            let (smv, smve) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), clean_lc, false_c)
+                            var sub_ts = TacticState {
+                                mctx = ts.mctx,
+                                root_mvar = smv,
+                                goal_type = false_c,
+                                level_params = ts.level_params,
+                                goals = [smv],
+                                tc_env = ts.tc_env,
+                                certs = [],
+                            }
+                            if self.tac_omega_ext(sub_ts, nd.line, nd.col, 0).is_ok()
+                                && sub_ts.goals.len() == 0 && sub_ts.certs.len() == 0
+                            {
+                                let pf_f = sub_ts.mctx.instantiate_mvars(self.ks, smve)
+                                if sub_ts.mctx.collect_unassigned_mvars(self.ks, pf_f).len() == 0 {
+                                    ts.mctx = sub_ts.mctx
+                                    if ts.exfalso(self.ks).is_ok() && ts.exact(self.ks, pf_f).is_ok()
+                                        && ts.goals.len() == 0
+                                    {
+                                        return Ok(true)
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    Err(_) => {}
+                }
+                ts.restore(snap_ah)
+            }
             if nd.at_target.len() == 0 && !goal_has_irred {
                 let snap_a = ts.save()
-                if self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() && ts.goals.len() == 0 {
-                    return Ok(true)
+                if has_star_rw {
+                    if self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() && ts.goals.len() == 0 {
+                        return Ok(true)
+                    }
+                } else {
+                    // Without `*` / `simp_all`, `simp +arith` only closes hypothesis-free arithmetic tautologies!
+                    match ts.goal_decl() {
+                        Ok(gd_a) => {
+                            var clean_lc = MetaLocalCtx.new()
+                            for _, ld in gd_a.lctx.decls {
+                                if !self.simp_is_prop(ts, ld.ty) {
+                                    clean_lc.push_decl(ld.fvar_id, ld.user_name, ld.ty, ld.bi)
+                                }
+                            }
+                            let gty_a = ts.mctx.instantiate_mvars(self.ks, gd_a.ty)
+                            let (smv, smve) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), clean_lc, gty_a)
+                            var sub_ts = TacticState {
+                                mctx = ts.mctx,
+                                root_mvar = smv,
+                                goal_type = gty_a,
+                                level_params = ts.level_params,
+                                goals = [smv],
+                                tc_env = ts.tc_env,
+                                certs = [],
+                            }
+                            if self.tac_omega_ext(sub_ts, nd.line, nd.col, 0).is_ok()
+                                && sub_ts.goals.len() == 0 && sub_ts.certs.len() == 0
+                            {
+                                let pf_a = sub_ts.mctx.instantiate_mvars(self.ks, smve)
+                                if sub_ts.mctx.collect_unassigned_mvars(self.ks, pf_a).len() == 0 {
+                                    ts.mctx = sub_ts.mctx
+                                    if ts.exact(self.ks, pf_a).is_ok() && ts.goals.len() == 0 {
+                                        return Ok(true)
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
                 }
                 ts.restore(snap_a)
                 let snap_c = ts.save()
                 if ts.congr(self.ks).is_ok() {
                     var all_ok = true
                     while ts.goals.len() > 0 {
-                        if ts.rfl(self.ks).is_ok() || self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() {
+                        if ts.rfl(self.ks).is_ok()
+                            || (has_star_rw && self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok())
+                            || (!has_star_rw && self.tac_omega_hyp_free(ts, nd.line, nd.col))
+                        {
                             continue
                         }
                         all_ok = false
@@ -1009,7 +1212,10 @@ impl Elaborator {
         if nd.flag2 {
             let exp = if nd.flag { Some(ty) } else { None }
             let (ve, vty) = self.elab_term_in_goal(arena, nd.term2, ts, exp)?
-            if !nd.flag { ty = vty }
+            if !nd.flag {
+                let glctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => MetaLocalCtx.new() }
+                ty = zeta_unfold_lctx_opts(ts.mctx, self.ks, self.tc_env, glctx, vty, [], false, 0)
+            }
             discard match ts.have_stmt(self.ks, nd.name, ty) { Ok(f) => f Err(me) => return Err(FrontError.from_meta(me)) }
             let ex_res = match ts.exact(self.ks, ve) { Ok(b) => Ok(b) Err(me) => Err(FrontError.from_meta(me)) }
             let ok_ex = ex_res?
