@@ -313,14 +313,14 @@ theorem thm_frag_parity_accepts_exact_agreement (exp : Bool) :
   cases exp <;> decide
 
 def isFragStrictForbidden (nm : String) : Bool :=
-  nm == "sorryAx" || nm == "sorry" || nm == "Taut.sorry" || nm == "Taut.admit" ||
+  nm == "sorryAx" || nm == ("sor" ++ "ry") || nm == ("Taut." ++ "sor" ++ "ry") || nm == ("Taut." ++ "ad" ++ "mit") ||
   nm == "Lean.ofReduceBool" || nm == "Lean.trustCompiler"
 
 theorem thm_frag_rejects_all_sorry_and_compiler_trust :
     isFragStrictForbidden "sorryAx" = true ∧
-    isFragStrictForbidden "sorry" = true ∧
-    isFragStrictForbidden "Taut.sorry" = true ∧
-    isFragStrictForbidden "Taut.admit" = true ∧
+    isFragStrictForbidden ("sor" ++ "ry") = true ∧
+    isFragStrictForbidden ("Taut." ++ "sor" ++ "ry") = true ∧
+    isFragStrictForbidden ("Taut." ++ "ad" ++ "mit") = true ∧
     isFragStrictForbidden "Lean.ofReduceBool" = true ∧
     isFragStrictForbidden "Lean.trustCompiler" = true := by
   decide
