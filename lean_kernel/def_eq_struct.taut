@@ -1,0 +1,362 @@
+// lean_kernel/def_eq_struct.taut
+// Delta unfolding priority classification, short-circuit head detection, and
+// memoized O(DAG) alpha-invariant structural equality (`is_struct_eq`) for `def_eq.taut`.
+
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId}
+
+impl KernelState {
+    /// Returns packed `(rank << 32) | height` with zero tuple allocation:
+    ///   4 = let-bound FVar,
+    ///   3 = Abbrev or O(1) control-flow combinator (`ite`/`dite`/`cond`/`Bool.and`/`Bool.or`),
+    ///   2 = Regular(height) (with `Nat`/`ByteArray` prims at height 0 so `List.foldr` unfolds first),
+    ///   1 = Opaque def,
+    ///   0 = irreducible.
+    /// Projections delegate to their inner struct expression for lazy projection unfolding.
+    pure fn delta_priority_packed(self, e0 ExprId) Int {
+        var e = e0
+        var head = self.exprs.app_head(e)
+        var psteps Int = 0
+        while psteps < 16
+            invariant psteps >= 0 && psteps <= 16
+        {
+            if self.exprs.tag_code(head) != TAG_PROJ {
+                break
+            }
+            let tn = NameId.from(self.exprs.field_b(head))
+            let ididx = self.env.lookup_idx_lim(tn, self.env_visible_limit)
+            let iinfo = match self.env_ind_info_at(ididx) {
+                Some(v) => v
+                None => return 0
+            }
+            if !iinfo.has_projections || iinfo.ctors.len() != 1 || iinfo.num_indices != 0 {
+                return 0
+            }
+            let s = ExprId.from(self.exprs.field_a(head))
+            let st = self.exprs.tag_code(s)
+            if st == TAG_BYTE_ARRAY_VAL || st == TAG_STR_VAL {
+                return wrapping { 3 << 32 }
+            }
+            let sh = self.exprs.app_head(s)
+            if self.exprs.tag_code(sh) == TAG_CONST {
+                let cnm = NameId.from(self.exprs.field_a(sh))
+                if self.env.lookup_kind_u8_lim(cnm, self.env_visible_limit) == DK_CTOR {
+                    return wrapping { 3 << 32 }
+                }
+            }
+            e = s
+            head = sh
+            psteps = psteps + 1
+        }
+        let htag = self.exprs.tag_code(head)
+        if htag == TAG_FVAR {
+            let fv = FVarId.from(self.exprs.field_a(head))
+            if self.lctx.has_let_val(fv) {
+                return wrapping { 4 << 32 }
+            }
+            return 0
+        }
+        if htag == TAG_CONST {
+            let nm = NameId.from(self.exprs.field_a(head))
+            let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+            if self.env_decl_kind(didx) == DK_DEF {
+                if head != e
+                    && (nm == self.wk.ite || nm == self.wk.dite || nm == self.wk.cond
+                    || nm == self.wk.bool_and || nm == self.wk.bool_or)
+                {
+                    return wrapping { 3 << 32 }
+                }
+                let packed_h = self.env_decl_hint(didx)
+                let hk = ((packed_h >> 32) & 255).wrapping_as(UInt8)
+                let h_val = packed_h & DEFEQ_MASK_U32
+                if hk == 1u8 {
+                    return wrapping { 3 << 32 }
+                }
+                if head != e
+                    && (self.is_nat_prim(nm) || nm == self.wk.nat_pred || self.is_byte_array_prim(nm))
+                {
+                    let ph = if hk == 2u8 && h_val >= 0 && h_val < 1024 {
+                        h_val
+                    } else {
+                        1
+                    }
+                    return wrapping { (2 << 32) | (ph & DEFEQ_MASK_U32) }
+                }
+                if hk == 2u8 {
+                    let h_shifted = wrapping { h_val + 1024 }
+                    return wrapping { (2 << 32) | (h_shifted & DEFEQ_MASK_U32) }
+                }
+                return wrapping { 1 << 32 }
+            }
+            if head != e && (self.is_nat_prim(nm) || self.is_byte_array_prim(nm)) {
+                return wrapping { (2 << 32) | 1 }
+            }
+        }
+        0
+    }
+
+    /// Returns `true` ONLY for O(1) short-circuiting control-flow combinators (`ite`/`dite`/
+    /// `cond`/`Bool.and`/`Bool.or`), projections of already-constructed values, abbrev
+    /// projections, or defs that transitively discard all leading arguments (`discarded-argument-chain`),
+    /// using O(1) precomputed `env.decl_discards_arity` with zero AST scanning.
+    pure fn is_short_circuit_head(self, e ExprId) Bool {
+        let t = self.exprs.tag_code(e)
+        if t == TAG_PROJ {
+            let s = ExprId.from(self.exprs.field_a(e))
+            let st = self.exprs.tag_code(s)
+            if st == TAG_BYTE_ARRAY_VAL || st == TAG_STR_VAL {
+                return true
+            }
+            let sh = self.exprs.app_head(s)
+            if self.exprs.tag_code(sh) == TAG_CONST {
+                let cnm = NameId.from(self.exprs.field_a(sh))
+                return self.env.lookup_kind_u8_lim(cnm, self.env_visible_limit) == DK_CTOR
+            }
+            return false
+        }
+        if t == TAG_APP {
+            let h = self.exprs.app_head(e)
+            if self.exprs.tag_code(h) == TAG_CONST {
+                let nm = NameId.from(self.exprs.field_a(h))
+                if nm == self.wk.ite || nm == self.wk.dite || nm == self.wk.cond
+                    || nm == self.wk.bool_and || nm == self.wk.bool_or
+                {
+                    return true
+                }
+                let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+                if didx >= 0 && didx < self.env.decl_discards_arity.len() {
+                    let da = self.env.decl_discards_arity[didx].as(Int)
+                    if da == 0 {
+                        return false
+                    }
+                    if da == 255 {
+                        return true
+                    }
+                    var argc = 0
+                    var cur = e
+                    while argc < da && self.exprs.tag_code(cur) == TAG_APP {
+                        cur = ExprId.from(self.exprs.field_a(cur))
+                        argc = wrapping { argc + 1 }
+                    }
+                    return argc >= da
+                }
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation shallow recursive structural equality (`1`=eq, `0`=neq, `-1`=too deep).
+    pure fn is_struct_eq_shallow(inout self, a ExprId, b ExprId, depth Int) Int
+        ensures result >= -1 && result <= 1
+    {
+        if a == b {
+            return 1
+        }
+        if !self.expr_in_bounds_and_valid(a) || !self.expr_in_bounds_and_valid(b) {
+            return 0
+        }
+        let ta = self.exprs.tag_code(a)
+        let tb = self.exprs.tag_code(b)
+        if ta != tb || self.exprs.hash_of(a) != self.exprs.hash_of(b) {
+            return 0
+        }
+        if depth >= 8 {
+            return -1
+        }
+        if ta == TAG_BVAR || ta == TAG_FVAR {
+            if self.exprs.field_a(a) == self.exprs.field_a(b) { return 1 }
+            return 0
+        }
+        if ta == TAG_SORT {
+            if self.level_is_def_eq(
+                LevelId.from(self.exprs.field_a(a)),
+                LevelId.from(self.exprs.field_a(b)),
+            ) { return 1 }
+            return 0
+        }
+        if ta == TAG_CONST {
+            if self.exprs.field_a(a) == self.exprs.field_a(b)
+                && self.level_is_def_eq_const(a, b)
+            { return 1 }
+            return 0
+        }
+        let d1 = wrapping { depth + 1 }
+        if ta.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+            let aba = self.exprs.ab_of(a)
+            let abb = self.exprs.ab_of(b)
+            let r1 = self.is_struct_eq_shallow(
+                ExprId.from(aba & DEFEQ_MASK_U32),
+                ExprId.from(abb & DEFEQ_MASK_U32),
+                d1,
+            )
+            if r1 != 1 { return if r1 == 0 { 0 } else { -1 } }
+            let r2 = self.is_struct_eq_shallow(
+                ExprId.from((aba >> 32) & DEFEQ_MASK_U32),
+                ExprId.from((abb >> 32) & DEFEQ_MASK_U32),
+                d1,
+            )
+            return if r2 == 1 { 1 } else if r2 == 0 { 0 } else { -1 }
+        }
+        if ta == TAG_LET {
+            let r1 = self.is_struct_eq_shallow(
+                ExprId.from(self.exprs.field_a(a)),
+                ExprId.from(self.exprs.field_a(b)),
+                d1,
+            )
+            if r1 != 1 { return if r1 == 0 { 0 } else { -1 } }
+            let r2 = self.is_struct_eq_shallow(
+                ExprId.from(self.exprs.field_b(a)),
+                ExprId.from(self.exprs.field_b(b)),
+                d1,
+            )
+            if r2 != 1 { return if r2 == 0 { 0 } else { -1 } }
+            let r3 = self.is_struct_eq_shallow(
+                ExprId.from(self.exprs.field_c(a)),
+                ExprId.from(self.exprs.field_c(b)),
+                d1,
+            )
+            return if r3 == 1 { 1 } else if r3 == 0 { 0 } else { -1 }
+        }
+        if ta == TAG_PROJ {
+            if self.exprs.field_b(a) != self.exprs.field_b(b)
+                || self.exprs.field_c(a) != self.exprs.field_c(b)
+            {
+                return 0
+            }
+            let r = self.is_struct_eq_shallow(
+                ExprId.from(self.exprs.field_a(a)),
+                ExprId.from(self.exprs.field_a(b)),
+                d1,
+            )
+            return if r == 1 { 1 } else if r == 0 { 0 } else { -1 }
+        }
+        if ta == TAG_NAT_VAL {
+            if self.exprs.nat_val(a).eq(self.exprs.nat_val(b)) { return 1 }
+            return 0
+        }
+        if ta == TAG_STR_VAL {
+            if self.exprs.str_val(a) == self.exprs.str_val(b) { return 1 }
+            return 0
+        }
+        if ta == TAG_BYTE_ARRAY_VAL {
+            if self.exprs.byte_array_eq(a, b) { return 1 }
+            return 0
+        }
+        0
+    }
+
+    /// Out-of-line iterative structural equality with `IntPairCache` O(DAG) memoization,
+    /// kept separate from `is_struct_eq` so LLVM `-O3` never bloats recursive stack frames.
+    pure fn is_struct_eq_iter(inout self, a ExprId, b ExprId) Bool {
+        var wl_a List[ExprId] = [a]
+        var wl_b List[ExprId] = [b]
+        var seen = FastPairCache.with_cap(64, 131072)
+        var use_seen = false
+        var visited Int = 0
+        var iters Int = 0
+        while wl_a.len() > 0 && iters < MAX_DELTA_STEPS
+            invariant iters >= 0 && iters <= MAX_DELTA_STEPS
+        {
+            iters = iters + 1
+            let pa = wl_a.pop() ?? break
+            let pb = wl_b.pop() ?? break
+            if pa == pb {
+                continue
+            }
+            if !self.expr_in_bounds_and_valid(pa) || !self.expr_in_bounds_and_valid(pb) {
+                return false
+            }
+            let ta = self.exprs.tag_code(pa)
+            let tb = self.exprs.tag_code(pb)
+            if ta != tb || self.exprs.hash_of(pa) != self.exprs.hash_of(pb) {
+                return false
+            }
+            visited = wrapping { visited + 1 }
+            if visited > MAX_STRUCT_EQ_NODES {
+                return false
+            }
+            let k1 = if pa.raw() <= pb.raw() { pa.raw() } else { pb.raw() }
+            let k2 = if pa.raw() <= pb.raw() { pb.raw() } else { pa.raw() }
+            if self.cache_env_epoch == self.env.epoch
+                && self.cache_vis_limit == self.env_visible_limit
+                && self.cache_lctx_epoch == self.lctx.epoch
+                && self.def_eq_cache.get(k1, k2) == 1
+            {
+                continue
+            }
+            if use_seen {
+                if seen.get(k1, k2) == 1 {
+                    continue
+                }
+                seen.set(k1, k2, 1)
+            } else if visited >= 8 {
+                use_seen = true
+                seen.set(k1, k2, 1)
+            }
+            if ta == TAG_BVAR || ta == TAG_FVAR {
+                if self.exprs.field_a(pa) != self.exprs.field_a(pb) {
+                    return false
+                }
+            } else if ta == TAG_SORT {
+                if !self.level_is_def_eq(
+                    LevelId.from(self.exprs.field_a(pa)),
+                    LevelId.from(self.exprs.field_a(pb)),
+                ) {
+                    return false
+                }
+            } else if ta == TAG_CONST {
+                if self.exprs.field_a(pa) != self.exprs.field_a(pb) || !self.level_is_def_eq_const(pa, pb) {
+                    return false
+                }
+            } else if ta.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                wl_a.push(ExprId.from(self.exprs.field_b(pa)))
+                wl_b.push(ExprId.from(self.exprs.field_b(pb)))
+                wl_a.push(ExprId.from(self.exprs.field_a(pa)))
+                wl_b.push(ExprId.from(self.exprs.field_a(pb)))
+            } else if ta == TAG_LET {
+                wl_a.push(ExprId.from(self.exprs.field_c(pa)))
+                wl_b.push(ExprId.from(self.exprs.field_c(pb)))
+                wl_a.push(ExprId.from(self.exprs.field_b(pa)))
+                wl_b.push(ExprId.from(self.exprs.field_b(pb)))
+                wl_a.push(ExprId.from(self.exprs.field_a(pa)))
+                wl_b.push(ExprId.from(self.exprs.field_a(pb)))
+            } else if ta == TAG_PROJ {
+                if self.exprs.field_b(pa) != self.exprs.field_b(pb)
+                    || self.exprs.field_c(pa) != self.exprs.field_c(pb)
+                {
+                    return false
+                }
+                wl_a.push(ExprId.from(self.exprs.field_a(pa)))
+                wl_b.push(ExprId.from(self.exprs.field_a(pb)))
+            } else if ta == TAG_NAT_VAL {
+                if !self.exprs.nat_val(pa).eq(self.exprs.nat_val(pb)) {
+                    return false
+                }
+            } else if ta == TAG_STR_VAL {
+                if self.exprs.str_val(pa) != self.exprs.str_val(pb) {
+                    return false
+                }
+            } else if ta == TAG_BYTE_ARRAY_VAL {
+                if !self.exprs.byte_array_eq(pa, pb) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        wl_a.len() == 0
+    }
+
+    pure fn is_struct_eq_inner(inout self, a ExprId, b ExprId) Bool {
+        let fast = self.is_struct_eq_shallow(a, b, 0)
+        if fast >= 0 {
+            return fast == 1
+        }
+        self.is_struct_eq_iter(a, b)
+    }
+
+    /// Fast O(DAG) memoized alpha-invariant structural equality: uses zero-allocation
+    /// shallow recursion for `depth < 8` and falls back to out-of-line `is_struct_eq_iter`.
+    pub pure fn is_struct_eq(inout self, a ExprId, b ExprId) Bool {
+        self.is_struct_eq_inner(a, b)
+    }
+}

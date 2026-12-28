@@ -1,0 +1,409 @@
+// lean_meta/tactic_elim.taut
+// LCF Inductive Elimination Tactics (`cases` / `induction` / `elim_ind_ext`) on `TacticState`.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{KernelState}
+
+impl TacticState {
+    pure fn unpack_minor(
+        inout self,
+        inout ks KernelState,
+        base_lctx MetaLocalCtx,
+        m_id MVarId,
+        minor_ty ExprId,
+        c_nf Int,
+        max_binders Int,
+        is_ind Bool,
+    ) Result[MVarId, MetaError] {
+        let anon = ks.names.anon()
+        var b_lctx = base_lctx
+        var b_fvs List[FVarId] = []
+        var b_doms List[ExprId] = []
+        var b_nms List[NameId] = []
+        var b_bis List[BinderInfo] = []
+        var b_cur = minor_ty
+        if max_binders > 0 {
+            var bi_idx Int = 0
+            while ks.exprs.node(b_cur).tag == ForallE && bi_idx < max_binders
+                invariant bi_idx >= 0 && bi_idx <= max_binders
+            {
+                let fnd = ks.exprs.node(b_cur)
+                let dom = self.mctx.whnf_meta_core(ks, ExprId.from(fnd.a.as(Int)), 0)
+                let bbi = ks.exprs.binder_info(b_cur)
+                let raw_nm = NameId.from(fnd.c.as(Int))
+                let unm = if bi_idx >= c_nf {
+                    let ih_n = wrapping { bi_idx - c_nf }
+                    let pfx = if is_ind { "ih" } else { "_ih" }
+                    ks.names.intern_dotted(if ih_n == 0 { pfx } else { pfx ++ "_" ++ text.from_int(ih_n) })
+                } else if raw_nm == anon {
+                    ks.names.intern_dotted("a_" ++ text.from_int(bi_idx))
+                } else {
+                    raw_nm
+                }
+                let fv = ks.lctx.push_decl(dom)
+                let fve = ks.exprs.mk_fvar(fv)
+                if is_ind || bi_idx < c_nf {
+                    b_lctx.push_decl_flag(fv, unm, dom, bbi, true)
+                }
+                b_fvs.push(fv)
+                b_doms.push(dom)
+                b_nms.push(unm)
+                b_bis.push(bbi)
+                b_cur = ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+                bi_idx = bi_idx + 1
+            }
+        }
+        let b_target = self.mctx.beta_reduce_head_preserve_let(ks, b_cur)
+        let nfvs Int = b_fvs.len()
+        if nfvs == 0 {
+            let (bg_id, bg_e) = self.mctx.mk_mvar(ks, anon, b_lctx, b_target)
+            discard self.mctx.assign_mvar(ks, m_id, bg_e)?
+            return Ok(bg_id)
+        }
+        let (bg_id, de) = self.mk_delayed_goal(ks, base_lctx, b_lctx, b_fvs, b_target)?
+        var lam = de
+        if nfvs == b_doms.len() && nfvs == b_nms.len() && nfvs == b_bis.len() {
+            var k Int = nfvs - 1
+            while k >= 0
+                invariant k >= -1 && k < nfvs
+            {
+                var pref List[FVarId] = []
+                for pk, pfv in b_fvs { if pk < k { pref.push(pfv) } }
+                let dom_k = if pref.len() > 0 { ks.exprs.abstract_fvars(b_doms[k], pref) } else { b_doms[k] }
+                lam = ks.exprs.mk_lam(b_nms[k], dom_k, lam, b_bis[k])
+                k = k - 1
+            }
+        }
+        discard self.mctx.assign_mvar(ks, m_id, lam)?
+        Ok(bg_id)
+    }
+
+    pure fn peel_pi_apply(self, inout ks KernelState, rty0 ExprId, arg ExprId) Result[ExprId, MetaError] {
+        let rty = self.mctx.whnf_meta_core(ks, rty0, 0)
+        let rnd = ks.exprs.node(rty)
+        if rnd.tag != ForallE { return Err(MetaError.new(MetaTacticFailed, "malformed recursor type")) }
+        Ok(ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), arg))
+    }
+
+    pure fn elim_ind_inner(inout self, inout ks KernelState, hyp_fv FVarId, is_ind Bool) Result[(Int, Int), MetaError] {
+        var reverted List[Text] = []
+        let init_lctx = self.goal_lctx()?
+        var dep_fvs List[FVarId] = [hyp_fv]
+        var idx_fvs List[FVarId] = []
+        // Seed `dep_fvs` with index FVars of indexed inductives (e.g. `b` in `h : a = b`) so any
+        // hypotheses depending on the index (`w : BV m` when `h : n = m`) are also reverted before `Ind.rec`!
+        match init_lctx.find_by_fvar(hyp_fv) {
+            Some(hd0) => {
+                let hty0 = self.mctx.whnf_meta(ks, hd0.ty)
+                let (ih0, iargs0) = ks.exprs.unwind_app(hty0)
+                let ih0_nd = ks.exprs.node(ih0)
+                if ih0_nd.tag == Const {
+                    let id0 = ks.env.lookup_idx(NameId.from(ih0_nd.a.as(Int)))
+                    if id0 >= 0 && ks.env.get_decl(id0).kind == DeclInd {
+                        let aux0 = ks.env.get_decl(id0).aux_idx
+                        if aux0 >= 0 && aux0 < ks.env.ind_infos.len() {
+                            let ii0 = ks.env.ind_infos[aux0]
+                            let n_ia0 Int = iargs0.len()
+                            if ii0.num_indices > 0 && ii0.num_params >= 0 && ii0.num_params <= n_ia0
+                                && n_ia0 == wrapping { ii0.num_params + ii0.num_indices }
+                            {
+                                var ik Int = ii0.num_params
+                                while ik < n_ia0
+                                    invariant ik >= 0 && ik <= n_ia0
+                                {
+                                    let ind_nd = ks.exprs.node(iargs0[ik])
+                                    if ind_nd.tag == FVar && ind_nd.a.as(Int) < MVAR_FVAR_BASE {
+                                        let ifv = FVarId.from(ind_nd.a.as(Int))
+                                        idx_fvs.push(ifv)
+                                        dep_fvs.push(ifv)
+                                    }
+                                    ik = ik + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        var dep_idx List[Int] = []
+        for ci, cand in init_lctx.decls {
+            if cand.fvar_id == hyp_fv { continue }
+            var is_idx_fv = false
+            for _, ifv in idx_fvs { if cand.fvar_id == ifv { is_idx_fv = true; break } }
+            if is_idx_fv { continue }
+            var mentions = false
+            for _, dfv in dep_fvs {
+                if expr_mentions_fvar(ks, cand.ty, dfv) || (cand.has_val && expr_mentions_fvar(ks, cand.val, dfv)) {
+                    mentions = true
+                    break
+                }
+            }
+            if mentions {
+                dep_fvs.push(cand.fvar_id)
+                dep_idx.push(ci)
+            }
+        }
+        let n_dep Int = dep_idx.len()
+        if n_dep > 0 {
+            var di Int = n_dep - 1
+            while di >= 0
+                invariant di >= -1 && di < n_dep
+            {
+                let cidx = dep_idx[di]
+                if cidx >= 0 && cidx < init_lctx.decls.len() {
+                    let cand = init_lctx.decls[cidx]
+                    reverted.push(ks.names.format(cand.user_name))
+                    discard self.revert(ks, cand.fvar_id)?
+                }
+                di = di - 1
+            }
+        }
+        let (g, decl, goal_ty) = self.goal_ctx(ks)?
+        let hdecl = match decl.lctx.find_by_fvar(hyp_fv) { Some(d) => d None => return Err(MetaError.new(MetaTacticFailed, "missing hyp")) }
+        let hty = self.mctx.whnf_meta(ks, hdecl.ty)
+        let (ind_h, ind_args) = ks.exprs.unwind_app(hty)
+        let ih_nd = ks.exprs.node(ind_h)
+        if ih_nd.tag != Const { return Err(MetaError.new(MetaTacticFailed, "type is not inductive")) }
+        let ind_nm = NameId.from(ih_nd.a.as(Int))
+        let ididx = ks.env.lookup_idx(ind_nm)
+        if ididx < 0 || ks.env.get_decl(ididx).kind != DeclInd {
+            return Err(MetaError.new(MetaTacticFailed, "unknown inductive"))
+        }
+        let idecl = ks.env.get_decl(ididx)
+        if idecl.aux_idx < 0 || idecl.aux_idx >= ks.env.ind_infos.len() {
+            return Err(MetaError.new(MetaTacticFailed, "invalid inductive metadata index"))
+        }
+        let iinfo = ks.env.ind_infos[idecl.aux_idx]
+        if iinfo.all.len() != 1
+            || ind_args.len() != wrapping { iinfo.num_params + iinfo.num_indices }
+        {
+            return Err(MetaError.new(MetaTacticFailed, "unsupported inductive"))
+        }
+        let rec_nm = ks.names.intern_dotted(ks.names.format(ind_nm) ++ ".rec")
+        let rdidx = ks.env.lookup_idx(rec_nm)
+        if rdidx < 0 || ks.env.get_decl(rdidx).kind != DeclRec {
+            return Err(MetaError.new(MetaTacticFailed, "missing recursor"))
+        }
+        let rdecl = ks.env.get_decl(rdidx)
+        if rdecl.aux_idx < 0 || rdecl.aux_idx >= ks.env.rec_infos.len() {
+            return Err(MetaError.new(MetaTacticFailed, "invalid recursor metadata index"))
+        }
+        let rinfo = ks.env.rec_infos[rdecl.aux_idx]
+        let ind_us = ks.exprs.const_levels(ind_h)
+        let goal_u_raw = self.mctx.ensure_sort_meta(ks, goal_ty)?
+        let goal_u0 = self.mctx.instantiate_level_mvars(ks, goal_u_raw)
+        var rec_lvls List[LevelId] = []
+        if rdecl.level_params.len() == wrapping { idecl.level_params.len() + 1 } {
+            rec_lvls.push(goal_u0)
+            for _, u in ind_us { rec_lvls.push(self.mctx.instantiate_level_mvars(ks, u)) }
+        } else if rdecl.level_params.len() == idecl.level_params.len() {
+            let norm_u = ks.levels.normalize(goal_u0)
+            if !ks.levels.is_zero(norm_u) { return Err(MetaError.new(MetaTacticFailed, "Prop cannot large-elim")) }
+            for _, u in ind_us { rec_lvls.push(self.mctx.instantiate_level_mvars(ks, u)) }
+        } else { return Err(MetaError.new(MetaTacticFailed, "recursor level mismatch")) }
+        var params List[ExprId] = []
+        var indices List[ExprId] = []
+        var m_fvs List[FVarId] = []
+        var m_tys List[ExprId] = []
+        var m_nms List[NameId] = []
+        for idx, arg in ind_args {
+            if idx < iinfo.num_params {
+                params.push(arg)
+            } else {
+                indices.push(arg)
+                let iand = ks.exprs.node(arg)
+                if iand.tag != FVar || iand.a.as(Int) >= MVAR_FVAR_BASE {
+                    return Err(MetaError.new(MetaTacticFailed, "index must be FVar"))
+                }
+                let ifv = FVarId.from(iand.a.as(Int))
+                let id_d = match decl.lctx.find_by_fvar(ifv) { Some(d) => d None => return Err(MetaError.new(MetaTacticFailed, "missing index")) }
+                m_fvs.push(ifv); m_tys.push(id_d.ty); m_nms.push(id_d.user_name)
+            }
+        }
+        m_fvs.push(hyp_fv); m_tys.push(hty); m_nms.push(hdecl.user_name)
+        var motive = goal_ty
+        let nmf Int = m_fvs.len()
+        if nmf > 0 && nmf == m_tys.len() && nmf == m_nms.len() {
+            var mk Int = nmf - 1
+            while mk >= 0
+                invariant mk >= -1 && mk < nmf
+            {
+                let abs = ks.exprs.abstract_fvars(motive, [m_fvs[mk]])
+                motive = ks.exprs.mk_lam(m_nms[mk], m_tys[mk], abs, Default)
+                mk = mk - 1
+            }
+        }
+        var raw_rty = rdecl.ty
+        let skip_lim Int = params.len() + 1
+        var skip_i Int = 0
+        while skip_i < skip_lim
+            invariant skip_i >= 0 && skip_i <= skip_lim
+        {
+            let snd = ks.exprs.node(raw_rty)
+            if snd.tag != ForallE { break }
+            raw_rty = ExprId.from(snd.b.as(Int))
+            skip_i = skip_i + 1
+        }
+        var minor_arities List[Int] = []
+        let n_minors Int = rinfo.num_minors
+        if n_minors > 0 {
+            var ai Int = 0
+            while ai < n_minors
+                invariant ai >= 0 && ai <= n_minors
+            {
+                let mnd = ks.exprs.node(raw_rty)
+                if mnd.tag != ForallE {
+                    minor_arities.push(0)
+                } else {
+                    var mcur = ExprId.from(mnd.a.as(Int))
+                    var cnt Int = 0
+                    while ks.exprs.node(mcur).tag == ForallE && cnt < 64
+                        invariant cnt >= 0 && cnt <= 64
+                    {
+                        let cnd = ks.exprs.node(mcur)
+                        mcur = ExprId.from(cnd.b.as(Int))
+                        cnt = cnt + 1
+                    }
+                    minor_arities.push(cnt)
+                    raw_rty = ExprId.from(mnd.b.as(Int))
+                }
+                ai = ai + 1
+            }
+        }
+        var rty = ks.expr_subst_lparams(rdecl.ty, rdecl.level_params, rec_lvls)
+        for _, p in params { rty = self.peel_pi_apply(ks, rty, p)? }
+        rty = self.peel_pi_apply(ks, rty, motive)?
+        var base_lctx = decl.lctx
+        for _, mfv in m_fvs { base_lctx = base_lctx.remove_fvar(mfv) }
+        var minor_exprs List[ExprId] = []
+        var subgoals List[MVarId] = []
+        let p_ind_tag = ks.names.format(decl.user_name)
+        let has_ind_ptag = decl.user_name != ks.names.anon() && p_ind_tag.len() > 0
+            && p_ind_tag != "_" && p_ind_tag != "[anonymous]" && !p_ind_tag.starts_with("_")
+        if n_minors > 0 {
+            var mi Int = 0
+            while mi < n_minors
+                invariant mi >= 0 && mi <= n_minors
+            {
+                rty = self.mctx.whnf_meta_core(ks, rty, 0)
+                let rnd = ks.exprs.node(rty)
+                if rnd.tag != ForallE { return Err(MetaError.new(MetaTacticFailed, "malformed minor")) }
+                let minor_ty = ExprId.from(rnd.a.as(Int))
+                let (m_id, m_e) = self.mctx.mk_mvar(ks, ks.names.anon(), base_lctx, minor_ty)
+                minor_exprs.push(m_e)
+                rty = ks.exprs.instantiate1(ExprId.from(rnd.b.as(Int)), m_e)
+                let c_nf = if mi < rinfo.rules.len() { rinfo.rules[mi].nfields } else { 0 }
+                let m_arity = if mi < minor_arities.len() { minor_arities[mi] } else { c_nf }
+                let bg_id = self.unpack_minor(ks, base_lctx, m_id, minor_ty, c_nf, m_arity, is_ind)?
+                if mi < iinfo.ctors.len() {
+                    let c_full = ks.names.format(iinfo.ctors[mi])
+                    let clen Int = c_full.len()
+                    var last_dot Int = -1
+                    var ci Int = 0
+                    while ci < clen
+                        invariant ci >= 0 && ci <= clen
+                    {
+                        if c_full.byte_at(ci) == 46 { last_dot = ci }
+                        ci = ci + 1
+                    }
+                    let c_short = if last_dot >= 0 && last_dot + 1 <= clen { c_full[last_dot + 1..] } else { c_full }
+                    let tag_s = if has_ind_ptag { p_ind_tag ++ "." ++ c_short } else { c_short }
+                    let bg_idx = bg_id.raw()
+                    if bg_idx < self.mctx.decls.len() {
+                        var gd = self.mctx.decls[bg_idx]
+                        gd.user_name = ks.names.intern_dotted(tag_s)
+                        self.mctx.decls[bg_idx] = gd
+                    }
+                }
+                subgoals.push(bg_id)
+                mi = mi + 1
+            }
+        }
+        var rec_args = params
+        rec_args.push(motive)
+        for _, me in minor_exprs { rec_args.push(me) }
+        for _, ie in indices { rec_args.push(ie) }
+        rec_args.push(ks.exprs.mk_fvar(hyp_fv))
+        let rec_c = ks.exprs.mk_const(rec_nm, rec_lvls, ks.levels)
+        let rec_app = ks.exprs.mk_apps(rec_c, rec_args)
+        discard self.mctx.assign_mvar(ks, g, rec_app)?
+        self.replace_head_goal(subgoals)
+        let n_br Int = subgoals.len()
+        let n_rev Int = reverted.len()
+        if n_rev > 0 && n_br > 0 {
+            var br Int = 0
+            while br < n_br
+                invariant br >= 0 && br <= n_br
+            {
+                var rj Int = n_rev - 1
+                while rj >= 0
+                    invariant rj >= -1 && rj < n_rev
+                {
+                    discard self.intro(ks, reverted[rj])
+                    rj = rj - 1
+                }
+                if n_br > 1 && self.goals.len() > 0 {
+                    var rot List[MVarId] = []
+                    for gi, gg in self.goals { if gi > 0 && gi < n_br { rot.push(gg) } }
+                    rot.push(self.goals[0])
+                    for gi, gg in self.goals { if gi >= n_br { rot.push(gg) } }
+                    self.goals = rot
+                }
+                br = br + 1
+            }
+        }
+        Ok((n_br, n_rev))
+    }
+
+    pure fn elim_ind_ext_inner(
+        inout self,
+        inout ks KernelState,
+        hyp_fv FVarId,
+        is_ind Bool,
+    ) Result[(Int, Int), MetaError] {
+        let snap = self.save()
+        let res = self.elim_ind_inner(ks, hyp_fv, is_ind)
+        match res { Ok(_) => res Err(_) => { self.restore(snap); res } }
+    }
+
+    pub pure fn elim_ind_ext(
+        inout self,
+        inout ks KernelState,
+        hyp_fv FVarId,
+        is_ind Bool,
+    ) Result[(Int, Int), MetaError] {
+        self.elim_ind_ext_inner(ks, hyp_fv, is_ind)
+    }
+
+    pure fn elim_ind(inout self, inout ks KernelState, hyp_fv FVarId, is_ind Bool) Result[Int, MetaError] {
+        match self.elim_ind_ext(ks, hyp_fv, is_ind) { Ok(p) => Ok(p.0) Err(e) => Err(e) }
+    }
+
+    pub pure fn cases(inout self, inout ks KernelState, hyp_fv FVarId) Result[Int, MetaError] {
+        self.elim_ind(ks, hyp_fv, false)
+    }
+
+    pure fn cases_name_inner(inout self, inout ks KernelState, name_str Text) Result[Int, MetaError] {
+        let fv = self.hyp_fvar(ks, name_str)?
+        self.elim_ind(ks, fv, false)
+    }
+
+    pub pure fn cases_name(inout self, inout ks KernelState, name_str Text) Result[Int, MetaError] {
+        self.cases_name_inner(ks, name_str)
+    }
+
+    pub pure fn induction(inout self, inout ks KernelState, hyp_fv FVarId) Result[Int, MetaError] {
+        self.elim_ind(ks, hyp_fv, true)
+    }
+
+    pure fn induction_name_inner(inout self, inout ks KernelState, name_str Text) Result[Int, MetaError] {
+        let fv = self.hyp_fvar(ks, name_str)?
+        self.elim_ind(ks, fv, true)
+    }
+
+    pub pure fn induction_name(inout self, inout ks KernelState, name_str Text) Result[Int, MetaError] {
+        self.induction_name_inner(ks, name_str)
+    }
+}
