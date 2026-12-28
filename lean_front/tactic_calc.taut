@@ -5,7 +5,7 @@
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, BigNat}
 import taut_lean.lean_kernel.{ExprTag, KernelState}
-import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, replace_expr_id}
+import taut_lean.lean_meta.{MVarId, MetaLocalCtx, MetavarContext, TacticState, Unifier, InstanceSynth, replace_expr_id}
 
 impl Elaborator {
     /// Mixed-relation 0-axiom LCF `calc` evaluator supporting `=`, `≤`, `<` chains and `_` final RHS.
@@ -53,7 +53,7 @@ impl Elaborator {
             } else {
                 ""
             }
-            if st.op == OpEq && gnm != "Eq" {
+            if st.op == OpEq && st.custom_op.len() == 0 && gnm != "Eq" {
                 let u = self.ensure_sort_u(mid_ty)?
                 let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u], self.ks.levels)
                 let eq_ty = self.ks.exprs.mk_apps(eq_c, [mid_ty, cur_lhs, mid])
@@ -65,6 +65,78 @@ impl Elaborator {
                 if !did_change {
                     match ts.rw(self.ks, pf, false) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
                 }
+            } else if st.custom_op.len() > 0 && gargs.len() >= 2 {
+                // Custom transitive relation via `Trans.trans` (`calcInType.lean`: `calc a ≋ b := h₁; _ = c := h₂; _ ≋ d := h₃`)
+                var rel_args List[ExprId] = []
+                var ri = 0
+                while ri < wrapping { gargs.len() - 2 } {
+                    rel_args.push(gargs[ri])
+                    ri = wrapping { ri + 1 }
+                }
+                let lhs_r = gargs[wrapping { gargs.len() - 2 }]
+                let rhs_r = gargs[wrapping { gargs.len() - 1 }]
+                let rel_fn = self.ks.exprs.mk_apps(gh, rel_args)
+                let step_ty = self.ks.exprs.mk_apps(rel_fn, [lhs_r, mid])
+                let (pf, _) = self.elab_term_in_goal(arena, st.proof, ts, Some(step_ty))?
+                let rem_ty = self.ks.exprs.mk_apps(rel_fn, [mid, rhs_r])
+                let tr_nm = self.ks.names.intern_dotted("Trans.trans")
+                let tr_didx = self.ks.env.lookup_idx(tr_nm)
+                if tr_didx < 0 {
+                    return Err(FrontError.new(FrontTacticError, "calc: `Trans.trans` not found in environment", line, col))
+                }
+                let tr_decl = self.ks.env.get_decl(tr_didx)
+                var tr_lvls List[LevelId] = []
+                for _, _ in tr_decl.level_params {
+                    let (_, lm) = ts.mctx.mk_lmvar(self.ks)
+                    tr_lvls.push(lm)
+                }
+                let tr_c = self.ks.exprs.mk_const(tr_nm, tr_lvls, self.ks.levels)
+                let tr_ty0 = self.ks.expr_subst_lparams(tr_decl.ty, tr_decl.level_params, tr_lvls)
+                let lctx_c = match ts.goal_lctx() { Ok(lc) => lc Err(me) => return Err(FrontError.from_meta(me)) }
+                let g_cur = match ts.current_goal() { Ok(gc) => gc Err(me) => return Err(FrontError.from_meta(me)) }
+                let (rem_g, rem_e) = ts.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx_c, rem_ty)
+                var cur_tr = tr_c
+                var cur_tty = tr_ty0
+                var pending_tr List[MVarId] = []
+                var gi = 0
+                while gi < 20 {
+                    cur_tty = ts.mctx.whnf_meta(self.ks, cur_tty)
+                    let tnd = self.ks.exprs.node(cur_tty)
+                    if tnd.tag != ForallE { break }
+                    let bi = self.ks.exprs.binder_info(cur_tty)
+                    let dom = ExprId.from(tnd.a.as(Int))
+                    let bod = ExprId.from(tnd.b.as(Int))
+                    if bi != Default {
+                        let (mv_i, me_i) = ts.mctx.mk_mvar(self.ks, NameId.from(tnd.c.as(Int)), lctx_c, dom)
+                        if bi == InstImplicit { pending_tr.push(mv_i) }
+                        cur_tr = self.ks.exprs.mk_app(cur_tr, me_i)
+                        cur_tty = self.ks.exprs.instantiate1(bod, me_i)
+                    } else {
+                        break
+                    }
+                    gi = wrapping { gi + 1 }
+                }
+                let applied = self.ks.exprs.mk_apps(cur_tr, [pf, rem_e])
+                let app_ty = match ts.mctx.infer_type_meta(self.ks, applied) { Ok(t) => t Err(me) => return Err(FrontError.from_meta(me)) }
+                match Unifier.unify(ts.mctx, self.ks, app_ty, tgt0) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
+                for _, pmv in pending_tr {
+                    if !ts.mctx.is_mvar_assigned(pmv) {
+                        match ts.mctx.get_decl(pmv) {
+                            Some(md) => {
+                                let pty = ts.mctx.instantiate_mvars(self.ks, md.ty)
+                                var sy = InstanceSynth.default()
+                                match sy.synth(self.tc_env, ts.mctx, self.ks, lctx_c, pty) {
+                                    Ok(ie) => { discard ts.mctx.assign_mvar(self.ks, pmv, ie) }
+                                    Err(me) => return Err(FrontError.from_meta(me))
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let fin_app = ts.mctx.instantiate_mvars(self.ks, applied)
+                match ts.mctx.assign_mvar(self.ks, g_cur, fin_app) { Ok(_) => {} Err(me) => return Err(FrontError.from_meta(me)) }
+                ts.replace_head_goal([rem_g])
             } else if st.op.match(OpLt | OpLe) && (gnm == "Nat.lt" || gnm == "LT.lt") && gargs.len() >= 2 {
                 let lhs_n = gargs[wrapping { gargs.len() - 2 }]
                 let rhs_n = gargs[wrapping { gargs.len() - 1 }]

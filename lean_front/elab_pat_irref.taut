@@ -4,7 +4,7 @@
 
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
 import taut_lean.lean_kernel.{ExprTag, DeclKind}
-import taut_lean.lean_meta.{MetaLocalCtx, InstanceSynth, Unifier, MVAR_FVAR_BASE, replace_expr_id}
+import taut_lean.lean_meta.{MetaError, MetaLocalCtx, InstanceSynth, Unifier, MVAR_FVAR_BASE, replace_expr_id}
 
 impl Elaborator {
     /// Checks whether a pattern is irrefutable for type `ty0` (var/wild, or a single-constructor
@@ -353,60 +353,96 @@ impl Elaborator {
         )
     }
 
-    pub pure fn solve_pending_insts(inout self) Result[Bool, FrontError] {
-        var remaining List[PendingInst] = []
-        for _, pi in self.pending_insts {
-            if self.mctx.is_mvar_assigned(pi.mvar) { continue }
-            let d = match self.mctx.get_decl(pi.mvar) {
-                Some(md) => md
-                None => continue
+    /// Tries raw un-unfolded `goal_ty0` FIRST (`DecidableLE Date _`, `StateRefT Nat IO`),
+    /// falling back to `unfold_abbrevs(goal_ty0)` only if raw synthesis fails (`909.lean`, `stateRef.lean`).
+    pure fn try_synth_pending_inst_goal(
+        inout self,
+        lctx MetaLocalCtx,
+        goal_ty0 ExprId,
+        goal_ty ExprId,
+    ) Result[ExprId, MetaError] {
+        if self.inst_goal_inputs_ready(goal_ty0) {
+            let snap_s0 = self.mctx.save()
+            var synth0 = InstanceSynth.default()
+            match synth0.synth(self.tc_env, self.mctx, self.ks, lctx, goal_ty0) {
+                Ok(ie0) => return Ok(ie0)
+                Err(_) => self.mctx.restore(snap_s0)
             }
-            let goal_ty0 = self.mctx.instantiate_mvars(self.ks, d.ty)
-            let goal_ty = self.unfold_abbrevs(goal_ty0, 0)
-            if !self.inst_goal_inputs_ready(goal_ty) {
-                remaining.push(pi)
-                continue
-            }
+        }
+        if goal_ty != goal_ty0 && self.inst_goal_inputs_ready(goal_ty) {
             var synth = InstanceSynth.default()
-            match synth.synth(self.tc_env, self.mctx, self.ks, d.lctx, goal_ty) {
-                Ok(inst_e) => {
-                    discard self.mctx.assign_mvar(self.ks, pi.mvar, inst_e)
+            return synth.synth(self.tc_env, self.mctx, self.ks, lctx, goal_ty)
+        }
+        Err(MetaError.new(MetaSynthFailed, "pending instance synthesis failed"))
+    }
+
+    pub pure fn solve_pending_insts(inout self) Result[Bool, FrontError] {
+        var pass = 0
+        while pass < 6 && self.pending_insts.len() > 0 {
+            let batch = self.pending_insts
+            self.pending_insts = []
+            var remaining List[PendingInst] = []
+            var any_prog = false
+            for _, pi in batch {
+                if self.mctx.is_mvar_assigned(pi.mvar) { continue }
+                let d = match self.mctx.get_decl(pi.mvar) {
+                    Some(md) => md
+                    None => continue
                 }
-                Err(_) => {
-                    match self.try_local_dec_eq(d.lctx, goal_ty) {
-                        Some(de) => { discard self.mctx.assign_mvar(self.ks, pi.mvar, de) }
-                        None => {
-                            // If `open Classical` is active, fall back to `Classical.propDecidable` on `Decidable p`
-                            var solved_cl = false
-                            let (gh_c, ga_c) = self.ks.exprs.unwind_app(goal_ty)
-                            let ghnd_c = self.ks.exprs.node(gh_c)
-                            if ghnd_c.tag == Const && ga_c.len() == 1
-                                && self.ks.names.format(NameId.from(ghnd_c.a.as(Int))) == "Decidable"
-                            {
-                                var cl_open = false
-                                for _, sc in self.scopes {
-                                    if text_in_list(sc.opened, "Classical") {
-                                        cl_open = true
-                                        break
-                                    }
-                                }
-                                if cl_open && self.ensure_classical_em().is_ok() {
-                                    let pd_nm = self.ks.names.intern_dotted("Classical.propDecidable")
-                                    if self.ks.env.has_decl(pd_nm) {
-                                        let pd_c = self.ks.exprs.mk_const0(pd_nm)
-                                        let pd_e = self.ks.exprs.mk_app(pd_c, ga_c[0])
-                                        discard self.mctx.assign_mvar(self.ks, pi.mvar, pd_e)
-                                        solved_cl = true
-                                    }
-                                }
+                let goal_ty0 = self.mctx.instantiate_mvars(self.ks, d.ty)
+                let goal_ty = self.unfold_abbrevs(goal_ty0, 0)
+                if !self.inst_goal_inputs_ready(goal_ty0) && !self.inst_goal_inputs_ready(goal_ty) {
+                    remaining.push(pi)
+                    continue
+                }
+                let synth_res = self.try_synth_pending_inst_goal(d.lctx, goal_ty0, goal_ty)
+                match synth_res {
+                    Ok(inst_e) => {
+                        discard self.mctx.assign_mvar(self.ks, pi.mvar, inst_e)
+                        any_prog = true
+                    }
+                    Err(_) => {
+                        match self.try_local_dec_eq(d.lctx, goal_ty) {
+                            Some(de) => {
+                                discard self.mctx.assign_mvar(self.ks, pi.mvar, de)
+                                any_prog = true
                             }
-                            if !solved_cl { remaining.push(pi) }
+                            None => {
+                                // If `open Classical` is active, fall back to `Classical.propDecidable` on `Decidable p`
+                                var solved_cl = false
+                                let (gh_c, ga_c) = self.ks.exprs.unwind_app(goal_ty)
+                                let ghnd_c = self.ks.exprs.node(gh_c)
+                                if ghnd_c.tag == Const && ga_c.len() == 1
+                                    && self.ks.names.format(NameId.from(ghnd_c.a.as(Int))) == "Decidable"
+                                {
+                                    var cl_open = false
+                                    for _, sc in self.scopes {
+                                        if text_in_list(sc.opened, "Classical") {
+                                            cl_open = true
+                                            break
+                                        }
+                                    }
+                                    if cl_open && self.ensure_classical_em().is_ok() {
+                                        let pd_nm = self.ks.names.intern_dotted("Classical.propDecidable")
+                                        if self.ks.env.has_decl(pd_nm) {
+                                            let pd_c = self.ks.exprs.mk_const0(pd_nm)
+                                            let pd_e = self.ks.exprs.mk_app(pd_c, ga_c[0])
+                                            discard self.mctx.assign_mvar(self.ks, pi.mvar, pd_e)
+                                            solved_cl = true
+                                            any_prog = true
+                                        }
+                                    }
+                                }
+                                if !solved_cl { remaining.push(pi) }
+                            }
                         }
                     }
                 }
             }
+            self.pending_insts = remaining
+            if !any_prog { break }
+            pass = wrapping { pass + 1 }
         }
-        self.pending_insts = remaining
         Ok(true)
     }
 
@@ -624,31 +660,70 @@ impl Elaborator {
             }
             return self.coerce_to_expected(res, prop, expected, nd.line, nd.col)
         }
-        // General universe-polymorphic `Membership.{u, v} α γ` synthesis (`Membership.mem xs x`)
+        // General universe-polymorphic `Membership.{u, v} α γ` synthesis (`Membership.mem xs x`):
+        // try `Membership ?α c_ty` (with `outParam α`) FIRST so numerals (`0 ∈ m`, `3 ∈ (1:5)`) infer
+        // their element type from `γ`, then fall back to elaborating `nd.a` without expected type (`subset.lean`).
         let mem_cls_nm = self.ks.names.intern_dotted("Membership")
         if self.ks.env.has_decl(mem_cls_nm) {
+            let xs_ty_raw = self.mctx.instantiate_mvars(self.ks, xs_ty0)
+            let cands_ty = if xs_ty_raw != xs_ty { [xs_ty_raw, xs_ty] } else { [xs_ty] }
+            let lctx_m = self.build_lctx_named()
+            for _, c_ty in cands_ty {
+                let snap_out = self.mctx.save()
+                let lv = self.elab_type_level(c_ty)
+                let (_, lu) = self.mctx.mk_lmvar(self.ks)
+                let sort_u = self.ks.exprs.mk_sort(self.ks.levels.mk_succ(lu), self.ks.levels)
+                let (_, alpha_mv) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx_m, sort_u)
+                let mcls_c = self.ks.exprs.mk_const(mem_cls_nm, [lu, lv], self.ks.levels)
+                let mgoal = self.ks.exprs.mk_apps(mcls_c, [alpha_mv, c_ty])
+                var sy_out = InstanceSynth.default()
+                match sy_out.synth(self.tc_env, self.mctx, self.ks, lctx_m, mgoal) {
+                    Ok(inst) => {
+                        let elem_ty = self.mctx.instantiate_mvars(self.ks, alpha_mv)
+                        match self.elab_term(arena, nd.a, Some(elem_ty)) {
+                            Ok((x_e, _)) => {
+                                let lu_i = self.mctx.instantiate_level_mvars(self.ks, lu)
+                                let mm_c = self.ks.exprs.mk_const(
+                                    self.ks.names.intern_dotted("Membership.mem"),
+                                    [lu_i, lv],
+                                    self.ks.levels,
+                                )
+                                var res = self.ks.exprs.mk_apps(mm_c, [elem_ty, c_ty, inst, xs_e, x_e])
+                                if nd.bin_op == OpNotMem {
+                                    let not_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
+                                    res = self.ks.exprs.mk_app(not_c, res)
+                                }
+                                return self.coerce_to_expected(res, prop, expected, nd.line, nd.col)
+                            }
+                            Err(_) => self.mctx.restore(snap_out)
+                        }
+                    }
+                    Err(_) => self.mctx.restore(snap_out)
+                }
+            }
             let (x_e, x_ty) = self.elab_term(arena, nd.a, None)?
             let lu = self.elab_type_level(x_ty)
-            let lv = self.elab_type_level(xs_ty)
-            let mcls_c = self.ks.exprs.mk_const(mem_cls_nm, [lu, lv], self.ks.levels)
-            let mgoal = self.ks.exprs.mk_apps(mcls_c, [x_ty, xs_ty])
-            let lctx_m = self.build_lctx_named()
-            var sy_m = InstanceSynth.default()
-            match sy_m.synth(self.tc_env, self.mctx, self.ks, lctx_m, mgoal) {
-                Ok(inst) => {
-                    let mm_c = self.ks.exprs.mk_const(
-                        self.ks.names.intern_dotted("Membership.mem"),
-                        [lu, lv],
-                        self.ks.levels,
-                    )
-                    var res = self.ks.exprs.mk_apps(mm_c, [x_ty, xs_ty, inst, xs_e, x_e])
-                    if nd.bin_op == OpNotMem {
-                        let not_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
-                        res = self.ks.exprs.mk_app(not_c, res)
+            for _, c_ty in cands_ty {
+                let lv = self.elab_type_level(c_ty)
+                let mcls_c = self.ks.exprs.mk_const(mem_cls_nm, [lu, lv], self.ks.levels)
+                let mgoal = self.ks.exprs.mk_apps(mcls_c, [x_ty, c_ty])
+                var sy_m = InstanceSynth.default()
+                match sy_m.synth(self.tc_env, self.mctx, self.ks, lctx_m, mgoal) {
+                    Ok(inst) => {
+                        let mm_c = self.ks.exprs.mk_const(
+                            self.ks.names.intern_dotted("Membership.mem"),
+                            [lu, lv],
+                            self.ks.levels,
+                        )
+                        var res = self.ks.exprs.mk_apps(mm_c, [x_ty, c_ty, inst, xs_e, x_e])
+                        if nd.bin_op == OpNotMem {
+                            let not_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Not"))
+                            res = self.ks.exprs.mk_app(not_c, res)
+                        }
+                        return self.coerce_to_expected(res, prop, expected, nd.line, nd.col)
                     }
-                    return self.coerce_to_expected(res, prop, expected, nd.line, nd.col)
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
         }
         Err(FrontError.new(FrontTypeMismatch, "`∈`/`∉` requires `List`, `Array`, or `Membership` RHS", nd.line, nd.col))

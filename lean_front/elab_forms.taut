@@ -386,8 +386,11 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
         let nd = arena.term(tid)
-        if nd.text_aux == "let_rec" && nd.args.len() > 0 {
-            return self.elab_let_rec_wf(arena, nd, expected)
+        if nd.text_aux == "let_rec" {
+            match self.try_elab_let_rec_auto(arena, nd, expected)? {
+                Some(pair) => return Ok(pair)
+                None => {}
+            }
         }
         let ann_ty = if nd.flag {
             let (te, _) = self.elab_term(arena, nd.a, None)?
@@ -400,6 +403,11 @@ impl Elaborator {
         let saved_pending = self.pending_insts
         let (val_e0, val_ty0) = self.elab_term(arena, nd.b, ann_ty)?
         discard self.solve_pending_insts()?
+        var val_ty_chk = self.mctx.instantiate_mvars(self.ks, val_ty0)
+        if self.pending_insts.len() > 0 && self.mctx.collect_unassigned_mvars(self.ks, val_ty_chk).len() > 0 {
+            discard self.default_pending_ofnat_insts()?
+            discard self.solve_pending_insts()?
+        }
         let saved_len = self.local_vars.len()
         let saved_recs = self.rec_rules.len()
         var val_e = self.mctx.instantiate_mvars(self.ks, val_e0)
@@ -653,6 +661,11 @@ impl Elaborator {
         let iinfo = self.ks.env.ind_infos[self.ks.env.get_decl(didx).aux_idx]
         if iinfo.ctors.len() != 1 {
             return Err(FrontError.new(FrontElabError, "`⟨...⟩` requires single-constructor inductive", line, col))
+        }
+        // Empty `⟨⟩` on a structure/class delegates to struct-literal elaboration so parent-class
+        // & default fields are auto-synthesized (`790.lean`: `instance : Vec Nat := ⟨⟩`).
+        if items.len() == start_idx && self.prelude.find_struct(ind_nm).is_some() {
+            return self.elab_struct_inits_ext(arena, [], ew, false, line, col, 0)
         }
         let us = self.ks.exprs.const_levels(eh)
         let ctor_nm = iinfo.ctors[0]
@@ -964,6 +977,10 @@ impl Elaborator {
                 None => {}
             }
         }
+        match self.try_run_struct_auto_tac(s_full_str, ov_scopes, fb_scopes, fname, dom) {
+            Some(ae) => return Ok(ae)
+            None => {}
+        }
         // 1c. Omitted implicit `{x : T}` or instance `[C]` structure fields (`783.lean`, etc.)
         if fbi_cur == InstImplicit {
             let lctx = self.build_lctx_named()
@@ -1012,7 +1029,18 @@ impl Elaborator {
         let snm_str = self.ks.names.format(snm)
         let smap = match self.prelude.find_struct(snm) {
             Some(m) => m
-            None => return Err(FrontError.new(FrontElabError, "unknown structure `" ++ snm_str ++ "`", line, col))
+            None => match self.try_synth_single_ctor_struct_map(snm) {
+                Some(m2) => m2
+                None => {
+                    if inits.len() == 0 {
+                        match self.try_elab_empty_collection_lit(ew, line, col) {
+                            Some(res_ec) => return Ok(res_ec)
+                            None => {}
+                        }
+                    }
+                    return Err(FrontError.new(FrontElabError, "unknown structure `" ++ snm_str ++ "`", line, col))
+                }
+            }
         }
         let us = self.ks.exprs.const_levels(eh)
         // Special Lean 4 default-method elaboration for `instance : Monad M where ...` / `:= {}`
@@ -1059,25 +1087,16 @@ impl Elaborator {
                 let (v_e, _) = self.elab_term(arena, fval_tid, Some(dom))?
                 v_e
             } else {
-                self.elab_struct_omitted_field(
-                    arena,
-                    inits,
-                    fname,
-                    dom,
-                    self.ks.exprs.binder_info(cw),
-                    snm_str,
-                    us,
-                    param_vals,
-                    elab_field_vals,
-                    allow_dotdot,
-                    ov_scopes,
-                    fb_scopes,
-                    child_ov_scopes,
-                    child_fb_scopes,
-                    line,
-                    col,
-                    depth
-                )?
+                match self.try_elab_struct_dotted_field(
+                    arena, inits, fname, dom, allow_dotdot, child_ov_scopes, child_fb_scopes, line, col, depth,
+                )? {
+                    Some(de) => de
+                    None => self.elab_struct_omitted_field(
+                        arena, inits, fname, dom, self.ks.exprs.binder_info(cw), snm_str, us, param_vals,
+                        elab_field_vals, allow_dotdot, ov_scopes, fb_scopes, child_ov_scopes, child_fb_scopes,
+                        line, col, depth,
+                    )?
+                }
             }
             elab_field_vals.push(fe)
             cur_e = self.ks.exprs.mk_app(cur_e, fe)
@@ -1112,6 +1131,15 @@ impl Elaborator {
                 }
             }
             None => {}
+        }
+        if elem_ty.is_none() && nd.args.len() > 1 && arena.term(nd.args[0]).kind == TmNatLit {
+            match self.try_peek_list_elem_ty(arena, nd.args) {
+                Some((pty, pu)) => {
+                    elem_ty = Some(pty)
+                    u = pu
+                }
+                None => {}
+            }
         }
         var elab_items List[ExprId] = []
         for _, item in nd.args {
@@ -1216,50 +1244,6 @@ impl Elaborator {
             i = wrapping { i - 1 }
         }
         self.coerce_to_expected(acc_e, acc_ty, expected, nd.line, nd.col)
-    }
-
-    pub pure fn elab_struct_extends(
-        inout self,
-        arena AstArena,
-        extends_terms List[TermId],
-        is_class Bool,
-        line Int,
-        col Int,
-    ) Result[(List[FieldSpec], List[Text]), FrontError] {
-        var fields List[FieldSpec] = []
-        var field_names List[Text] = []
-        for ei, etid in extends_terms {
-            let (ety0, _) = self.elab_term(arena, etid, None)?
-            discard self.solve_pending_insts()?
-            let ety = self.mctx.instantiate_mvars(self.ks, ety0)
-            let fu = self.ensure_sort_u(ety)?
-            let fu_n = self.ks.levels.normalize(fu)
-            let is_p = self.ks.levels.is_zero(fu_n)
-            let hstr = self.head_const_name(ety)
-            var short = hstr
-            var li = wrapping { hstr.len() - 1 }
-            while li >= 0 {
-                if hstr.byte_at(li) == 46 {
-                    short = hstr[wrapping { li + 1 }..hstr.len()]
-                    break
-                }
-                li = wrapping { li - 1 }
-            }
-            if short.len() == 0 { short = "Parent" ++ text.from_int(ei) }
-            let pfnm0 = "to" ++ short
-            var dup = false
-            for _, existing in field_names { if existing == pfnm0 { dup = true; break } }
-            let pfnm = if dup { pfnm0 ++ "_" ++ text.from_int(ei) } else { pfnm0 }
-            let parent_is_cls = is_class && hstr.len() > 0 && self.tc_env.is_class(self.ks.names.intern_dotted(hstr))
-            let pbi = if parent_is_cls { InstImplicit } else { Default }
-            let fv = self.push_local_bi(pfnm, ety, pbi)
-            fields.push(FieldSpec {
-                    name = self.ks.names.intern_dotted(pfnm),
-                    ty = ety, fv, bi = pbi, is_prop = is_p, is_rec = false, rec_target = -1, rec_idx = [],
-            })
-            field_names.push(pfnm)
-        }
-        Ok((fields, field_names))
     }
 
     pure fn elab_lam(
@@ -1391,6 +1375,7 @@ impl Elaborator {
             var shared_ty = ExprId.from(0)
             if bn.has_ty {
                 let (te, tety) = self.elab_term(arena, bn.ty, None)?
+                discard self.ensure_type_if_mvar(tety)?
                 shared_ty = self.coerce_bool_to_prop_if_bool(te, tety)
             }
             for _, vnm in bn.names {
@@ -1406,6 +1391,7 @@ impl Elaborator {
             }
         }
         let (body0, bty) = self.elab_term(arena, nd.a, None)?
+        discard self.ensure_type_if_mvar(bty)?
         discard self.solve_pending_insts()?
         discard self.solve_pending_tacs(arena, false)?
         let body1 = self.coerce_bool_to_prop_if_bool(body0, bty)

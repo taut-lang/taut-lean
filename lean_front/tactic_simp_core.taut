@@ -126,10 +126,56 @@ pub pure fn split_at_targets(at_target Text) (List[Text], Bool, Bool) {
 }
 
 impl Elaborator {
+    /// Non-recursive pre-pass zeta/zetaDelta helper (extracted from `simp_eq_term`/`simp_prop_term`
+    /// to keep recursive SCC frames lean on x86-64 `-O3` while honoring `zeta := false` & `zetaDelta := true`).
+    pub pure fn simp_pre_zeta_step(
+        inout self,
+        inout ts TacticState,
+        lctx MetaLocalCtx,
+        cur ExprId,
+        depth Int,
+    ) ExprId {
+        if self.simp_zeta_off {
+            if !self.simp_zeta_delta { return cur }
+            // With `zeta := false, zetaDelta := true`, only unfold local `let`-bound FVars, never `LetE` nodes.
+            let cnd = self.ks.exprs.node(cur)
+            if cnd.tag == FVar {
+                let fv = FVarId.from(cnd.a.as(Int))
+                match self.ks.lctx.get_val(fv) {
+                    Some(v) => return v
+                    None => {}
+                }
+            }
+            return cur
+        }
+        if depth == 0 || self.ks.exprs.tag_code(cur) == TAG_LET {
+            let u1 = if self.simp_beta_off {
+                zeta_unfold_lctx_nobeta(ts.mctx, self.ks, self.tc_env, lctx, cur, [], 0)
+            } else {
+                zeta_unfold_lctx(ts.mctx, self.ks, self.tc_env, lctx, cur, [], 0)
+            }
+            return u1
+        }
+        cur
+    }
+
     /// 0-axiom 1-step iota / proj / zeta reduction (`DeclRec`, `Proj` on ctor, `LetE` -> `Eq.refl`)
     /// so `simp` reduces `match some x`, `(a, b).1`, and `let` cleanly without delta-unfolding branches.
     pub pure fn simp_try_iota_step(inout self, inout ts TacticState, cur ExprId) Option[(ExprId, ExprId)] {
         let cur_nd = self.ks.exprs.node(cur)
+        if cur_nd.tag == FVar && self.simp_zeta_delta {
+            let fv = FVarId.from(cur_nd.a.as(Int))
+            match self.ks.lctx.get_val(fv) {
+                Some(val_e) => if !self.ks.exprs.has_loose_bvars(val_e) {
+                    let rty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => return None }
+                    let ru = match ts.mctx.ensure_sort_meta(self.ks, rty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
+                    let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [ru], self.ks.levels)
+                    return Some((val_e, self.ks.exprs.mk_apps(refl_c, [rty, cur])))
+                }
+                None => {}
+            }
+            return None
+        }
         if cur_nd.tag == Proj {
             let red = reduce_proj_ctor_only(self.ks, self.tc_env, cur)
             if red != cur {
@@ -141,6 +187,7 @@ impl Elaborator {
             return None
         }
         if cur_nd.tag == LetE {
+            if self.simp_zeta_off { return None }
             let val_e = ExprId.from(cur_nd.b.as(Int))
             let bod_e = ExprId.from(cur_nd.c.as(Int))
             if !self.ks.exprs.has_loose_bvars(val_e) {
@@ -154,7 +201,9 @@ impl Elaborator {
         }
         let (hd, args) = self.ks.exprs.unwind_app(cur)
         let hnd = self.ks.exprs.node(hd)
-        if !self.simp_beta_off && hnd.tag == Lam && args.len() > 0 && !self.ks.exprs.has_loose_bvars(args[0]) {
+        let skip_have_beta = self.simp_zeta_off && args.len() == 1
+        if !self.simp_beta_off && !skip_have_beta && hnd.tag == Lam && args.len() > 0
+            && !self.ks.exprs.has_loose_bvars(args[0]) {
             var red = self.ks.exprs.instantiate1(ExprId.from(hnd.b.as(Int)), args[0])
             var ai = 1
             while ai < args.len() {
@@ -166,6 +215,7 @@ impl Elaborator {
             let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [ru], self.ks.levels)
             return Some((red, self.ks.exprs.mk_apps(refl_c, [rty, cur])))
         }
+        if self.simp_iota_off { return None }
         if hnd.tag != Const { return None }
         let nm = NameId.from(hnd.a.as(Int))
         let didx = self.ks.env.lookup_idx(nm)
@@ -545,7 +595,12 @@ impl Elaborator {
                 Err(_) => {}
             }
         }
-        let allow_assump = deep && !self.simp_no_reduce_add && !self.simp_has_erased_rule
+        let goal_is_prop = match ts.goal_target(self.ks) {
+            Ok(gt_a) => self.simp_is_prop(ts, gt_a)
+            // @allow(silent_err_swallow: speculative tactic closer returns false cleanly on meta error)
+            Err(_) => false
+        }
+        let allow_assump = deep && goal_is_prop && !self.simp_no_reduce_add && !self.simp_has_erased_rule
         if (can_rfl && (is_eq_goal || is_iff_refl_syn || deep) && ts.rfl(self.ks).is_ok())
             || ((is_true_head || deep) && ts.apply_const(self.ks, "True.intro").is_ok())
             || ((is_iff_refl_syn || deep) && ts.apply_const(self.ks, "Iff.refl").is_ok())
@@ -585,9 +640,27 @@ impl Elaborator {
         false
     }
 
-    /// Simplifies the body of `Lam(x : dom => body)` and lifts `body = body1` to `cur = next_lam`
-    /// via 0-axiom `Eq.refl` when def-eq, or standard `funext` (`Quot.sound`) otherwise.
-    pub pure fn simp_lam_body(
+    /// Chains two `Iff` proofs (`p0 ↔ mid` and `mid ↔ dst`) via 0-axiom `Iff.trans`.
+    pub pure fn simp_chain_iff(
+        inout self,
+        p0 ExprId,
+        mid ExprId,
+        dst ExprId,
+        prev_opt Option[ExprId],
+        step_pf ExprId,
+    ) Option[ExprId] {
+        match prev_opt {
+            None => Some(step_pf)
+            Some(prev_pf) => {
+                let tr_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.trans"))
+                Some(self.ks.exprs.mk_apps(tr_c, [p0, mid, dst, prev_pf, step_pf]))
+            }
+        }
+    }
+
+    /// 0-axiom `LetE` & `have` (`App (Lam ...) val`) congruence for `Prop` goals under `simp -zeta`
+    /// (`zetaDelta.lean`, `letFunUnusedVarBug.lean`, `simpLetFunIssue.lean`).
+    pub pure fn simp_let_prop_body(
         inout self,
         arena AstArena,
         inout ts TacticState,
@@ -602,49 +675,109 @@ impl Elaborator {
         depth Int,
     ) Option[(ExprId, ExprId)] {
         let nd = self.ks.exprs.node(cur)
-        if nd.tag != Lam { return None }
-        let dom = ExprId.from(nd.a.as(Int))
-        let bod0 = ExprId.from(nd.b.as(Int))
-        let bnm = NameId.from(nd.c.as(Int))
-        let bi = self.ks.exprs.binder_info(cur)
-        let fv = self.ks.lctx.push_decl(dom)
+        var is_have_app = false
+        var ty = ExprId.from(0)
+        var val0 = ExprId.from(0)
+        var bod0 = ExprId.from(0)
+        var bnm = self.ks.names.anon()
+        var nondep = false
+        if nd.tag == LetE {
+            ty = ExprId.from(nd.a.as(Int))
+            val0 = ExprId.from(nd.b.as(Int))
+            bod0 = ExprId.from(nd.c.as(Int))
+            bnm = NameId.from(nd.d.as(Int))
+            nondep = self.ks.exprs.is_nondep(cur)
+        } else if nd.tag == App {
+            let fn_e = ExprId.from(nd.a.as(Int))
+            let fnd = self.ks.exprs.node(fn_e)
+            if fnd.tag != Lam { return None }
+            is_have_app = true
+            ty = ExprId.from(fnd.a.as(Int))
+            bod0 = ExprId.from(fnd.b.as(Int))
+            bnm = NameId.from(fnd.c.as(Int))
+            val0 = ExprId.from(nd.b.as(Int))
+        } else {
+            return None
+        }
+        if !self.ks.exprs.has_loose_bvars(bod0) {
+            // Unused `have`/`let`: simplify inner `bod0` as well (`letFunUnusedVarBug.lean`: multiple unused `have`s!)
+            match self.simp_prop_term(
+                arena, ts, lctx, ridx, unfold_nms, skip_fv, bod0, allow_ground, disch_tac, nf_cache,
+                wrapping { depth + 1 },
+            ) {
+                Some((b1, iff_b)) => return Some((b1, iff_b))
+                None => return Some((bod0, self.simp_mk_iff_refl(cur)))
+            }
+        }
+        var val1 = val0
+        var mid = cur
+        var pf_opt Option[ExprId] = None
+        var changed = false
+        match self.simp_eq_term(
+            arena, ts, lctx, ridx, unfold_nms, skip_fv, val0, allow_ground, disch_tac, nf_cache,
+            wrapping { depth + 1 },
+        ) {
+            Some((v1, pf_v)) => if v1 != val0 {
+                let lam_b = self.ks.exprs.mk_lam(bnm, ty, bod0, Default)
+                match self.simp_congr_arg(ts, lam_b, val0, v1, pf_v) {
+                    Some(eq_p) => {
+                        let next_m = if is_have_app {
+                            self.ks.exprs.mk_app(lam_b, v1)
+                        } else {
+                            self.ks.exprs.mk_let(bnm, ty, v1, bod0, nondep)
+                        }
+                        let mp_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Eq.mp"))
+                        let mpr_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Eq.mpr"))
+                        let intro_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff.intro"))
+                        let mp_e = self.ks.exprs.mk_apps(mp_c, [cur, next_m, eq_p])
+                        let mpr_e = self.ks.exprs.mk_apps(mpr_c, [cur, next_m, eq_p])
+                        let iff_p = self.ks.exprs.mk_apps(intro_c, [cur, next_m, mp_e, mpr_e])
+                        val1 = v1
+                        mid = next_m
+                        pf_opt = Some(iff_p)
+                        changed = true
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        let fv = self.ks.lctx.push_decl(ty)
         let fve = self.ks.exprs.mk_fvar(fv)
         var sub_lctx = lctx
-        sub_lctx.push_decl(fv, bnm, dom, bi)
+        sub_lctx.push_decl(fv, bnm, ty, Default)
         let open_bod = self.ks.exprs.instantiate1(bod0, fve)
-        var lam_nf = SimpCache.new(64)
-        lam_nf.fuel = nf_cache.fuel
-        let sub_res = self.simp_eq_term(
-            arena, ts, sub_lctx, ridx, unfold_nms, skip_fv, open_bod, allow_ground, disch_tac, lam_nf,
+        var let_nf = SimpCache.new(64)
+        let_nf.fuel = nf_cache.fuel
+        let sub_res = self.simp_prop_term(
+            arena, ts, sub_lctx, ridx, unfold_nms, skip_fv, open_bod, allow_ground, disch_tac, let_nf,
             wrapping { depth + 1 },
         )
-        nf_cache.fuel = lam_nf.fuel
+        nf_cache.fuel = let_nf.fuel
         match sub_res {
-            Some((bod1, pf_bod)) => {
-                let abs_b1 = self.ks.exprs.abstract_fvars(bod1, [fv])
-                let next_lam = self.ks.exprs.mk_lam(bnm, dom, abs_b1, bi)
-                if next_lam == cur { return None }
-                let cur_ty = match ts.mctx.infer_type_meta(self.ks, cur) { Ok(t) => t Err(_) => return None }
-                let u_cur = match ts.mctx.ensure_sort_meta(self.ks, cur_ty) { Ok(lv) => lv Err(_) => self.ks.levels.mk_nat(1) }
-                // @allow(silent_err_swallow: speculative lambda-body simp skips rewrite if def-eq check errors)
-                if match self.ks.is_def_eq(cur, next_lam) { Ok(b) => b Err(_) => false } {
-                    let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_cur], self.ks.levels)
-                    return Some((next_lam, self.ks.exprs.mk_apps(refl_c, [cur_ty, cur])))
+            Some((b1_open, iff_b_open)) => {
+                let b1_abs = self.ks.exprs.abstract_fvars(b1_open, [fv])
+                if b1_abs != bod0 {
+                    let iff_abs = self.ks.exprs.abstract_fvars(iff_b_open, [fv])
+                    let iff_inst = self.ks.exprs.instantiate1(iff_abs, val1)
+                    let next_e = if !self.ks.exprs.has_loose_bvars(b1_abs) {
+                        b1_abs
+                    } else if is_have_app {
+                        let lam_n = self.ks.exprs.mk_lam(bnm, ty, b1_abs, Default)
+                        self.ks.exprs.mk_app(lam_n, val1)
+                    } else {
+                        self.ks.exprs.mk_let(bnm, ty, val1, b1_abs, nondep)
+                    }
+                    pf_opt = self.simp_chain_iff(cur, mid, next_e, pf_opt, iff_inst)
+                    mid = next_e
+                    changed = true
                 }
-                if self.ensure_quot_funext().is_err() { return None }
-                let u_dom = match ts.mctx.ensure_sort_meta(self.ks, dom) { Ok(lv) => lv Err(_) => return None }
-                let bod_ty = match ts.mctx.infer_type_meta(self.ks, open_bod) { Ok(t) => t Err(_) => return None }
-                let u_cod = match ts.mctx.ensure_sort_meta(self.ks, bod_ty) { Ok(lv) => lv Err(_) => return None }
-                let abs_bty = self.ks.exprs.abstract_fvars(bod_ty, [fv])
-                let beta_fn = self.ks.exprs.mk_lam(bnm, dom, abs_bty, Default)
-                let abs_pf = self.ks.exprs.abstract_fvars(pf_bod, [fv])
-                let h_lam = self.ks.exprs.mk_lam(bnm, dom, abs_pf, Default)
-                let fn_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("funext"), [u_dom, u_cod], self.ks.levels)
-                let eq_pf = self.ks.exprs.mk_apps(fn_c, [dom, beta_fn, cur, next_lam, h_lam])
-                Some((next_lam, eq_pf))
             }
-            None => None
+            None => {}
         }
+        if !changed { return None }
+        let final_pf = match pf_opt { Some(p) => p None => self.simp_mk_iff_refl(cur) }
+        Some((mid, final_pf))
     }
 
     /// 0-axiom existential simplification under `∃ x, P x`:
@@ -892,7 +1025,8 @@ impl Elaborator {
         col Int,
         inout ts TacticState,
     ) Result[Bool, FrontError] {
-        match self.tac_simp_core(arena, is_only, is_simp_all, rw_rules, at_target, disch_tac, true, ts) {
+        let allow_close = !self.simp_no_auto_close && !self.simp_iota_off
+        match self.tac_simp_core(arena, is_only, is_simp_all, rw_rules, at_target, disch_tac, allow_close, ts) {
             Ok(b) => Ok(b)
             Err(fe) => {
                 // Lazy `propext` fallback ONLY for `Eq Prop P Q` goals when 0-axiom `simp` made no progress

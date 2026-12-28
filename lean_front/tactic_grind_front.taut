@@ -916,10 +916,10 @@ impl Elaborator {
             for gi, g in ts.goals { if gi > 0 { tail.push(g) } }
             ts.goals = [head]
             if self.grind_close_head(arena, nd, eff_rules, ts, eff_splits, 0, fuel) {
-                // Goal already closed; verify remaining interactive steps (e.g. `done` / `finish` / `skip`)
+                // Goal already closed; verify remaining interactive steps (e.g. `done` / `finish` / `skip` / `<;>`)
                 for _, stac in nd.sub_tacs {
                     let sk = arena.tac(stac).kind
-                    if sk.match(TcDone | TcSkip | TcGrind) { continue }
+                    if sk.match(TcDone | TcSkip | TcGrind | TcSeqAll) { continue }
                     match self.exec_tactic(arena, stac, ts) {
                         Ok(_) => {}
                         Err(fe) => {
@@ -1067,13 +1067,21 @@ impl Elaborator {
             cbv_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = tid })
         }
         let snap_s = ts.save()
-        if self.tac_simp_main(arena, false, false, cbv_rules, "", None, nd.line, nd.col, ts).is_ok() {
-            if ts.goals.len() == 0 || ts.rfl(self.ks).is_ok() { return Ok(true) }
-            if self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0 { return Ok(true) }
+        if self.tac_simp_main(arena, false, false, cbv_rules, nd.at_target, None, nd.line, nd.col, ts).is_ok() {
+            if ts.goals.len() == 0 || (nd.at_target.len() == 0 && ts.rfl(self.ks).is_ok()) { return Ok(true) }
+            if nd.at_target.len() == 0 && self.tac_decide_ext(ts, nd.line, nd.col).is_ok() && ts.goals.len() == 0 {
+                return Ok(true)
+            }
+            // In Lean 4.36.0 (`sym_cbv.lean`, `cbv_at.lean`), `cbv` is a simplifying tactic: keep reduced subgoal!
+            return Ok(true)
         }
         ts.restore(snap_s)
+        if nd.at_target.len() > 0 {
+            ts.restore(snap)
+            return Err(FrontError.new(FrontTacticError, "cbv at: made no progress", nd.line, nd.col))
+        }
 
-        // 3. Explicit equality reduction on LHS/RHS via `cbv_reduce_expr`
+        // 3. Explicit equality reduction on LHS/RHS via `cbv_reduce_expr` (closes or simplifies goal!)
         let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => { ts.restore(snap); return Err(FrontError.new(FrontTacticError, "cbv: no goal", nd.line, nd.col)) } }
         let tgt = match ts.goal_target(self.ks) { Ok(t) => t Err(_) => { ts.restore(snap); return Err(FrontError.new(FrontTacticError, "cbv: no goal", nd.line, nd.col)) } }
         match ts.mctx.extract_eq(self.ks, tgt) {
@@ -1109,6 +1117,19 @@ impl Elaborator {
                     }
                     if ts.exact(self.ks, pf).is_ok() { return Ok(true) }
                 }
+                // Simplify `lhs = rhs` -> `l1 = r1` when `cbv` made progress (`sym_cbv.lean`: `Nat.succ 7 = a` -> `8 = a`)
+                if l1 != lhs || r1 != rhs {
+                    let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u], self.ks.levels)
+                    let new_gt = self.ks.exprs.mk_apps(eq_c, [alpha, l1, r1])
+                    if ts.change(self.ks, new_gt).is_ok() { return Ok(true) }
+                    if lpf_opt.is_some() {
+                        discard ts.rw(self.ks, lpf_opt ?? ExprId.from(0), false)
+                    }
+                    if rpf_opt.is_some() {
+                        discard ts.rw(self.ks, rpf_opt ?? ExprId.from(0), false)
+                    }
+                    return Ok(true)
+                }
                 // Prop-level `cbv`: `(P = True)` via `eq_true`, `(P = False)` via `eq_false`
                 let r_nd = self.ks.exprs.node(r1)
                 if r_nd.tag == Const {
@@ -1134,7 +1155,7 @@ impl Elaborator {
                     }
                 }
             }
-            None => {}
+            None => if self.tac_cbv_non_eq(arena, ts, lctx, tgt) { return Ok(true) }
         }
 
         ts.restore(snap)
@@ -1146,16 +1167,7 @@ impl Elaborator {
     // =========================================================================
 
     pub pure fn tac_lia(inout self, nd TacNode, inout ts TacticState) Result[Bool, FrontError] {
-        let snap = ts.save()
-        discard ts.intro_all(self.ks)
-        discard ts.grind_norm_hyps(self.ks, 24)
-        if self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() { return Ok(true) }
-        if self.grind_lia_forward_imp_hyps(ts, nd.line, nd.col) > 0 {
-            if self.tac_omega_ext(ts, nd.line, nd.col, 0).is_ok() { return Ok(true) }
-        }
-        if self.lia_split_and_close(ts, nd.line, nd.col) { return Ok(true) }
-        ts.restore(snap)
-        Err(FrontError.new(FrontTacticError, "lia: failed to prove goal", nd.line, nd.col))
+        self.tac_lia_l37_impl(nd, ts)
     }
 
     /// 100% 0-axiom `native_decide` (strictly kernel-checked `decide`; NEVER emits trust axioms).
@@ -1356,65 +1368,5 @@ impl Elaborator {
             return Ok(true)
         }
         Err(FrontError.new(FrontTacticError, "#check_simp: simplified LHS did not match expected RHS", dn.line, dn.col))
-    }
-
-    /// `#check_tactic lhs ~> rhs by <tac>`: elaborates `lhs` and `rhs`, constructs `lhs = rhs`
-    /// (or `lhs ↔ rhs` for `Prop`), and verifies `<tac>` closes the goal via `lean_kernel`.
-    pub pure fn elab_hash_check_tactic(inout self, arena AstArena, dn DeclNode) Result[Bool, FrontError] {
-        self.reset_decl_state()
-        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
-        var cfvs List[FVarId] = []
-        var cnms List[NameId] = []
-        var ctys List[ExprId] = []
-        var cbis List[BinderInfo] = []
-        self.push_scope_vars_for_decl(arena, dn, cfvs, cnms, ctys, cbis)
-        var c_unann List[MVarId] = []
-        self.push_header_auto_implicits(arena, dn, [], c_unann, cfvs, cnms, ctys, cbis)
-        let (lhs0, lty0) = self.elab_term(arena, dn.ty, None)?
-        discard self.solve_pending_insts()?
-        let (rhs0, _) = if dn.has_val { self.elab_term(arena, dn.val, Some(lty0))? } else { (lhs0, lty0) }
-        discard self.solve_pending_insts()?
-        discard self.default_pending_ofnat_insts()?
-        self.default_unann_binder_mvars(c_unann)
-        self.finalize_all_lmvars()
-        let lhs = self.mctx.instantiate_mvars(self.ks, lhs0)
-        let rhs = self.mctx.instantiate_mvars(self.ks, rhs0)
-        let lty = self.mctx.instantiate_mvars(self.ks, lty0)
-        let u_ty = self.ensure_sort_u(lty)?
-        let u_norm = self.ks.levels.normalize(u_ty)
-        let goal_ty = if self.ks.levels.is_zero(u_norm) {
-            let iff_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff"))
-            self.ks.exprs.mk_apps(iff_c, [lhs, rhs])
-        } else {
-            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_norm], self.ks.levels)
-            self.ks.exprs.mk_apps(eq_c, [lty, lhs, rhs])
-        }
-        let lctx = self.build_lctx_named()
-        let (root_mv, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, goal_ty)
-        var ts = TacticState {
-            mctx = self.mctx,
-            root_mvar = root_mv,
-            goal_type = goal_ty,
-            level_params = self.active_lparams,
-            goals = [root_mv],
-            tc_env = self.tc_env,
-            certs = [],
-        }
-        if dn.has_dec_by {
-            match self.exec_tactic(arena, dn.dec_by_tac, ts) {
-                Ok(_) => {}
-                Err(fe) => if dn.is_erase_simp { return Ok(true) } else { return Err(fe) }
-            }
-        } else {
-            discard self.tac_simp_main(arena, false, false, [], "", None, dn.line, dn.col, ts)
-        }
-        if ts.goals.len() == 0 || ts.rfl(self.ks).is_ok() {
-            if dn.is_erase_simp {
-                return Err(FrontError.new(FrontTacticError, "#check_tactic !~>: tactic unexpectedly succeeded", dn.line, dn.col))
-            }
-            return Ok(true)
-        }
-        if dn.is_erase_simp { return Ok(true) }
-        Err(FrontError.new(FrontTacticError, "#check_tactic: tactic did not close goal", dn.line, dn.col))
     }
 }

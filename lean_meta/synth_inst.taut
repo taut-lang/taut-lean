@@ -134,7 +134,12 @@ impl MetavarContext {
                 }
             }
             if htag == TAG_CONST {
-                out.push(DiscrKey { tag = KeyConst, data = ks.exprs.field_a(head), arity = args.len() })
+                let hfa = ks.exprs.field_a(head)
+                if ks.names.format(NameId.from(hfa)) == "no_index" {
+                    out.push(DiscrKey.star())
+                    return
+                }
+                out.push(DiscrKey { tag = KeyConst, data = hfa, arity = args.len() })
                 for i, arg in args {
                     if int_list_contains(mask_args, i) {
                         out.push(DiscrKey.star())
@@ -247,7 +252,12 @@ impl DiscrTree {
                 }
             }
             if htag == TAG_CONST {
-                out.push(DiscrKey { tag = KeyConst, data = ks.exprs.field_a(head), arity = args.len() })
+                let hfa = ks.exprs.field_a(head)
+                if ks.names.format(NameId.from(hfa)) == "no_index" {
+                    out.push(DiscrKey.star())
+                    return
+                }
+                out.push(DiscrKey { tag = KeyConst, data = hfa, arity = args.len() })
                 for i, arg in args {
                     if int_list_contains(mask_args, i) {
                         out.push(DiscrKey.star())
@@ -485,6 +495,7 @@ pub record InstanceSynth {
     pub max_depth Int
     pub max_steps Int
     pub steps     Int
+    pub had_cycle Bool
     active_goals  List[ExprId]
     table         List[SynthTableEntry]
 }
@@ -513,11 +524,11 @@ pure fn sort_inst_ids_by_priority(instances List[InstanceEntry], ids List[Int]) 
 
 impl InstanceSynth {
     pub pure fn new(max_depth Int, max_steps Int) InstanceSynth {
-        InstanceSynth { max_depth, max_steps, steps = 0, active_goals = [], table = [] }
+        InstanceSynth { max_depth, max_steps, steps = 0, had_cycle = false, active_goals = [], table = [] }
     }
 
     pub pure fn default() InstanceSynth {
-        InstanceSynth.new(32, 512)
+        InstanceSynth.new(128, 4096)
     }
 
     pure fn goal_is_on_stack(self, mctx MetavarContext, inout ks KernelState, goal ExprId) Bool {
@@ -685,11 +696,25 @@ impl InstanceSynth {
             }
             pass_ok = true
         }
-        // Fail closed on this candidate if any argument metavariable remains unassigned.
+        // Fail closed on this candidate if any argument metavariable remains unassigned,
+        // EXCEPT metavariables that appear directly in the instantiated `goal` (shared
+        // polymorphic output/input mvars like `Foo ?α` solved by `FooAll ?α'`,
+        // `typeclass_metas_internal_goals1/2/4.lean`).
+        let goal_after = mctx.instantiate_mvars(ks, goal)
+        let goal_unassigned = mctx.collect_unassigned_mvars(ks, goal_after)
         for _, am in arg_mvars {
             if !mctx.is_mvar_assigned(am) {
-                mctx.restore(snap)
-                return Ok(None)
+                var in_goal = false
+                for _, gm in goal_unassigned {
+                    if gm == am {
+                        in_goal = true
+                        break
+                    }
+                }
+                if !in_goal {
+                    mctx.restore(snap)
+                    return Ok(None)
+                }
             }
         }
         let raw_term = ks.exprs.mk_apps(head_expr, arg_exprs)
@@ -739,6 +764,7 @@ impl InstanceSynth {
             }
         }
         if self.goal_is_on_stack(mctx, ks, goal) {
+            self.had_cycle = true
             return Err(MetaError.new(MetaSynthFailed, "typeclass synthesis cycle detected"))
         }
         let (_, has_un) = mctx.instantiate_mvars_checked(ks, goal)
@@ -753,6 +779,8 @@ impl InstanceSynth {
                 }
             }
         }
+        let prev_cycle = self.had_cycle
+        self.had_cycle = false
         self.active_goals.push(goal)
 
         // 1. Try local hypotheses (newest first — local instances override global ones).
@@ -766,6 +794,7 @@ impl InstanceSynth {
                 let snap_l = mctx.save()
                 match self.try_candidate(tc_env, mctx, ks, lctx, fve, ld.ty, goal, depth) {
                     Ok(Some(term)) => {
+                        self.had_cycle = prev_cycle
                         discard self.active_goals.pop()
                         if !has_un { self.table.push(SynthTableEntry { goal, solved = true, term }) }
                         return Ok(term)
@@ -776,9 +805,30 @@ impl InstanceSynth {
             li = wrapping { li - 1 }
         }
 
-        // 1b. General dependent instance-premise synthesis (`∀ (x : α), Inst ...`):
-        // isolate `self.table` across binder scopes so inner `fv`-dependent solutions NEVER poison outer caches!
-        let gw_pi = mctx.whnf_meta_core(ks, goal, 0)
+        // 1b. General dependent instance-premise synthesis (`∀ (x : α), Inst ...`), including multi-step
+        // `DeclDef` `abbrev`/class wrappers like `DecidableLE → DecidableRel → ∀ a b, Decidable (a ≤ b)`
+        // (`1305.lean`, `909.lean`)! Isolate `self.table` across binder scopes so inner `fv`-dependent
+        // solutions NEVER poison outer caches!
+        var gw_pi = mctx.whnf_meta_core(ks, goal, 0)
+        var ug_step = 0
+        while ug_step < 4 && ks.exprs.node(gw_pi).tag != ForallE {
+            let gh_pi = ks.exprs.app_head(gw_pi)
+            let gh_pnd = ks.exprs.node(gh_pi)
+            if gh_pnd.tag != Const { break }
+            let gnm = NameId.from(gh_pnd.a.as(Int))
+            let gnm_s = ks.names.format(gnm)
+            let gdidx = ks.env.lookup_idx(gnm)
+            let is_def_pi_cls = gdidx >= 0 && ks.env.get_decl(gdidx).kind == DeclDef
+                && (!tc_env.is_class(gnm) || gnm_s.match("DecidablePred" | "DecidableRel" | "DecidableLE" | "DecidableLT"))
+            if !is_def_pi_cls { break }
+            match ks.try_unfold_definition_step(gw_pi) {
+                Ok(Some(ug)) => {
+                    gw_pi = mctx.whnf_meta_core(ks, ug, 0)
+                    ug_step = wrapping { ug_step + 1 }
+                }
+                Ok(None) | Err(_) => break
+            }
+        }
         let gnd_pi = ks.exprs.node(gw_pi)
         if gnd_pi.tag == ForallE {
             let dom_e = ExprId.from(gnd_pi.a.as(Int))
@@ -799,6 +849,7 @@ impl InstanceSynth {
                 Ok(sub_pf) => {
                     let abs_pf = ks.exprs.abstract_fvars(sub_pf, [fv])
                     let term = ks.exprs.mk_lam(bnm, dom_e, abs_pf, bi)
+                    self.had_cycle = prev_cycle
                     discard self.active_goals.pop()
                     if !has_un && !expr_mentions_fvar(ks, term, fv) {
                         self.table.push(SynthTableEntry { goal, solved = true, term })
@@ -828,6 +879,7 @@ impl InstanceSynth {
                             let pred_e = ks.exprs.mk_nat_val(pred_bn)
                             let succ_c = ks.exprs.mk_const0(succ_nm)
                             let term = ks.exprs.mk_app(succ_c, pred_e)
+                            self.had_cycle = prev_cycle
                             discard self.active_goals.pop()
                             if !has_un { self.table.push(SynthTableEntry { goal, solved = true, term }) }
                             return Ok(term)
@@ -864,6 +916,7 @@ impl InstanceSynth {
                     let cand_ty = ks.expr_subst_lparams(entry.ty, entry.level_params, us)
                     match self.try_candidate(tc_env, mctx, ks, lctx, inst_c, cand_ty, goal, depth) {
                         Ok(Some(term)) => {
+                            self.had_cycle = prev_cycle
                             discard self.active_goals.pop()
                             if !has_un { self.table.push(SynthTableEntry { goal, solved = true, term }) }
                             return Ok(term)
@@ -876,7 +929,9 @@ impl InstanceSynth {
         }
 
         discard self.active_goals.pop()
-        if !has_un {
+        let sub_cycle = self.had_cycle
+        self.had_cycle = prev_cycle || sub_cycle
+        if !has_un && !sub_cycle {
             self.table.push(SynthTableEntry { goal, solved = false, term = ExprId.from(0) })
         }
         Err(MetaError.new(MetaSynthFailed, "failed to synthesize instance for " ++ ks.exprs.format_short(goal, ks.names, ks.levels, 0)))

@@ -1809,12 +1809,6 @@ def UInt16.toBitVec (a : UInt16) : BitVec 16 := BitVec.ofNat 16 a.toNat
 def UInt32.toBitVec (a : UInt32) : BitVec 32 := BitVec.ofNat 32 a.toNat
 def UInt64.toBitVec (a : UInt64) : BitVec 64 := BitVec.ofNat 64 a.toNat
 
-def Int8.minValue : Int8 := Int8.ofInt (Int.neg (Int.ofNat 128))
-def Int8.ofIntClamp (x : Int) : Int8 :=
-  if Int.le x (Int.neg (Int.ofNat 128)) then Int8.minValue
-  else if Int.le (Int.ofNat 127) x then Int8.ofInt (Int.ofNat 127)
-  else Int8.ofInt x
-
 def BitVec.cons {w : Nat} (a : Bool) (x : BitVec w) : BitVec (Nat.succ w) :=
   BitVec.ofNat (Nat.succ w) (Nat.add (Nat.mul (if a then 1 else 0) (Nat.pow 2 w)) x.toNat)
 
@@ -2134,3 +2128,195 @@ theorem Int.emod_add_bmod (x y : Int) (m : Nat) :
 theorem Int.sub_bmod_right (a : Int) (m : Nat) :
     Int.bmod (Int.sub a (Int.ofNat m)) m = Int.bmod a m := by
   rw [Int.bmod_def, Int.bmod_def, Int.sub_emod_right]
+
+theorem Int64.add_sub_cancel (x y : Int64) : (x + y) - y = x := by
+  cases x with
+  | ofInt a =>
+    cases y with
+    | ofInt b =>
+      change Int64.ofInt (Int.sub (Int.add a b) b) = Int64.ofInt a
+      exact congrArg Int64.ofInt (by omega)
+
+theorem Int64.sub_add_cancel (x y : Int64) : (x - y) + y = x := by
+  cases x with
+  | ofInt a =>
+    cases y with
+    | ofInt b =>
+      change Int64.ofInt (Int.add (Int.sub a b) b) = Int64.ofInt a
+      exact congrArg Int64.ofInt (by omega)
+
+theorem Int64.sub_self (x : Int64) : x - x = 0 := by
+  cases x with
+  | ofInt a =>
+    change Int64.ofInt (Int.sub a a) = Int64.ofInt (Int.ofNat 0)
+    exact congrArg Int64.ofInt (by omega)
+
+theorem Int64.mul_zero (x : Int64) : x * 0 = 0 := by
+  cases x with
+  | ofInt a =>
+    change Int64.ofInt (Int.mul a (Int.ofNat 0)) = Int64.ofInt (Int.ofNat 0)
+    exact congrArg Int64.ofInt (Int.mul_zero a)
+
+theorem Int64.mul_one (x : Int64) : x * 1 = x := by
+  cases x with
+  | ofInt a =>
+    change Int64.ofInt (Int.mul a (Int.ofNat 1)) = Int64.ofInt a
+    exact congrArg Int64.ofInt (Int.mul_one a)
+
+theorem Int64.neg_neg (x : Int64) : -(-x) = x := by
+  cases x with
+  | ofInt a =>
+    change Int64.ofInt (Int.neg (Int.neg a)) = Int64.ofInt a
+    exact congrArg Int64.ofInt (by omega)
+
+theorem Int64.mul_comm (x y : Int64) : x * y = y * x := by
+  cases x with
+  | ofInt a =>
+    cases y with
+    | ofInt b =>
+      change Int64.ofInt (Int.mul a b) = Int64.ofInt (Int.mul b a)
+      exact congrArg Int64.ofInt (Int.mul_comm a b)
+
+theorem Nat.div_eq_ite (x y : Nat) :
+    Nat.div x y = if Nat.lt 0 y ∧ Nat.le y x then Nat.add (Nat.div (Nat.sub x y) y) 1 else 0 := by
+  by_cases h : Nat.lt 0 y ∧ Nat.le y x
+  · rw [if_pos h]
+    cases h with
+    | intro hpos hle =>
+      have h1 := Nat.div_add_mod x y
+      have hr1 := Nat.mod_lt x hpos
+      have h2 := Nat.div_add_mod (Nat.sub x y) y
+      have hr2 := Nat.mod_lt (Nat.sub x y) hpos
+      have hm1 : Nat.lt (Nat.sub x y) (Nat.mul y (Nat.div x y)) := by
+        have hlt : Nat.lt x (Nat.add (Nat.mul y (Nat.div x y)) y) := by omega
+        omega
+      have hlt_q2 : Nat.lt (Nat.div (Nat.sub x y) y) (Nat.div x y) := Nat.div_lt_of_lt_mul hm1
+      have hm2 : Nat.lt x (Nat.mul y (Nat.add (Nat.div (Nat.sub x y) y) 2)) := by
+        rw [Nat.mul_add]
+        omega
+      have hlt_q1 : Nat.lt (Nat.div x y) (Nat.add (Nat.div (Nat.sub x y) y) 2) := Nat.div_lt_of_lt_mul hm2
+      omega
+  · rw [if_neg h]
+    by_cases hpos : Nat.lt 0 y
+    · have hlt : Nat.lt x y := by omega
+      exact Nat.div_eq_of_lt hlt
+    · have hy0 : y = 0 := by omega
+      rw [hy0]; exact Nat.div_zero x
+
+theorem BitVec.add_comm_l37 {w : Nat} (x y : BitVec w) : x + y = y + x := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_add, BitVec.toNat_add, Nat.add_comm]
+
+theorem BitVec.add_assoc_l37 {w : Nat} (x y z : BitVec w) : (x + y) + z = x + (y + z) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_add]
+  rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+  rw [Nat.add_mod x.toNat (Nat.mod (Nat.add y.toNat z.toNat) (Nat.pow 2 w)), Nat.mod_mod, ← Nat.add_mod]
+  rw [Nat.add_assoc]
+
+theorem BitVec.add_zero_l37 {w : Nat} (x : BitVec w) : x + 0 = x := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_add]
+  change (x.toNat + (BitVec.ofNat w 0).toNat) % 2 ^ w = x.toNat
+  rw [BitVec.toNat_ofNat, Nat.zero_mod, Nat.add_zero]
+  exact Nat.mod_eq_of_lt x.isLt
+
+theorem BitVec.left_distrib_l37 {w : Nat} (x y z : BitVec w) : x * (y + z) = x * y + x * z := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_mul]
+  rw [Nat.mul_mod x.toNat (Nat.mod (Nat.add y.toNat z.toNat) (Nat.pow 2 w)), Nat.mod_mod, ← Nat.mul_mod]
+  rw [Nat.add_mod, Nat.mod_mod, Nat.mod_mod, ← Nat.add_mod]
+  rw [Nat.mul_add]
+
+theorem BitVec.right_distrib_l37 {w : Nat} (x y z : BitVec w) : (x + y) * z = x * z + y * z := by
+  rw [BitVec.mul_comm, BitVec.left_distrib_l37, BitVec.mul_comm z x, BitVec.mul_comm z y]
+
+theorem BitVec.sub_eq_add_neg_l37 {w : Nat} (x y : BitVec w) : x - y = x + (-y) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_neg]
+  rw [Nat.add_mod x.toNat, Nat.mod_mod, ← Nat.add_mod]
+  congr 1; omega
+
+theorem BitVec.neg_add_cancel_l37 {w : Nat} (x : BitVec w) : (-x) + x = 0 := by
+  rw [BitVec.add_comm_l37, ← BitVec.sub_eq_add_neg_l37]
+  exact BitVec.sub_self x
+
+theorem BitVec.add_neg_cancel_l37 {w : Nat} (x : BitVec w) : x + (-x) = 0 := by
+  rw [← BitVec.sub_eq_add_neg_l37]
+  exact BitVec.sub_self x
+
+theorem BitVec.ofNat_succ_l37 {w : Nat} (n : Nat) :
+    BitVec.ofNat w (Nat.succ n) = BitVec.add (BitVec.ofNat w n) (BitVec.ofNat w 1) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofNat, BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  rw [Nat.add_mod, Nat.mod_mod, Nat.mod_mod, ← Nat.add_mod]
+
+instance Lean.Grind.instNatModuleBitVec (w : Nat) : Lean.Grind.NatModule (BitVec w) where
+  toZero := ⟨BitVec.ofNat w 0⟩
+  toAdd := ⟨BitVec.add⟩
+  toHSMul := ⟨fun n x => BitVec.mul (BitVec.ofNat w n) x⟩
+  add_zero := BitVec.add_zero_l37
+  zero_add := BitVec.zero_add
+  add_comm := BitVec.add_comm_l37
+  add_assoc := BitVec.add_assoc_l37
+  zero_nsmul := fun x => BitVec.zero_mul x
+  succ_nsmul := fun n x => by
+    change BitVec.mul (BitVec.ofNat w (Nat.succ n)) x = BitVec.add (BitVec.mul (BitVec.ofNat w n) x) x
+    rw [BitVec.ofNat_succ_l37, BitVec.right_distrib_l37, BitVec.one_mul]
+
+instance Lean.Grind.instSemiringBitVec (w : Nat) : Lean.Grind.Semiring (BitVec w) where
+  toNatModule := Lean.Grind.instNatModuleBitVec w
+  toMul := ⟨BitVec.mul⟩
+  toOne := ⟨BitVec.ofNat w 1⟩
+  toOfNat := fun n => ⟨BitVec.ofNat w n⟩
+  mul_assoc := BitVec.mul_assoc
+  one_mul := BitVec.one_mul
+  mul_one := BitVec.mul_one
+  zero_mul := BitVec.zero_mul
+  mul_zero := BitVec.mul_zero
+  left_distrib := BitVec.left_distrib_l37
+  right_distrib := BitVec.right_distrib_l37
+  ofNat_zero := rfl
+  ofNat_one := rfl
+  ofNat_succ := fun n => BitVec.ofNat_succ_l37 n
+
+instance Lean.Grind.instRingBitVec (w : Nat) : Lean.Grind.Ring (BitVec w) where
+  toSemiring := Lean.Grind.instSemiringBitVec w
+  toSub := ⟨BitVec.sub⟩
+  toNeg := ⟨BitVec.neg⟩
+  sub_eq_add_neg := BitVec.sub_eq_add_neg_l37
+  neg_add_cancel := BitVec.neg_add_cancel_l37
+  add_neg_cancel := BitVec.add_neg_cancel_l37
+
+instance Lean.Grind.instCommRingBitVec (w : Nat) : Lean.Grind.CommRing (BitVec w) where
+  toRing := Lean.Grind.instRingBitVec w
+  mul_comm := BitVec.mul_comm
+
+instance Lean.Grind.instIntModuleBitVec (w : Nat) : Lean.Grind.IntModule (BitVec w) where
+  toNatModule := Lean.Grind.instNatModuleBitVec w
+  toNeg := ⟨BitVec.neg⟩
+  toSub := ⟨BitVec.sub⟩
+  sub_eq_add_neg := BitVec.sub_eq_add_neg_l37
+  neg_add_cancel := BitVec.neg_add_cancel_l37
+  add_neg_cancel := BitVec.add_neg_cancel_l37
+
+instance Lean.Grind.instCommSemiringBitVec (w : Nat) : Lean.Grind.CommSemiring (BitVec w) where
+  toSemiring := Lean.Grind.instSemiringBitVec w
+  mul_comm := BitVec.mul_comm
+
+theorem UInt8.ofBitVec_ofNat (n : Nat) : UInt8.ofBitVec (BitVec.ofNat 8 n) = UInt8.ofNat (n % 2 ^ 8) :=
+  congrArg UInt8.ofNat (@BitVec.toNat_ofNat 8 n)
+
+theorem UInt16.ofBitVec_ofNat (n : Nat) : UInt16.ofBitVec (BitVec.ofNat 16 n) = UInt16.ofNat (n % 2 ^ 16) :=
+  congrArg UInt16.ofNat (@BitVec.toNat_ofNat 16 n)
+
+theorem UInt32.ofBitVec_ofNat (n : Nat) : UInt32.ofBitVec (BitVec.ofNat 32 n) = UInt32.ofNat (n % 2 ^ 32) :=
+  congrArg UInt32.ofNat (@BitVec.toNat_ofNat 32 n)
+
+theorem UInt64.ofBitVec_ofNat (n : Nat) : UInt64.ofBitVec (BitVec.ofNat 64 n) = UInt64.ofNat (n % 2 ^ 64) :=
+  congrArg UInt64.ofNat (@BitVec.toNat_ofNat 64 n)
+
+theorem USize.ofBitVec_ofNat (n : Nat) : USize.ofBitVec (BitVec.ofNat 64 n) = USize.ofNat (n % 2 ^ 64) :=
+  congrArg USize.ofNat (@BitVec.toNat_ofNat 64 n)
+
+def Int.gcd (a b : Int) : Nat := Nat.gcd a.natAbs b.natAbs
