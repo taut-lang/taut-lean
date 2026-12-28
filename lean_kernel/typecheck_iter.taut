@@ -1,131 +1,327 @@
 // lean_kernel/typecheck_iter.taut
-// Explicit-stack iterative type checker & type inferrer (`infer_type_iter_k`).
-// Invoked automatically by `infer_type_k` when `infer_depth >= 16` so arbitrarily deep
-// alternating `App` / `Lam` / `ForallE` / `Let` / `Proj` terms (`app-lam`, `beta-ladder`,
-// `let-ladder`, 20,000+ depth) execute in O(1) C stack space on 512 KiB worker pthreads
-// with 100% semantic and cache parity with `lean_kernel/typecheck.taut`.
+// Explicit-stack iterative delayed-substitution type checker (`infer_type_env_iter_k`).
+// Invoked automatically by `infer_type_k` / `infer_type_env_k` when `infer_depth >= 16`
+// so arbitrarily deep alternating `App` / `Lam` / `ForallE` / `Let` / `Proj` terms
+// (`app-lam`, `let-ladder`, `beta-ladder`, 20,000+ depth) execute in O(1) C stack space
+// AND O(N) time/memory with zero eager `instantiate` on binder bodies and collision-free
+// open-DAG memoization keyed on `(e.raw(), top_fv)`.
 
 import std.text
 import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo, ErrKind}
 
 enum InferCont {
-    IcSave(ExprId, Bool)
+    IcSaveClosed(ExprId, Bool)
+    IcSaveOpen(ExprId, Int, Bool)
     IcApp(List[ExprId], Int, Int, ExprId, ExprId, UInt8, Bool)
-    IcLamDom(
-        ExprId,
-        List[FVarId],
-        List[ExprId],
-        List[NameId],
-        List[ExprId],
-        List[BinderInfo],
-        ExprId,
-        ExprId,
-        NameId,
-        BinderInfo,
-        Bool
-    )
-    IcLamBody(List[FVarId], List[NameId], List[ExprId], List[BinderInfo])
-    IcForallDom(ExprId, List[ExprId], List[LevelId], ExprId, Bool)
-    IcForallBody(List[LevelId])
-    IcLet(
-        ExprId,
-        List[FVarId],
-        List[ExprId],
-        List[NameId],
-        List[ExprId],
-        List[ExprId],
-        List[Bool],
-        ExprId,
-        ExprId,
-        ExprId,
-        ExprId,
-        NameId,
-        Bool,
-        UInt8,
-        Bool
-    )
-    IcLetBody(List[FVarId], List[NameId], List[ExprId], List[ExprId], List[Bool])
+    IcLamDom(ExprId, ExprId, NameId, BinderInfo, Bool)
+    IcLamBody(FVarId, NameId, ExprId, BinderInfo)
+    IcForallDom(ExprId, ExprId, Bool)
+    IcForallBody(LevelId)
+    IcLetTy(ExprId, ExprId, ExprId, NameId, Bool, Bool)
+    IcLetVal(ExprId, ExprId, ExprId, NameId, Bool, Bool)
+    IcLetBody(FVarId, NameId, ExprId, ExprId, Bool)
     IcProj(NameId, Int, ExprId)
 }
 
 impl KernelState {
+    pure fn restore_subst_len(inout subst List[ExprId], target Int)
+        requires target >= 0
+        ensures subst.len() <= target
+    {
+        while subst.len() > target
+            invariant subst.len() >= 0
+        {
+            discard subst.pop()
+        }
+    }
+
+    /// Memoized open-term instantiation under `subst`, keyed collision-free by `(e.raw(), top_fv)`.
+    pure fn inst_under_subst_k(inout self, e ExprId, subst List[ExprId]) ExprId {
+        if subst.len() == 0 || !self.exprs.has_loose_bvars(e) {
+            return e
+        }
+        if self.exprs.lbr(e) > subst.len() {
+            return self.expr_inst_rev(e, subst)
+        }
+        let last_i = subst.len() - 1
+        let top_fv = self.exprs.field_a(subst[last_i])
+        let c = self.open_inst_cache.get(e.raw(), top_fv)
+        if c >= 0 {
+            return ExprId.from(c)
+        }
+        let res = self.expr_inst_rev(e, subst)
+        self.open_inst_cache_set(e.raw(), top_fv, res.raw())
+        res
+    }
+
+    /// Collects a 62-bit bitmask of bound-variable indices `rel = idx - offset` in `0 .. s_len - 1`
+    /// occurring in `e` (`-1` if `s_len > 62` or recursion depth >= 24 -> conservative "all used").
+    pure fn collect_used_bvar_mask(self, e ExprId, offset Int, s_len Int, depth Int) Int
+        ensures result >= -1
+    {
+        if s_len <= 0 {
+            return 0
+        }
+        if s_len > 62 || depth >= 24 {
+            return -1
+        }
+        if self.exprs.lbr(e) <= offset {
+            return 0
+        }
+        let tag = self.exprs.tag_code(e)
+        if tag == TAG_BVAR {
+            let rel Int = wrapping { self.exprs.field_a(e) - offset }
+            if rel >= 0 && rel < s_len && rel < 62 {
+                let m Int = wrapping { 1 << rel }
+                return if m >= 0 { m } else { -1 }
+            }
+            return 0
+        }
+        let d1 = wrapping { depth + 1 }
+        if tag == TAG_APP {
+            let ab = self.exprs.ab_of(e)
+            let m1 = self.collect_used_bvar_mask(ExprId.from(ab & 4294967295), offset, s_len, d1)
+            if m1 < 0 { return -1 }
+            let m2 = self.collect_used_bvar_mask(ExprId.from((ab >> 32) & 4294967295), offset, s_len, d1)
+            if m2 < 0 { return -1 }
+            let comb Int = m1 | m2
+            return if comb >= 0 { comb } else { -1 }
+        }
+        if tag == TAG_LAM || tag == TAG_FORALL {
+            let ab = self.exprs.ab_of(e)
+            let m1 = self.collect_used_bvar_mask(ExprId.from(ab & 4294967295), offset, s_len, d1)
+            if m1 < 0 { return -1 }
+            let m2 = self.collect_used_bvar_mask(
+                ExprId.from((ab >> 32) & 4294967295),
+                wrapping { offset + 1 },
+                s_len,
+                d1,
+            )
+            if m2 < 0 { return -1 }
+            let comb Int = m1 | m2
+            return if comb >= 0 { comb } else { -1 }
+        }
+        if tag == TAG_LET {
+            let ab = self.exprs.ab_of(e)
+            let m1 = self.collect_used_bvar_mask(ExprId.from(ab & 4294967295), offset, s_len, d1)
+            if m1 < 0 { return -1 }
+            let m2 = self.collect_used_bvar_mask(ExprId.from((ab >> 32) & 4294967295), offset, s_len, d1)
+            if m2 < 0 { return -1 }
+            let m3 = self.collect_used_bvar_mask(
+                ExprId.from(self.exprs.field_c(e)),
+                wrapping { offset + 1 },
+                s_len,
+                d1,
+            )
+            if m3 < 0 { return -1 }
+            let comb Int = m1 | m2 | m3
+            return if comb >= 0 { comb } else { -1 }
+        }
+        if tag == TAG_PROJ {
+            let m1 = self.collect_used_bvar_mask(ExprId.from(self.exprs.field_a(e)), offset, s_len, d1)
+            return if m1 >= 0 { m1 } else { -1 }
+        }
+        return 0
+    }
+
+    /// Lazy 1-arg instantiation: materializes `arg0` under `subst` ONLY if `BVar(0)` occurs in `target`.
+    pure fn expr_inst1_lazy_k(inout self, target ExprId, arg0 ExprId, subst List[ExprId]) ExprId {
+        if !self.exprs.has_loose_bvars(target) {
+            return target
+        }
+        if subst.len() == 0 || !self.exprs.has_loose_bvars(arg0) {
+            return self.expr_inst1(target, arg0)
+        }
+        let mask = self.collect_used_bvar_mask(target, 0, 1, 0)
+        if mask == 0 {
+            return self.expr_inst1(target, arg0)
+        }
+        let a0 = self.inst_under_subst_k(arg0, subst)
+        self.expr_inst1(target, a0)
+    }
+
+    /// Lazy N-arg instantiation: substitutes `args[s_start .. s_start + s_len]` into `target`,
+    /// materializing under `subst` ONLY those arguments whose `BVar` actually occurs in `target`
+    /// (avoiding O(D^2) copying of non-dependent proof/minor arguments in `Nat.rec`/`casesOn`!).
+    pure fn expr_inst_app_lazy_k(
+        inout self,
+        target ExprId,
+        args List[ExprId],
+        s_start Int,
+        s_len Int,
+        subst List[ExprId],
+    ) ExprId {
+        if s_len <= 0 || !self.exprs.has_loose_bvars(target) {
+            return target
+        }
+        if subst.len() == 0 {
+            return self.expr_inst_slice(target, args, s_start, s_len)
+        }
+        if self.exprs.tag_code(target) == TAG_BVAR {
+            let idx Int = self.exprs.field_a(target)
+            if idx >= 0 && idx < s_len {
+                let raw_a = safe_expr_at(args, wrapping { s_start + s_len - 1 - idx })
+                return self.inst_under_subst_k(raw_a, subst)
+            }
+            let shifted Int = wrapping { idx - s_len }
+            return self.exprs.mk_bvar(if shifted >= 0 { shifted } else { 0 })
+        }
+        let mask = self.collect_used_bvar_mask(target, 0, s_len, 0)
+        if mask == 0 {
+            return self.expr_inst_slice(target, args, s_start, s_len)
+        }
+        if s_len == 1 {
+            let a0 = self.inst_under_subst_k(safe_expr_at(args, s_start), subst)
+            return self.expr_inst1(target, a0)
+        }
+        var need_mat = false
+        var k Int = 0
+        while k < s_len
+            invariant k >= 0 && k <= s_len
+        {
+            let rel Int = wrapping { s_len - 1 - k }
+            let bit_on = mask < 0 || (rel >= 0 && rel < 62 && ((mask >> rel) & 1) != 0)
+            if bit_on && self.exprs.has_loose_bvars(safe_expr_at(args, wrapping { s_start + k })) {
+                need_mat = true
+                break
+            }
+            k = k + 1
+        }
+        if !need_mat {
+            return self.expr_inst_slice(target, args, s_start, s_len)
+        }
+        var mat List[ExprId] = []
+        k = 0
+        while k < s_len
+            invariant k >= 0 && k <= s_len
+        {
+            let rel Int = wrapping { s_len - 1 - k }
+            let raw_a = safe_expr_at(args, wrapping { s_start + k })
+            let bit_on = mask < 0 || (rel >= 0 && rel < 62 && ((mask >> rel) & 1) != 0)
+            if bit_on && self.exprs.has_loose_bvars(raw_a) {
+                mat.push(self.inst_under_subst_k(raw_a, subst))
+            } else {
+                mat.push(raw_a)
+            }
+            k = k + 1
+        }
+        self.expr_inst_rev(target, mat)
+    }
+
     /// Checks leaf expression tags (`Const`, `FVar`, `Sort`, `NatVal`, `StrVal`, `ByteArrayVal`,
     /// `BVar`/invalid) directly without recursion.
-    pure fn infer_leaf_iter_k(inout self, e ExprId, infer_only Bool) Option[KExprId] {
+    pure fn infer_leaf_iter_k(inout self, e ExprId, infer_only Bool) Option[KExprId]
+        ensures match result {
+        Some(_) => true
+        None => self.has_err
+    }
+    {
         let tag = self.exprs.tag_code(e)
         if tag == TAG_CONST {
             let nm = NameId.from(self.exprs.field_a(e))
             let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
             if didx < 0 {
-                return self.fail_expr(UnknownConst, "unknown constant: " ++ self.names.format(nm))
+                self.record_err(UnknownConst, "unknown constant: " ++ self.names.format(nm))
+                self.has_err = true
+                return None
             }
-            let decl = self.env.get_decl(didx)
-            let lv_len = self.exprs.const_lv_len(e)
-            if lv_len != decl.level_params.len() {
-                return self.fail_expr(
+            let lv_len Int = self.exprs.const_lv_len(e)
+            if lv_len != self.env_decl_lparam_len(didx) {
+                self.record_err(
                     UniverseError,
                     "universe level arity mismatch for " ++ self.names.format(nm),
                 )
+                self.has_err = true
+                return None
             }
             if lv_len == 0 {
-                return Some(to_kexpr(decl.ty))
+                return Some(to_kexpr(self.env_decl_ty(didx)))
             }
+            let decl = self.env.get_decl(didx)
             let lv_off = self.exprs.const_lv_off(e)
-            if !infer_only {
-                var i = 0
-                while i < lv_len {
+            if !infer_only && lv_len > 0 {
+                var i Int = 0
+                while i < lv_len
+                    invariant i >= 0 && i <= lv_len
+                {
                     if !self.levels.all_params_defined(self.exprs.lv_at(wrapping { lv_off + i }), self.active_lparams) {
-                        return self.fail_expr(
+                        self.record_err(
                             UniverseError,
                             "undeclared universe param in Const " ++ self.names.format(nm),
                         )
+                        self.has_err = true
+                        return None
                     }
-                    i = wrapping { i + 1 }
+                    i = i + 1
                 }
             }
             return Some(to_kexpr(self.expr_subst_lparams_slice(decl.ty, decl.level_params, lv_off, lv_len)))
         }
         if tag == TAG_FVAR {
             let fv = FVarId.from(self.exprs.field_a(e))
-            let idx = fv.raw()
+            let idx Int = fv.raw()
             if idx >= 0 && idx < self.lctx.types.len() {
                 return Some(to_kexpr(self.lctx.types[idx]))
             }
-            return self.fail_expr(UnknownFVar, "unknown local fvar " ++ text.from_int(idx))
+            self.record_err(UnknownFVar, "unknown local fvar " ++ text.from_int(idx))
+            self.has_err = true
+            return None
         }
         if tag == TAG_SORT {
             let u = LevelId.from(self.exprs.field_a(e))
             if !infer_only && !self.levels.all_params_defined(u, self.active_lparams) {
-                return self.fail_expr(UniverseError, "undeclared universe parameter in Sort")
+                self.record_err(UniverseError, "undeclared universe parameter in Sort")
+                self.has_err = true
+                return None
             }
             let u1 = self.levels.mk_succ(u)
             return Some(to_kexpr(self.expr_mk_sort(u1)))
         }
         if tag == TAG_NAT_VAL {
             if !self.is_canonical_nat() {
-                return self.fail_expr(UnknownConst, "canonical Nat not declared in environment")
+                self.record_err(UnknownConst, "canonical Nat not declared in environment")
+                self.has_err = true
+                return None
             }
             return Some(to_kexpr(self.expr_mk_const0(self.wk.nat)))
         }
         if tag == TAG_STR_VAL {
             if !self.is_canonical_string() {
-                return self.fail_expr(UnknownConst, "canonical String not declared in environment")
+                self.record_err(UnknownConst, "canonical String not declared in environment")
+                self.has_err = true
+                return None
             }
             return Some(to_kexpr(self.expr_mk_const0(self.wk.string_ty)))
         }
         if tag == TAG_BYTE_ARRAY_VAL {
             if !self.is_canonical_byte_array() {
-                return self.fail_expr(UnknownConst, "canonical ByteArray not declared in environment")
+                self.record_err(UnknownConst, "canonical ByteArray not declared in environment")
+                self.has_err = true
+                return None
             }
             return Some(to_kexpr(self.expr_mk_const0(self.wk.byte_array_ty)))
         }
-        self.fail_expr(LooseBVar, "loose bound variable #" ++ text.from_int(self.exprs.field_a(e)))
+        self.record_err(LooseBVar, "loose bound variable #" ++ text.from_int(self.exprs.field_a(e)))
+        self.has_err = true
+        return None
     }
 
-    /// Explicit-stack CEK machine for `infer_type_k` (zero C-stack growth across nested binders/apps/lets).
+    /// Explicit-stack CEK machine for `infer_type_env_k` with delayed binder substitution
+    /// (O(1) C stack, O(N) time/memory on `app-lam` and `let-ladder`, zero cache poisoning).
     @deny(wildcard_match)
-    pure fn infer_type_iter_k(inout self, root ExprId, root_infer_only Bool) Option[KExprId] {
+    pure fn infer_type_env_iter_k(
+        inout self,
+        root ExprId,
+        inout subst List[ExprId],
+        root_infer_only Bool,
+    ) Option[KExprId]
+        ensures match result {
+        Some(_) => true
+        None => self.has_err
+    }
+    {
         let saved_depth = self.infer_depth
+        let saved_subst_len Int = subst.len()
         self.infer_depth = 0
         var stack List[InferCont] = []
         var cur_e = root
@@ -133,26 +329,78 @@ impl KernelState {
         var val = ExprId.from(0)
         var returning = false
 
-        while true {
+        var steps Int = 0
+        while steps < MAX_WHNF_STEPS
+            invariant steps >= 0 && steps <= MAX_WHNF_STEPS
+        {
+            steps = steps + 1
             if !returning {
                 self.sync_cache_epoch()
                 if !self.expr_in_bounds_and_valid(cur_e) {
+                    KernelState.restore_subst_len(subst, saved_subst_len)
                     self.infer_depth = saved_depth
-                    return self.fail_expr(ParseError, "out-of-bounds or unknown expr tag in infer_type")
+                    self.record_err(ParseError, "out-of-bounds or unknown expr tag in infer_type")
+                    self.has_err = true
+                    return None
                 }
-                let cached = if !cur_io {
-                    self.check_cache.get(cur_e.raw())
-                } else {
-                    self.infer_cache.get(cur_e.raw())
-                }
-                if cached >= 0 {
-                    val = ExprId.from(cached)
-                    returning = true
-                    continue
+                let slen_now Int = subst.len()
+                let is_open = slen_now > 0 && self.exprs.has_loose_bvars(cur_e)
+                var top_fv = -1
+                if !is_open {
+                    let cached = if !cur_io {
+                        self.check_cache.get(cur_e.raw())
+                    } else {
+                        self.infer_cache.get(cur_e.raw())
+                    }
+                    if cached >= 0 {
+                        val = ExprId.from(cached)
+                        returning = true
+                        continue
+                    }
+                } else if slen_now > 0 {
+                    top_fv = self.exprs.field_a(subst[slen_now - 1])
+                    let cached = if !cur_io {
+                        self.open_check_cache.get(cur_e.raw(), top_fv)
+                    } else {
+                        self.open_infer_cache.get(cur_e.raw(), top_fv)
+                    }
+                    if cached >= 0 {
+                        val = ExprId.from(cached)
+                        returning = true
+                        continue
+                    }
                 }
                 let tag = self.exprs.tag_code(cur_e)
+                if tag == TAG_BVAR {
+                    let idx Int = self.exprs.field_a(cur_e)
+                    let slen Int = subst.len()
+                    if idx >= 0 && idx < slen {
+                        let bpos Int = slen - 1 - idx
+                        let fv_e = subst[bpos]
+                        let fvi Int = self.exprs.field_a(fv_e)
+                        if fvi >= 0 && fvi < self.lctx.types.len() {
+                            val = self.lctx.types[fvi]
+                            returning = true
+                            continue
+                        }
+                        KernelState.restore_subst_len(subst, saved_subst_len)
+                        self.infer_depth = saved_depth
+                        self.record_err(UnknownFVar, "unknown local fvar " ++ text.from_int(fvi))
+                        self.has_err = true
+                        return None
+                    }
+                    KernelState.restore_subst_len(subst, saved_subst_len)
+                    self.infer_depth = saved_depth
+                    self.record_err(LooseBVar, "loose bound variable #" ++ text.from_int(idx))
+                    self.has_err = true
+                    return None
+                }
                 if tag == TAG_APP {
-                    stack.push(IcSave(cur_e, cur_io))
+                    if is_open {
+                        stack.push(IcSaveOpen(cur_e, top_fv, cur_io))
+                    } else {
+                        stack.push(IcSaveClosed(cur_e, cur_io))
+                    }
                     let head = self.exprs.app_head(cur_e)
                     let args = self.exprs.unwind_app_args(cur_e)
                     stack.push(IcApp(args, 0, 0, ExprId.from(0), ExprId.from(0), 0u8, cur_io))
@@ -165,117 +413,133 @@ impl KernelState {
                     let pidx = self.exprs.field_c(cur_e)
                     let ididx = self.env.lookup_idx_lim(tn, self.env_visible_limit)
                     if ididx < 0 {
+                        KernelState.restore_subst_len(subst, saved_subst_len)
                         self.infer_depth = saved_depth
-                        return self.fail_expr(InvalidProj, "projection on unknown type " ++ self.names.format(tn))
+                        self.record_err(InvalidProj, "projection on unknown type " ++ self.names.format(tn))
+                        self.has_err = true
+                        return None
                     }
-                    if self.env.decl_kinds[ididx] != DK_IND {
-                        self.infer_depth = saved_depth
-                        return self.fail_expr(InvalidProj, "projection on non-inductive " ++ self.names.format(tn))
+                    let iinfo = match self.env_ind_info_at(ididx) {
+                        Some(v) => v
+                        None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
+                            self.infer_depth = saved_depth
+                            self.record_err(InvalidProj, "projection on non-inductive " ++ self.names.format(tn))
+                            self.has_err = true
+                            return None
+                        }
                     }
-                    let idecl = self.env.get_decl(ididx)
-                    let iinfo = self.env.ind_infos[idecl.aux_idx]
                     if !iinfo.has_projections || iinfo.ctors.len() != 1 || iinfo.num_indices != 0 {
+                        KernelState.restore_subst_len(subst, saved_subst_len)
                         self.infer_depth = saved_depth
-                        return self.fail_expr(InvalidProj, "projection requires inductive with hasProjections")
+                        self.record_err(InvalidProj, "projection requires inductive with hasProjections")
+                        self.has_err = true
+                        return None
                     }
                     let cdidx = self.env.lookup_idx_lim(iinfo.ctors[0], self.env_visible_limit)
-                    if cdidx < 0 || self.env.decl_kinds[cdidx] != DK_CTOR {
-                        self.infer_depth = saved_depth
-                        return self.fail_expr(InvalidProj, "missing constructor for projection")
+                    let cinfo = match self.env_ctor_info_at(cdidx) {
+                        Some(v) => v
+                        None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
+                            self.infer_depth = saved_depth
+                            self.record_err(InvalidProj, "missing constructor for projection")
+                            self.has_err = true
+                            return None
+                        }
                     }
-                    let cdecl = self.env.get_decl(cdidx)
-                    let cinfo = self.env.ctor_infos[cdecl.aux_idx]
                     if cinfo.induct != tn || pidx < 0 || pidx >= cinfo.num_fields {
+                        KernelState.restore_subst_len(subst, saved_subst_len)
                         self.infer_depth = saved_depth
-                        return self.fail_expr(InvalidProj, "projection index out of range")
+                        self.record_err(InvalidProj, "projection index out of range")
+                        self.has_err = true
+                        return None
                     }
-                    stack.push(IcSave(cur_e, cur_io))
+                    if is_open {
+                        stack.push(IcSaveOpen(cur_e, top_fv, cur_io))
+                    } else {
+                        stack.push(IcSaveClosed(cur_e, cur_io))
+                    }
                     stack.push(IcProj(tn, pidx, s_expr))
                     cur_e = s_expr
                     continue
                 }
                 if tag == TAG_LAM {
-                    stack.push(IcSave(cur_e, cur_io))
-                    var lam_cur = cur_e
-                    var fvars List[FVarId] = []
-                    var fvar_exprs List[ExprId] = []
-                    var bnames List[NameId] = []
-                    var btys List[ExprId] = []
-                    var bbis List[BinderInfo] = []
+                    if is_open {
+                        stack.push(IcSaveOpen(cur_e, top_fv, cur_io))
+                    } else {
+                        stack.push(IcSaveClosed(cur_e, cur_io))
+                    }
+                    let dom0 = ExprId.from(self.exprs.field_a(cur_e))
+                    let body0 = ExprId.from(self.exprs.field_b(cur_e))
+                    let bnm = NameId.from(self.exprs.field_c(cur_e))
+                    let bbi = self.exprs.binder_info(cur_e)
+                    let dom = if subst.len() > 0 && self.exprs.has_loose_bvars(dom0) {
+                        self.inst_under_subst_k(dom0, subst)
+                    } else {
+                        dom0
+                    }
                     if cur_io {
-                        while self.exprs.tag_code(lam_cur) == TAG_LAM {
-                            let dom0 = ExprId.from(self.exprs.field_a(lam_cur))
-                            let dom = self.expr_inst_rev(dom0, fvar_exprs)
-                            let fv = self.lctx_push_decl(dom)
-                            fvars.push(fv)
-                            fvar_exprs.push(self.expr_mk_fvar(fv))
-                            bnames.push(NameId.from(self.exprs.field_c(lam_cur)))
-                            btys.push(dom0)
-                            bbis.push(self.exprs.binder_info(lam_cur))
-                            lam_cur = ExprId.from(self.exprs.field_b(lam_cur))
-                        }
-                        stack.push(IcLamBody(fvars, bnames, btys, bbis))
-                        cur_e = self.expr_inst_rev(lam_cur, fvar_exprs)
+                        let fv = self.lctx_push_decl(dom)
+                        subst.push(self.expr_mk_fvar(fv))
+                        stack.push(IcLamBody(fv, bnm, dom, bbi))
+                        cur_e = body0
                         continue
                     }
-                    let dom0 = ExprId.from(self.exprs.field_a(lam_cur))
-                    let bnm = NameId.from(self.exprs.field_c(lam_cur))
-                    let bbi = self.exprs.binder_info(lam_cur)
-                    let next_cur = ExprId.from(self.exprs.field_b(lam_cur))
-                    stack.push(IcLamDom(next_cur, fvars, fvar_exprs, bnames, btys, bbis, dom0, dom0, bnm, bbi, cur_io))
-                    cur_e = dom0
+                    stack.push(IcLamDom(body0, dom, bnm, bbi, cur_io))
+                    cur_e = dom
                     cur_io = false
                     continue
                 }
                 if tag == TAG_FORALL {
-                    stack.push(IcSave(cur_e, cur_io))
+                    if is_open {
+                        stack.push(IcSaveOpen(cur_e, top_fv, cur_io))
+                    } else {
+                        stack.push(IcSaveClosed(cur_e, cur_io))
+                    }
                     let dom0 = ExprId.from(self.exprs.field_a(cur_e))
-                    let next_cur = ExprId.from(self.exprs.field_b(cur_e))
-                    let empty_fe List[ExprId] = []
-                    let empty_dl List[LevelId] = []
-                    stack.push(IcForallDom(next_cur, empty_fe, empty_dl, dom0, cur_io))
-                    cur_e = dom0
+                    let body0 = ExprId.from(self.exprs.field_b(cur_e))
+                    let dom = if subst.len() > 0 && self.exprs.has_loose_bvars(dom0) {
+                        self.inst_under_subst_k(dom0, subst)
+                    } else {
+                        dom0
+                    }
+                    stack.push(IcForallDom(body0, dom, cur_io))
+                    cur_e = dom
                     continue
                 }
                 if tag == TAG_LET {
-                    stack.push(IcSave(cur_e, cur_io))
-                    var let_cur = cur_e
-                    var fvars List[FVarId] = []
-                    var fvar_exprs List[ExprId] = []
-                    var bnames List[NameId] = []
-                    var btys List[ExprId] = []
-                    var bvals List[ExprId] = []
-                    var bnondeps List[Bool] = []
+                    if is_open {
+                        stack.push(IcSaveOpen(cur_e, top_fv, cur_io))
+                    } else {
+                        stack.push(IcSaveClosed(cur_e, cur_io))
+                    }
+                    let ty0 = ExprId.from(self.exprs.field_a(cur_e))
+                    let val0 = ExprId.from(self.exprs.field_b(cur_e))
+                    let body0 = ExprId.from(self.exprs.field_c(cur_e))
+                    let bnm = NameId.from(self.exprs.field_d(cur_e))
+                    let bnd = self.exprs.is_nondep(cur_e)
+                    let ty = if subst.len() > 0 && self.exprs.has_loose_bvars(ty0) {
+                        self.inst_under_subst_k(ty0, subst)
+                    } else {
+                        ty0
+                    }
                     if cur_io {
-                        while self.exprs.tag_code(let_cur) == TAG_LET {
-                            let ty0 = ExprId.from(self.exprs.field_a(let_cur))
-                            let val0 = ExprId.from(self.exprs.field_b(let_cur))
-                            let ty = self.expr_inst_rev(ty0, fvar_exprs)
-                            let val_e = self.expr_inst_rev(val0, fvar_exprs)
-                            let fv = self.lctx_push_let(ty, val_e)
-                            fvars.push(fv)
-                            fvar_exprs.push(self.expr_mk_fvar(fv))
-                            bnames.push(NameId.from(self.exprs.field_d(let_cur)))
-                            btys.push(ty0)
-                            bvals.push(val0)
-                            bnondeps.push(self.exprs.is_nondep(let_cur))
-                            let_cur = ExprId.from(self.exprs.field_c(let_cur))
+                        let val_e = if subst.len() > 0 && self.exprs.has_loose_bvars(val0) {
+                            self.inst_under_subst_k(val0, subst)
+                        } else {
+                            val0
                         }
-                        stack.push(IcLetBody(fvars, bnames, btys, bvals, bnondeps))
-                        cur_e = self.expr_inst_rev(let_cur, fvar_exprs)
+                        let fv = self.lctx_push_let(ty, val_e)
+                        subst.push(self.expr_mk_fvar(fv))
+                        stack.push(IcLetBody(fv, bnm, ty, val_e, bnd))
+                        cur_e = body0
                         continue
                     }
-                    let ty0 = ExprId.from(self.exprs.field_a(let_cur))
-                    let val0 = ExprId.from(self.exprs.field_b(let_cur))
-                    let bnm = NameId.from(self.exprs.field_d(let_cur))
-                    let bnd = self.exprs.is_nondep(let_cur)
-                    let next_cur = ExprId.from(self.exprs.field_c(let_cur))
-                    stack.push(IcLet(next_cur, fvars, fvar_exprs, bnames, btys, bvals, bnondeps, ty0, val0, ty0, val0, bnm, bnd, 0u8, cur_io))
-                    cur_e = ty0
+                    stack.push(IcLetTy(val0, body0, ty, bnm, bnd, cur_io))
+                    cur_e = ty
                     cur_io = false
                     continue
                 }
-                // Leaf node
                 match self.infer_leaf_iter_k(cur_e, cur_io) {
                     Some(res) => {
                         let r = from_kexpr(res)
@@ -287,281 +551,279 @@ impl KernelState {
                         returning = true
                     }
                     None => {
+                        KernelState.restore_subst_len(subst, saved_subst_len)
                         self.infer_depth = saved_depth
+                        self.has_err = true
                         return None
                     }
                 }
                 continue
             }
 
-            // `returning == true`: dispatch top continuation frame
             let frame = match stack.pop() {
                 Some(f) => f
                 None => {
+                    KernelState.restore_subst_len(subst, saved_subst_len)
                     self.infer_depth = saved_depth
                     return Some(to_kexpr(val))
                 }
             }
             match frame {
-                IcSave(se, sio) => {
+                IcSaveClosed(se, sio) => {
                     self.infer_cache_set(se.raw(), val.raw())
                     if !sio {
                         self.check_cache_set(se.raw(), val.raw())
                     }
                 }
+                IcSaveOpen(se, sfv, sio) => {
+                    self.open_infer_cache_set(se.raw(), sfv, val.raw())
+                    if !sio {
+                        self.open_check_cache_set(se.raw(), sfv, val.raw())
+                    }
+                }
                 IcProj(tn, pidx, s_expr) => {
-                    match self.infer_proj_with_sty_k(tn, pidx, s_expr, val) {
+                    let s_inst = self.inst_under_subst_k(s_expr, subst)
+                    match self.infer_proj_with_sty_k(tn, pidx, s_inst, val) {
                         Some(res) => { val = from_kexpr(res) }
                         None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
                             self.infer_depth = saved_depth
+                            self.has_err = true
                             return None
                         }
                     }
                 }
                 IcApp(args, sub_start0, idx0, f_ty0, dom0, stage, app_io) => {
+                    let n Int = args.len()
                     var f_ty = f_ty0
-                    var sub_start = sub_start0
-                    var i = idx0
+                    var sub_start Int = sub_start0
+                    var i Int = if idx0 < 0 { 0 } else if idx0 > n { n } else { idx0 }
                     if stage == 0u8 {
                         f_ty = val
                     } else {
                         match self.is_def_eq_k(val, dom0) {
                             KTrue => {}
                             KErr => {
+                                KernelState.restore_subst_len(subst, saved_subst_len)
                                 self.infer_depth = saved_depth
+                                self.has_err = true
                                 return None
                             }
                             KFalse => {
+                                KernelState.restore_subst_len(subst, saved_subst_len)
                                 self.infer_depth = saved_depth
-                                return self.fail_expr(
+                                self.record_err(
                                     TypeMismatch,
                                     "application argument type mismatch: expected "
                                     ++ self.exprs.format_short(dom0, self.names, self.levels, 0)
                                     ++ ", got "
                                     ++ self.exprs.format_short(val, self.names, self.levels, 0),
                                 )
+                                self.has_err = true
+                                return None
                             }
                         }
-                        f_ty = ExprId.from(self.exprs.field_b(f_ty))
-                        i = wrapping { i + 1 }
+                        let body = ExprId.from(self.exprs.field_b(f_ty))
+                        if !self.exprs.has_loose_bvars(body) {
+                            sub_start = wrapping { i + 1 }
+                        }
+                        f_ty = body
+                        if i < n { i = i + 1 }
                     }
-                    let n = args.len()
                     var pushed_arg = false
-                    while i < n {
+                    if i < 0 { i = 0 }
+                    if i > n { i = n }
+                    while i < n
+                        invariant i >= 0 && i <= n
+                    {
                         if self.exprs.tag_code(f_ty) != TAG_FORALL {
                             let slen = wrapping { i - sub_start }
                             if slen > 0 {
-                                f_ty = self.expr_inst_slice(f_ty, args, sub_start, slen)
+                                f_ty = self.expr_inst_app_lazy_k(f_ty, args, sub_start, slen, subst)
                                 sub_start = i
                             }
                             f_ty = match self.whnf_k(f_ty) {
                                 Some(w) => from_kexpr(w)
                                 None => {
+                                    KernelState.restore_subst_len(subst, saved_subst_len)
                                     self.infer_depth = saved_depth
+                                    self.has_err = true
                                     return None
                                 }
                             }
                             if self.exprs.tag_code(f_ty) != TAG_FORALL {
+                                KernelState.restore_subst_len(subst, saved_subst_len)
                                 self.infer_depth = saved_depth
-                                return self.fail_expr(
+                                self.record_err(
                                     ExpectedForall,
                                     "application to non-function of type "
                                     ++ self.exprs.format_short(f_ty, self.names, self.levels, 0),
                                 )
+                                self.has_err = true
+                                return None
                             }
                         }
                         if !app_io {
-                            let arg = args[i]
                             let d0 = ExprId.from(self.exprs.field_a(f_ty))
                             let slen = wrapping { i - sub_start }
                             let dom = if slen > 0 {
-                                self.expr_inst_slice(d0, args, sub_start, slen)
+                                self.expr_inst_app_lazy_k(d0, args, sub_start, slen, subst)
                             } else {
                                 d0
                             }
                             stack.push(IcApp(args, sub_start, i, f_ty, dom, 1u8, app_io))
-                            cur_e = arg
+                            if i < args.len() {
+                                cur_e = args[i]
+                            } else {
+                                KernelState.restore_subst_len(subst, saved_subst_len)
+                                self.infer_depth = saved_depth
+                                self.record_err(ParseError, "application argument index out of range")
+                                self.has_err = true
+                                return None
+                            }
                             cur_io = false
                             returning = false
                             pushed_arg = true
                             break
                         }
                         f_ty = ExprId.from(self.exprs.field_b(f_ty))
-                        i = wrapping { i + 1 }
+                        if !self.exprs.has_loose_bvars(f_ty) {
+                            sub_start = i + 1
+                        }
+                        i = i + 1
                     }
                     if !pushed_arg {
                         let rem = wrapping { n - sub_start }
                         val = if rem > 0 {
-                            self.expr_inst_slice(f_ty, args, sub_start, rem)
+                            self.expr_inst_app_lazy_k(f_ty, args, sub_start, rem, subst)
                         } else {
                             f_ty
                         }
                     }
                 }
-                IcLamDom(next_cur, fvars0, fe0, bn0, bt0, bb0, dom, dom0, bnm, bbi, lam_io) => {
+                IcLamDom(body0, dom, bnm, bbi, lam_io) => {
                     match self.ensure_sort_k(val) {
                         Some(_) => {}
                         None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
                             self.infer_depth = saved_depth
+                            self.has_err = true
                             return None
                         }
                     }
-                    var fvars = fvars0
-                    var fvar_exprs = fe0
-                    var bnames = bn0
-                    var btys = bt0
-                    var bbis = bb0
                     let fv = self.lctx_push_decl(dom)
-                    fvars.push(fv)
-                    fvar_exprs.push(self.expr_mk_fvar(fv))
-                    bnames.push(bnm)
-                    btys.push(dom0)
-                    bbis.push(bbi)
-                    if self.exprs.tag_code(next_cur) == TAG_LAM {
-                        let ndom0 = ExprId.from(self.exprs.field_a(next_cur))
-                        let ndom = self.expr_inst_rev(ndom0, fvar_exprs)
-                        let nbnm = NameId.from(self.exprs.field_c(next_cur))
-                        let nbbi = self.exprs.binder_info(next_cur)
-                        let nnext = ExprId.from(self.exprs.field_b(next_cur))
-                        stack.push(IcLamDom(nnext, fvars, fvar_exprs, bnames, btys, bbis, ndom, ndom0, nbnm, nbbi, lam_io))
-                        cur_e = ndom
-                        cur_io = false
-                        returning = false
-                    } else {
-                        stack.push(IcLamBody(fvars, bnames, btys, bbis))
-                        cur_e = self.expr_inst_rev(next_cur, fvar_exprs)
-                        cur_io = lam_io
-                        returning = false
-                    }
+                    subst.push(self.expr_mk_fvar(fv))
+                    stack.push(IcLamBody(fv, bnm, dom, bbi))
+                    cur_e = body0
+                    cur_io = lam_io
+                    returning = false
                 }
-                IcLamBody(fvars, bnames, btys, bbis) => {
-                    var res = if self.exprs.has_fvar(val) {
-                        self.expr_abstract_fvars(val, fvars)
+                IcLamBody(fv, bnm, dom, bbi) => {
+                    discard subst.pop()
+                    let abs = if self.exprs.has_fvar(val) {
+                        self.exprs.abstract_fvar1(val, fv)
                     } else {
                         val
                     }
-                    var i = wrapping { bnames.len() - 1 }
-                    while i >= 0 {
-                        res = self.expr_mk_forall(bnames[i], btys[i], res, bbis[i])
-                        i = wrapping { i - 1 }
-                    }
-                    val = res
+                    val = self.expr_mk_forall(bnm, dom, abs, bbi)
                 }
-                IcForallDom(next_cur, fe0, dl0, dom, fa_io) => {
-                    let u = match self.ensure_sort_k(val) {
+                IcForallDom(body0, dom, fa_io) => {
+                    let u0 = match self.ensure_sort_k(val) {
                         Some(ul) => from_klevel(ul)
                         None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
                             self.infer_depth = saved_depth
+                            self.has_err = true
                             return None
                         }
                     }
-                    var fvar_exprs = fe0
-                    var dom_levels = dl0
-                    dom_levels.push(u)
                     let fv = self.lctx_push_decl(dom)
-                    fvar_exprs.push(self.expr_mk_fvar(fv))
-                    if self.exprs.tag_code(next_cur) == TAG_FORALL {
-                        let ndom0 = ExprId.from(self.exprs.field_a(next_cur))
-                        let ndom = self.expr_inst_rev(ndom0, fvar_exprs)
-                        let nnext = ExprId.from(self.exprs.field_b(next_cur))
-                        stack.push(IcForallDom(nnext, fvar_exprs, dom_levels, ndom, fa_io))
-                        cur_e = ndom
-                        cur_io = fa_io
-                        returning = false
-                    } else {
-                        stack.push(IcForallBody(dom_levels))
-                        cur_e = self.expr_inst_rev(next_cur, fvar_exprs)
-                        cur_io = fa_io
-                        returning = false
-                    }
+                    subst.push(self.expr_mk_fvar(fv))
+                    stack.push(IcForallBody(u0))
+                    cur_e = body0
+                    cur_io = fa_io
+                    returning = false
                 }
-                IcForallBody(dom_levels) => {
-                    var res_u = match self.ensure_sort_k(val) {
+                IcForallBody(u0) => {
+                    discard subst.pop()
+                    let u1 = match self.ensure_sort_k(val) {
                         Some(ul) => from_klevel(ul)
                         None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
                             self.infer_depth = saved_depth
+                            self.has_err = true
                             return None
                         }
                     }
-                    var i = wrapping { dom_levels.len() - 1 }
-                    while i >= 0 {
-                        res_u = self.level_mk_imax(dom_levels[i], res_u)
-                        i = wrapping { i - 1 }
-                    }
+                    let res_u = self.level_mk_imax(u0, u1)
                     val = self.expr_mk_sort(res_u)
                 }
-                IcLet(next_cur, fvars0, fe0, bn0, bt0, bv0, bnd0, ty, val_e, ty0, val0, bnm, bnd, stage, let_io) => {
-                    if stage == 0u8 {
-                        match self.ensure_sort_k(val) {
-                            Some(_) => {}
-                            None => {
-                                self.infer_depth = saved_depth
-                                return None
-                            }
-                        }
-                        stack.push(IcLet(next_cur, fvars0, fe0, bn0, bt0, bv0, bnd0, ty, val_e, ty0, val0, bnm, bnd, 1u8, let_io))
-                        cur_e = val_e
-                        cur_io = false
-                        returning = false
-                    } else {
-                        match self.is_def_eq_k(val, ty) {
-                            KTrue => {}
-                            KErr => {
-                                self.infer_depth = saved_depth
-                                return None
-                            }
-                            KFalse => {
-                                self.infer_depth = saved_depth
-                                return self.fail_expr(TypeMismatch, "let value type mismatch")
-                            }
-                        }
-                        var fvars = fvars0
-                        var fvar_exprs = fe0
-                        var bnames = bn0
-                        var btys = bt0
-                        var bvals = bv0
-                        var bnondeps = bnd0
-                        let fv = self.lctx_push_let(ty, val_e)
-                        fvars.push(fv)
-                        fvar_exprs.push(self.expr_mk_fvar(fv))
-                        bnames.push(bnm)
-                        btys.push(ty0)
-                        bvals.push(val0)
-                        bnondeps.push(bnd)
-                        if self.exprs.tag_code(next_cur) == TAG_LET {
-                            let nty0 = ExprId.from(self.exprs.field_a(next_cur))
-                            let nval0 = ExprId.from(self.exprs.field_b(next_cur))
-                            let nty = self.expr_inst_rev(nty0, fvar_exprs)
-                            let nval = self.expr_inst_rev(nval0, fvar_exprs)
-                            let nbnm = NameId.from(self.exprs.field_d(next_cur))
-                            let nbnd = self.exprs.is_nondep(next_cur)
-                            let nnext = ExprId.from(self.exprs.field_c(next_cur))
-                            stack.push(IcLet(nnext, fvars, fvar_exprs, bnames, btys, bvals, bnondeps, nty, nval, nty0, nval0, nbnm, nbnd, 0u8, let_io))
-                            cur_e = nty
-                            cur_io = false
-                            returning = false
-                        } else {
-                            stack.push(IcLetBody(fvars, bnames, btys, bvals, bnondeps))
-                            cur_e = self.expr_inst_rev(next_cur, fvar_exprs)
-                            cur_io = let_io
-                            returning = false
+                IcLetTy(val0, body0, ty, bnm, bnd, let_io) => {
+                    match self.ensure_sort_k(val) {
+                        Some(_) => {}
+                        None => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
+                            self.infer_depth = saved_depth
+                            self.has_err = true
+                            return None
                         }
                     }
+                    let val_e = if subst.len() > 0 && self.exprs.has_loose_bvars(val0)
+                        && self.exprs.lbr(val0) <= subst.len()
+                    {
+                        self.inst_under_subst_k(val0, subst)
+                    } else {
+                        val0
+                    }
+                    stack.push(IcLetVal(val_e, body0, ty, bnm, bnd, let_io))
+                    cur_e = val_e
+                    cur_io = false
+                    returning = false
                 }
-                IcLetBody(fvars, bnames, btys, bvals, bnondeps) => {
-                    if self.exprs.has_fvar(val) {
-                        var res = self.expr_abstract_fvars(val, fvars)
-                        var i = wrapping { bnames.len() - 1 }
-                        while i >= 0 {
-                            res = self.expr_mk_let(bnames[i], btys[i], bvals[i], res, bnondeps[i])
-                            i = wrapping { i - 1 }
+                IcLetVal(val0, body0, ty, bnm, bnd, let_io) => {
+                    match self.is_def_eq_k(val, ty) {
+                        KTrue => {}
+                        KErr => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
+                            self.infer_depth = saved_depth
+                            self.has_err = true
+                            return None
                         }
-                        val = res
+                        KFalse => {
+                            KernelState.restore_subst_len(subst, saved_subst_len)
+                            self.infer_depth = saved_depth
+                            self.record_err(TypeMismatch, "let value type mismatch")
+                            self.has_err = true
+                            return None
+                        }
+                    }
+                    let val_e = if subst.len() > 0 && self.exprs.has_loose_bvars(val0) {
+                        self.inst_under_subst_k(val0, subst)
+                    } else {
+                        val0
+                    }
+                    let fv = self.lctx_push_let(ty, val_e)
+                    subst.push(self.expr_mk_fvar(fv))
+                    stack.push(IcLetBody(fv, bnm, ty, val_e, bnd))
+                    cur_e = body0
+                    cur_io = let_io
+                    returning = false
+                }
+                IcLetBody(fv, bnm, ty, val_e, bnd) => {
+                    discard subst.pop()
+                    if self.exprs.has_fvar(val) {
+                        let abs = self.exprs.abstract_fvar1(val, fv)
+                        if abs != val {
+                            val = self.expr_mk_let(bnm, ty, val_e, abs, bnd)
+                        }
                     }
                 }
             }
         }
+        KernelState.restore_subst_len(subst, saved_subst_len)
         self.infer_depth = saved_depth
-        None
+        self.record_err(FuelExhausted, "infer_type_env_iter_k exceeded step limit")
+        self.has_err = true
+        return None
     }
 }

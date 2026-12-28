@@ -736,8 +736,92 @@ impl Elaborator {
         Some((p, res_pf))
     }
 
-    /// Closes remaining `congr` subgoals via `injections` + `assumption` (e.g. `1808.lean` where
-    /// `h2 : LT.mk lt1 = LT.mk lt2` entails `lt1 = lt2` via `congrArg LT.lt h2`).
+    /// Depth-aware `congr [N]` driver (`congrTactic.lean`, `1787.lean`):
+    /// with no depth argument, recurses up to depth 8 and closes trivial/assumption/rw subgoals;
+    /// with explicit `N` (e.g. `congr 1`, `congr 2`), peels exactly `N` layers!
+    pub pure fn tac_congr_with_depth(
+        inout self,
+        arena AstArena,
+        depth_str Text,
+        inout ts TacticState,
+        line Int,
+        col Int,
+    ) Result[Bool, FrontError] {
+        let explicit_depth = depth_str.len() > 0
+        let max_depth = if explicit_depth { parse_small_nat_text(depth_str) } else { 8 }
+        self.tac_congr_pre_subst_dep_eqs(ts, line, col)
+        if ts.goals.len() == 0 { return Ok(true) }
+        if ts.goals.len() == 1 && ts.rfl(self.ks).is_ok() && ts.goals.len() == 0 { return Ok(true) }
+        // For full `congr` (no explicit depth) on dependent `cast` / `Eq.ndrec` goals
+        // (e.g. `1787.lean`: `cast hU (g s).snd = cast hU (g t).snd` from `h : g s = g t`),
+        // close cleanly BEFORE peeling dependent projections (without preempting plain `congr; symm`!).
+        if !explicit_depth && ts.goals.len() == 1 {
+            match ts.goal_decl() {
+                Ok(gd_pre) => {
+                    let gt_pre_e = ts.mctx.instantiate_mvars(self.ks, gd_pre.ty)
+                    let gt_pre_s = self.ks.exprs.format_short(gt_pre_e, self.ks.names, self.ks.levels, 0)
+                    if gt_pre_s.contains("cast") || gt_pre_s.contains("Eq.ndrec") || gt_pre_s.contains("Eq.rec") {
+                        for _, ld_p in gd_pre.lctx.decls {
+                            let ltw_p = ts.mctx.whnf_meta(self.ks, ld_p.ty)
+                            let (lh_p, la_p) = self.ks.exprs.unwind_app(ltw_p)
+                            let lhnd_p = self.ks.exprs.node(lh_p)
+                            if lhnd_p.tag == Const && NameId.from(lhnd_p.a.as(Int)) == self.ks.wk.eq_ty
+                                && la_p.len() == 3 {
+                                let h_ep = self.ks.exprs.mk_fvar(ld_p.fvar_id)
+                                for _, rev_p in [false, true] {
+                                    let snap_p = ts.save()
+                                    if ts.rw(self.ks, h_ep, rev_p).is_ok()
+                                        && (ts.goals.len() == 0 || (ts.rfl(self.ks).is_ok() && ts.goals.len() == 0))
+                                    {
+                                        return Ok(true)
+                                    }
+                                    ts.restore(snap_p)
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if ts.congr(self.ks).is_err() {
+            return Err(FrontError.new(FrontTacticError, "congr: failed to apply congruence", line, col))
+        }
+        var layer = 1
+        while layer < max_depth && ts.goals.len() > 0 {
+            let cur_gs = ts.goals
+            var next_gs List[MVarId] = []
+            var any_prog = false
+            for _, g in cur_gs {
+                ts.goals = [g]
+                if ts.rfl(self.ks).is_ok() && ts.goals.len() == 0 {
+                    any_prog = true
+                    continue
+                }
+                if !explicit_depth && ts.assumption(self.ks).is_ok() && ts.goals.len() == 0 {
+                    any_prog = true
+                    continue
+                }
+                let snap_c = ts.save()
+                if ts.congr(self.ks).is_ok() {
+                    any_prog = true
+                    for _, ng in ts.goals { next_gs.push(ng) }
+                } else {
+                    ts.restore(snap_c)
+                    next_gs.push(g)
+                }
+            }
+            ts.goals = next_gs
+            if !any_prog { break }
+            layer = wrapping { layer + 1 }
+        }
+        if !explicit_depth && ts.goals.len() > 0 {
+            self.tac_congr_close_by_injections(arena, ts, line, col)
+        }
+        Ok(true)
+    }
+
+    /// Closes remaining `congr` subgoals via `injections` + `assumption` + local `rw` (e.g. `1808.lean`, `1787.lean`).
     pub pure fn tac_congr_close_by_injections(inout self, arena AstArena, inout ts TacticState, line Int, col Int) {
         var rem List[MVarId] = []
         let gs = ts.goals
@@ -748,8 +832,141 @@ impl Elaborator {
                 if ts.goals.len() == 0 { continue }
             }
             ts.restore(snap)
-            let empty_a = AstArena.new()
-            discard self.tac_dsimp_unfold_at(empty_a, [], [], "*", true, ts)
+            // Try closing compound `f x = f y` / `x.snd = y.snd` directly via any local equality `h : x = y` (`1787.lean`),
+            // while leaving bare `FVar = FVar` goals (e.g. `b = a` for `congr; symm; exact h`) open like Lean 4!
+            var closed_rw = false
+            match ts.goal_decl() {
+                Ok(gd0) => {
+                    let gty0 = ts.mctx.whnf_meta(self.ks, gd0.ty)
+                    let (gh0, ga0) = self.ks.exprs.unwind_app(gty0)
+                    let ghnd0 = self.ks.exprs.node(gh0)
+                    let is_bare_fvar_eq = ghnd0.tag == Const
+                        && NameId.from(ghnd0.a.as(Int)) == self.ks.wk.eq_ty
+                        && ga0.len() == 3
+                        && self.ks.exprs.node(ga0[1]).tag == FVar
+                        && self.ks.exprs.node(ga0[2]).tag == FVar
+                    if !is_bare_fvar_eq {
+                        for _, ld0 in gd0.lctx.decls {
+                            let ltw0 = ts.mctx.whnf_meta(self.ks, ld0.ty)
+                            let (lh0, la0) = self.ks.exprs.unwind_app(ltw0)
+                            let lhnd0 = self.ks.exprs.node(lh0)
+                            if lhnd0.tag == Const && NameId.from(lhnd0.a.as(Int)) == self.ks.wk.eq_ty
+                                && la0.len() == 3 {
+                                let h_e0 = self.ks.exprs.mk_fvar(ld0.fvar_id)
+                                for _, rev_rw in [false, true] {
+                                    let snap_r = ts.save()
+                                    if ts.rw(self.ks, h_e0, rev_rw).is_ok()
+                                        && (ts.goals.len() == 0 || (ts.rfl(self.ks).is_ok() && ts.goals.len() == 0))
+                                    {
+                                        closed_rw = true
+                                        break
+                                    }
+                                    ts.restore(snap_r)
+                                }
+                                if closed_rw { break }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            if closed_rw { continue }
+            let is_prop_eq = match ts.goal_target(self.ks) {
+                Ok(gt_c) => match ts.mctx.extract_eq(self.ks, gt_c) {
+                    Some((_, eq_a, _, _)) => {
+                        let a_w = ts.mctx.whnf_meta_core(self.ks, eq_a, 0)
+                        let a_nd = self.ks.exprs.node(a_w)
+                        if a_nd.tag == Sort {
+                            let alv = self.ks.levels.normalize(LevelId.from(a_nd.a.as(Int)))
+                            self.ks.levels.is_zero(alv)
+                        } else {
+                            false
+                        }
+                    }
+                    None => false
+                }
+                // @allow(silent_err_swallow: speculative tactic closer returns false cleanly on meta error)
+                Err(_) => false
+            }
+            if !is_prop_eq {
+                let empty_a = AstArena.new()
+                discard self.tac_dsimp_unfold_at(empty_a, [], [], "*", true, ts)
+            }
+            // Try `congrArg S.proj_k h` for any local equality `h : s1 = s2` over a single-ctor structure!
+            match ts.goal_decl() {
+                Ok(gd) => {
+                    let ca_nm = self.ks.names.intern_dotted("congrArg")
+                    var closed_proj = false
+                    if self.ks.env.has_decl(ca_nm) {
+                        for _, ld in gd.lctx.decls {
+                            if closed_proj { break }
+                            let ltw = ts.mctx.whnf_meta(self.ks, ld.ty)
+                            let (lh, la) = self.ks.exprs.unwind_app(ltw)
+                            let lhnd = self.ks.exprs.node(lh)
+                            if lhnd.tag == Const && NameId.from(lhnd.a.as(Int)) == self.ks.wk.eq_ty && la.len() == 3 {
+                                let sty = ts.mctx.whnf_meta(self.ks, la[0])
+                                let (sh, _) = self.ks.exprs.unwind_app(sty)
+                                let shnd = self.ks.exprs.node(sh)
+                                if shnd.tag == Const {
+                                    let snm = NameId.from(shnd.a.as(Int))
+                                    let sdidx = self.ks.env.lookup_idx(snm)
+                                    if sdidx >= 0 && self.ks.env.get_decl(sdidx).kind == DeclInd {
+                                        let sii = self.ks.env.ind_infos[self.ks.env.get_decl(sdidx).aux_idx]
+                                        if sii.ctors.len() == 1 {
+                                            let cdidx = self.ks.env.lookup_idx(sii.ctors[0])
+                                            let nfl = if cdidx >= 0 { self.ks.env.ctor_infos[self.ks.env.get_decl(cdidx).aux_idx].num_fields } else { 0 }
+                                            let h_fve = self.ks.exprs.mk_fvar(ld.fvar_id)
+                                            let u_s = match ts.mctx.ensure_sort_meta(self.ks, la[0]) { Ok(lv) => lv Err(_) => continue }
+                                            var fi = 0
+                                            while fi >= 0 && fi < nfl && !closed_proj {
+                                                let snap_p = ts.save()
+                                                let x_fv = self.ks.lctx.push_decl(la[0])
+                                                let x_e = self.ks.exprs.mk_fvar(x_fv)
+                                                let prj_e = self.ks.exprs.mk_proj(snm, fi, x_e)
+                                                match ts.mctx.infer_type_meta(self.ks, prj_e) {
+                                                    Ok(fty) => {
+                                                        let abs_ft = self.ks.exprs.abstract_fvars(fty, [x_fv])
+                                                        if !self.ks.exprs.has_loose_bvars(abs_ft) {
+                                                            match ts.mctx.ensure_sort_meta(self.ks, fty) {
+                                                                Ok(u_f) => {
+                                                                    let abs_p = self.ks.exprs.abstract_fvars(prj_e, [x_fv])
+                                                                    let pf_lam = self.ks.exprs.mk_lam(
+                                                                        self.ks.names.anon(),
+                                                                        la[0],
+                                                                        abs_p,
+                                                                        Default
+                                                                    )
+                                                                    let ca_c = self.ks.exprs.mk_const(
+                                                                        ca_nm,
+                                                                        [u_s, u_f],
+                                                                        self.ks.levels
+                                                                    )
+                                                                    let pf = self.ks.exprs.mk_apps(ca_c, [la[0], fty, la[1], la[2], pf_lam, h_fve])
+                                                                    if ts.exact(self.ks, pf).is_ok()
+                                                                        && ts.goals.len() == 0 {
+                                                                        closed_proj = true
+                                                                        break
+                                                                    }
+                                                                }
+                                                                Err(_) => {}
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(_) => {}
+                                                }
+                                                ts.restore(snap_p)
+                                                fi = wrapping { fi + 1 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if closed_proj { continue }
+                }
+                Err(_) => {}
+            }
             let inj_nd = AstArena.mk_tac_base(TcInjections, line, col)
             if self.tac_injections(arena, inj_nd, ts).is_ok()
                 && (ts.goals.len() == 0 || ts.assumption(self.ks).is_ok() || ts.rfl(self.ks).is_ok())
@@ -761,5 +978,93 @@ impl Elaborator {
             rem.push(g)
         }
         ts.goals = rem
+    }
+
+    /// 0-axiom `Nat.le_antisymm` / `Int.le_antisymm` equality derivation:
+    /// whenever local context has both `a ≤ b` and `b ≤ a` (for `Nat` or `Int`), derives `a = b`,
+    /// substitutes via `grind_subst_var_eqs`, folds ground `Int`, and retries fast closers!
+    pub pure fn grind_derive_int_antisymm(inout self, inout ts TacticState, line Int, col Int) Bool {
+        if ts.goals.len() != 1 { return false }
+        // @allow(silent_err_swallow: speculative antisymmetry helper returns false if goal lctx unavailable)
+        let lctx = match ts.goal_lctx() { Ok(lc) => lc Err(_) => return false }
+        var le_lhs List[ExprId] = []
+        var le_rhs List[ExprId] = []
+        var le_fvs List[FVarId] = []
+        var le_is_int List[Bool] = []
+        for _, ld in lctx.decls {
+            let ty = ts.mctx.instantiate_mvars(self.ks, ld.ty)
+            let (hd, args) = self.ks.exprs.unwind_app(ty)
+            let hnd = self.ks.exprs.node(hd)
+            if hnd.tag != Const { continue }
+            let hnm = self.ks.names.format(NameId.from(hnd.a.as(Int)))
+            if hnm == "Nat.le" && args.len() == 2 {
+                le_lhs.push(args[0]); le_rhs.push(args[1]); le_fvs.push(ld.fvar_id); le_is_int.push(false)
+            } else if hnm == "Int.le" && args.len() == 2 {
+                le_lhs.push(args[0]); le_rhs.push(args[1]); le_fvs.push(ld.fvar_id); le_is_int.push(true)
+            } else if hnm == "LE.le" && args.len() == 4 {
+                let tw = ts.mctx.whnf_meta(self.ks, args[0])
+                let tnd = self.ks.exprs.node(tw)
+                if tnd.tag == Const {
+                    let tnm = self.ks.names.format(NameId.from(tnd.a.as(Int)))
+                    if tnm == "Nat" {
+                        le_lhs.push(args[2]); le_rhs.push(args[3]); le_fvs.push(ld.fvar_id); le_is_int.push(false)
+                    } else if tnm == "Int" {
+                        le_lhs.push(args[2]); le_rhs.push(args[3]); le_fvs.push(ld.fvar_id); le_is_int.push(true)
+                    }
+                }
+            }
+        }
+        if le_lhs.len() < 2 { return false }
+        var derived = 0
+        let l1 = self.ks.levels.mk_nat(1)
+        let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
+        let int_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Int"))
+        let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [l1], self.ks.levels)
+        for i, a in le_lhs {
+            if derived >= 4 { break }
+            let b = le_rhs[i]
+            let is_int = le_is_int[i]
+            var j = wrapping { i + 1 }
+            while j < le_lhs.len() {
+                if le_is_int[j] == is_int
+                    && front_expr_eq(self.ks, le_lhs[j], b, 0)
+                    && front_expr_eq(self.ks, le_rhs[j], a, 0)
+                {
+                    if is_int && !self.lin_prelude_loaded {
+                        discard self.ensure_lin_prelude()
+                        ts.tc_env = self.tc_env
+                    }
+                    let anti_nm = self.ks.names.intern_dotted(if is_int { "Int.le_antisymm" } else { "Nat.le_antisymm" })
+                    if self.ks.env.has_decl(anti_nm) {
+                        let anti_c = self.ks.exprs.mk_const0(anti_nm)
+                        let fvi = self.ks.exprs.mk_fvar(le_fvs[i])
+                        let fvj = self.ks.exprs.mk_fvar(le_fvs[j])
+                        let pf = self.ks.exprs.mk_apps(anti_c, [a, b, fvi, fvj])
+                        let eq_ty = self.ks.exprs.mk_apps(eq_c, [if is_int { int_c } else { nat_c }, a, b])
+                        let hnm = "_ganti_" ++ text.from_int(derived)
+                        let snap_a = ts.save()
+                        if ts.have_stmt(self.ks, hnm, eq_ty).is_ok() && ts.exact(self.ks, pf).is_ok() {
+                            derived = wrapping { derived + 1 }
+                            break
+                        }
+                        ts.restore(snap_a)
+                    }
+                }
+                j = wrapping { j + 1 }
+            }
+        }
+        if derived > 0 {
+            if self.grind_subst_var_eqs(ts) > 0 {
+                match ts.goal_target(self.ks) {
+                    Ok(gt_a) => {
+                        let gt_f = self.grind_fold_ground_int(ts, gt_a, 0)
+                        if gt_f != gt_a { discard ts.change(self.ks, gt_f) }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if self.grind_try_fast_closers(ts, line, col) { return true }
+        }
+        false
     }
 }

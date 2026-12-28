@@ -30,9 +30,10 @@ impl Elaborator {
         base_ty ExprId,
         expected Option[ExprId],
     ) Result[(ExprId, ExprId), FrontError] {
-        // 1. Recursive dot-call on a structural subterm (`f.shift cutoff delta` inside `def FExpr.shift`)
+        // 1. Recursive dot-call on a structural subterm (`f.shift ...` or higher-order `(f true).bar h` in `issue2113.lean`)
         if self.rec_rules.len() > 0 {
-            let bnd = self.ks.exprs.node(base_e)
+            let (b_hd, b_args) = self.ks.exprs.unwind_app(base_e)
+            let bnd = self.ks.exprs.node(b_hd)
             if bnd.tag == FVar {
                 let bfv = FVarId.from(bnd.a.as(Int))
                 let cand_full = tstr ++ "." ++ nd.text_val
@@ -40,8 +41,12 @@ impl Elaborator {
                     if rr.fixed_prefix == 0 && rr.scrut_fv == bfv
                         && (rr.fn_name == cand_full || rr.fn_name == nd.text_val
                         || rr.fn_name.ends_with("." ++ nd.text_val)) {
-                        let ih_ty = self.infer_type(rr.ih_expr)?
-                        return self.coerce_to_expected(rr.ih_expr, ih_ty, expected, nd.line, nd.col)
+                        var res_e = rr.ih_expr
+                        if b_args.len() > 0 {
+                            res_e = self.ks.exprs.mk_apps(res_e, b_args)
+                        }
+                        let ih_ty = self.infer_type(res_e)?
+                        return self.coerce_to_expected(res_e, ih_ty, expected, nd.line, nd.col)
                     }
                 }
             }
@@ -53,11 +58,19 @@ impl Elaborator {
             discard self.ensure_lin_prelude()
         }
         if !self.ks.env.has_decl(method_nm) && !self.bv_prelude_loaded
-            && tstr.match("BitVec" | "Nat" | "Int")
+            && tstr.match("BitVec" | "Nat" | "Int" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize" | "Int8" | "Int16" |
+            "Int32" | "Int64" | "ISize")
         {
             discard self.ensure_bv_prelude()
         }
         if !self.ks.env.has_decl(method_nm) {
+            if self.wf_rec_active && Elaborator.rec_fn_name_matches(self.wf_rec_name, nd.text_val) {
+                let wf_nm = self.wf_rec_name
+                match self.try_elab_wf_rec_call(arena, wf_nm, nd.line, nd.col, [nd.a], expected)? {
+                    Some(res_pair) => return Ok(res_pair)
+                    None => {}
+                }
+            }
             match self.try_elab_inherited_dot_method(arena, nd, tstr, base_e, expected, 0)? {
                 Some(pair) => return Ok(pair)
                 None => {}
@@ -67,7 +80,11 @@ impl Elaborator {
         let (mc, mty0) = self.mk_const_with_levels(method_nm, nd.level_names)?
         let lctx = self.build_lctx_named()
         let (mc1, mty1) = self.insert_implicits(mc, mty0, lctx)
-        // Scan explicit parameters to find the first parameter whose head matches `tstr`
+        // Scan explicit parameters to find the first parameter whose head matches `tstr` (or its unfolded WHNF head)
+        let base_w0 = self.mctx.whnf_meta(self.ks, base_ty)
+        let (bw_h, _) = self.ks.exprs.unwind_app(base_w0)
+        let bw_nd = self.ks.exprs.node(bw_h)
+        let base_whnf_str = if bw_nd.tag == Const { self.ks.names.format(NameId.from(bw_nd.a.as(Int))) } else { tstr }
         var cur_e = mc1
         var cur_ty = mty1
         var lead_fvs List[FVarId] = []
@@ -86,7 +103,10 @@ impl Elaborator {
             let dom_core = self.mctx.whnf_meta_core(self.ks, dom, 0)
             let (dh_c, _) = self.ks.exprs.unwind_app(dom_core)
             let dhc_nd = self.ks.exprs.node(dh_c)
-            let head_matches = if dhc_nd.tag == Const && self.ks.names.format(NameId.from(dhc_nd.a.as(Int))) == tstr {
+            let head_matches = if dhc_nd.tag == Const
+                && (self.ks.names.format(NameId.from(dhc_nd.a.as(Int))) == tstr
+                || self.ks.names.format(NameId.from(dhc_nd.a.as(Int))) == base_whnf_str)
+            {
                 true
             } else if tstr == "Function" && dhc_nd.tag == ForallE {
                 true
@@ -94,19 +114,50 @@ impl Elaborator {
                 let dom_w = self.mctx.whnf_meta(self.ks, dom)
                 let (dh, _) = self.ks.exprs.unwind_app(dom_w)
                 let dhnd = self.ks.exprs.node(dh)
-                (dhnd.tag == Const && self.ks.names.format(NameId.from(dhnd.a.as(Int))) == tstr)
+                (dhnd.tag == Const
+                    && (self.ks.names.format(NameId.from(dhnd.a.as(Int))) == tstr
+                        || self.ks.names.format(NameId.from(dhnd.a.as(Int))) == base_whnf_str))
                     || (tstr == "Function" && dhnd.tag == ForallE)
             }
             let snap = self.mctx.save()
             var u = Unifier.default()
-            let matches = if head_matches {
+            var use_base_e = base_e
+            var matches = if head_matches {
                 u.try_def_eq_meta(self.mctx, self.ks, base_ty, dom)
             } else {
                 false
             }
+            // If receiver defaulted to e.g. `List Nat` on `[1, 2, 3].toByteArray` while method expects
+            // `List UInt8`, re-elaborate receiver AST with expected type `Some(dom)` (`bytearray.lean`).
+            if !matches && head_matches {
+                self.mctx.restore(snap)
+                let snap_re = self.mctx.save()
+                let saved_pi = self.pending_insts.len()
+                let saved_pt = self.pending_tacs.len()
+                let dom_i = self.mctx.instantiate_mvars(self.ks, dom)
+                match self.elab_term(arena, nd.a, Some(dom_i)) {
+                    Ok((re_e, re_ty)) => {
+                        var u_re = Unifier.default()
+                        if u_re.try_def_eq_meta(self.mctx, self.ks, re_ty, dom_i) {
+                            use_base_e = re_e
+                            matches = true
+                        } else {
+                            self.mctx.restore(snap_re)
+                            while self.pending_insts.len() > saved_pi { discard self.pending_insts.pop() }
+                            while self.pending_tacs.len() > saved_pt { discard self.pending_tacs.pop() }
+                        }
+                    }
+                    // @allow(silent_err_swallow: speculative re-elaboration of dot-method receiver falls back cleanly)
+                    Err(_) => {
+                        self.mctx.restore(snap_re)
+                        while self.pending_insts.len() > saved_pi { discard self.pending_insts.pop() }
+                        while self.pending_tacs.len() > saved_pt { discard self.pending_tacs.pop() }
+                    }
+                }
+            }
             if matches {
-                let app_e = self.ks.exprs.mk_app(cur_e, base_e)
-                let res_ty = self.ks.exprs.instantiate1(body, base_e)
+                let app_e = self.ks.exprs.mk_app(cur_e, use_base_e)
+                let res_ty = self.ks.exprs.instantiate1(body, use_base_e)
                 let (e2_0, t2_0) = self.insert_implicits(app_e, res_ty, lctx)
                 var e2 = e2_0
                 var t2 = t2_0
@@ -265,8 +316,15 @@ impl Elaborator {
         for _, cbid in c.binders {
             let bn = arena.binder(cbid)
             if bn.has_ty {
-                let (te, tety) = self.elab_term(arena, bn.ty, None)?
-                let bty = self.coerce_bool_to_prop_if_bool(te, tety)
+                let (te0, tety) = self.elab_term(arena, bn.ty, None)?
+                var te = self.coerce_bool_to_prop_if_bool(te0, tety)
+                let (oh, oa) = self.ks.exprs.unwind_app(te)
+                let ohnd = self.ks.exprs.node(oh)
+                if ohnd.tag == Const && oa.len() == 2
+                    && self.ks.names.format(NameId.from(ohnd.a.as(Int))) == "optParam" {
+                    te = oa[0]
+                }
+                let bty = te
                 for _, vnm in bn.names {
                     let fv = self.push_local(vnm, bty)
                     pend_fvs.push(fv); pend_nms.push(self.ks.names.intern_dotted(vnm)); pend_tys.push(bty); pend_bis.push(bn.bi)
@@ -289,11 +347,20 @@ impl Elaborator {
         } else {
             None
         }
+        match raw_cty_opt {
+            Some(re) => self.unify_ctor_param_holes(ind_nm, param_fvs, re, 0)
+            None => {}
+        }
+        for _, pt in pend_tys {
+            self.unify_ctor_param_holes(ind_nm, param_fvs, pt, 0)
+        }
         for _, umid in unann_mvars {
             if !self.mctx.is_mvar_assigned(umid) {
                 discard self.mctx.assign_mvar(self.ks, umid, type0_sort)
             }
         }
+        let extra_c List[ExprId] = match raw_cty_opt { Some(e) => [e] None => [] }
+        self.generalize_sig_mvars(0, pend_fvs, pend_nms, pend_tys, pend_bis, extra_c)
         for fi, fv in pend_fvs {
             let fty = self.finalize_decl_expr(pend_tys[fi], c.line, c.col)?
             let fu = self.ensure_sort_u(fty)?
@@ -366,8 +433,14 @@ impl Elaborator {
                     cur = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve_c)
                     fidx = wrapping { fidx + 1 }
                 }
-                let cur_w = self.mctx.whnf_meta(self.ks, cur)
-                let (rh, rargs) = self.ks.exprs.unwind_app(cur_w)
+                let (rh0, rargs0) = self.ks.exprs.unwind_app(cur)
+                let rnd0 = self.ks.exprs.node(rh0)
+                let (rh, rargs) = if rnd0.tag == Const && NameId.from(rnd0.a.as(Int)) == ind_nm {
+                    (rh0, rargs0)
+                } else {
+                    let cur_w = self.mctx.whnf_meta(self.ks, cur)
+                    self.ks.exprs.unwind_app(cur_w)
+                }
                 let rnd = self.ks.exprs.node(rh)
                 if rnd.tag != Const || NameId.from(rnd.a.as(Int)) != ind_nm {
                     return Err(FrontError.new(
@@ -544,9 +617,23 @@ impl Elaborator {
                     ri = wrapping { ri - 1 }
                 }
                 let hnd = arena.term(cur)
-                if hnd.kind == TmIdent && Elaborator.rec_fn_name_matches(fn_name, hnd.text_val) {
-                    if arg_pos >= args.len() { return true }
-                    let and_p = arena.term(args[arg_pos])
+                let is_ident_rec = hnd.kind == TmIdent && Elaborator.rec_fn_name_matches(fn_name, hnd.text_val)
+                let is_proj_rec = hnd.kind == TmProj && !hnd.flag
+                    && Elaborator.rec_fn_name_matches(fn_name, hnd.text_val)
+                if is_ident_rec || is_proj_rec {
+                    var eff_args = args
+                    if is_proj_rec {
+                        let recv = arena.term(hnd.a)
+                        let is_ns_qual = recv.kind == TmIdent && recv.text_val.len() > 0
+                            && (fn_name.starts_with(recv.text_val ++ ".") || fn_name.contains("." ++ recv.text_val ++ "."))
+                        if !is_ns_qual {
+                            var with_recv List[TermId] = [hnd.a]
+                            for _, aa in args { with_recv.push(aa) }
+                            eff_args = with_recv
+                        }
+                    }
+                    if arg_pos >= eff_args.len() { return true }
+                    let and_p = arena.term(eff_args[arg_pos])
                     if param_name.len() == 0 || and_p.kind != TmIdent || and_p.text_val != param_name {
                         return true
                     }
@@ -649,8 +736,9 @@ impl Elaborator {
     ) Result[Option[(ExprId, ExprId)], FrontError] {
         for _, rr in self.rec_rules {
             let is_imp_rec = rr.rec_arg_idx < 0
-            let can_where_omit = !is_imp_rec && rr.fixed_prefix > 0 && rr.rec_arg_idx == rr.fixed_prefix
-                && args.len() >= 1
+            let rel_rec_idx = wrapping { rr.rec_arg_idx - rr.fixed_prefix }
+            let can_where_omit = !is_imp_rec && rr.fixed_prefix > 0 && rel_rec_idx >= 0
+                && rel_rec_idx < args.len()
             if !Elaborator.rec_fn_name_matches(rr.fn_name, fn_name_str)
                 || (rr.rec_arg_idx >= args.len() && !can_where_omit)
             {
@@ -708,9 +796,9 @@ impl Elaborator {
                     Err(_) => { self.mctx.restore(snap_r) }
                 }
             }
-            // Support `where` helpers with captured parent params (`go t d` where `forInStep.go` has captured `f`)
-            if !matched_rec && can_where_omit && rr.match_expr.raw() == 0 {
-                let rec_nd0 = arena.term(args[0])
+            // Support `where` helpers with captured parent params (`go t d` or `go (b*b) fuel` omitting outer params)
+            if !matched_rec && can_where_omit {
+                let rec_nd0 = arena.term(args[rel_rec_idx])
                 if rec_nd0.kind == TmIdent {
                     match self.find_local(rec_nd0.text_val) {
                         Some(lv0) => if lv0.fv == rr.scrut_fv {
@@ -736,6 +824,19 @@ impl Elaborator {
                         if is_imp_rec {
                             imp_ok = false
                             break
+                        }
+                        // `where` helpers omitting captured outer params (`go (b * b) fuel` in `12386.lean`, `decide_cbv1.lean`)
+                        if can_where_omit {
+                            let om_nd = arena.term(args[rel_rec_idx])
+                            if om_nd.kind == TmIdent {
+                                match self.find_local(om_nd.text_val) {
+                                    Some(om_lv) => if om_lv.fv == rr.scrut_fv {
+                                        omit_fixed = true
+                                        break
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                         return Err(FrontError.new(
                                 FrontElabError,
@@ -772,9 +873,10 @@ impl Elaborator {
                     self.mctx.restore(snap_imp)
                     continue
                 }
-                var ai = if omit_fixed { 1 } else { rr.fixed_prefix }
+                var ai = if omit_fixed { 0 } else { rr.fixed_prefix }
+                let skip_rec_ai = if omit_fixed { rel_rec_idx } else { rr.rec_arg_idx }
                 while ai < args.len() {
-                    if !omit_fixed && !is_imp_rec && ai == rr.rec_arg_idx {
+                    if !is_imp_rec && ai == skip_rec_ai {
                         ai = wrapping { ai + 1 }
                         continue
                     }
@@ -824,13 +926,20 @@ impl Elaborator {
         expected Option[ExprId],
     ) Result[Option[(ExprId, ExprId)], FrontError] {
         if self.rec_rules.len() == 0 || hnd.kind != TmProj { return Ok(None) }
-        let bnd = arena.term(hnd.a)
+        var recv_hd_tid = hnd.a
+        var ug = 0
+        while ug < 16 && arena.term(recv_hd_tid).kind == TmApp {
+            recv_hd_tid = arena.term(recv_hd_tid).a
+            ug = wrapping { ug + 1 }
+        }
+        let bnd = arena.term(recv_hd_tid)
         if bnd.kind != TmIdent { return Ok(None) }
         let blv = match self.find_local(bnd.text_val) { Some(v) => v None => return Ok(None) }
         for _, rr in self.rec_rules {
-            if rr.scrut_fv == blv.fv
-                && (rr.fn_name == hnd.text_val || rr.fn_name.ends_with("." ++ hnd.text_val))
-            {
+            if !(rr.fn_name == hnd.text_val || rr.fn_name.ends_with("." ++ hnd.text_val)) {
+                continue
+            }
+            if rr.scrut_fv == blv.fv {
                 var reord List[TermId] = []
                 var ri = 0
                 while ri < rr.rec_arg_idx && ri < args.len() {
@@ -841,6 +950,14 @@ impl Elaborator {
                     reord.push(args[ri]); ri = wrapping { ri + 1 }
                 }
                 match self.try_elab_rec_call(arena, rr.fn_name, hnd.line, hnd.col, reord, expected)? {
+                    Some(res_pair) => return Ok(Some(res_pair))
+                    None => {}
+                }
+            } else if rr.fixed_prefix > 0 && rr.fixed_prefix_fvs.len() > 0 && rr.fixed_prefix_fvs[0] == blv.fv {
+                // Fixed-prefix receiver dot-call (`t₁.bar s₁` in `def Foo.bar t₁ t₂ := match t₂ with | cons s₁ => t₁.bar s₁`)
+                var reord2 List[TermId] = [hnd.a]
+                for _, a in args { reord2.push(a) }
+                match self.try_elab_rec_call(arena, rr.fn_name, hnd.line, hnd.col, reord2, expected)? {
                     Some(res_pair) => return Ok(Some(res_pair))
                     None => {}
                 }
@@ -911,9 +1028,47 @@ impl Elaborator {
                 ai = wrapping { ai - 1 }
             }
         }
-        // 3. Ground `decide`
-        if !solved && !self.ks.exprs.has_fvar(dom) && ts.decide(self.ks).is_ok() && ts.goals.len() == 0 {
-            solved = true
+        // 3. Ground `decide` (also zeta-unfolding `let`-bound `Array`/`Vector` FVars first, `4573.lean`)
+        if !solved {
+            var dom_z = dom
+            if self.ks.exprs.has_fvar(dom_z) {
+                var let_fvs List[FVarId] = []
+                var let_vals List[ExprId] = []
+                for _, lv in self.local_vars {
+                    if lv.has_val {
+                        let_fvs.push(lv.fv)
+                        let_vals.push(ts.mctx.instantiate_mvars(self.ks, lv.val))
+                    }
+                }
+                if let_fvs.len() > 0 {
+                    let abs = self.ks.exprs.abstract_fvars(dom_z, let_fvs)
+                    dom_z = self.ks.exprs.instantiate_rev(abs, let_vals)
+                }
+            }
+            if !self.ks.exprs.has_fvar(dom_z) {
+                if dom_z != dom {
+                    // Replace goal target via definitional equality (let-bound FVars are zeta-def-eq in `ks.lctx`)
+                    let snap_d = ts.save()
+                    if ts.decide(self.ks).is_ok() && ts.goals.len() == 0 {
+                        solved = true
+                    } else {
+                        ts.restore(snap_d)
+                        let (z_mvar, z_e) = ts.mctx.mk_mvar(self.ks, anon, init_lctx, dom_z)
+                        var ts_z = TacticState {
+                            mctx = ts.mctx, root_mvar = z_mvar, goal_type = dom_z,
+                            level_params = self.active_lparams, goals = [z_mvar],
+                            tc_env = self.tc_env, certs = [],
+                        }
+                        if ts_z.decide(self.ks).is_ok() && ts_z.goals.len() == 0 {
+                            let z_pf = ts_z.mctx.instantiate_mvars(self.ks, z_e)
+                            ts.mctx = ts_z.mctx
+                            if ts.exact(self.ks, z_pf).is_ok() && ts.goals.len() == 0 { solved = true }
+                        }
+                    }
+                } else if ts.decide(self.ks).is_ok() && ts.goals.len() == 0 {
+                    solved = true
+                }
+            }
         }
         // 4. 0-axiom `omega` (automatically exploits `Fin.isLt`, `Subtype.property`, local inequalities)
         if !solved {
@@ -961,7 +1116,16 @@ impl Elaborator {
         let xty = self.mctx.whnf_meta(self.ks, xty0)
         let (xh, xargs) = self.ks.exprs.unwind_app(xty)
         let xhnd = self.ks.exprs.node(xh)
-        if xhnd.tag != Const || xargs.len() != 1 {
+        if xhnd.tag != Const {
+            self.mctx = snap
+            return Ok(None)
+        }
+        // Handle `Vector`, `ByteArray`, and Lean 4.36 range slices (`xs[a...b]`, `xs[a...*]`, etc.)
+        match self.try_elab_ext_get_elem_or_slice(arena, xe, xh, xargs, args, expected, line, col)? {
+            Some(pair) => return Ok(Some(pair))
+            None => {}
+        }
+        if xargs.len() != 1 {
             self.mctx = snap
             return Ok(None)
         }
@@ -1048,57 +1212,6 @@ impl Elaborator {
         let res = self.ks.exprs.mk_apps(gl_c, [xargs[0], xe, ie])
         let bool_c = self.ks.exprs.mk_const0(self.ks.wk.bool_ty)
         let pair = self.coerce_to_expected(res, bool_c, expected, line, col)?
-        Ok(Some(pair))
-    }
-
-    pub pure fn try_elab_array_get_elem_opt(
-        inout self,
-        arena AstArena,
-        args List[TermId],
-        is_bang Bool,
-        expected Option[ExprId],
-        line Int,
-        col Int,
-    ) Result[Option[(ExprId, ExprId)], FrontError] {
-        let snap = self.mctx
-        let (xe, xty0) = match self.elab_term(arena, args[0], None) {
-            Ok(p) => p
-            Err(_) => {
-                self.mctx = snap
-                return Ok(None)
-            }
-        }
-        let xty = self.mctx.whnf_meta(self.ks, xty0)
-        let (xh, xargs) = self.ks.exprs.unwind_app(xty)
-        let xhnd = self.ks.exprs.node(xh)
-        if xhnd.tag != Const || xargs.len() != 1 || self.ks.names.format(NameId.from(xhnd.a.as(Int))) != "Array" {
-            self.mctx = snap
-            return Ok(None)
-        }
-        let nat_c = self.ks.exprs.mk_const0(self.ks.wk.nat)
-        let (ie, _) = self.elab_term(arena, args[1], Some(nat_c))?
-        let arr_us = self.ks.exprs.const_levels(xh)
-        let au = if arr_us.len() > 0 { arr_us[0] } else { self.ks.levels.zero() }
-        if is_bang {
-            let lctx = self.build_lctx_named()
-            let inh_u = self.ks.levels.mk_succ(au)
-            let inh_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Inhabited"), [inh_u], self.ks.levels)
-            let inh_g = self.ks.exprs.mk_app(inh_c, xargs[0])
-            var synth = InstanceSynth.default()
-            let inst_e = match synth.synth(self.tc_env, self.mctx, self.ks, lctx, inh_g) {
-                Ok(ie0) => ie0
-                Err(me) => return Err(FrontError.new(FrontElabError, "Array `arr[i]!` requires `Inhabited` instance: " ++ me.format(), line, col))
-            }
-            let gb_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Array.getElem!"), [au], self.ks.levels)
-            let res = self.ks.exprs.mk_apps(gb_c, [xargs[0], inst_e, xe, ie])
-            let pair = self.coerce_to_expected(res, xargs[0], expected, line, col)?
-            return Ok(Some(pair))
-        }
-        let gq_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Array.getElem?"), [au], self.ks.levels)
-        let res = self.ks.exprs.mk_apps(gq_c, [xargs[0], xe, ie])
-        let opt_c = self.ks.exprs.mk_const(self.ks.names.intern_dotted("Option"), [au], self.ks.levels)
-        let opt_ty = self.ks.exprs.mk_app(opt_c, xargs[0])
-        let pair = self.coerce_to_expected(res, opt_ty, expected, line, col)?
         Ok(Some(pair))
     }
 }

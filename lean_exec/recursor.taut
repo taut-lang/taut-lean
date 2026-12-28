@@ -1,0 +1,673 @@
+// lean_exec/recursor.taut
+// General Structural Inductive Recursor Lowering (`Bool.rec`, `Nat.rec`, non-recursive ADTs,
+// and recursive ADTs including `List.rec` and custom multi-recursive-field ADTs).
+// Lifts structurally recursive recursors into clean top-level helper functions with uncurried
+// higher-order motive support (zero closure allocation for accumulator-passing recursion).
+
+import std.text
+import taut_lean.formal_base.{NameId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, RecInfo, IndInfo,
+    TAG_CONST, TAG_LAM, TAG_FORALL,
+}
+
+impl LeanLowerer {
+    pure fn lower_applied_minor(
+        inout self,
+        inout ks KernelState,
+        minor_e ExprId,
+        bound_inputs List[LocalBind],
+        extra_args List[ExecExprId],
+        env List[LocalBind],
+        type_params List[Text],
+        owner_fn Text,
+        depth Int,
+    ) Result[ExecExprId, ExecError]
+        ensures match result {
+        Ok(_) => depth <= 256
+        Err(_) => true
+    }
+    {
+        if depth > 256 { return Err(ExecError.new(ExecLoweringError, "minor lowering depth limit exceeded")) }
+        var cur = minor_e
+        var cur_env = env
+        var i = 0
+        while i < bound_inputs.len() && ks.exprs.tag_code(cur) == TAG_LAM
+            invariant i >= 0 && i <= bound_inputs.len()
+        {
+            cur_env.push(bound_inputs[i])
+            cur = ExprId.from(ks.exprs.field_b(cur))
+            i = i + 1
+        }
+        var rem_tail List[ExecExprId] = []
+        while i < bound_inputs.len()
+            invariant i >= 0 && i <= bound_inputs.len()
+        {
+            let b = bound_inputs[i]
+            if b.kind == BindVal {
+                rem_tail.push(self.mod_ir.exprs.mk_var(b.name))
+            } else if b.kind == BindRecIh {
+                rem_tail.push(self.lower_eta_ih_closure(b))
+            }
+            i = i + 1
+        }
+        var ei = 0
+        while ei < extra_args.len()
+            invariant ei >= 0 && ei <= extra_args.len()
+        {
+            rem_tail.push(extra_args[ei])
+            ei = ei + 1
+        }
+        let res = self.lower_expr(ks, cur, rem_tail, cur_env, type_params, owner_fn, wrapping { depth + 1 })?
+        Ok(res)
+    }
+
+    pure fn lower_eta_ih_closure(inout self, b LocalBind) ExecExprId {
+        if b.rec_extra == 0 {
+            var cargs List[ExecExprId] = []
+            var ci = 0
+            while ci < b.rec_caps.len() {
+                cargs.push(self.mod_ir.exprs.mk_var(b.rec_caps[ci]))
+                ci = wrapping { ci + 1 }
+            }
+            cargs.push(self.mod_ir.exprs.mk_var(b.rec_field))
+            return self.mod_ir.exprs.mk_call(b.rec_fn_name, cargs)
+        }
+        var cparams List[ExecParam] = []
+        var cargs List[ExecExprId] = []
+        var ci = 0
+        while ci < b.rec_caps.len() {
+            cargs.push(self.mod_ir.exprs.mk_var(b.rec_caps[ci]))
+            ci = wrapping { ci + 1 }
+        }
+        cargs.push(self.mod_ir.exprs.mk_var(b.rec_field))
+        var k = 0
+        while k < b.rec_extra {
+            let an = self.fresh_var("ih_a")
+            cparams.push(ExecParam { name = an, ty = b.ty })
+            cargs.push(self.mod_ir.exprs.mk_var(an))
+            k = wrapping { k + 1 }
+        }
+        let call_e = self.mod_ir.exprs.mk_call(b.rec_fn_name, cargs)
+        self.mod_ir.exprs.mk_lam(cparams, call_e)
+    }
+
+    pure fn extract_motive_signature(
+        inout self,
+        ks KernelState,
+        motive_e ExprId,
+        extra_arity Int,
+        env List[LocalBind],
+    ) Result[(List[ExecTypeId], ExecTypeId), ExecError] {
+        var cur = motive_e
+        var menv = env
+        if ks.exprs.tag_code(cur) == TAG_LAM {
+            menv.push(LocalBind {
+                    kind = BindErased,
+                    name = "_",
+                    ty = self.mod_ir.types.mk_prim(ETyErased),
+                    rec_fn_name = "",
+                    rec_caps = [],
+                    rec_field = "",
+                    rec_extra = 0,
+            })
+            cur = ExprId.from(ks.exprs.field_b(cur))
+        }
+        var ex_tys List[ExecTypeId] = []
+        var i = 0
+        while i < extra_arity && ks.exprs.tag_code(cur) == TAG_FORALL {
+            let dt = self.lower_type(ks, ExprId.from(ks.exprs.field_a(cur)), menv, 0)?
+            ex_tys.push(dt)
+            menv.push(LocalBind {
+                    kind = BindVal,
+                    name = "_",
+                    ty = dt,
+                    rec_fn_name = "",
+                    rec_caps = [],
+                    rec_field = "",
+                    rec_extra = 0,
+            })
+            cur = ExprId.from(ks.exprs.field_b(cur))
+            i = wrapping { i + 1 }
+        }
+        let ret_ty = self.lower_type(ks, cur, menv, 0)?
+        Ok((ex_tys, ret_ty))
+    }
+
+    pure fn collect_captured_val_env(env List[LocalBind]) (List[ExecParam], List[Text], List[LocalBind]) {
+        var cap_params List[ExecParam] = []
+        var cap_names List[Text] = []
+        var inner_env List[LocalBind] = []
+        var i = 0
+        while i < env.len() {
+            let b = env[i]
+            if b.kind == BindVal {
+                cap_params.push(ExecParam { name = b.name, ty = b.ty })
+                cap_names.push(b.name)
+            }
+            inner_env.push(b)
+            i = wrapping { i + 1 }
+        }
+        (cap_params, cap_names, inner_env)
+    }
+
+    pure fn build_rec_call_args(
+        inout self,
+        cap_names List[Text],
+        major_ir ExecExprId,
+        extra_args List[ExecExprId],
+    ) List[ExecExprId] {
+        var call_args List[ExecExprId] = []
+        var ci = 0
+        while ci < cap_names.len() {
+            call_args.push(self.mod_ir.exprs.mk_var(cap_names[ci]))
+            ci = wrapping { ci + 1 }
+        }
+        call_args.push(major_ir)
+        var xi = 0
+        while xi < extra_args.len() {
+            call_args.push(extra_args[xi])
+            xi = wrapping { xi + 1 }
+        }
+        call_args
+    }
+
+    pure fn lower_nat_cases_inline(
+        inout self,
+        inout ks KernelState,
+        m_zero ExprId,
+        m_succ ExprId,
+        major_ir ExecExprId,
+        extra_args List[ExecExprId],
+        env List[LocalBind],
+        type_params List[Text],
+        owner_fn Text,
+        depth Int,
+    ) Result[ExecExprId, ExecError]
+        ensures match result {
+        Ok(_) => depth <= 256
+        Err(_) => true
+    }
+    {
+        if depth > 256 { return Err(ExecError.new(ExecLoweringError, "nat cases lowering depth limit exceeded")) }
+        let nat_ty = self.mod_ir.types.mk_prim(ETyNat)
+        let scr_v = self.fresh_var("nat_s")
+        let pred_v = self.fresh_var("nat_p")
+        let z_ir = self.lower_applied_minor(ks, m_zero, [], extra_args, env, type_params, owner_fn, depth)?
+        let p_bind = LocalBind {
+            kind = BindVal, name = pred_v, ty = nat_ty,
+            rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+        }
+        let ih_erased = LocalBind {
+            kind = BindErased, name = "_", ty = nat_ty,
+            rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+        }
+        let s_body = self.lower_applied_minor(
+            ks, m_succ, [p_bind, ih_erased], extra_args, env, type_params, owner_fn, depth,
+        )?
+        let scr_var1 = self.mod_ir.exprs.mk_var(scr_v)
+        let pred_e = self.mod_ir.exprs.mk_nat_pred(scr_var1)
+        let s_let = self.mod_ir.exprs.mk_let(pred_v, pred_e, s_body)
+        let scr_var2 = self.mod_ir.exprs.mk_var(scr_v)
+        let cond = self.mod_ir.exprs.mk_nat_is_zero(scr_var2)
+        let br = self.mod_ir.exprs.mk_if(cond, z_ir, s_let)
+        Ok(self.mod_ir.exprs.mk_let(scr_v, major_ir, br))
+    }
+
+    pure fn lower_nat_rec(
+        inout self,
+        inout ks KernelState,
+        motive_e ExprId,
+        m_zero ExprId,
+        m_succ ExprId,
+        major_ir ExecExprId,
+        extra_args List[ExecExprId],
+        env List[LocalBind],
+        type_params List[Text],
+        owner_fn Text,
+        depth Int,
+    ) Result[ExecExprId, ExecError]
+        ensures match result {
+        Ok(_) => depth <= 256
+        Err(_) => true
+    }
+    {
+        if depth > 256 { return Err(ExecError.new(ExecLoweringError, "nat rec lowering depth limit exceeded")) }
+        self.mod_ir.needs_nat_rt = true
+        var uses_ih = true
+        if ks.exprs.tag_code(m_succ) == TAG_LAM {
+            let b1 = ExprId.from(ks.exprs.field_b(m_succ))
+            if ks.exprs.tag_code(b1) == TAG_LAM {
+                let b2 = ExprId.from(ks.exprs.field_b(b1))
+                if !exec_uses_bvar(ks, b2, 0, 0) {
+                    uses_ih = false
+                }
+            }
+        }
+        if !uses_ih {
+            let res = self.lower_nat_cases_inline(
+                ks,
+                m_zero,
+                m_succ,
+                major_ir,
+                extra_args,
+                env,
+                type_params,
+                owner_fn,
+                depth,
+            )?
+            return Ok(res)
+        }
+        let nat_ty = self.mod_ir.types.mk_prim(ETyNat)
+        let rid = self.rec_seq
+        self.rec_seq = wrapping { rid + 1 }
+        let rec_fn = lower_alloc_unique("lean_rec_" ++ owner_fn ++ "_" ++ text.from_int(rid), self.used_names)
+        let (ex_tys, ret_ty) = self.extract_motive_signature(ks, motive_e, extra_args.len(), env)?
+        let (cap_params, cap_names, inner_env) = LeanLowerer.collect_captured_val_env(env)
+        let n_param = self.fresh_var("n")
+        var fn_params = cap_params
+        fn_params.push(ExecParam { name = n_param, ty = nat_ty })
+        var ex_vars List[ExecExprId] = []
+        var ei = 0
+        while ei < ex_tys.len()
+            invariant ei >= 0 && ei <= ex_tys.len()
+        {
+            let exn = self.fresh_var("acc")
+            fn_params.push(ExecParam { name = exn, ty = ex_tys[ei] })
+            ex_vars.push(self.mod_ir.exprs.mk_var(exn))
+            ei = ei + 1
+        }
+        let z_body = self.lower_applied_minor(ks, m_zero, [], ex_vars, inner_env, type_params, owner_fn, depth)?
+        let pred_v = self.fresh_var("k")
+        let p_bind = LocalBind {
+            kind = BindVal, name = pred_v, ty = nat_ty,
+            rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+        }
+        var s_branch = ExecExprId.from(0)
+        if ex_tys.len() == 0 {
+            let ih_v = self.fresh_var("ih")
+            let pv_arg = self.mod_ir.exprs.mk_var(pred_v)
+            let rargs = self.build_rec_call_args(cap_names, pv_arg, [])
+            let ih_call = self.mod_ir.exprs.mk_call(rec_fn, rargs)
+            let ih_bind = LocalBind {
+                kind = BindVal, name = ih_v, ty = ret_ty,
+                rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+            }
+            let s_inner = self.lower_applied_minor(
+                ks,
+                m_succ,
+                [p_bind, ih_bind],
+                [],
+                inner_env,
+                type_params,
+                owner_fn,
+                depth,
+            )?
+            let with_ih = self.mod_ir.exprs.mk_let(ih_v, ih_call, s_inner)
+            let np_v1 = self.mod_ir.exprs.mk_var(n_param)
+            let np_pred1 = self.mod_ir.exprs.mk_nat_pred(np_v1)
+            s_branch = self.mod_ir.exprs.mk_let(pred_v, np_pred1, with_ih)
+        } else {
+            let ih_bind = LocalBind {
+                kind = BindRecIh, name = "ih", ty = ret_ty,
+                rec_fn_name = rec_fn, rec_caps = cap_names, rec_field = pred_v, rec_extra = ex_tys.len(),
+            }
+            let s_inner = self.lower_applied_minor(
+                ks,
+                m_succ,
+                [p_bind, ih_bind],
+                ex_vars,
+                inner_env,
+                type_params,
+                owner_fn,
+                depth,
+            )?
+            let np_v2 = self.mod_ir.exprs.mk_var(n_param)
+            let np_pred2 = self.mod_ir.exprs.mk_nat_pred(np_v2)
+            s_branch = self.mod_ir.exprs.mk_let(pred_v, np_pred2, s_inner)
+        }
+        let np_v3 = self.mod_ir.exprs.mk_var(n_param)
+        let cond = self.mod_ir.exprs.mk_nat_is_zero(np_v3)
+        let rec_body = self.mod_ir.exprs.mk_if(cond, z_body, s_branch)
+        var reqs List[Text] = []
+        if self.opts.numeric_mode == CheckedInt64NonNeg {
+            reqs.push(n_param ++ " >= 0")
+        }
+        self.mod_ir.helper_fns.push(ExecFnDef {
+                lean_name = owner_fn ++ ".Nat.rec", taut_name = rec_fn,
+                is_pub = false, is_helper = true, support = ExecStructRec,
+                lean_body_sha256 = "", type_params, params = fn_params, ret_ty,
+                requires_clauses = reqs, ensures_clauses = [],
+                body = rec_body, primitives_used = [], eligible_thms = [],
+        })
+        let call_args = self.build_rec_call_args(cap_names, major_ir, extra_args)
+        Ok(self.mod_ir.exprs.mk_call(rec_fn, call_args))
+    }
+
+    pure fn ctor_enum_and_variant(self, ind_nm Text, c_nm Text) Result[(Text, Text), ExecError] {
+        if ind_nm == "Option" {
+            if c_nm == "Option.none" { return Ok(("LeanOption", "None")) }
+            if c_nm == "Option.some" { return Ok(("LeanOption", "Some")) }
+        }
+        if ind_nm == "List" {
+            if c_nm == "List.nil" { return Ok(("LeanList", "Nil")) }
+            if c_nm == "List.cons" { return Ok(("LeanList", "Cons")) }
+        }
+        if ind_nm == "Prod" || ind_nm == "PProd" { return Ok(("LeanProd", "Mk")) }
+        if ind_nm == "Sum" || ind_nm == "PSum" {
+            if c_nm == "Sum.inl" || c_nm == "PSum.inl" { return Ok(("LeanSum", "Inl")) }
+            return Ok(("LeanSum", "Inr"))
+        }
+        if ind_nm == "Unit" || ind_nm == "PUnit" { return Ok(("LeanUnit", "Unit")) }
+        if ind_nm == "Int" {
+            if c_nm == "Int.ofNat" { return Ok(("LeanInt", "OfNat")) }
+            return Ok(("LeanInt", "NegSucc"))
+        }
+        match self.lookup_adt_by_name(ind_nm) {
+            Some(adt) => {
+                var i = 0
+                while i < adt.ctors.len() {
+                    if adt.ctors[i].lean_name == c_nm {
+                        return Ok((adt.taut_name, adt.ctors[i].variant_name))
+                    }
+                    i = wrapping { i + 1 }
+                }
+                Err(ExecError.new(ExecLoweringError, "missing variant for `" ++ c_nm ++ "`"))
+            }
+            None => Err(ExecError.new(ExecLoweringError, "unsupported inductive `" ++ ind_nm ++ "` in recursor")),
+        }
+    }
+
+    pure fn ctor_rec_field_indices(ks KernelState, ind_id NameId, c_nm_id NameId) List[Int] {
+        let c_didx = ks.env.lookup_idx(c_nm_id)
+        if c_didx < 0 { return [] }
+        let cdecl = ks.env.get_decl(c_didx)
+        if cdecl.aux_idx < 0 || cdecl.aux_idx >= ks.env.ctor_infos.len() { return [] }
+        let cinfo = ks.env.ctor_infos[cdecl.aux_idx]
+        var cur = cdecl.ty
+        var p = 0
+        while p < cinfo.num_params && p < 1024 && ks.exprs.tag_code(cur) == TAG_FORALL
+            invariant p >= 0 && p <= 1024
+        {
+            cur = ExprId.from(ks.exprs.field_b(cur))
+            p = p + 1
+        }
+        var out List[Int] = []
+        var fi = 0
+        while fi < cinfo.num_fields && fi < 1024 && ks.exprs.tag_code(cur) == TAG_FORALL
+            invariant fi >= 0 && fi <= 1024
+        {
+            let fdom = ExprId.from(ks.exprs.field_a(cur))
+            let (fhd, _) = exec_unfold_app(ks, fdom)
+            if ks.exprs.tag_code(fhd) == TAG_CONST && NameId.from(ks.exprs.field_a(fhd)) == ind_id {
+                out.push(fi)
+            }
+            cur = ExprId.from(ks.exprs.field_b(cur))
+            fi = fi + 1
+        }
+        out
+    }
+
+    pure fn lower_nonrec_adt_match(
+        inout self,
+        inout ks KernelState,
+        rinfo RecInfo,
+        ind_nm Text,
+        minors List[ExprId],
+        major_ir ExecExprId,
+        extra_args List[ExecExprId],
+        env List[LocalBind],
+        type_params List[Text],
+        owner_fn Text,
+        depth Int,
+    ) Result[ExecExprId, ExecError]
+        ensures match result {
+        Ok(_) => depth <= 256
+        Err(_) => true
+    }
+    {
+        if depth > 256 { return Err(ExecError.new(ExecLoweringError, "nonrec adt lowering depth limit exceeded")) }
+        if rinfo.rules.len() > minors.len() {
+            return Err(ExecError.new(ExecLoweringError, "recursor minor arity mismatch on `" ++ ind_nm ++ "`"))
+        }
+        let dummy_ty = self.mod_ir.types.mk_prim(ETyErased)
+        var arms List[ExecMatchArm] = []
+        var ri = 0
+        while ri < rinfo.rules.len()
+            invariant ri >= 0 && ri <= rinfo.rules.len() && rinfo.rules.len() <= minors.len()
+        {
+            let rule = rinfo.rules[ri]
+            let c_nm = ks.names.format(rule.ctor)
+            let (enm, vnm) = self.ctor_enum_and_variant(ind_nm, c_nm)?
+            var binders List[Text] = []
+            var binds List[LocalBind] = []
+            var fi = 0
+            while fi < rule.nfields && fi < 1024
+                invariant fi >= 0 && fi <= 1024
+            {
+                let fv = self.fresh_var("f")
+                binders.push(fv)
+                binds.push(LocalBind {
+                        kind = BindVal, name = fv, ty = dummy_ty,
+                        rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+                })
+                fi = fi + 1
+            }
+            let arm_body = self.lower_applied_minor(
+                ks,
+                minors[ri],
+                binds,
+                extra_args,
+                env,
+                type_params,
+                owner_fn,
+                depth,
+            )?
+            arms.push(ExecMatchArm { enum_name = enm, variant_name = vnm, binders, body = arm_body })
+            ri = ri + 1
+        }
+        Ok(self.mod_ir.exprs.mk_match(major_ir, arms))
+    }
+
+    pure fn lower_rec_adt_arm(
+        inout self,
+        inout ks KernelState,
+        ind_id NameId,
+        ind_nm Text,
+        ctor_nm NameId,
+        nfields Int,
+        minor_e ExprId,
+        rec_fn Text,
+        cap_names List[Text],
+        ex_vars List[ExecExprId],
+        ret_ty ExecTypeId,
+        inner_env List[LocalBind],
+        type_params List[Text],
+        owner_fn Text,
+        depth Int,
+    ) Result[ExecMatchArm, ExecError]
+        ensures match result {
+        Ok(_) => depth <= 256
+        Err(_) => true
+    }
+    {
+        if depth > 256 { return Err(ExecError.new(ExecLoweringError, "rec adt arm lowering depth limit exceeded")) }
+        let dummy_ty = self.mod_ir.types.mk_prim(ETyErased)
+        let c_nm = ks.names.format(ctor_nm)
+        let (enm, vnm) = self.ctor_enum_and_variant(ind_nm, c_nm)?
+        let rec_fidxs = LeanLowerer.ctor_rec_field_indices(ks, ind_id, ctor_nm)
+        var binders List[Text] = []
+        var binds List[LocalBind] = []
+        var fi = 0
+        while fi < nfields && fi < 1024
+            invariant fi >= 0 && fi <= 1024
+        {
+            let fv = self.fresh_var("f")
+            binders.push(fv)
+            binds.push(LocalBind {
+                    kind = BindVal, name = fv, ty = dummy_ty,
+                    rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+            })
+            fi = fi + 1
+        }
+        var ih_let_vars List[Text] = []
+        var ih_let_vals List[ExecExprId] = []
+        var rf_i = 0
+        while rf_i < rec_fidxs.len()
+            invariant rf_i >= 0 && rf_i <= rec_fidxs.len() && ih_let_vars.len() == ih_let_vals.len()
+        {
+            let rf_idx = rec_fidxs[rf_i]
+            if rf_idx < 0 || rf_idx >= binders.len() {
+                return Err(ExecError.new(ExecLoweringError, "recursive field index out of bounds on `" ++ c_nm ++ "`"))
+            }
+            let rfield_var = binders[rf_idx]
+            if ex_vars.len() == 0 {
+                let ih_v = self.fresh_var("ih")
+                let rf_arg = self.mod_ir.exprs.mk_var(rfield_var)
+                let rargs = self.build_rec_call_args(cap_names, rf_arg, [])
+                ih_let_vars.push(ih_v)
+                ih_let_vals.push(self.mod_ir.exprs.mk_call(rec_fn, rargs))
+                binds.push(LocalBind {
+                        kind = BindVal, name = ih_v, ty = ret_ty,
+                        rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+                })
+            } else {
+                binds.push(LocalBind {
+                        kind = BindRecIh, name = "ih", ty = ret_ty,
+                        rec_fn_name = rec_fn, rec_caps = cap_names, rec_field = rfield_var, rec_extra = ex_vars.len(),
+                })
+            }
+            rf_i = rf_i + 1
+        }
+        var arm_body = self.lower_applied_minor(ks, minor_e, binds, ex_vars, inner_env, type_params, owner_fn, depth)?
+        var li = ih_let_vars.len() - 1
+        while li >= 0
+            invariant li >= -1 && li < ih_let_vars.len() && ih_let_vars.len() == ih_let_vals.len()
+        {
+            arm_body = self.mod_ir.exprs.mk_let(ih_let_vars[li], ih_let_vals[li], arm_body)
+            li = li - 1
+        }
+        Ok(ExecMatchArm { enum_name = enm, variant_name = vnm, binders, body = arm_body })
+    }
+
+    pure fn lower_adt_recursor(
+        inout self,
+        inout ks KernelState,
+        rinfo RecInfo,
+        ind_id NameId,
+        ind_nm Text,
+        iinfo IndInfo,
+        param_args List[ExprId],
+        motive_e ExprId,
+        minors List[ExprId],
+        major_ir ExecExprId,
+        extra_args List[ExecExprId],
+        env List[LocalBind],
+        type_params List[Text],
+        owner_fn Text,
+        depth Int,
+    ) Result[ExecExprId, ExecError]
+        ensures match result {
+        Ok(_) => depth <= 256
+        Err(_) => true
+    }
+    {
+        if depth > 256 { return Err(ExecError.new(ExecLoweringError, "adt recursor lowering depth limit exceeded")) }
+        if ind_nm == "Bool" && minors.len() == 2 {
+            let f_ir = self.lower_applied_minor(ks, minors[0], [], extra_args, env, type_params, owner_fn, depth)?
+            let t_ir = self.lower_applied_minor(ks, minors[1], [], extra_args, env, type_params, owner_fn, depth)?
+            return Ok(self.mod_ir.exprs.mk_if(major_ir, t_ir, f_ir))
+        }
+        if ind_nm == "Nat" && minors.len() == 2 {
+            let res = self.lower_nat_rec(
+                ks,
+                motive_e,
+                minors[0],
+                minors[1],
+                major_ir,
+                extra_args,
+                env,
+                type_params,
+                owner_fn,
+                depth,
+            )?
+            return Ok(res)
+        }
+        if !iinfo.is_rec {
+            let res = self.lower_nonrec_adt_match(
+                ks,
+                rinfo,
+                ind_nm,
+                minors,
+                major_ir,
+                extra_args,
+                env,
+                type_params,
+                owner_fn,
+                depth,
+            )?
+            return Ok(res)
+        }
+        if rinfo.rules.len() > minors.len() {
+            return Err(ExecError.new(ExecLoweringError, "recursor minor arity mismatch on `" ++ ind_nm ++ "`"))
+        }
+        let rid = self.rec_seq
+        self.rec_seq = wrapping { rid + 1 }
+        let rec_fn = lower_alloc_unique("lean_rec_" ++ owner_fn ++ "_" ++ text.from_int(rid), self.used_names)
+        let (ex_tys, ret_ty) = self.extract_motive_signature(ks, motive_e, extra_args.len(), env)?
+        let (cap_params, cap_names, inner_env) = LeanLowerer.collect_captured_val_env(env)
+        var scr_targs List[ExecTypeId] = []
+        var pi = 0
+        while pi < param_args.len()
+            invariant pi >= 0 && pi <= param_args.len()
+        {
+            scr_targs.push(self.lower_type(ks, param_args[pi], env, 0)?)
+            pi = pi + 1
+        }
+        let scr_ty = if ind_nm == "List" && scr_targs.len() == 1 {
+            self.mod_ir.needs_adt_rt = true
+            self.mod_ir.types.mk_list(scr_targs[0])
+        } else {
+            let adt = self.lookup_adt_by_name(ind_nm)
+                ?? return Err(ExecError.new(ExecLoweringError, "unknown recursive ADT `" ++ ind_nm ++ "`"))
+            self.mod_ir.types.mk_adt(adt.taut_name, scr_targs)
+        }
+        let scr_v = self.fresh_var("scr")
+        var fn_params = cap_params
+        fn_params.push(ExecParam { name = scr_v, ty = scr_ty })
+        var ex_vars List[ExecExprId] = []
+        var ei = 0
+        while ei < ex_tys.len()
+            invariant ei >= 0 && ei <= ex_tys.len()
+        {
+            let exn = self.fresh_var("acc")
+            fn_params.push(ExecParam { name = exn, ty = ex_tys[ei] })
+            ex_vars.push(self.mod_ir.exprs.mk_var(exn))
+            ei = ei + 1
+        }
+        var arms List[ExecMatchArm] = []
+        var ri = 0
+        while ri < rinfo.rules.len()
+            invariant ri >= 0 && ri <= rinfo.rules.len() && rinfo.rules.len() <= minors.len()
+        {
+            let rule = rinfo.rules[ri]
+            let arm = self.lower_rec_adt_arm(
+                ks, ind_id, ind_nm, rule.ctor, rule.nfields, minors[ri], rec_fn, cap_names,
+                ex_vars, ret_ty, inner_env, type_params, owner_fn, depth,
+            )?
+            arms.push(arm)
+            ri = ri + 1
+        }
+        let scr_var_e = self.mod_ir.exprs.mk_var(scr_v)
+        let rec_body = self.mod_ir.exprs.mk_match(scr_var_e, arms)
+        self.mod_ir.helper_fns.push(ExecFnDef {
+                lean_name = owner_fn ++ "." ++ ind_nm ++ ".rec", taut_name = rec_fn,
+                is_pub = false, is_helper = true, support = ExecStructRec,
+                lean_body_sha256 = "", type_params, params = fn_params, ret_ty,
+                requires_clauses = [], ensures_clauses = [],
+                body = rec_body, primitives_used = [], eligible_thms = [],
+        })
+        let call_args = self.build_rec_call_args(cap_names, major_ir, extra_args)
+        Ok(self.mod_ir.exprs.mk_call(rec_fn, call_args))
+    }
+}

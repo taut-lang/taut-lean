@@ -1,0 +1,700 @@
+// lean_pkg/verifier.taut
+// P5a 100% Offline Lean 4 Library Verifier & Inspector (`taut-lean verify-lib`, `list-lib`).
+// Zero Lean installation required:
+//   1. Strictly parses `lean-pkg.json` & verifies canonical `decl_sha256` / `bundle_sha256` BEFORE policy.
+//   2. Verifies `export.ndjson` raw bytes SHA-256 == `manifest.export_sha256`.
+//   3. Enforces strict/compatible axiom policy (`--strict` rejects `sorryAx` & non-standard axioms).
+//   4. Re-runs `lean_kernel` full verification over `export.ndjson` from scratch.
+//   5. Re-derives EVERY theorem's `type_sexp`, `taut_sig`, transitive `axioms`, `decl_sha256`,
+//      AND every `<dir>/stubs/<mod>.taut` file from the freshly kernel-verified environment
+//      and enforces exact bit-for-bit equality against BOTH `lean-pkg.json` AND disk files!
+
+import std.os.fs
+import std.text
+
+pub record VerifyLibOptions {
+    pub strict_mode Bool
+}
+
+impl VerifyLibOptions {
+    pub pure fn default() VerifyLibOptions {
+        VerifyLibOptions { strict_mode = false }
+    }
+
+    pub pure fn strict() VerifyLibOptions {
+        VerifyLibOptions { strict_mode = true }
+    }
+}
+
+pub record VerifyLibReport {
+    pub status                 Text
+    pub error_kind             Text
+    pub error                  Text
+    pub pkg_name               Text
+    pub pkg_version            Text
+    pub export_format          Text
+    pub strict_mode            Bool
+    pub export_sha256          Text
+    pub stubs_sha256           Text
+    pub bundle_sha256          Text
+    pub verified_decl_count    Int
+    pub exported_theorem_count Int
+    pub stub_file_count        Int
+    pub transitive_axioms      List[Text]
+    pub approved_axioms        List[Text]
+}
+
+impl VerifyLibReport {
+    pub pure fn is_verified(self) Bool {
+        self.status == "VERIFIED"
+    }
+
+    pub pure fn rejected(err PkgError, strict_mode Bool) VerifyLibReport
+        ensures result.verified_decl_count == 0 && result.exported_theorem_count == 0 && result.stub_file_count == 0
+    {
+        VerifyLibReport {
+            status = "REJECTED",
+            error_kind = err.kind_name(),
+            error = err.format(),
+            pkg_name = "",
+            pkg_version = "",
+            export_format = "",
+            strict_mode,
+            export_sha256 = "",
+            stubs_sha256 = "",
+            bundle_sha256 = "",
+            verified_decl_count = 0,
+            exported_theorem_count = 0,
+            stub_file_count = 0,
+            transitive_axioms = [],
+            approved_axioms = [],
+        }
+    }
+
+    pure fn rejected_with_manifest_inner(
+        err PkgError,
+        m LeanPkgManifest,
+        strict_mode Bool,
+    ) VerifyLibReport
+        ensures result.verified_decl_count >= 0 && result.exported_theorem_count >= 0 && result.stub_file_count == 0
+    {
+        let vdc = if m.verified_decl_count >= 0 { m.verified_decl_count } else { 0 }
+        let etc = m.exported_theorems.len()
+        VerifyLibReport {
+            status = "REJECTED",
+            error_kind = err.kind_name(),
+            error = err.format(),
+            pkg_name = m.pkg_name,
+            pkg_version = m.pkg_version,
+            export_format = m.export_format,
+            strict_mode,
+            export_sha256 = m.export_sha256,
+            stubs_sha256 = m.stubs_sha256,
+            bundle_sha256 = m.bundle_sha256,
+            verified_decl_count = vdc,
+            exported_theorem_count = etc,
+            stub_file_count = 0,
+            transitive_axioms = m.union_axioms(),
+            approved_axioms = m.allowed_axioms,
+        }
+    }
+
+    pub pure fn rejected_with_manifest(
+        err PkgError,
+        m LeanPkgManifest,
+        strict_mode Bool,
+    ) VerifyLibReport
+        ensures result.verified_decl_count >= 0 && result.exported_theorem_count >= 0 && result.stub_file_count == 0
+    {
+        VerifyLibReport.rejected_with_manifest_inner(err, m, strict_mode)
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"status\": ")
+        tb.push(pkg_json_escape(self.status))
+        tb.push(", \"error_kind\": ")
+        tb.push(pkg_json_escape(self.error_kind))
+        tb.push(", \"error\": ")
+        tb.push(pkg_json_escape(self.error))
+        tb.push(", \"pkg_name\": ")
+        tb.push(pkg_json_escape(self.pkg_name))
+        tb.push(", \"pkg_version\": ")
+        tb.push(pkg_json_escape(self.pkg_version))
+        tb.push(", \"export_format\": ")
+        tb.push(pkg_json_escape(self.export_format))
+        tb.push(", \"strict_mode\": ")
+        tb.push(if self.strict_mode { "true" } else { "false" })
+        tb.push(", \"export_sha256\": ")
+        tb.push(pkg_json_escape(self.export_sha256))
+        tb.push(", \"stubs_sha256\": ")
+        tb.push(pkg_json_escape(self.stubs_sha256))
+        tb.push(", \"bundle_sha256\": ")
+        tb.push(pkg_json_escape(self.bundle_sha256))
+        tb.push(", \"verified_decl_count\": ")
+        tb.push_int(self.verified_decl_count)
+        tb.push(", \"exported_theorem_count\": ")
+        tb.push_int(self.exported_theorem_count)
+        tb.push(", \"stub_file_count\": ")
+        tb.push_int(self.stub_file_count)
+        tb.push(", \"transitive_axioms\": ")
+        tb.push(pkg_json_str_list(self.transitive_axioms))
+        tb.push(", \"approved_axioms\": ")
+        tb.push(pkg_json_str_list(self.approved_axioms))
+        tb.push("}")
+        tb.finish()
+    }
+
+    pub pure fn format_summary(self) Text {
+        if self.status != "VERIFIED" {
+            return "REJECTED " ++ self.error
+        }
+        let mode_str = if self.strict_mode { "strict" } else { "compatible" }
+        "VERIFIED [lean-pkg " ++ self.pkg_name ++ "@" ++ self.pkg_version
+            ++ ", leanexport " ++ self.export_format ++ ", mode=" ++ mode_str ++ "] "
+            ++ "decls=" ++ text.from_int(self.verified_decl_count)
+            ++ " exported=" ++ text.from_int(self.exported_theorem_count)
+            ++ " stubs=" ++ text.from_int(self.stub_file_count)
+            ++ " transitive_axioms=" ++ pkg_json_str_list(self.transitive_axioms)
+            ++ " bundle_sha256=" ++ self.bundle_sha256
+    }
+}
+
+pub record ListLibReport {
+    pub pkg_name      Text
+    pub pkg_version   Text
+    pub export_format Text
+    pub strict_mode   Bool
+    pub bundle_sha256 Text
+    pub module_filter Text
+    pub theorems      List[ExportedTheorem]
+}
+
+impl ListLibReport {
+    pure fn to_json_inner(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"pkg_name\": ")
+        tb.push(pkg_json_escape(self.pkg_name))
+        tb.push(", \"pkg_version\": ")
+        tb.push(pkg_json_escape(self.pkg_version))
+        tb.push(", \"export_format\": ")
+        tb.push(pkg_json_escape(self.export_format))
+        tb.push(", \"strict_mode\": ")
+        tb.push(if self.strict_mode { "true" } else { "false" })
+        tb.push(", \"bundle_sha256\": ")
+        tb.push(pkg_json_escape(self.bundle_sha256))
+        tb.push(", \"module_filter\": ")
+        tb.push(pkg_json_escape(self.module_filter))
+        tb.push(", \"count\": ")
+        tb.push_int(self.theorems.len())
+        tb.push(", \"theorems\": [")
+        var i = 0
+        while i < self.theorems.len()
+            invariant i >= 0 && i <= self.theorems.len()
+        {
+            if i > 0 {
+                tb.push(", ")
+            }
+            let t = self.theorems[i]
+            tb.push(t.to_json())
+            i += 1
+        }
+        tb.push("]}")
+        tb.finish()
+    }
+
+    pub pure fn to_json(self) Text {
+        self.to_json_inner()
+    }
+
+    pub pure fn format_table(self) Text {
+        let tb = text.TextBuilder.new()
+        let mode_str = if self.strict_mode { "strict" } else { "compatible" }
+        tb.push("PACKAGE ")
+        tb.push(self.pkg_name)
+        tb.push("@")
+        tb.push(self.pkg_version)
+        tb.push(" [leanexport ")
+        tb.push(self.export_format)
+        tb.push(", mode=")
+        tb.push(mode_str)
+        tb.push(", items=")
+        tb.push_int(self.theorems.len())
+        if self.module_filter.len() > 0 {
+            tb.push(", module=")
+            tb.push(self.module_filter)
+        }
+        tb.push_line("]")
+        var i = 0
+        while i < self.theorems.len()
+            invariant i >= 0 && i <= self.theorems.len()
+        {
+            let t = self.theorems[i]
+            tb.push("  [")
+            tb.push(t.kind)
+            tb.push("] ")
+            tb.push(t.module_path)
+            tb.push(".")
+            tb.push(t.taut_name)
+            tb.push("  (lean: ")
+            tb.push(t.lean_name)
+            tb.push(", axioms=")
+            tb.push(pkg_json_str_list(t.axioms))
+            tb.push_line(")")
+            tb.push("    ")
+            tb.push_line(t.taut_sig)
+            i += 1
+        }
+        tb.finish()
+    }
+}
+
+impl LeanPkgManifest {
+    pure fn check_matches_derived(
+        self,
+        derived LeanPkgManifest,
+    ) Result[Bool, PkgError] {
+        if self.export_format != derived.export_format {
+            return Err(PkgError.new(
+                    PkgMetadataMismatch,
+                    "export_format mismatch: manifest=" ++ self.export_format ++ " kernel=" ++ derived.export_format,
+            ))
+        }
+        if self.verified_decl_count != derived.verified_decl_count {
+            return Err(PkgError.new(
+                    PkgMetadataMismatch,
+                    "verified_decl_count mismatch: manifest=" ++ text.from_int(self.verified_decl_count)
+                    ++ " kernel=" ++ text.from_int(derived.verified_decl_count),
+            ))
+        }
+        let m_allowed = sort_dedup_pkg_texts(self.allowed_axioms)
+        let d_allowed = sort_dedup_pkg_texts(derived.allowed_axioms)
+        if !text_lists_eq(m_allowed, d_allowed) {
+            return Err(PkgError.new(
+                    PkgMetadataMismatch,
+                    "allowed_axioms mismatch against kernel policy",
+            ))
+        }
+        if self.exported_theorems.len() != derived.exported_theorems.len() {
+            return Err(PkgError.new(
+                    PkgMetadataMismatch,
+                    "exported_theorems count mismatch: manifest="
+                    ++ text.from_int(self.exported_theorems.len())
+                    ++ " kernel=" ++ text.from_int(derived.exported_theorems.len()),
+            ))
+        }
+        var i = 0
+        while i < derived.exported_theorems.len() {
+            let mt = self.exported_theorems[i]
+            let dt = derived.exported_theorems[i]
+            if !mt.equals(dt) {
+                if mt.lean_name != dt.lean_name {
+                    return Err(PkgError.new(
+                            PkgMetadataMismatch,
+                            "theorem name mismatch at index " ++ text.from_int(i)
+                            ++ ": manifest=" ++ mt.lean_name ++ " kernel=" ++ dt.lean_name,
+                    ))
+                }
+                if !text_lists_eq(mt.axioms, dt.axioms) {
+                    return Err(PkgError.new(
+                            PkgMetadataMismatch,
+                            "axioms mismatch for `" ++ dt.lean_name ++ "`: manifest="
+                            ++ pkg_json_str_list(mt.axioms) ++ " kernel=" ++ pkg_json_str_list(dt.axioms),
+                    ))
+                }
+                if mt.type_sexp != dt.type_sexp {
+                    return Err(PkgError.new(
+                            PkgMetadataMismatch,
+                            "type_sexp mismatch for `" ++ dt.lean_name ++ "` against kernel-verified type",
+                    ))
+                }
+                if mt.taut_sig != dt.taut_sig {
+                    return Err(PkgError.new(
+                            PkgMetadataMismatch,
+                            "taut_sig mismatch for `" ++ dt.lean_name ++ "` against kernel-derived signature",
+                    ))
+                }
+                return Err(PkgError.new(
+                        PkgMetadataMismatch,
+                        "exported theorem metadata mismatch for `" ++ dt.lean_name ++ "`",
+                ))
+            }
+            i = wrapping { i + 1 }
+        }
+        if self.stubs_sha256 != derived.stubs_sha256 {
+            return Err(PkgError.new(
+                    PkgStubMismatch,
+                    "stubs_sha256 mismatch: manifest=" ++ self.stubs_sha256
+                    ++ " kernel-derived=" ++ derived.stubs_sha256,
+            ))
+        }
+        if self.bundle_sha256 != derived.bundle_sha256 {
+            return Err(PkgError.new(
+                    PkgMetadataMismatch,
+                    "re-derived bundle_sha256 mismatch against manifest",
+            ))
+        }
+        Ok(true)
+    }
+}
+
+pure fn check_disk_stubs_match_derived(
+    disk_stubs List[StubFile],
+    derived_stubs List[StubFile],
+    expected_stubs_sha Text,
+) Result[Bool, PkgError] {
+    let s_disk = StubFile.sort_files(disk_stubs)
+    let s_der = StubFile.sort_files(derived_stubs)
+    if s_disk.len() != s_der.len() {
+        return Err(PkgError.new(
+                PkgStubMismatch,
+                "stub file count mismatch: on-disk=" ++ text.from_int(s_disk.len())
+                ++ " expected=" ++ text.from_int(s_der.len()),
+        ))
+    }
+    var i = 0
+    while i < s_der.len() {
+        if s_disk[i].rel_path != s_der[i].rel_path {
+            return Err(PkgError.new(
+                    PkgStubMismatch,
+                    "stub path mismatch: on-disk=`" ++ s_disk[i].rel_path
+                    ++ "` expected=`" ++ s_der[i].rel_path ++ "`",
+            ))
+        }
+        if s_disk[i].content != s_der[i].content {
+            return Err(PkgError.new(
+                    PkgStubMismatch,
+                    "tampered stub content detected in `" ++ s_der[i].rel_path ++ "`",
+            ))
+        }
+        i = wrapping { i + 1 }
+    }
+    let disk_sha = StubFile.compute_stubs_sha256(s_disk)
+    if disk_sha != expected_stubs_sha {
+        return Err(PkgError.new(
+                PkgStubMismatch,
+                "on-disk stubs_sha256 mismatch: disk=" ++ disk_sha ++ " expected=" ++ expected_stubs_sha,
+        ))
+    }
+    Ok(true)
+}
+
+fn reject_if_symlink(path Text) Result[Bool, PkgError]
+    ensures match result {
+    Ok(_) => path.len() > 0
+    Err(_) => true
+}
+{
+    if path.len() == 0 {
+        return Err(PkgError.new(PkgPathTraversal, "empty path rejected in symlink check"))
+    }
+    match fs.readlink(path) {
+        Ok(_) => Err(PkgError.new(PkgPathTraversal, "symlinks are forbidden inside sealed package: `" ++ path ++ "`"))
+        Err(_) => Ok(true)
+    }
+}
+
+fn collect_disk_stubs_rec(
+    pkg_dir Text,
+    rel_dir Text,
+    depth Int,
+    inout out List[StubFile],
+) Result[Bool, PkgError]
+    ensures match result {
+    Ok(_) => depth <= 16
+    Err(_) => true
+}
+{
+    if depth > 16 {
+        return Err(PkgError.new(PkgPathTraversal, "stubs directory nesting exceeds limit"))
+    }
+    let abs_dir = pkg_dir ++ "/" ++ rel_dir
+    discard reject_if_symlink(abs_dir)?
+    let entries = sort_dedup_pkg_texts(fs.read_dir(abs_dir))
+    var i = 0
+    while i < entries.len()
+        invariant i >= 0 && i <= entries.len()
+    {
+        let name = entries[i]
+        if name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("..") {
+            return Err(PkgError.new(PkgPathTraversal, "forbidden directory entry in stubs: `" ++ name ++ "`"))
+        }
+        let child_rel = rel_dir ++ "/" ++ name
+        let child_abs = pkg_dir ++ "/" ++ child_rel
+        discard reject_if_symlink(child_abs)?
+        if fs.is_dir(child_abs) {
+            discard collect_disk_stubs_rec(pkg_dir, child_rel, wrapping { depth + 1 }, out)?
+        } else {
+            discard validate_rel_file_path(child_rel)?
+            if !child_rel.ends_with(".taut") {
+                return Err(PkgError.new(PkgStubMismatch, "unexpected non-.taut file inside stubs/: `" ++ child_rel ++ "`"))
+            }
+            let content = match fs.read(child_abs) {
+                Ok(c) => c
+                Err(e) => return Err(PkgError.new(PkgIoError, "failed to read stub `" ++ child_rel ++ "`: " ++ e.message()))
+            }
+            out.push(StubFile {
+                    rel_path = child_rel,
+                    module_path = "disk",
+                    content,
+            })
+        }
+        i = i + 1
+    }
+    Ok(true)
+}
+
+pub record LeanPkgVerifier {
+    pub opts VerifyLibOptions
+}
+
+impl LeanPkgVerifier {
+    pub pure fn new(opts VerifyLibOptions) LeanPkgVerifier {
+        LeanPkgVerifier { opts }
+    }
+
+    /// Pure 100% offline verification of an in-memory sealed package (manifest JSON, raw
+    /// `export.ndjson` bytes, on-disk stub files, and optional `taut_lean_dep.toml`).
+    pub pure fn verify_in_memory(
+        self,
+        manifest_json Text,
+        export_bytes Bytes,
+        disk_stubs List[StubFile],
+        disk_dep_toml Option[Text],
+    ) VerifyLibReport
+        ensures result.verified_decl_count >= 0 && result.exported_theorem_count >= 0 && result.stub_file_count >= 0
+    {
+        // Step 1: Parse manifest & verify canonical `decl_sha256` + `bundle_sha256` BEFORE policy!
+        let req_strict = self.opts.strict_mode
+        let manifest = match LeanPkgManifest.parse_json(manifest_json) {
+            Ok(m) => m
+            Err(e) => return VerifyLibReport.rejected(e, req_strict)
+        }
+        let eff_strict = req_strict || manifest.strict_mode
+        match manifest.verify_seal() {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, manifest, eff_strict)
+        }
+
+        // Step 2: Verify `export.ndjson` raw bytes SHA-256 == `manifest.export_sha256`.
+        let actual_exp_sha = sha256_bytes_hex(export_bytes)
+        if actual_exp_sha != manifest.export_sha256 {
+            let err = PkgError.new(
+                PkgTamperedHash,
+                "export.ndjson SHA-256 mismatch: disk=" ++ actual_exp_sha
+                ++ " manifest=" ++ manifest.export_sha256,
+            )
+            return VerifyLibReport.rejected_with_manifest(err, manifest, eff_strict)
+        }
+
+        // Step 3: Enforce strict/compatible axiom policy (`--strict` rejects non-strict / `sorryAx`).
+        match manifest.validate_policy(req_strict) {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, manifest, eff_strict)
+        }
+
+        // Step 4: Re-run `lean_kernel` from scratch AND re-derive EVERY theorem, axiom, and stub!
+        let extra_ax = if eff_strict { [] } else { manifest.allowed_axioms }
+        let derived = match derive_verified_package(
+            export_bytes,
+            manifest.pkg_name,
+            manifest.pkg_version,
+            manifest.module_prefix,
+            manifest.export_file,
+            eff_strict,
+            extra_ax,
+            "",
+        ) {
+            Ok(p) => p
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, manifest, eff_strict)
+        }
+
+        // Step 5: Exact bit-for-bit check of manifest against freshly kernel-derived package.
+        match manifest.check_matches_derived(derived.manifest) {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, manifest, eff_strict)
+        }
+
+        // Step 6: Exact bit-for-bit check of every stub file on disk against kernel-derived stubs.
+        match check_disk_stubs_match_derived(disk_stubs, derived.stub_files, derived.manifest.stubs_sha256) {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, manifest, eff_strict)
+        }
+
+        // Step 7: If `taut_lean_dep.toml` is present, ensure it matches the derived lock snippet.
+        match disk_dep_toml {
+            Some(dt) => if dt != derived.dep_toml {
+                let err = PkgError.new(PkgStubMismatch, "tampered taut_lean_dep.toml does not match sealed manifest")
+                return VerifyLibReport.rejected_with_manifest(err, manifest, eff_strict)
+            }
+            None => {}
+        }
+
+        let res_strict = derived.manifest.strict_mode
+        if req_strict && !res_strict {
+            let err = PkgError.new(PkgAxiomViolation, "derived manifest strict_mode downgrade rejected")
+            return VerifyLibReport.rejected_with_manifest(err, manifest, eff_strict)
+        }
+
+        let vdc = derived.manifest.verified_decl_count
+        if vdc < 0 {
+            let err = PkgError.new(PkgBadSchema, "invalid derived verified_decl_count")
+            return VerifyLibReport.rejected_with_manifest(err, manifest, eff_strict)
+        }
+
+        VerifyLibReport {
+            status = "VERIFIED",
+            error_kind = "",
+            error = "",
+            pkg_name = derived.manifest.pkg_name,
+            pkg_version = derived.manifest.pkg_version,
+            export_format = derived.manifest.export_format,
+            strict_mode = res_strict,
+            export_sha256 = derived.manifest.export_sha256,
+            stubs_sha256 = derived.manifest.stubs_sha256,
+            bundle_sha256 = derived.manifest.bundle_sha256,
+            verified_decl_count = vdc,
+            exported_theorem_count = derived.manifest.exported_theorems.len(),
+            stub_file_count = derived.stub_files.len(),
+            transitive_axioms = derived.transitive_axioms,
+            approved_axioms = derived.manifest.allowed_axioms,
+        }
+    }
+
+    /// 100% offline disk verifier (`taut-lean verify-lib <dir> [--strict] [--json]`).
+    pub fn verify_dir(self, pkg_dir Text) VerifyLibReport
+        ensures result.verified_decl_count >= 0 && result.exported_theorem_count >= 0 && result.stub_file_count >= 0
+    {
+        let req_strict = self.opts.strict_mode
+        if pkg_dir.len() == 0 || !fs.is_dir(pkg_dir) {
+            return VerifyLibReport.rejected(
+                PkgError.new(PkgIoError, "package directory not found: `" ++ pkg_dir ++ "`"),
+                req_strict,
+            )
+        }
+        let mf_path = pkg_dir ++ "/lean-pkg.json"
+        match reject_if_symlink(mf_path) {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected(e, req_strict)
+        }
+        let mf_raw = match fs.read(mf_path) {
+            Ok(s) => s
+            Err(e) => return VerifyLibReport.rejected(
+                PkgError.new(PkgIoError, "failed to read `" ++ mf_path ++ "`: " ++ e.message()),
+                req_strict,
+            )
+        }
+        // Pre-parse manifest safely to validate `export_file` path BEFORE opening it on disk.
+        let mf_pre = match LeanPkgManifest.parse_json(mf_raw) {
+            Ok(m) => m
+            Err(e) => return VerifyLibReport.rejected(e, req_strict)
+        }
+        let pre_strict = req_strict || mf_pre.strict_mode
+        match mf_pre.verify_seal() {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, mf_pre, pre_strict)
+        }
+        let exp_path = pkg_dir ++ "/" ++ mf_pre.export_file
+        match reject_if_symlink(exp_path) {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, mf_pre, pre_strict)
+        }
+        let exp_bytes = match fs.read_bytes(exp_path) {
+            Ok(b) => b
+            Err(e) => return VerifyLibReport.rejected_with_manifest(
+                PkgError.new(PkgIoError, "failed to read `" ++ exp_path ++ "`: " ++ e.message()),
+                mf_pre,
+                pre_strict,
+            )
+        }
+        let stubs_root = pkg_dir ++ "/stubs"
+        if !fs.is_dir(stubs_root) {
+            return VerifyLibReport.rejected_with_manifest(
+                PkgError.new(PkgStubMismatch, "missing `stubs/` directory in `" ++ pkg_dir ++ "`"),
+                mf_pre,
+                pre_strict,
+            )
+        }
+        var disk_stubs List[StubFile] = []
+        match collect_disk_stubs_rec(pkg_dir, "stubs", 0, disk_stubs) {
+            Ok(_) => {}
+            Err(e) => return VerifyLibReport.rejected_with_manifest(e, mf_pre, pre_strict)
+        }
+        let toml_path = pkg_dir ++ "/taut_lean_dep.toml"
+        let disk_toml = if fs.exists(toml_path) {
+            match reject_if_symlink(toml_path) {
+                Ok(_) => {}
+                Err(e) => return VerifyLibReport.rejected_with_manifest(e, mf_pre, pre_strict)
+            }
+            match fs.read(toml_path) {
+                Ok(t) => Some(t)
+                Err(e) => return VerifyLibReport.rejected_with_manifest(
+                    PkgError.new(PkgIoError, "failed to read `" ++ toml_path ++ "`: " ++ e.message()),
+                    mf_pre,
+                    pre_strict,
+                )
+            }
+        } else {
+            None
+        }
+        self.verify_in_memory(mf_raw, exp_bytes, disk_stubs, disk_toml)
+    }
+
+    /// Inspects a sealed package directory (`taut-lean list-lib <dir> [--module <Mod>]`),
+    /// validating canonical manifest seals BEFORE displaying any theorems.
+    pub fn list_dir(pkg_dir Text, module_filter Text) Result[ListLibReport, PkgError]
+        ensures match result {
+        Ok(_) => pkg_dir.len() > 0
+        Err(_) => true
+    }
+    {
+        if module_filter.len() > 0 {
+            discard validate_module_path(module_filter)?
+        }
+        if pkg_dir.len() == 0 {
+            return Err(PkgError.new(PkgIoError, "package directory not found: `" ++ pkg_dir ++ "`"))
+        }
+        if !fs.is_dir(pkg_dir) {
+            return Err(PkgError.new(PkgIoError, "package directory not found: `" ++ pkg_dir ++ "`"))
+        }
+        let mf_path = pkg_dir ++ "/lean-pkg.json"
+        discard reject_if_symlink(mf_path)?
+        let mf_raw = match fs.read(mf_path) {
+            Ok(s) => s
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to read `" ++ mf_path ++ "`: " ++ e.message()))
+        }
+        let manifest = LeanPkgManifest.parse_json(mf_raw)?
+        discard manifest.verify_seal()?
+        var filtered List[ExportedTheorem] = []
+        var i = 0
+        while i < manifest.exported_theorems.len()
+            invariant i >= 0 && i <= manifest.exported_theorems.len()
+        {
+            let t = manifest.exported_theorems[i]
+            let matches = if module_filter.len() == 0 {
+                true
+            } else {
+                t.module_path == module_filter || t.module_path.starts_with(module_filter ++ ".")
+            }
+            if matches {
+                filtered.push(t)
+            }
+            i = i + 1
+        }
+        let bsha = manifest.bundle_sha256
+        if bsha.len() != 64 {
+            return Err(PkgError.new(PkgBadSchema, "invalid bundle_sha256 length"))
+        }
+        Ok(ListLibReport {
+                pkg_name = manifest.pkg_name,
+                pkg_version = manifest.pkg_version,
+                export_format = manifest.export_format,
+                strict_mode = manifest.strict_mode,
+                bundle_sha256 = bsha,
+                module_filter,
+                theorems = filtered,
+        })
+    }
+}

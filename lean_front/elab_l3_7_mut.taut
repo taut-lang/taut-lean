@@ -1,0 +1,469 @@
+// lean_front/elab_l3_7_mut.taut
+// Wave L3-7 0-Axiom Single-Inductive `K`-Function Mutual Structural Recursion
+// (`issue4726.lean`, `recCommonPrefixAlpha.lean`):
+// Compiles `mutual def f_0 (x : T) ... def f_{K-1} (x : T) ... end` (when all `K >= 2`
+// functions match structurally on the SAME 1-type inductive `T`) into a single `T.rec`
+// returning a right-nested `PProd` tuple of all `K` function types!
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_kernel.{DeclEntry, IndInfo}
+
+impl Elaborator {
+    /// Tries compiling `K >= 2` mutual structural functions that all recurse on the SAME
+    /// single-type non-indexed inductive `T` (`i0.all.len() == 1`, `num_indices == 0`, `num_nested == 0`)
+    /// via a single `T.rec` returning a `PProd` tuple (`issue4726.lean`, `recCommonPrefixAlpha.lean`).
+    pub pure fn try_elab_mutual_same_ind(
+        inout self,
+        arena0 AstArena,
+        decls List[DeclNode],
+    ) Result[Option[Bool], FrontError] {
+        let n = decls.len()
+        if n < 2 { return Ok(None) }
+        let snap_mctx = self.mctx
+        let snap_lctx = self.ks.lctx
+        let snap_locals = self.local_vars
+        let snap_rec = self.rec_rules
+        var arena = arena0
+        self.reset_decl_state()
+        let lps = self.collect_decl_lparams(decls[0].level_params)
+        self.active_lparams = lps
+
+        let prep = match self.elab_mutual_prepare_fns(arena, decls) {
+            Ok(p) => p
+            Err(_) => {
+                self.mctx = snap_mctx; self.ks.lctx = snap_lctx
+                self.local_vars = snap_locals; self.rec_rules = snap_rec
+                return Ok(None)
+            }
+        }
+        // Verify every function's scrutinee has the exact same 1-type non-indexed inductive head `T`
+        let s0_w = self.mctx.whnf_meta(self.ks, prep.fns[0].scrut_ty)
+        let (sh0, sa0) = self.ks.exprs.unwind_app(s0_w)
+        let sh0_nd = self.ks.exprs.node(sh0)
+        if sh0_nd.tag != Const {
+            self.mctx = snap_mctx; self.ks.lctx = snap_lctx
+            self.local_vars = snap_locals; self.rec_rules = snap_rec
+            return Ok(None)
+        }
+        let ind_nm = NameId.from(sh0_nd.a.as(Int))
+        let ididx = self.ks.env.lookup_idx(ind_nm)
+        if ididx < 0 || self.ks.env.get_decl(ididx).kind != DeclInd {
+            self.mctx = snap_mctx; self.ks.lctx = snap_lctx
+            self.local_vars = snap_locals; self.rec_rules = snap_rec
+            return Ok(None)
+        }
+        let idecl = self.ks.env.get_decl(ididx)
+        let iinfo = self.ks.env.ind_infos[idecl.aux_idx]
+        if iinfo.all.len() != 1 || iinfo.num_indices != 0 || iinfo.num_nested != 0 {
+            self.mctx = snap_mctx; self.ks.lctx = snap_lctx
+            self.local_vars = snap_locals; self.rec_rules = snap_rec
+            return Ok(None)
+        }
+        for _, f in prep.fns {
+            let sw = self.mctx.whnf_meta(self.ks, f.scrut_ty)
+            if !front_expr_eq(self.ks, sw, s0_w, 0) {
+                self.mctx = snap_mctx; self.ks.lctx = snap_lctx
+                self.local_vars = snap_locals; self.rec_rules = snap_rec
+                return Ok(None)
+            }
+        }
+        let res = self.elab_mutual_same_ind_core(arena, decls, lps, prep, ind_nm, idecl, iinfo, sh0, sa0, s0_w)
+        match res {
+            Ok(true) => Ok(Some(true))
+            Ok(false) => {
+                self.mctx = snap_mctx; self.ks.lctx = snap_lctx
+                self.local_vars = snap_locals; self.rec_rules = snap_rec
+                Ok(None)
+            }
+            Err(e) => Err(e)
+        }
+    }
+
+    pure fn elab_mutual_same_ind_core(
+        inout self,
+        arena AstArena,
+        decls List[DeclNode],
+        lps List[NameId],
+        prep MutualPrep,
+        ind_nm NameId,
+        idecl DeclEntry,
+        iinfo IndInfo,
+        sh0 ExprId,
+        sa0 List[ExprId],
+        s0_w ExprId,
+    ) Result[Bool, FrontError] {
+        let n = decls.len()
+        let rec_nm = self.ks.names.intern_dotted(self.ks.names.format(ind_nm) ++ ".rec")
+        let rdidx = self.ks.env.lookup_idx(rec_nm)
+        if rdidx < 0 { return Ok(false) }
+        let rdecl = self.ks.env.get_decl(rdidx)
+        let ind_us = self.ks.exprs.const_levels(sh0)
+        var params List[ExprId] = []
+        var pi = 0
+        while pi < iinfo.num_params && pi < sa0.len() {
+            params.push(sa0[pi])
+            pi = wrapping { pi + 1 }
+        }
+        // Build per-fn motive return types `M_q` (abstracting each fn's non-scrutinee params)
+        var elem_tys List[ExprId] = []
+        var elem_us List[LevelId] = []
+        var gen_fvs_all List[List[FVarId]] = []
+        var gen_nms_all List[List[NameId]] = []
+        var gen_tys_all List[List[ExprId]] = []
+        var gen_bis_all List[List[BinderInfo]] = []
+        for _, f in prep.fns {
+            var gfvs List[FVarId] = []; var gnms List[NameId] = []
+            var gtys List[ExprId] = []; var gbis List[BinderInfo] = []
+            for ri, fv in f.rem_fvs {
+                if fv != f.scrut_fv {
+                    gfvs.push(fv); gnms.push(f.rem_nms[ri]); gtys.push(f.rem_tys[ri]); gbis.push(f.rem_bis[ri])
+                }
+            }
+            for ei, fv in f.eq_fvs {
+                if fv != f.scrut_fv {
+                    gfvs.push(fv); gnms.push(f.eq_nms[ei]); gtys.push(f.eq_tys[ei]); gbis.push(f.eq_bis[ei])
+                }
+            }
+            let mty = IndBuilder.wrap_forall(self.ks, gfvs, gnms, gtys, gbis, f.ret_ty)
+            let mu = self.ensure_sort_u(mty)?
+            elem_tys.push(mty); elem_us.push(mu)
+            gen_fvs_all.push(gfvs); gen_nms_all.push(gnms); gen_tys_all.push(gtys); gen_bis_all.push(gbis)
+        }
+        // Build right-nested `PProd` tuple type `T_0 × (T_1 × ...)`
+        let pp_nm = self.ks.names.intern_dotted("PProd")
+        let pp_mk = self.ks.names.intern_dotted("PProd.mk")
+        let pp_fst = self.ks.names.intern_dotted("PProd.fst")
+        let pp_snd = self.ks.names.intern_dotted("PProd.snd")
+        var suf_tys List[ExprId] = []
+        var suf_us List[LevelId] = []
+        var si = 0
+        while si < n {
+            suf_tys.push(ExprId.from(0))
+            suf_us.push(self.ks.levels.zero())
+            si = wrapping { si + 1 }
+        }
+        suf_tys[wrapping { n - 1 }] = elem_tys[wrapping { n - 1 }]
+        suf_us[wrapping { n - 1 }] = elem_us[wrapping { n - 1 }]
+        var sj = wrapping { n - 2 }
+        while sj >= 0 {
+            let u1 = elem_us[sj]; let u2 = suf_us[wrapping { sj + 1 }]
+            let pp_c = self.ks.exprs.mk_const(pp_nm, [u1, u2], self.ks.levels)
+            let pt = self.ks.exprs.mk_apps(pp_c, [elem_tys[sj], suf_tys[wrapping { sj + 1 }]])
+            let pu = self.ensure_sort_u(pt)?
+            suf_tys[sj] = pt; suf_us[sj] = pu
+            sj = wrapping { sj - 1 }
+        }
+        let tup_ty = suf_tys[0]
+        let elim_u = suf_us[0]
+        let anon = self.ks.names.anon()
+        let motive = self.ks.exprs.mk_lam(anon, s0_w, tup_ty, Default)
+        var rec_lvls List[LevelId] = []
+        if rdecl.level_params.len() == wrapping { idecl.level_params.len() + 1 } {
+            rec_lvls.push(elim_u)
+            for _, u in ind_us { rec_lvls.push(u) }
+        } else {
+            rec_lvls = ind_us
+        }
+        var rty = self.ks.expr_subst_lparams(rdecl.ty, rdecl.level_params, rec_lvls)
+        for _, p in params {
+            let pw = self.mctx.whnf_meta_core(self.ks, rty, 0)
+            let pnd = self.ks.exprs.node(pw)
+            let p_b = ExprId.from(pnd.b.as(Int))
+            rty = self.ks.exprs.instantiate1(p_b, p)
+        }
+        let mw = self.mctx.whnf_meta_core(self.ks, rty, 0)
+        let mnd = self.ks.exprs.node(mw)
+        let m_b = ExprId.from(mnd.b.as(Int))
+        rty = self.ks.exprs.instantiate1(m_b, motive)
+
+        var shared_exp_fvs List[FVarId] = []
+        for si_b, bi in prep.shared_bis { if bi == Default { shared_exp_fvs.push(prep.shared_fvs[si_b]) } }
+        let fixed_exp_cnt = shared_exp_fvs.len()
+        var minors List[ExprId] = []
+        for ci, cnm in iinfo.ctors {
+            let rw = self.mctx.whnf_meta_core(self.ks, rty, 0)
+            let rnd = self.ks.exprs.node(rw)
+            if rnd.tag != ForallE { return Ok(false) }
+            let r_a = ExprId.from(rnd.a.as(Int))
+            let r_b = ExprId.from(rnd.b.as(Int))
+            let minor_e = self.elab_mutual_same_ind_minor(
+                arena, prep, ind_nm, ind_us, params, s0_w, ci, cnm, r_a,
+                fixed_exp_cnt, shared_exp_fvs, elem_tys, elem_us, suf_tys, suf_us,
+                gen_fvs_all, gen_nms_all, gen_tys_all, gen_bis_all, pp_mk, pp_fst, pp_snd,
+            )?
+            minors.push(minor_e)
+            rty = self.ks.exprs.instantiate1(r_b, minor_e)
+        }
+        let rec_c = self.ks.exprs.mk_const(rec_nm, rec_lvls, self.ks.levels)
+        var rec_base = self.ks.exprs.mk_apps(rec_c, params)
+        rec_base = self.ks.exprs.mk_app(rec_base, motive)
+        rec_base = self.ks.exprs.mk_apps(rec_base, minors)
+
+        self.finalize_all_lmvars()
+        let final_lps = self.active_lparams
+        for qi, f in prep.fns {
+            var all_fvs = prep.shared_fvs; var all_nms = prep.shared_nms
+            var all_tys = prep.shared_tys; var all_bis = prep.shared_bis
+            for ri, fv in f.rem_fvs {
+                all_fvs.push(fv); all_nms.push(f.rem_nms[ri]); all_tys.push(f.rem_tys[ri]); all_bis.push(f.rem_bis[ri])
+            }
+            for ei, fv in f.eq_fvs {
+                all_fvs.push(fv); all_nms.push(f.eq_nms[ei]); all_tys.push(f.eq_tys[ei]); all_bis.push(f.eq_bis[ei])
+            }
+            let scr_e = self.ks.exprs.mk_fvar(f.scrut_fv)
+            var tup_e = self.ks.exprs.mk_app(rec_base, scr_e)
+            var k = 0
+            while k < qi {
+                let ps_c = self.ks.exprs.mk_const(pp_snd, [elem_us[k], suf_us[wrapping { k + 1 }]], self.ks.levels)
+                tup_e = self.ks.exprs.mk_apps(ps_c, [elem_tys[k], suf_tys[wrapping { k + 1 }], tup_e])
+                k = wrapping { k + 1 }
+            }
+            var fn_e = if qi < wrapping { n - 1 } {
+                let pf_c = self.ks.exprs.mk_const(pp_fst, [elem_us[qi], suf_us[wrapping { qi + 1 }]], self.ks.levels)
+                self.ks.exprs.mk_apps(pf_c, [elem_tys[qi], suf_tys[wrapping { qi + 1 }], tup_e])
+            } else {
+                tup_e
+            }
+            for _, gfv in gen_fvs_all[qi] {
+                let gfve = self.ks.exprs.mk_fvar(gfv)
+                fn_e = self.ks.exprs.mk_app(fn_e, gfve)
+            }
+            let raw_ty = IndBuilder.wrap_forall(self.ks, all_fvs, all_nms, all_tys, all_bis, f.ret_ty)
+            let def_ty = self.finalize_decl_expr(raw_ty, f.decl.line, f.decl.col)?
+            let raw_val = IndBuilder.wrap_lam(self.ks, all_fvs, all_nms, all_tys, all_bis, fn_e)
+            let def_val = self.finalize_decl_expr(raw_val, f.decl.line, f.decl.col)?
+            discard IndBuilder.register_def(self.ks, f.full_name, final_lps, def_ty, def_val, HintRegular, 3)?
+            self.user_defs = wrapping { self.user_defs + 1 }
+            self.user_decls.push(f.full_name)
+        }
+        Ok(true)
+    }
+
+    pure fn elab_mutual_same_ind_minor(
+        inout self,
+        arena AstArena,
+        prep MutualPrep,
+        ind_nm NameId,
+        ind_us List[LevelId],
+        params List[ExprId],
+        s0_w ExprId,
+        ci Int,
+        cnm NameId,
+        minor_ty0 ExprId,
+        fixed_exp_cnt Int,
+        shared_exp_fvs List[FVarId],
+        elem_tys List[ExprId],
+        elem_us List[LevelId],
+        suf_tys List[ExprId],
+        suf_us List[LevelId],
+        gen_fvs_all List[List[FVarId]],
+        gen_nms_all List[List[NameId]],
+        gen_tys_all List[List[ExprId]],
+        gen_bis_all List[List[BinderInfo]],
+        pp_mk NameId,
+        pp_fst NameId,
+        pp_snd NameId,
+    ) Result[ExprId, FrontError] {
+        let n = prep.fns.len()
+        let cinfo = self.ks.env.ctor_infos[self.ks.env.get_decl(self.ks.env.lookup_idx(cnm)).aux_idx]
+        let nf = cinfo.num_fields
+        var cur_mty = minor_ty0
+        var mfvs List[FVarId] = []; var mnms List[NameId] = []; var mtys List[ExprId] = []; var mbis List[BinderInfo] = []
+        var fld_fvs List[FVarId] = []; var fld_tys List[ExprId] = []; var rec_fvs List[FVarId] = []
+        var fi = 0
+        while fi < nf {
+            cur_mty = self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
+            let fnd = self.ks.exprs.node(cur_mty)
+            if fnd.tag != ForallE { break }
+            let dom = ExprId.from(fnd.a.as(Int))
+            let vnm = self.fresh_internal_name("smf")
+            let fv = self.ks.lctx.push_decl(dom)
+            let fve = self.ks.exprs.mk_fvar(fv)
+            mfvs.push(fv); mnms.push(self.ks.names.intern_dotted(vnm)); mtys.push(dom); mbis.push(Default)
+            fld_fvs.push(fv); fld_tys.push(dom)
+            // Detect direct OR higher-order recursive fields (`N` or `Nat → Bool → N` in `issue4726.lean`)
+            var dw = self.mctx.whnf_meta(self.ks, dom)
+            var ho_g = 0
+            while ho_g < 8 && self.ks.exprs.node(dw).tag == ForallE {
+                let dnd = self.ks.exprs.node(dw)
+                dw = self.mctx.whnf_meta(self.ks, ExprId.from(dnd.b.as(Int)))
+                ho_g = wrapping { ho_g + 1 }
+            }
+            if front_expr_eq(self.ks, dw, s0_w, 0) { rec_fvs.push(fv) }
+            cur_mty = self.ks.exprs.instantiate1(ExprId.from(fnd.b.as(Int)), fve)
+            fi = wrapping { fi + 1 }
+        }
+        var ih_fves List[ExprId] = []
+        var ih_ho_arities List[Int] = []
+        var ih_i = 0
+        while ih_i < rec_fvs.len() {
+            cur_mty = self.mctx.whnf_meta_core(self.ks, cur_mty, 0)
+            let fnd = self.ks.exprs.node(cur_mty)
+            if fnd.tag != ForallE { break }
+            let dom = ExprId.from(fnd.a.as(Int))
+            let vnm = self.fresh_internal_name("smih")
+            let fv = self.ks.lctx.push_decl(dom)
+            let fve = self.ks.exprs.mk_fvar(fv)
+            mfvs.push(fv); mnms.push(self.ks.names.intern_dotted(vnm)); mtys.push(dom); mbis.push(Default)
+            ih_fves.push(fve)
+            var ho_c = 0
+            var idom = self.mctx.whnf_meta(self.ks, dom)
+            while ho_c < 8 {
+                let idnd = self.ks.exprs.node(idom)
+                if idnd.tag != ForallE { break }
+                let id_b = ExprId.from(idnd.b.as(Int))
+                idom = self.mctx.whnf_meta(self.ks, id_b)
+                ho_c = wrapping { ho_c + 1 }
+            }
+            ih_ho_arities.push(ho_c)
+            let f_b = ExprId.from(fnd.b.as(Int))
+            cur_mty = self.ks.exprs.instantiate1(f_b, fve)
+            ih_i = wrapping { ih_i + 1 }
+        }
+
+        let c_fbis = self.ctor_field_bis(cnm, ind_us, params)
+        let c_fnms = self.ctor_field_names(cnm, ind_us, params)
+        let c_ftys = self.ctor_field_types(cnm, ind_us, params)
+        let ind_ctors = self.ks.env.ind_infos[self.ks.env.get_decl(self.ks.env.lookup_idx(ind_nm)).aux_idx].ctors
+        let anon = self.ks.names.anon()
+        var bodies List[ExprId] = []
+        for qi, f in prep.fns {
+            // Find matching alt for constructor `ci` in function `qi`
+            var match_alt Option[MatchAlt] = None
+            var is_wild = false
+            for _, alt in f.alts {
+                if f.rec_slot < alt.pats.len() {
+                    let pat = arena.pat(alt.pats[f.rec_slot])
+                    let matched_c = find_ctor_idx_for_pat(self.ks, ind_nm, ind_ctors, pat)
+                    if matched_c == ci {
+                        match_alt = Some(alt); is_wild = false; break
+                    } else if pat.kind.match(PatWild | PatIdent) && matched_c < 0 {
+                        match_alt = Some(alt); is_wild = true; break
+                    }
+                }
+            }
+            let alt = match match_alt {
+                Some(a) => a
+                None => return Err(FrontError.new(FrontElabError, "mutual `" ++ f.short_name ++ "`: missing case `" ++ self.ks.names.format(cnm) ++ "`", f.decl.line, f.decl.col))
+            }
+            let pat0 = arena.pat(alt.pats[f.rec_slot])
+            let fnames = self.pat_field_names_bis(arena, pat0, c_ftys, c_fbis, c_fnms, nf)
+            self.local_vars = []
+            var si = 0
+            while si < prep.shared_cnt {
+                self.local_vars.push(LocalVarEntry {
+                        name = prep.flat_bs[qi][si].name, fv = prep.shared_fvs[si], ty = prep.shared_tys[si],
+                        bi = prep.shared_bis[si], has_val = false, val = ExprId.from(0),
+                })
+                si = wrapping { si + 1 }
+            }
+            for fi_l, ffv in fld_fvs {
+                let fnm_s = if !is_wild && fi_l < fnames.len() && fnames[fi_l] != "_" { fnames[fi_l] } else { "_" }
+                self.local_vars.push(LocalVarEntry {
+                        name = fnm_s, fv = ffv, ty = fld_tys[fi_l], bi = Default, has_val = false, val = ExprId.from(0),
+                })
+            }
+            var non_rec_pats List[PatId] = []
+            for pi_p, pp in alt.pats { if pi_p != f.rec_slot { non_rec_pats.push(pp) } }
+            for gi, gfv in gen_fvs_all[qi] {
+                var gnm_s = self.ks.names.format(gen_nms_all[qi][gi])
+                if gi < non_rec_pats.len() {
+                    let gp = arena.pat(non_rec_pats[gi])
+                    if gp.kind == PatIdent && gp.name != "_" { gnm_s = gp.name }
+                }
+                self.local_vars.push(LocalVarEntry {
+                        name = gnm_s, fv = gfv, ty = gen_tys_all[qi][gi],
+                        bi = gen_bis_all[qi][gi], has_val = false, val = ExprId.from(0),
+                })
+            }
+            // Install mutual `rec_rules` projecting component `qj` out of each `ih_fves[rk]`
+            self.rec_rules = []
+            for rk, rfv in rec_fvs {
+                let base_ih = ih_fves[rk]
+                let ho_n = ih_ho_arities[rk]
+                for qj, fj in prep.fns {
+                    var ih_proj = base_ih
+                    if ho_n == 0 {
+                        var tk = 0
+                        while tk < qj {
+                            let ps_c = self.ks.exprs.mk_const(
+                                pp_snd,
+                                [elem_us[tk], suf_us[wrapping { tk + 1 }]],
+                                self.ks.levels
+                            )
+                            ih_proj = self.ks.exprs.mk_apps(ps_c, [elem_tys[tk], suf_tys[wrapping { tk + 1 }], ih_proj])
+                            tk = wrapping { tk + 1 }
+                        }
+                        if qj < wrapping { n - 1 } {
+                            let pf_c = self.ks.exprs.mk_const(
+                                pp_fst,
+                                [elem_us[qj], suf_us[wrapping { qj + 1 }]],
+                                self.ks.levels
+                            )
+                            ih_proj = self.ks.exprs.mk_apps(pf_c, [elem_tys[qj], suf_tys[wrapping { qj + 1 }], ih_proj])
+                        }
+                    } else {
+                        // Higher-order IH (`fun a_0 ... a_{ho_n-1} => proj_qj (base_ih a_0 ... a_{ho_n-1})`)!
+                        var ho_fvs List[FVarId] = []; var ho_nms List[NameId] = []
+                        var ho_tys List[ExprId] = []; var ho_bis List[BinderInfo] = []
+                        var cur_ht = self.infer_type(base_ih)?
+                        var h_app = base_ih
+                        var hi_h = 0
+                        while hi_h < ho_n {
+                            cur_ht = self.mctx.whnf_meta(self.ks, cur_ht)
+                            let hnd = self.ks.exprs.node(cur_ht)
+                            if hnd.tag != ForallE { break }
+                            let hdom = ExprId.from(hnd.a.as(Int))
+                            let hbod = ExprId.from(hnd.b.as(Int))
+                            let hfv = self.ks.lctx.push_decl(hdom)
+                            let hfve = self.ks.exprs.mk_fvar(hfv)
+                            ho_fvs.push(hfv); ho_nms.push(anon); ho_tys.push(hdom); ho_bis.push(Default)
+                            h_app = self.ks.exprs.mk_app(h_app, hfve)
+                            cur_ht = self.ks.exprs.instantiate1(hbod, hfve)
+                            hi_h = wrapping { hi_h + 1 }
+                        }
+                        var tk = 0
+                        while tk < qj {
+                            let ps_c = self.ks.exprs.mk_const(
+                                pp_snd,
+                                [elem_us[tk], suf_us[wrapping { tk + 1 }]],
+                                self.ks.levels
+                            )
+                            h_app = self.ks.exprs.mk_apps(ps_c, [elem_tys[tk], suf_tys[wrapping { tk + 1 }], h_app])
+                            tk = wrapping { tk + 1 }
+                        }
+                        if qj < wrapping { n - 1 } {
+                            let pf_c = self.ks.exprs.mk_const(
+                                pp_fst,
+                                [elem_us[qj], suf_us[wrapping { qj + 1 }]],
+                                self.ks.levels
+                            )
+                            h_app = self.ks.exprs.mk_apps(pf_c, [elem_tys[qj], suf_tys[wrapping { qj + 1 }], h_app])
+                        }
+                        ih_proj = IndBuilder.wrap_lam(self.ks, ho_fvs, ho_nms, ho_tys, ho_bis, h_app)
+                    }
+                    self.rec_rules.push(RecCallRule {
+                            fn_name = fj.short_name, scrut_fv = rfv, match_expr = ExprId.from(0),
+                            ih_expr = ih_proj, fixed_prefix = fixed_exp_cnt,
+                            fixed_prefix_fvs = shared_exp_fvs, rec_arg_idx = wrapping { fixed_exp_cnt + fj.rec_slot },
+                    })
+                }
+            }
+            let (re, _) = self.elab_term(arena, alt.rhs, Some(f.ret_ty))?
+            discard self.solve_pending_insts()?
+            let re_i = self.mctx.instantiate_mvars(self.ks, re)
+            bodies.push(IndBuilder.wrap_lam(self.ks, gen_fvs_all[qi], gen_nms_all[qi], gen_tys_all[qi], gen_bis_all[qi], re_i))
+        }
+        self.rec_rules = []
+        // Pack `[bodies[0], ..., bodies[n-1]]` into right-nested `PProd.mk`
+        var tup_val = bodies[wrapping { n - 1 }]
+        var bk = wrapping { n - 2 }
+        while bk >= 0 {
+            let pm_c = self.ks.exprs.mk_const(pp_mk, [elem_us[bk], suf_us[wrapping { bk + 1 }]], self.ks.levels)
+            tup_val = self.ks.exprs.mk_apps(pm_c, [elem_tys[bk], suf_tys[wrapping { bk + 1 }], bodies[bk], tup_val])
+            bk = wrapping { bk - 1 }
+        }
+        Ok(IndBuilder.wrap_lam(self.ks, mfvs, mnms, mtys, mbis, tup_val))
+    }
+}

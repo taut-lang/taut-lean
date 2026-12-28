@@ -13,7 +13,7 @@
 import std.sync
 import std.text
 import taut_lean.formal_base.{
-    NameId, LevelId, ExprId, ErrKind, KernelError, BigNat, NameArena, WellKnownNames, LevelArena, IntCache, IntPairCache,
+    NameId, LevelId, ExprId, ErrKind, KernelError, BigNat, NameArena, WellKnownNames, LevelArena,
 }
 
 record PendingCheck {
@@ -26,34 +26,95 @@ record PendingCheck {
 }
 
 record SharedKernelBase {
-    names            NameArena
-    wk               WellKnownNames
-    levels           LevelArena
-    base_nodes       List[Int]
-    base_n           Int
-    base_lvs         List[LevelId]
-    base_lvs_n       Int
-    base_nats        List[BigNat]
-    base_strs        List[Text]
-    base_bytes       List[Bytes]
-    env              Environment
-    strict_mode      Bool
-    allow_all_axioms Bool
-    format_is_320    Bool
-    allowed_axioms   List[NameId]
-    items            List[PendingCheck]
+    names             NameArena
+    wk                WellKnownNames
+    levels            LevelArena
+    base_nodes        List[Int]
+    base_n            Int
+    base_lvs          List[LevelId]
+    base_lvs_n        Int
+    base_nats         List[BigNat]
+    base_strs         List[Text]
+    base_bytes        List[Bytes]
+    env               Environment
+    strict_mode       Bool
+    allow_all_axioms  Bool
+    format_is_320     Bool
+    allowed_axioms    List[NameId]
+    nat_canon_ok_lim  Int
+    bool_canon_ok_lim Int
+    ba_canon_ok_lim   Int
+    str_canon_ok_lim  Int
+    str_canon_kind    Int
+    nat_op_ok_lims    List[Int]
+    items             List[PendingCheck]
+    sched_order       List[Int]
 }
 
-fn atomic_min_store(target AtomicInt, candidate Int) {
-    while true {
-        let cur = target.load(sync.ORDER_ACQUIRE)
-        if candidate >= cur {
-            return
-        }
-        if target.cas(cur, candidate, sync.ORDER_ACQ_REL) {
-            return
+pure fn clamp_nonneg_int(v Int) Int
+    ensures result >= 0
+{
+    if v >= 0 {
+        return v
+    }
+    0
+}
+
+/// Deterministic fail-closed minimum error index update (pinned to `thm_parallel_fail_closed_error_preserved`).
+pure fn min_fail_index(cur Int, candidate Int) Int
+    ensures result <= cur && result <= candidate
+{
+    if candidate < cur {
+        return candidate
+    }
+    cur
+}
+
+/// Worker loop executed on each parallel thread: claims LPT-ordered slots via lock-free
+/// round-robin striding (`worker_id, worker_id + num_workers, ...`), checks pending
+/// `def`/`opaque`/`thm` entries with prefix visibility, and returns either `-1` (all
+/// assigned items passed) or a packed `(err_kind << 32) | min_idx`.
+fn run_parallel_worker(
+    frozen_base sync.Frozen[SharedKernelBase],
+    worker_id Int,
+    num_workers Int,
+) Int
+    requires worker_id >= 0 && num_workers >= 1
+    ensures result >= -1
+{
+    let base SharedKernelBase = frozen_base.get()
+    var wks = KernelState.from_shared_base(base)
+    let items List[PendingCheck] = base.items
+    let order List[Int] = base.sched_order
+    let total Int = items.len()
+    let n_ord Int = order.len()
+    let stride Int = if num_workers > n_ord { n_ord } else { num_workers }
+    var local_fail Int = total
+    var local_kind_tag Int = 7
+    if stride > 0 {
+        var slot Int = worker_id
+        while slot < n_ord
+            invariant slot >= 0
+        {
+            let idx Int = order[slot]
+            if idx >= 0 && idx < total && idx < local_fail {
+                let item = items[idx]
+                match wks.check_pending_with_limit(item) {
+                    Ok(_) => {}
+                    Err(we) => {
+                        local_fail = min_fail_index(local_fail, idx)
+                        local_kind_tag = we.kind.tag().as(Int)
+                    }
+                }
+            }
+            slot = slot + stride
         }
     }
+    if local_fail < total {
+        let packed = wrapping { (local_kind_tag << 32) | (local_fail & 4294967295) }
+        return clamp_nonneg_int(packed)
+    }
+    -1
 }
 
 impl KernelState {
@@ -81,13 +142,18 @@ impl KernelState {
             format_is_320 = base.format_is_320,
             allowed_axioms = base.allowed_axioms,
             pending_ind_flags = [],
-            infer_cache = IntCache.with_cap(1024, 65536),
-            check_cache = IntCache.with_cap(1024, 65536),
-            whnf_cache = IntCache.with_cap(1024, 32768),
-            whnf_core_cache = IntCache.with_cap(1024, 32768),
-            unfold_cache = IntCache.with_cap(512, 16384),
-            unit_like_cache = IntCache.with_cap(128, 4096),
-            def_eq_cache = IntPairCache.with_cap(1024, 32768),
+            infer_cache = FastIntCache.with_cap(512, 131072),
+            check_cache = FastIntCache.with_cap(512, 131072),
+            whnf_cache = FastIntCache.with_cap(1024, 262144),
+            whnf_core_cache = FastIntCache.with_cap(512, 131072),
+            whnf_lazy_cache = FastIntCache.with_cap(512, 131072),
+            unfold_cache = FastIntCache.with_cap(256, 32768),
+            unit_like_cache = FastIntCache.with_cap(64, 8192),
+            def_eq_cache = FastPairCache.with_cap(1024, 262144),
+            rec_rhs_cache = FastPairCache.with_cap(256, 32768),
+            open_check_cache = FastPairCache.with_cap(256, 65536),
+            open_infer_cache = FastPairCache.with_cap(256, 65536),
+            open_inst_cache = FastPairCache.with_cap(256, 65536),
             checked_decls = 0,
             checked_thms = 0,
             checked_defs = 0,
@@ -104,17 +170,20 @@ impl KernelState {
             cache_env_epoch = base.env.epoch,
             cache_vis_limit = -1,
             cache_lctx_epoch = 0,
-            nat_ops_rb_epoch = -1,
+            cache_infer_gen = 1,
+            cache_whnf_gen = 1,
+            cache_defeq_gen = 1,
+            nat_ops_rb_epoch = base.env.rollback_epoch,
             nat_ops_epoch = -1,
             nat_ops_vis_limit = -2,
             nat_ops_checked = 0,
             nat_ops_verified = 0,
-            nat_canon_ok_lim = -1,
-            bool_canon_ok_lim = -1,
-            ba_canon_ok_lim = -1,
-            str_canon_ok_lim = -1,
-            str_canon_kind = 0,
-            nat_op_ok_lims = List.filled(16, -1),
+            nat_canon_ok_lim = base.nat_canon_ok_lim,
+            bool_canon_ok_lim = base.bool_canon_ok_lim,
+            ba_canon_ok_lim = base.ba_canon_ok_lim,
+            str_canon_ok_lim = base.str_canon_ok_lim,
+            str_canon_kind = base.str_canon_kind,
+            nat_op_ok_lims = base.nat_op_ok_lims,
             nat_canon_state = -1,
             bool_canon_state = -1,
             str_canon_state = -1,
@@ -233,13 +302,19 @@ impl KernelState {
         raw_decls List[RawDecl],
         raw_inds List[RawIndBlock],
         num_threads Int,
-    ) Result[Bool, KernelError] {
+    ) Result[Bool, KernelError]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => self.has_err
+    }
+    {
         let txn = self.snapshot_txn()
         if num_threads <= 1 {
             match self.verify_parsed_decls(raw_decls, raw_inds) {
                 Ok(b) => return Ok(b)
                 Err(e) => {
                     self.rollback_txn(txn)
+                    self.has_err = true
                     return Err(e)
                 }
             }
@@ -251,7 +326,9 @@ impl KernelState {
         var p2a_err Option[KernelError] = None
         let n_decls = raw_decls.len()
         var i = 0
-        while i < n_decls {
+        while i < n_decls
+            invariant i >= 0 && i <= n_decls
+        {
             let raw = raw_decls[i]
             let kt = raw.kind.tag()
             if kt == DK_THM {
@@ -288,11 +365,17 @@ impl KernelState {
                     }
                 }
             } else if kt == DK_IND {
-                let blk = raw_inds[raw.ind_idx]
-                let ind_res = if raw.ind_idx >= 0 && raw.ind_idx < self.pending_ind_flags.len()
-                    && self.pending_ind_flags[raw.ind_idx].len() > 0
+                let ind_i Int = raw.ind_idx
+                if ind_i < 0 || ind_i >= raw_inds.len() {
+                    p2a_err = Some(parse_err("inductive block index out of bounds"))
+                    break
+                }
+                let blk = raw_inds[ind_i]
+                let n_pflags = self.pending_ind_flags.len()
+                let ind_res = if ind_i < n_pflags
+                    && self.pending_ind_flags[ind_i].len() > 0
                 {
-                    let fl = self.pending_ind_flags[raw.ind_idx]
+                    let fl = self.pending_ind_flags[ind_i]
                     self.check_inductive_block_with_flags(blk, fl)
                 } else {
                     self.check_inductive_block(blk)
@@ -324,7 +407,7 @@ impl KernelState {
                 p2a_err = Some(parse_err("unexpected raw decl kind"))
                 break
             }
-            i = wrapping { i + 1 }
+            i = i + 1
         }
         self.reset_per_decl()
         let n_items = pending.len()
@@ -332,6 +415,7 @@ impl KernelState {
             match p2a_err {
                 Some(e) => {
                     self.rollback_txn(txn)
+                    self.has_err = true
                     return Err(e)
                 }
                 None => return Ok(true)
@@ -341,19 +425,23 @@ impl KernelState {
         let workers = if num_threads < n_items { num_threads } else { n_items }
         if workers <= 1 {
             var pi = 0
-            while pi < n_items {
+            while pi < n_items
+                invariant pi >= 0 && pi <= n_items
+            {
                 match self.check_pending_with_limit(pending[pi]) {
                     Ok(_) => {}
                     Err(e) => {
                         self.rollback_txn(txn)
+                        self.has_err = true
                         return Err(e)
                     }
                 }
-                pi = wrapping { pi + 1 }
+                pi = pi + 1
             }
             match p2a_err {
                 Some(e) => {
                     self.rollback_txn(txn)
+                    self.has_err = true
                     return Err(e)
                 }
                 None => {}
@@ -364,6 +452,76 @@ impl KernelState {
             self.checked_decls = wrapping { self.checked_decls + n_items }
             self.reset_per_decl()
             return Ok(true)
+        }
+        // O(N) 4-bucket LPT scheduling: estimate each declaration's proof-term size from
+        // the monotonic export `ExprId` delta so mega-declarations anywhere in the file
+        // launch at `t = 0`, eliminating multi-thread straggler tail latency.
+        var b0 List[Int] = []
+        var b1 List[Int] = []
+        var b2 List[Int] = []
+        var b3 List[Int] = []
+        var prev_max = 0
+        var si = 0
+        while si < n_items
+            invariant si >= 0 && si <= n_items
+        {
+            let it = pending[si]
+            let hi = if it.val.raw() >= it.ty.raw() { it.val.raw() } else { it.ty.raw() }
+            let est = if hi > prev_max { wrapping { hi - prev_max } } else { 0 }
+            if hi > prev_max {
+                prev_max = hi
+            }
+            if est >= 512 {
+                b0.push(si)
+            } else if est >= 64 {
+                b1.push(si)
+            } else if est >= 12 {
+                b2.push(si)
+            } else {
+                b3.push(si)
+            }
+            si = si + 1
+        }
+        var sched_order List[Int] = []
+        let n_b0 = b0.len()
+        if n_b0 > 0 {
+            var k Int = n_b0 - 1
+            while k >= 0
+                invariant k >= -1 && k < n_b0
+            {
+                sched_order.push(b0[k])
+                k = k - 1
+            }
+        }
+        let n_b1 = b1.len()
+        if n_b1 > 0 {
+            var k Int = n_b1 - 1
+            while k >= 0
+                invariant k >= -1 && k < n_b1
+            {
+                sched_order.push(b1[k])
+                k = k - 1
+            }
+        }
+        let n_b2 = b2.len()
+        if n_b2 > 0 {
+            var k Int = n_b2 - 1
+            while k >= 0
+                invariant k >= -1 && k < n_b2
+            {
+                sched_order.push(b2[k])
+                k = k - 1
+            }
+        }
+        let n_b3 = b3.len()
+        if n_b3 > 0 {
+            var k Int = n_b3 - 1
+            while k >= 0
+                invariant k >= -1 && k < n_b3
+            {
+                sched_order.push(b3[k])
+                k = k - 1
+            }
         }
         let frozen_base = sync.Frozen.new(SharedKernelBase {
                 names = self.names,
@@ -381,54 +539,34 @@ impl KernelState {
                 allow_all_axioms = self.allow_all_axioms,
                 format_is_320 = self.format_is_320,
                 allowed_axioms = self.allowed_axioms,
+                nat_canon_ok_lim = self.nat_canon_ok_lim,
+                bool_canon_ok_lim = self.bool_canon_ok_lim,
+                ba_canon_ok_lim = self.ba_canon_ok_lim,
+                str_canon_ok_lim = self.str_canon_ok_lim,
+                str_canon_kind = self.str_canon_kind,
+                nat_op_ok_lims = self.nat_op_ok_lims,
                 items = pending,
+                sched_order,
         })
-        let next_idx = AtomicInt.new(0)
-        let min_fail = AtomicInt.new(n_items)
         var scope = sync.LinearTaskScope.new()
-        var w = 0
-        while w < workers {
-            scope.spawn(|| {
-                    let base = frozen_base.get()
-                    var wks = KernelState.from_shared_base(base)
-                    let items = base.items
-                    let total = items.len()
-                    var local_fail = total
-                    var local_kind_tag = 7
-                    while true {
-                        // LPT-friendly reverse order: largest top-level theorems start first at t=0,
-                        // leaving tiny helper lemmas to load-balance the tail cleanly.
-                        let rev = next_idx.fetch_add(1, sync.ORDER_ACQ_REL)
-                        if rev < 0 || rev >= total {
-                            break
-                        }
-                        let idx = total - 1 - rev
-                        if idx >= min_fail.load(sync.ORDER_ACQUIRE) {
-                            continue
-                        }
-                        match wks.check_pending_with_limit(items[idx]) {
-                            Ok(_) => {}
-                            Err(we) => {
-                                atomic_min_store(min_fail, idx)
-                                if idx < local_fail {
-                                    local_fail = idx
-                                    local_kind_tag = we.kind.tag().as(Int)
-                                }
-                            }
-                        }
-                    }
-                    if local_fail < total {
-                        wrapping { (local_kind_tag << 32) | (local_fail & 4294967295) }
-                    } else {
-                        -1
-                    }
-            })
-            w = wrapping { w + 1 }
+        var w Int = 0
+        while w < workers
+            invariant w >= 0 && w <= workers
+        {
+            let wid Int = w
+            let nw Int = workers
+            scope.spawn(|| { run_parallel_worker(frozen_base, wid, nw) })
+            w = w + 1
         }
         let results = scope.join_all()
         var first_fail = -1
         var worker_kind_tag = 7
-        for _, rv in results {
+        let n_res = results.len()
+        var ri = 0
+        while ri < n_res
+            invariant ri >= 0 && ri <= n_res
+        {
+            let rv = results[ri]
             if rv >= 0 {
                 let idx = rv & 4294967295
                 if first_fail < 0 || idx < first_fail {
@@ -436,24 +574,32 @@ impl KernelState {
                     worker_kind_tag = (rv >> 32) & 255
                 }
             }
+            ri = ri + 1
         }
         if first_fail >= 0 {
-            let item = frozen_base.get().items[first_fail]
+            let base_items = frozen_base.get().items
             let wkind = ErrKind.from_tag(worker_kind_tag.wrapping_as(UInt8)) ?? TypeMismatch
-            let err_out = match self.check_pending_with_limit(item) {
-                Ok(_) => self.err(
-                    wkind,
-                    "worker verification failed on " ++ self.names.format(item.name)
-                    ++ " (decl_idx=" ++ text.from_int(item.decl_idx) ++ ")",
-                )
-                Err(e) => e
+            let err_out = if first_fail < base_items.len() {
+                let item = base_items[first_fail]
+                match self.check_pending_with_limit(item) {
+                    Ok(_) => self.err(
+                        wkind,
+                        "worker verification failed on " ++ self.names.format(item.name)
+                        ++ " (decl_idx=" ++ text.from_int(item.decl_idx) ++ ")",
+                    )
+                    Err(e) => e
+                }
+            } else {
+                self.err(wkind, "worker verification failed with out-of-range index")
             }
             self.rollback_txn(txn)
+            self.has_err = true
             return Err(err_out)
         }
         match p2a_err {
             Some(e) => {
                 self.rollback_txn(txn)
+                self.has_err = true
                 return Err(e)
             }
             None => {}
@@ -472,17 +618,35 @@ impl KernelState {
         data Bytes,
         opts CheckOptions,
         num_threads Int,
-    ) Result[CheckSummary, KernelError] {
+    ) Result[CheckSummary, KernelError]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => self.has_err
+    }
+    {
         if num_threads <= 1 {
-            return self.check_bundle_with_options(data, opts)
+            match self.check_bundle_with_options(data, opts) {
+                Ok(s) => return Ok(s)
+                Err(e) => {
+                    self.has_err = true
+                    return Err(e)
+                }
+            }
         }
         self.configure_options(opts)
         let txn = self.snapshot_txn()
-        let (fmt_ver, records, raw_decls, raw_inds) = self.parse_bundle_bytes(data)?
+        let (fmt_ver, records, raw_decls, raw_inds) = match self.parse_bundle_bytes(data) {
+            Ok(v) => v
+            Err(e) => {
+                self.has_err = true
+                return Err(e)
+            }
+        }
         match self.verify_parsed_decls_parallel(raw_decls, raw_inds, num_threads) {
             Ok(_) => {}
             Err(e) => {
                 self.rollback_txn(txn)
+                self.has_err = true
                 return Err(e)
             }
         }
@@ -490,6 +654,7 @@ impl KernelState {
             Ok(r) => r
             Err(e) => {
                 self.rollback_txn(txn)
+                self.has_err = true
                 return Err(e)
             }
         }

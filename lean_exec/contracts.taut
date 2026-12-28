@@ -1,0 +1,879 @@
+// lean_exec/contracts.taut
+// P5b Verified Theorem-to-`ensures` Correspondence Gate & Contract Lowerer.
+// Enforces the core P5b trust boundary:
+//   A Lean theorem ONLY becomes a Taut `ensures` / `proof` contract on emitted executable code
+//   when ALL THREE hold:
+//     1. Every definition referenced in the theorem passed kernel verification + executable
+//        fragment classification (zero unverified `extern`/`implemented_by`/`sorry`/axioms/quotients),
+//     2. The theorem itself was kernel-verified in the SAME `.tlpkg` with standard axioms only, AND
+//     3. Runtime numeric & primitive semantics match the theorem's mathematical assumptions
+//        (unbounded `Nat` arithmetic theorems require `ExactBigNat` and are withheld under
+//        `CheckedInt64NonNeg`/`MachineInt`).
+
+import std.ffi
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, DeclEntry,
+    DK_DEF, DK_CTOR, DK_AXIOM, DK_OPAQUE, DK_QUOT,
+    TAG_BVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_FORALL, TAG_NAT_VAL, TAG_STR_VAL,
+}
+import taut_lean.lean_pkg.{ExportedTheorem, is_std_lean_axiom, pkg_json_escape}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+enum ContractBindKind {
+    CBindType   = 0
+    CBindVal    = 1
+    CBindErased = 2
+}
+
+record ContractBind {
+    kind ContractBindKind
+    name Text
+    ty   ExecTypeId
+}
+
+record ThmScanInfo {
+    ok                  Bool
+    reject_reason       Text
+    mentions_nat_grow   Bool
+    mentions_nat_any    Bool
+    referenced_exec_fns List[Text]
+}
+
+impl ThmScanInfo {
+    pure fn empty() ThmScanInfo {
+        ThmScanInfo {
+            ok = true,
+            reject_reason = "",
+            mentions_nat_grow = false,
+            mentions_nat_any = false,
+            referenced_exec_fns = [],
+        }
+    }
+}
+
+pure fn thm_lookup_exported(thms List[ExportedTheorem], lean_name Text) Option[ExportedTheorem] {
+    var i = 0
+    while i < thms.len() {
+        if thms[i].lean_name == lean_name {
+            return Some(thms[i])
+        }
+        i = wrapping { i + 1 }
+    }
+    None
+}
+
+pure fn thm_scan_expr(
+    ks KernelState,
+    e ExprId,
+    cls ClassificationReport,
+    admitted_names List[Text],
+    depth Int,
+    inout info ThmScanInfo,
+) Int
+    ensures result >= 0 && result <= 1
+{
+    if !info.ok || depth > 128 {
+        return 0
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_NAT_VAL {
+        info.mentions_nat_any = true
+        let bn = ks.exprs.nat_val(e)
+        if bn.small < 0 || bn.small > 4611686018427387903 {
+            info.mentions_nat_grow = true
+        }
+        return 1
+    }
+    if tag == TAG_CONST {
+        let nm_id = NameId.from(ks.exprs.field_a(e))
+        let nm = ks.names.format(nm_id)
+        if nm.match("Nat" | "Nat.zero" | "Nat.succ") {
+            info.mentions_nat_any = true
+            if nm == "Nat.succ" { info.mentions_nat_grow = true }
+            return 1
+        }
+        if nm.match("Nat.add" | "Nat.mul" | "Nat.pow" | "Nat.shiftLeft") {
+            info.mentions_nat_any = true
+            info.mentions_nat_grow = true
+            return 1
+        }
+        if nm.match("Nat.sub" | "Nat.div" | "Nat.mod" | "Nat.beq" | "Nat.ble" | "Nat.pred" | "Nat.gcd") {
+            info.mentions_nat_any = true
+            return 1
+        }
+        let didx = ks.env.lookup_idx(nm_id)
+        if didx < 0 || didx >= ks.env.decl_kinds.len() {
+            return 1
+        }
+        let dk = ks.env.decl_kinds[didx]
+        if dk.match(DK_AXIOM | DK_OPAQUE | DK_QUOT) {
+            info.ok = false
+            info.reject_reason = "theorem statement references non-executable/opaque/axiom symbol `" ++ nm ++ "`"
+            return 1
+        }
+        if dk == DK_DEF {
+            match PrimOpKind.from_lean_name(nm) {
+                Some(_) => return 1
+                None => {}
+            }
+            if lower_find_text(admitted_names, nm) {
+                if !lower_find_text(info.referenced_exec_fns, nm) {
+                    info.referenced_exec_fns.push(nm)
+                }
+                match cls.find_by_lean_name(nm) {
+                    Some(cd) => if cd.uses_nat && cd.support == ExecStructRec {
+                        info.mentions_nat_any = true
+                        info.mentions_nat_grow = true
+                    }
+                    None => {}
+                }
+            } else {
+                match cls.find_by_lean_name(nm) {
+                    Some(cd) => if !cd.is_supported_exec() {
+                        info.ok = false
+                        info.reject_reason = "theorem references rejected/unverified definition `" ++ nm
+                            ++ "` (" ++ cd.reason.label() ++ ")"
+                    }
+                    None => {
+                        info.ok = false
+                        info.reject_reason = "theorem references definition `" ++ nm ++ "` outside emitted executable set"
+                    }
+                }
+            }
+        }
+        return 1
+    }
+    if tag == TAG_APP || tag == TAG_FORALL {
+        discard thm_scan_expr(ks, ExprId.from(ks.exprs.field_a(e)), cls, admitted_names, wrapping { depth + 1 }, info)
+        discard thm_scan_expr(ks, ExprId.from(ks.exprs.field_b(e)), cls, admitted_names, wrapping { depth + 1 }, info)
+    }
+    1
+}
+
+pure fn contract_lookup_bind(binds List[ContractBind], db_idx Int) Option[ContractBind] {
+    let n = binds.len()
+    if db_idx < 0 || db_idx >= n { return None }
+    Some(binds[n - 1 - db_idx])
+}
+
+impl PrimOpKind {
+    pure fn format_contract_call(self, args List[Text], mode NumericMode) Option[Text] {
+        if args.len() != self.arity() { return None }
+        let a0 = if args.len() > 0 { args[0] } else { "" }
+        let a1 = if args.len() > 1 { args[1] } else { "" }
+        if mode == ExactBigNat {
+            return match self {
+                PrimNatAdd => Some("LeanNat.add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatSub => Some("LeanNat.sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatMul => Some("LeanNat.mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatDiv => Some("LeanNat.div_val(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatMod => Some("LeanNat.mod_val(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatBeq => Some("LeanNat.eq(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatBle => Some("LeanNat.le(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimNatPred => Some("LeanNat.pred(" ++ a0 ++ ")")
+                PrimNatGcd => Some("LeanNat.gcd(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimBoolAnd => Some("(" ++ a0 ++ " && " ++ a1 ++ ")")
+                PrimBoolOr => Some("(" ++ a0 ++ " || " ++ a1 ++ ")")
+                PrimBoolNot => Some("!(" ++ a0 ++ ")")
+                PrimBoolXor => Some("(" ++ a0 ++ " != " ++ a1 ++ ")")
+                PrimBoolBeq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimIntAdd => Some("LeanInt.add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimIntSub => Some("LeanInt.sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimIntMul => Some("LeanInt.mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimIntNeg => Some("LeanInt.neg(" ++ a0 ++ ")")
+                PrimIntBeq => Some("LeanInt.eq(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimIntBle => Some("LeanInt.le(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt8Add => Some("lean_u8_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt8Sub => Some("lean_u8_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt8Mul => Some("lean_u8_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt8Div => Some("lean_u8_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt8Mod => Some("lean_u8_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt8Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimUInt8Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+                PrimUInt16Add => Some("lean_u16_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt16Sub => Some("lean_u16_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt16Mul => Some("lean_u16_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt16Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimUInt16Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+                PrimUInt32Add => Some("lean_u32_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt32Sub => Some("lean_u32_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt32Mul => Some("lean_u32_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt32Div => Some("lean_u32_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt32Mod => Some("lean_u32_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt32Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimUInt32Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+                PrimUInt64Add => Some("lean_u64_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt64Sub => Some("lean_u64_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt64Mul => Some("lean_u64_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt64Div => Some("lean_u64_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt64Mod => Some("lean_u64_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimUInt64Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimUInt64Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+                PrimInt64Add => Some("lean_i64_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimInt64Sub => Some("lean_i64_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimInt64Mul => Some("lean_i64_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+                PrimInt64Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimInt64Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+                PrimStringAppend => Some("(" ++ a0 ++ " ++ " ++ a1 ++ ")")
+                PrimStringLength => Some("LeanNat.from_int(" ++ a0 ++ ".len())")
+                PrimStringBeq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+                PrimNatPow => None
+                PrimNatLand => None
+                PrimNatLor => None
+                PrimNatXor => None
+                PrimNatShl => None
+                PrimNatShr => None
+            }
+        }
+        match self {
+            PrimNatAdd => Some("(" ++ a0 ++ " + " ++ a1 ++ ")")
+            PrimNatSub => Some("lean_nat_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimNatMul => Some("(" ++ a0 ++ " * " ++ a1 ++ ")")
+            PrimNatDiv => Some("lean_nat_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimNatMod => Some("lean_nat_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimNatBeq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimNatBle => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimNatPred => Some("lean_nat_pred(" ++ a0 ++ ")")
+            PrimBoolAnd => Some("(" ++ a0 ++ " && " ++ a1 ++ ")")
+            PrimBoolOr => Some("(" ++ a0 ++ " || " ++ a1 ++ ")")
+            PrimBoolNot => Some("!(" ++ a0 ++ ")")
+            PrimBoolXor => Some("(" ++ a0 ++ " != " ++ a1 ++ ")")
+            PrimBoolBeq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimIntAdd => Some("(" ++ a0 ++ " + " ++ a1 ++ ")")
+            PrimIntSub => Some("(" ++ a0 ++ " - " ++ a1 ++ ")")
+            PrimIntMul => Some("(" ++ a0 ++ " * " ++ a1 ++ ")")
+            PrimIntNeg => Some("(-" ++ a0 ++ ")")
+            PrimIntBeq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimIntBle => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimUInt8Add => Some("lean_u8_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt8Sub => Some("lean_u8_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt8Mul => Some("lean_u8_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt8Div => Some("lean_u8_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt8Mod => Some("lean_u8_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt8Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimUInt8Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimUInt16Add => Some("lean_u16_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt16Sub => Some("lean_u16_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt16Mul => Some("lean_u16_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt16Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimUInt16Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimUInt32Add => Some("lean_u32_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt32Sub => Some("lean_u32_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt32Mul => Some("lean_u32_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt32Div => Some("lean_u32_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt32Mod => Some("lean_u32_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt32Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimUInt32Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimUInt64Add => Some("lean_u64_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt64Sub => Some("lean_u64_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt64Mul => Some("lean_u64_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt64Div => Some("lean_u64_div(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt64Mod => Some("lean_u64_mod(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimUInt64Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimUInt64Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimInt64Add => Some("lean_i64_add(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimInt64Sub => Some("lean_i64_sub(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimInt64Mul => Some("lean_i64_mul(" ++ a0 ++ ", " ++ a1 ++ ")")
+            PrimInt64Beq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimInt64Ble => Some("(" ++ a0 ++ " <= " ++ a1 ++ ")")
+            PrimStringAppend => Some("(" ++ a0 ++ " ++ " ++ a1 ++ ")")
+            PrimStringLength => Some(a0 ++ ".len()")
+            PrimStringBeq => Some("(" ++ a0 ++ " == " ++ a1 ++ ")")
+            PrimNatPow => None
+            PrimNatGcd => None
+            PrimNatLand => None
+            PrimNatLor => None
+            PrimNatXor => None
+            PrimNatShl => None
+            PrimNatShr => None
+        }
+    }
+}
+
+record ContractStrRes {
+    ok   Int
+    text Text
+}
+
+impl LeanLowerer {
+    pure fn translate_contract_term_rec(
+        self,
+        inout ks KernelState,
+        e ExprId,
+        binds List[ContractBind],
+        depth Int,
+    ) ContractStrRes
+        ensures result.ok >= 0 && result.ok <= 1
+    {
+        if depth > 64 { return ContractStrRes { ok = 0, text = "" } }
+        let tag = ks.exprs.tag_code(e)
+        if tag == TAG_BVAR {
+            match contract_lookup_bind(binds, ks.exprs.field_a(e)) {
+                Some(b) => {
+                    if b.kind == CBindVal {
+                        return ContractStrRes { ok = 1, text = b.name }
+                    }
+                    return ContractStrRes { ok = 0, text = "" }
+                }
+                None => return ContractStrRes { ok = 0, text = "" }
+            }
+        }
+        if tag == TAG_NAT_VAL {
+            let bn = ks.exprs.nat_val(e)
+            if self.opts.numeric_mode == ExactBigNat {
+                if bn.small >= 0 {
+                    return ContractStrRes { ok = 1, text = "LeanNat.from_int(" ++ text.from_int(bn.small) ++ ")" }
+                }
+                return ContractStrRes { ok = 1, text = "LeanNat.from_decimal(" ++ pkg_json_escape(bn.to_decimal()) ++ ")" }
+            }
+            if bn.small >= 0 {
+                return ContractStrRes { ok = 1, text = text.from_int(bn.small) }
+            }
+            return ContractStrRes { ok = 0, text = "" }
+        }
+        if tag == TAG_STR_VAL {
+            return ContractStrRes { ok = 1, text = pkg_json_escape(ks.exprs.str_val(e)) }
+        }
+        let (hd, args) = exec_unfold_app(ks, e)
+        if ks.exprs.tag_code(hd) != TAG_CONST {
+            return ContractStrRes { ok = 0, text = "" }
+        }
+        let nm_id = NameId.from(ks.exprs.field_a(hd))
+        let nm = ks.names.format(nm_id)
+        if nm == "Nat.zero" && args.len() == 0 {
+            return ContractStrRes { ok = 1, text = if self.opts.numeric_mode == ExactBigNat { "LeanNat.zero()" } else { "0" } }
+        }
+        if nm == "Nat.succ" && args.len() == 1 {
+            let ar = self.translate_contract_term_rec(ks, args[0], binds, wrapping { depth + 1 })
+            if ar.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes {
+                ok = 1,
+                text = if self.opts.numeric_mode == ExactBigNat { ar.text ++ ".succ()" } else { "(" ++ ar.text ++ " + 1)" },
+            }
+        }
+        if nm == "Bool.true" && args.len() == 0 { return ContractStrRes { ok = 1, text = "true" } }
+        if nm == "Bool.false" && args.len() == 0 { return ContractStrRes { ok = 1, text = "false" } }
+        if nm == "Unit.unit" || nm == "PUnit.unit" { return ContractStrRes { ok = 1, text = "LeanUnit.Unit" } }
+        if nm == "Option.none" { return ContractStrRes { ok = 1, text = "LeanOption.None" } }
+        if nm == "Option.some" && args.len() == 2 {
+            let vr = self.translate_contract_term_rec(ks, args[1], binds, wrapping { depth + 1 })
+            if vr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes { ok = 1, text = "LeanOption.Some(" ++ vr.text ++ ")" }
+        }
+        if nm == "List.nil" { return ContractStrRes { ok = 1, text = "LeanList.Nil" } }
+        if nm == "List.cons" && args.len() == 3 {
+            let hr = self.translate_contract_term_rec(ks, args[1], binds, wrapping { depth + 1 })
+            let tr = self.translate_contract_term_rec(ks, args[2], binds, wrapping { depth + 1 })
+            if hr.ok == 0 || tr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes { ok = 1, text = "LeanList.Cons(" ++ hr.text ++ ", " ++ tr.text ++ ")" }
+        }
+        if (nm == "Prod.mk" || nm == "PProd.mk") && args.len() == 4 {
+            let ar = self.translate_contract_term_rec(ks, args[2], binds, wrapping { depth + 1 })
+            let br = self.translate_contract_term_rec(ks, args[3], binds, wrapping { depth + 1 })
+            if ar.ok == 0 || br.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes { ok = 1, text = "LeanProd.Mk(" ++ ar.text ++ ", " ++ br.text ++ ")" }
+        }
+        if nm == "Int.ofNat" && args.len() == 1 {
+            let ar = self.translate_contract_term_rec(ks, args[0], binds, wrapping { depth + 1 })
+            if ar.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes {
+                ok = 1,
+                text = if self.opts.numeric_mode == ExactBigNat { "LeanInt.OfNat(" ++ ar.text ++ ")" } else { ar.text },
+            }
+        }
+        match verify_audited_prim(ks, nm_id, nm, self.opts.numeric_mode) {
+            Some(op) => {
+                if args.len() != op.arity() { return ContractStrRes { ok = 0, text = "" } }
+                var targs List[Text] = []
+                var ai = 0
+                while ai < args.len()
+                    invariant ai >= 0 && ai <= args.len()
+                {
+                    let sr = self.translate_contract_term_rec(ks, args[ai], binds, wrapping { depth + 1 })
+                    if sr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+                    targs.push(sr.text)
+                    ai = ai + 1
+                }
+                match op.format_contract_call(targs, self.opts.numeric_mode) {
+                    Some(res_s) => return ContractStrRes { ok = 1, text = res_s }
+                    None => return ContractStrRes { ok = 0, text = "" }
+                }
+            }
+            None => {}
+        }
+        match self.lookup_fn_sig(nm) {
+            Some(fsig) => {
+                var cargs List[Text] = []
+                var ai = 0
+                while ai < args.len()
+                    invariant ai >= 0 && ai <= args.len()
+                {
+                    let pk = if ai < fsig.param_kinds.len() { fsig.param_kinds[ai] } else { 2u8 }
+                    if pk == 2u8 {
+                        let sr = self.translate_contract_term_rec(ks, args[ai], binds, wrapping { depth + 1 })
+                        if sr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+                        cargs.push(sr.text)
+                    }
+                    ai = ai + 1
+                }
+                let tb = text.TextBuilder.new()
+                tb.push(fsig.taut_name)
+                tb.push("(")
+                var ci = 0
+                while ci < cargs.len()
+                    invariant ci >= 0 && ci <= cargs.len()
+                {
+                    if ci > 0 { tb.push(", ") }
+                    tb.push(cargs[ci])
+                    ci = ci + 1
+                }
+                tb.push(")")
+                return ContractStrRes { ok = 1, text = tb.finish() }
+            }
+            None => {}
+        }
+        let didx = ks.env.lookup_idx(nm_id)
+        if didx >= 0 && didx < ks.env.decl_kinds.len() && ks.env.decl_kinds[didx] == DK_CTOR {
+            let cdecl = ks.env.get_decl(didx)
+            if cdecl.aux_idx >= 0 && cdecl.aux_idx < ks.env.ctor_infos.len() {
+                let cinfo = ks.env.ctor_infos[cdecl.aux_idx]
+                let ind_nm = ks.names.format(cinfo.induct)
+                match self.lookup_adt_by_name(ind_nm) {
+                    Some(adt) => {
+                        var ci = 0
+                        while ci < adt.ctors.len()
+                            invariant ci >= 0 && ci <= adt.ctors.len()
+                        {
+                            if adt.ctors[ci].lean_name == nm {
+                                let tb = text.TextBuilder.new()
+                                tb.push(adt.taut_name)
+                                tb.push(".")
+                                tb.push(adt.ctors[ci].variant_name)
+                                let np = if cinfo.num_params >= 0 { cinfo.num_params } else { 0 }
+                                if args.len() > np {
+                                    tb.push("(")
+                                    var fi = np
+                                    var first = true
+                                    while fi < args.len()
+                                        invariant fi >= 0 && fi <= args.len()
+                                    {
+                                        if !first { tb.push(", ") }
+                                        let sr = self.translate_contract_term_rec(
+                                            ks,
+                                            args[fi],
+                                            binds,
+                                            wrapping { depth + 1 },
+                                        )
+                                        if sr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+                                        tb.push(sr.text)
+                                        first = false
+                                        fi = fi + 1
+                                    }
+                                    tb.push(")")
+                                }
+                                return ContractStrRes { ok = 1, text = tb.finish() }
+                            }
+                            ci = ci + 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        ContractStrRes { ok = 0, text = "" }
+    }
+
+    pure fn translate_contract_prop_rec(
+        self,
+        inout ks KernelState,
+        e ExprId,
+        binds List[ContractBind],
+        depth Int,
+    ) ContractStrRes
+        ensures result.ok >= 0 && result.ok <= 1
+    {
+        if depth > 64 { return ContractStrRes { ok = 0, text = "" } }
+        let (hd, args) = exec_unfold_app(ks, e)
+        if ks.exprs.tag_code(hd) != TAG_CONST { return ContractStrRes { ok = 0, text = "" } }
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(hd)))
+        if nm == "True" && args.len() == 0 { return ContractStrRes { ok = 1, text = "true" } }
+        if nm == "Eq" && args.len() == 3 {
+            let lr = self.translate_contract_term_rec(ks, args[1], binds, wrapping { depth + 1 })
+            let rr = self.translate_contract_term_rec(ks, args[2], binds, wrapping { depth + 1 })
+            if lr.ok == 0 || rr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            let (thd, _) = exec_unfold_app(ks, args[0])
+            let tnm = if ks.exprs.tag_code(thd) == TAG_CONST {
+                ks.names.format(NameId.from(ks.exprs.field_a(thd)))
+            } else {
+                ""
+            }
+            if tnm == "Nat" && self.opts.numeric_mode == ExactBigNat {
+                return ContractStrRes { ok = 1, text = "LeanNat.eq(" ++ lr.text ++ ", " ++ rr.text ++ ")" }
+            }
+            if tnm == "Int" && self.opts.numeric_mode == ExactBigNat {
+                return ContractStrRes { ok = 1, text = "LeanInt.eq(" ++ lr.text ++ ", " ++ rr.text ++ ")" }
+            }
+            return ContractStrRes { ok = 1, text = lr.text ++ " == " ++ rr.text }
+        }
+        if nm == "And" && args.len() == 2 {
+            let pr = self.translate_contract_prop_rec(ks, args[0], binds, wrapping { depth + 1 })
+            let qr = self.translate_contract_prop_rec(ks, args[1], binds, wrapping { depth + 1 })
+            if pr.ok == 0 || qr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes { ok = 1, text = "(" ++ pr.text ++ " && " ++ qr.text ++ ")" }
+        }
+        if nm == "Or" && args.len() == 2 {
+            let pr = self.translate_contract_prop_rec(ks, args[0], binds, wrapping { depth + 1 })
+            let qr = self.translate_contract_prop_rec(ks, args[1], binds, wrapping { depth + 1 })
+            if pr.ok == 0 || qr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes { ok = 1, text = "(" ++ pr.text ++ " || " ++ qr.text ++ ")" }
+        }
+        if nm == "Not" && args.len() == 1 {
+            let pr = self.translate_contract_prop_rec(ks, args[0], binds, wrapping { depth + 1 })
+            if pr.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes { ok = 1, text = "!(" ++ pr.text ++ ")" }
+        }
+        if nm == "Nat.le" && args.len() == 2 {
+            let ar = self.translate_contract_term_rec(ks, args[0], binds, wrapping { depth + 1 })
+            let br = self.translate_contract_term_rec(ks, args[1], binds, wrapping { depth + 1 })
+            if ar.ok == 0 || br.ok == 0 { return ContractStrRes { ok = 0, text = "" } }
+            return ContractStrRes {
+                ok = 1,
+                text = if self.opts.numeric_mode == ExactBigNat {
+                    "LeanNat.le(" ++ ar.text ++ ", " ++ br.text ++ ")"
+                } else {
+                    ar.text ++ " <= " ++ br.text
+                },
+            }
+        }
+        ContractStrRes { ok = 0, text = "" }
+    }
+
+    pure fn translate_contract_prop(
+        self,
+        inout ks KernelState,
+        e ExprId,
+        binds List[ContractBind],
+        depth Int,
+    ) Option[Text] {
+        let r = self.translate_contract_prop_rec(ks, e, binds, depth)
+        if r.ok == 1 { Some(r.text) } else { None }
+    }
+
+    pure fn attach_verified_theorems_inner(
+        inout self,
+        inout env VerifiedPkgEnv,
+        cls ClassificationReport,
+        admitted_names List[Text],
+    ) {
+        var ti = 0
+        while ti < cls.thm_decls.len()
+            invariant ti >= 0 && ti <= cls.thm_decls.len()
+        {
+            let didx = cls.thm_decls[ti]
+            let decl = env.ks.env.get_decl(didx)
+            let lnm = env.ks.names.format(decl.name)
+            let exp_opt = thm_lookup_exported(env.manifest.exported_theorems, lnm)
+            let (axs, dsha) = match exp_opt {
+                Some(et) => (et.axioms, et.decl_sha256)
+                None => {
+                    self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                            lean_name = lnm,
+                            reason = "theorem not present in sealed lean-pkg.json manifest",
+                    })
+                    ti = ti + 1
+                    continue
+                }
+            }
+            var bad_ax = ""
+            var ai = 0
+            while ai < axs.len()
+                invariant ai >= 0 && ai <= axs.len()
+            {
+                if !is_std_lean_axiom(axs[ai]) {
+                    bad_ax = axs[ai]
+                    break
+                }
+                ai = ai + 1
+            }
+            if bad_ax.len() > 0 {
+                self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                        lean_name = lnm,
+                        reason = "theorem depends on non-standard axiom `" ++ bad_ax ++ "`",
+                })
+                ti = ti + 1
+                continue
+            }
+            var scan = ThmScanInfo.empty()
+            discard thm_scan_expr(env.ks, decl.ty, cls, admitted_names, 0, scan)
+            if !scan.ok {
+                self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                        lean_name = lnm,
+                        reason = scan.reject_reason,
+                })
+                ti = ti + 1
+                continue
+            }
+            if scan.referenced_exec_fns.len() == 0 && !scan.mentions_nat_any {
+                ti = ti + 1
+                continue
+            }
+            if self.opts.numeric_mode == MachineInt && scan.mentions_nat_any {
+                self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                        lean_name = lnm,
+                        reason = "unbounded Nat theorem withheld under MachineInt numeric semantics",
+                })
+                ti = ti + 1
+                continue
+            }
+            if self.opts.numeric_mode == CheckedInt64NonNeg && scan.mentions_nat_grow {
+                self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                        lean_name = lnm,
+                        reason = "unbounded growing Nat arithmetic theorem requires ExactBigNat mode; CheckedInt64NonNeg is bounded to 64-bit Int",
+                })
+                ti = ti + 1
+                continue
+            }
+            self.try_lower_eligible_theorem(env.ks, didx, decl, lnm, axs, dsha, scan.referenced_exec_fns)
+            ti = ti + 1
+        }
+    }
+
+    /// Evaluates every kernel-verified theorem in `.tlpkg` against the admitted executable
+    /// definitions and numeric representation mode, populating `eligible_theorems` and
+    /// `withheld_theorems` (and attaching direct `ensures` onto matching `exec_fns`!).
+    pub pure fn attach_verified_theorems(
+        inout self,
+        inout env VerifiedPkgEnv,
+        cls ClassificationReport,
+        admitted_names List[Text],
+    ) {
+        self.attach_verified_theorems_inner(env, cls, admitted_names)
+    }
+
+    pure fn try_lower_eligible_theorem(
+        inout self,
+        inout ks KernelState,
+        didx Int,
+        decl DeclEntry,
+        lnm Text,
+        axs List[Text],
+        dsha Text,
+        ref_fns List[Text],
+    ) {
+        var binds List[ContractBind] = []
+        var lenv List[LocalBind] = []
+        var tparams List[Text] = []
+        var pnames List[Text] = []
+        var ptys List[Text] = []
+        var reqs List[Text] = []
+        var used_tp List[Text] = []
+        var used_vp List[Text] = []
+        var prop_bvars List[Bool] = []
+        var cur = decl.ty
+        var steps = 0
+        while ks.exprs.tag_code(cur) == TAG_FORALL && steps < 32 {
+            let dom = ExprId.from(ks.exprs.field_a(cur))
+            let raw_nm = ks.names.format(NameId.from(ks.exprs.field_c(cur)))
+            if ks.exprs.tag_code(dom) == TAG_SORT {
+                let is_p = ks.levels.is_zero(LevelId.from(ks.exprs.field_a(dom)))
+                if is_p {
+                    self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                            lean_name = lnm,
+                            reason = "polymorphic Prop quantifier not directly attachable as executable ensures",
+                    })
+                    return
+                }
+                let tp = lower_alloc_unique(exec_sanitize_type_name(raw_nm), used_tp)
+                tparams.push(tp)
+                let tid = self.mod_ir.types.mk_var(tp)
+                binds.push(ContractBind { kind = CBindType, name = tp, ty = tid })
+                lenv.push(LocalBind {
+                        kind = BindType, name = tp, ty = tid,
+                        rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+                })
+                prop_bvars.push(false)
+            } else if exec_expr_is_prop_type(ks, dom, prop_bvars, 0) {
+                match self.translate_contract_prop(ks, dom, binds, 0) {
+                    Some(req_e) => reqs.push(req_e)
+                    None => {
+                        self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                                lean_name = lnm,
+                                reason = "hypothesis proposition outside executable ensures fragment",
+                        })
+                        return
+                    }
+                }
+                let ety = self.mod_ir.types.mk_prim(ETyErased)
+                binds.push(ContractBind { kind = CBindErased, name = "_", ty = ety })
+                lenv.push(LocalBind {
+                        kind = BindErased, name = "_", ty = ety,
+                        rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+                })
+                prop_bvars.push(false)
+            } else {
+                let pty = match self.lower_type(ks, dom, lenv, 0) {
+                    Ok(t) => t
+                    Err(e) => {
+                        self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                                lean_name = lnm,
+                                reason = "unsupported parameter type in theorem: " ++ e.detail,
+                        })
+                        return
+                    }
+                }
+                let pn = lower_alloc_unique(exec_sanitize_fn_name(raw_nm), used_vp)
+                pnames.push(pn)
+                ptys.push(self.mod_ir.types.format_taut(pty, self.opts.numeric_mode, 0))
+                if self.mod_ir.types.node(pty).kind == ETyNat && self.opts.numeric_mode == CheckedInt64NonNeg {
+                    reqs.push(pn ++ " >= 0")
+                }
+                binds.push(ContractBind { kind = CBindVal, name = pn, ty = pty })
+                lenv.push(LocalBind {
+                        kind = BindVal, name = pn, ty = pty,
+                        rec_fn_name = "", rec_caps = [], rec_field = "", rec_extra = 0,
+                })
+                prop_bvars.push(false)
+            }
+            cur = ExprId.from(ks.exprs.field_b(cur))
+            steps = wrapping { steps + 1 }
+        }
+        let ens_expr = match self.translate_contract_prop(ks, cur, binds, 0) {
+            Some(s) => s
+            None => {
+                self.mod_ir.withheld_theorems.push(WithheldTheorem {
+                        lean_name = lnm,
+                        reason = "conclusion outside executable ensures fragment",
+                })
+                return
+            }
+        }
+        let target = if ref_fns.len() > 0 { ref_fns[0] } else { "Nat.sub" }
+        let thm_taut_nm = lower_alloc_unique("lean_thm_" ++ exec_sanitize_fn_name(lnm), self.used_names)
+        let (attach_on_fn, fn_ens_expr) = self.attach_theorem_on_target_fn(
+            lnm, target, ref_fns, tparams, pnames, reqs, ens_expr,
+        )
+        self.mod_ir.eligible_theorems.push(EligibleTheorem {
+                decl_idx = didx,
+                lean_name = lnm,
+                taut_name = thm_taut_nm,
+                target_decl = target,
+                axioms = axs,
+                decl_sha256 = dsha,
+                type_params = tparams,
+                param_names = pnames,
+                param_tys = ptys,
+                requires_list = reqs,
+                ensures_expr = ens_expr,
+                attach_on_fn,
+                fn_ensures_expr = fn_ens_expr,
+        })
+    }
+
+    pure fn attach_theorem_on_target_fn(
+        inout self,
+        lnm Text,
+        target Text,
+        ref_fns List[Text],
+        tparams List[Text],
+        pnames List[Text],
+        reqs List[Text],
+        ens_expr Text,
+    ) (Bool, Text) {
+        var attach_on_fn = false
+        var fn_ens_expr = ""
+        if ref_fns.len() == 1 {
+            var fi = 0
+            while fi < self.mod_ir.exec_fns.len() {
+                let ef = self.mod_ir.exec_fns[fi]
+                if ef.lean_name == target && ef.params.len() == pnames.len() && ef.type_params.len() == tparams.len() {
+                    let call_tb = text.TextBuilder.new()
+                    call_tb.push(ef.taut_name)
+                    call_tb.push("(")
+                    var pi = 0
+                    while pi < pnames.len() {
+                        if pi > 0 { call_tb.push(", ") }
+                        call_tb.push(pnames[pi])
+                        pi = wrapping { pi + 1 }
+                    }
+                    call_tb.push(")")
+                    let call_str = call_tb.finish()
+                    let exact_eq_prefix = call_str ++ " == "
+                    let nat_zero_eq = "LeanNat.eq(" ++ call_str ++ ", LeanNat.zero())"
+                    if ef.support == ExecPureTotal
+                        && params_names_match(pnames, ef.params)
+                        && reqs_subset_of(reqs, ef.requires_clauses)
+                    {
+                        if ens_expr == nat_zero_eq && self.mod_ir.types.node(ef.ret_ty).kind == ETyNat {
+                            attach_on_fn = true
+                            fn_ens_expr = "result.small == 0"
+                        } else if ens_expr.starts_with(exact_eq_prefix) && self.ret_is_smt_scalar(ef.ret_ty) {
+                            let rhs_part = ens_expr[exact_eq_prefix.len()..]
+                            if !rhs_part.contains(ef.taut_name ++ "(") {
+                                attach_on_fn = true
+                                fn_ens_expr = "result == " ++ rhs_part
+                            }
+                        }
+                    }
+                    var upd = ef
+                    if attach_on_fn {
+                        upd.ensures_clauses.push(fn_ens_expr)
+                    }
+                    upd.eligible_thms.push(lnm)
+                    self.mod_ir.exec_fns[fi] = upd
+                    break
+                }
+                fi = wrapping { fi + 1 }
+            }
+            return (attach_on_fn, fn_ens_expr)
+        }
+        if ref_fns.len() > 0 {
+            var fi = 0
+            while fi < self.mod_ir.exec_fns.len() {
+                if self.mod_ir.exec_fns[fi].lean_name == target {
+                    var upd = self.mod_ir.exec_fns[fi]
+                    upd.eligible_thms.push(lnm)
+                    self.mod_ir.exec_fns[fi] = upd
+                    break
+                }
+                fi = wrapping { fi + 1 }
+            }
+        }
+        (false, "")
+    }
+
+    pure fn ret_is_smt_scalar(self, tid ExecTypeId) Bool {
+        let k = self.mod_ir.types.node(tid).kind
+        if k.match(ETyBool | ETyUInt8 | ETyUInt16 | ETyUInt32 | ETyUInt64 | ETyInt64) { return true }
+        if k == ETyNat && self.opts.numeric_mode != ExactBigNat { return true }
+        if k == ETyInt && self.opts.numeric_mode != ExactBigNat { return true }
+        false
+    }
+}
+
+pure fn reqs_subset_of(need List[Text], have List[Text]) Bool {
+    var i = 0
+    while i < need.len() {
+        if !lower_find_text(have, need[i]) {
+            return false
+        }
+        i = wrapping { i + 1 }
+    }
+    true
+}
+
+pure fn params_names_match(src List[Text], dst List[ExecParam]) Bool {
+    if src.len() != dst.len() {
+        return false
+    }
+    var i = 0
+    while i < src.len() {
+        if src[i] != dst[i].name {
+            return false
+        }
+        i = wrapping { i + 1 }
+    }
+    true
+}

@@ -56,11 +56,20 @@ impl AstArena {
         let d1 = wrapping { depth + 1 }
         if nd.term.raw() > 0 && self.term_mentions_ident(nd.term, target, d1) { return true }
         if nd.term2.raw() > 0 && self.term_mentions_ident(nd.term2, target, d1) { return true }
+        for _, sc in nd.scruts {
+            if self.term_mentions_ident(sc, target, d1) { return true }
+        }
         for _, rr in nd.rw_rules {
             if self.term_mentions_ident(rr.term, target, d1) { return true }
         }
         for _, st in nd.sub_tacs {
             if self.tac_mentions_ident(st, target, d1) { return true }
+        }
+        for _, ma in nd.match_arms {
+            if self.tac_mentions_ident(ma.body, target, d1) { return true }
+        }
+        for _, ca in nd.case_alts {
+            if self.tac_mentions_ident(ca.body, target, d1) { return true }
         }
         false
     }
@@ -234,7 +243,18 @@ pure fn find_ctor_idx_for_pat(ks KernelState, ind_nm NameId, ctors List[NameId],
         PatAnonCtor => if ctors.len() == 1 { 0 } else { -1 }
         PatStrLit | PatNamedArg | PatResName | PatAs => -1
         PatIdent | PatCtor => {
-            let pnm = if pat.name.starts_with(".") { ind_str ++ pat.name } else { pat.name }
+            let pnm0 = if pat.name.starts_with("_root_.") {
+                pat.name[7..pat.name.len()]
+            } else {
+                pat.name
+            }
+            let pnm = if pnm0 == "Unit.unit" && ind_str == "PUnit" {
+                "PUnit.unit"
+            } else if pnm0.starts_with(".") {
+                ind_str ++ pnm0
+            } else {
+                pnm0
+            }
             if ind_nm == ks.wk.eq_ty && (pnm == "rfl" || pnm == "Eq.refl") && ctors.len() > 0 {
                 return 0
             }
@@ -243,6 +263,33 @@ pure fn find_ctor_idx_for_pat(ks KernelState, ind_nm NameId, ctors List[NameId],
                 if cs == pnm || cs == ind_str ++ "." ++ pnm { return ci }
                 // Match short suffix after last `.` (e.g. `zero` -> `MyNat.zero`, `true` -> `Bool.true`)
                 if cs.ends_with("." ++ pnm) { return ci }
+            }
+            if pnm == "HMul.hMul" && pat.sub_pats.len() == 2 {
+                // Match `instance : Mul T where mul := T.ctor` (`mul_match_pattern.lean`)
+                var di = wrapping { ks.env.decls.len() - 1 }
+                while di >= 0 {
+                    let d = ks.env.get_decl(di)
+                    if d.kind == DeclDef {
+                        let (th, ta) = ks.exprs.unwind_app(d.ty)
+                        let thnd = ks.exprs.node(th)
+                        if thnd.tag == Const && ks.names.format(NameId.from(thnd.a.as(Int))) == "Mul" && ta.len() == 1 {
+                            let (ah, _) = ks.exprs.unwind_app(ta[0])
+                            let ahnd = ks.exprs.node(ah)
+                            if ahnd.tag == Const && NameId.from(ahnd.a.as(Int)) == ind_nm {
+                                let (_, va) = ks.exprs.unwind_app(d.val)
+                                if va.len() >= 2 {
+                                    let (ch, _) = ks.exprs.unwind_app(va[wrapping { va.len() - 1 }])
+                                    let chnd = ks.exprs.node(ch)
+                                    if chnd.tag == Const {
+                                        let cnm = NameId.from(chnd.a.as(Int))
+                                        for ci, c in ctors { if c == cnm { return ci } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    di = wrapping { di - 1 }
+                }
             }
             if pat.kind == PatIdent { -2 } else { -1 }
         }
@@ -406,7 +453,7 @@ impl Elaborator {
         if pat.kind.match(PatWild | PatDotDot) { return true }
         if pat.kind != PatIdent { return false }
         if pat.name == "_" || pat.name.len() == 0 { return true }
-        if pat.name.starts_with(".") { return false }
+        if pat.name.starts_with(".") || pat.name == "Unit.unit" { return false }
         match ty_opt {
             Some(ty) => !self.pat_ident_is_ctor_for(pat, ty)
             None => match self.resolve_const_name(pat.name) {
@@ -786,15 +833,42 @@ impl Elaborator {
         }
         let ty_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(ty_name))
         let last_pat = arena.pat(last.pats[slot])
+        var succ_fallback Option[(Text, Int)] = None
         if !last_pat.kind.match(PatWild | PatIdent) || self.pat_ident_is_ctor_for(last_pat, ty_c) {
-            return Err(FrontError.new(
-                    FrontElabError,
-                    "non-exhaustive " ++ ty_name ++ " literal `match` (missing wildcard fallback arm)",
-                    last_pat.line,
-                    last_pat.col,
-            ))
+            if ty_name == "Nat" && last_pat.kind == PatSucc {
+                match self.unwrap_nat_succ_pat(arena, last.pats[slot], 0) {
+                    Some((vnm, off_k)) => if self.nat_lit_arms_cover_below(arena, alts, slot, off_k) {
+                        succ_fallback = Some((vnm, off_k))
+                    }
+                    None => {}
+                }
+            }
+            if succ_fallback.is_none() {
+                return Err(FrontError.new(
+                        FrontElabError,
+                        "non-exhaustive " ++ ty_name ++ " literal `match` (missing wildcard fallback arm)",
+                        last_pat.line,
+                        last_pat.col,
+                ))
+            }
         }
-        let (mut_e, mut_ty) = self.elab_lit_arm_rhs(arena, last, slot, scrut_e, ty_c, rest_fvs, rest_tys, expected, line, col)?
+        let (mut_e, mut_ty) = match succ_fallback {
+            Some((vnm, off_k)) => {
+                let nat_sub = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Nat.sub"))
+                let k_e = self.ks.exprs.mk_nat_val(BigNat.from_int(if off_k >= 0 { off_k } else { 0 }))
+                let sub_e = self.ks.exprs.mk_apps(nat_sub, [scrut_e, k_e])
+                var eff_arena = arena
+                let w_pat = eff_arena.add_pat(PatNode {
+                        kind = if vnm == "_" { PatWild } else { PatIdent },
+                        name = vnm, int_val = 0, sub_pats = [], line = last_pat.line, col = last_pat.col,
+                })
+                var new_pats = last.pats
+                new_pats[slot] = w_pat
+                let alt_s = MatchAlt { pats = new_pats, rhs = last.rhs }
+                self.elab_lit_arm_rhs(eff_arena, alt_s, slot, sub_e, ty_c, rest_fvs, rest_tys, expected, line, col)?
+            }
+            None => self.elab_lit_arm_rhs(arena, last, slot, scrut_e, ty_c, rest_fvs, rest_tys, expected, line, col)?
+        }
         var acc = mut_e
         let res_ty = self.mctx.instantiate_mvars(self.ks, mut_ty)
         let u = self.ensure_sort_u(res_ty)?
@@ -810,9 +884,40 @@ impl Elaborator {
                 return Err(FrontError.new(FrontElabError, "literal match pattern slot out of range", line, col))
             }
             let pat = arena.pat(alt.pats[slot])
+            // Check whether any extra column of `alt` has a refutable pattern (e.g. `| 100, 2 => 0 | _, 4 => 1`)
+            var has_refut_extra = false
+            var chk_ri = 0
+            for pi, pp in alt.pats {
+                if pi == slot { continue }
+                let pn = arena.pat(pp)
+                if pn.kind == PatWild {
+                    chk_ri = wrapping { chk_ri + 1 }
+                    continue
+                }
+                if pn.kind == PatIdent {
+                    let is_cc = if chk_ri < rest_tys.len() {
+                        self.pat_ident_is_ctor_for(pn, rest_tys[chk_ri])
+                    } else {
+                        !self.pat_is_simple_var_or_wild(pn, None)
+                    }
+                    if !is_cc {
+                        chk_ri = wrapping { chk_ri + 1 }
+                        continue
+                    }
+                }
+                has_refut_extra = true
+                break
+            }
             if pat.kind == PatWild || (pat.kind == PatIdent && !self.pat_ident_is_ctor_for(pat, ty_c)) {
-                let (br_w, _) = self.elab_lit_arm_rhs(arena, alt, slot, scrut_e, ty_c, rest_fvs, rest_tys, Some(res_ty), line, col)?
-                acc = br_w
+                if has_refut_extra && rest_fvs.len() > 0 {
+                    let (br_ex, _) = self.elab_lit_arm_extra_with_fallback(
+                        arena, alt, slot, scrut_e, ty_c, rest_fvs, rest_tys, acc, res_ty, line, col,
+                    )?
+                    acc = br_ex
+                } else {
+                    let (br_w, _) = self.elab_lit_arm_rhs(arena, alt, slot, scrut_e, ty_c, rest_fvs, rest_tys, Some(res_ty), line, col)?
+                    acc = br_w
+                }
                 i = wrapping { i - 1 }
                 continue
             }
@@ -837,15 +942,92 @@ impl Elaborator {
                     return Err(FrontError.new(FrontElabError, "expected non-negative literal pattern in " ++ ty_name ++ " `match`", pat.line, pat.col))
                 }
                 let nve = self.ks.exprs.mk_nat_val(BigNat.from_int(pat.int_val))
-                if ty_name == "Int" { self.ks.exprs.mk_app(ofnat_c, nve) } else { nve }
+                if ty_name == "Int" {
+                    self.ks.exprs.mk_app(ofnat_c, nve)
+                } else if ty_name.match("UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize") {
+                    let uof = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(ty_name ++ ".ofNat"))
+                    self.ks.exprs.mk_app(uof, nve)
+                } else if ty_name.match("Int8" | "Int16" | "Int32" | "Int64" | "ISize") {
+                    let sof = self.ks.exprs.mk_const0(self.ks.names.intern_dotted(ty_name ++ ".ofInt"))
+                    let iof = self.ks.exprs.mk_app(ofnat_c, nve)
+                    self.ks.exprs.mk_app(sof, iof)
+                } else {
+                    nve
+                }
             }
             let cond = self.ks.exprs.mk_apps(eq_c, [ty_c, scrut_e, ke])
             let inst = self.ks.exprs.mk_apps(dec_eq, [scrut_e, ke])
-            let (br_e, _) = self.elab_lit_arm_rhs(arena, alt, slot, scrut_e, ty_c, rest_fvs, rest_tys, Some(res_ty), line, col)?
+            let (br_e, _) = if has_refut_extra && rest_fvs.len() > 0 {
+                self.elab_lit_arm_extra_with_fallback(
+                    arena, alt, slot, scrut_e, ty_c, rest_fvs, rest_tys, acc, res_ty, line, col,
+                )?
+            } else {
+                self.elab_lit_arm_rhs(arena, alt, slot, scrut_e, ty_c, rest_fvs, rest_tys, Some(res_ty), line, col)?
+            }
             acc = self.ks.exprs.mk_apps(ite_c, [res_ty, cond, inst, br_e, acc])
             i = wrapping { i - 1 }
         }
         self.coerce_to_expected(acc, res_ty, expected, line, col)
+    }
+
+    /// Compiles a literal-match arm containing refutable extra-column patterns (`| 100, 2 => 0 | _, 4 => 1`)
+    /// into a nested multi-scrutinee `match` over `rest_fvs` falling back to `fallback_acc`.
+    pure fn elab_lit_arm_extra_with_fallback(
+        inout self,
+        arena0 AstArena,
+        alt MatchAlt,
+        slot Int,
+        scrut_e ExprId,
+        scrut_ty ExprId,
+        rest_fvs List[FVarId],
+        rest_tys List[ExprId],
+        fallback_acc ExprId,
+        res_ty ExprId,
+        line Int,
+        col Int,
+    ) Result[(ExprId, ExprId), FrontError] {
+        var eff_a = arena0
+        let saved = self.local_vars.len()
+        var pat_lets List[PatLetBind] = []
+        let pat = eff_a.pat(alt.pats[slot])
+        if pat.kind == PatIdent && pat.name != "_" && pat.name.len() > 0 && !self.pat_ident_is_ctor_for(pat, scrut_ty) {
+            let fv = self.push_local_let(pat.name, scrut_ty, scrut_e)
+            pat_lets.push(PatLetBind { fv, nm = self.ks.names.intern_dotted(pat.name), ty = scrut_ty, val = scrut_e })
+        }
+        let fb_nm = "__lit_fb_" ++ text.from_int(saved)
+        let fb_fv = self.push_local_let(fb_nm, res_ty, fallback_acc)
+        pat_lets.push(PatLetBind { fv = fb_fv, nm = self.ks.names.intern_dotted(fb_nm), ty = res_ty, val = fallback_acc })
+        var sc_tids List[TermId] = []
+        var sub_pats List[PatId] = []
+        var fb_pats List[PatId] = []
+        var ri = 0
+        for pi, pp in alt.pats {
+            if pi == slot { continue }
+            if ri >= rest_fvs.len() { break }
+            let snm = "__lit_sc_" ++ text.from_int(saved) ++ "_" ++ text.from_int(ri)
+            let rfve = self.ks.exprs.mk_fvar(rest_fvs[ri])
+            let sfv = self.push_local_let(snm, rest_tys[ri], rfve)
+            pat_lets.push(PatLetBind { fv = sfv, nm = self.ks.names.intern_dotted(snm), ty = rest_tys[ri], val = rfve })
+            var stn = AstArena.mk_term_base(TmIdent, line, col)
+            stn.text_val = snm
+            sc_tids.push(eff_a.add_term(stn))
+            sub_pats.push(pp)
+            fb_pats.push(eff_a.add_pat(PatNode { kind = PatWild, name = "_", int_val = 0, sub_pats = [], line, col }))
+            ri = wrapping { ri + 1 }
+        }
+        var fb_tm = AstArena.mk_term_base(TmIdent, line, col)
+        fb_tm.text_val = fb_nm
+        let fb_tid = eff_a.add_term(fb_tm)
+        let sub_alts = [
+            MatchAlt { pats = sub_pats, rhs = alt.rhs },
+            MatchAlt { pats = fb_pats, rhs = fb_tid },
+        ]
+        let res = self.elab_match_multi(eff_a, sc_tids, sub_alts, Some(res_ty), line, col)
+        self.pop_locals(saved)
+        match res {
+            Ok((e, ty)) => Ok((self.wrap_pat_lets(pat_lets, e), ty))
+            Err(fe) => Err(fe)
+        }
     }
 
     pure fn collect_dep_locals(
@@ -905,253 +1087,5 @@ impl Elaborator {
         col Int,
     ) Result[(ExprId, ExprId), FrontError] {
         self.elab_match_multi_rec(arena0, scruts, alts, expected, MatchRecCtx.none(), [], [], line, col)
-    }
-
-    pure fn elab_match_multi_rec(
-        inout self,
-        arena0 AstArena,
-        scruts List[TermId],
-        alts List[MatchAlt],
-        expected Option[ExprId],
-        rec_ctx MatchRecCtx,
-        extra_rest_fvs List[FVarId],
-        extra_rest_tys List[ExprId],
-        line Int,
-        col Int,
-    ) Result[(ExprId, ExprId), FrontError] {
-        var a2 = arena0
-        let (s0_e, s0_ty0) = self.elab_term(a2, scruts[0], None)?
-        let s0_ty = self.mctx.whnf_meta(self.ks, s0_ty0)
-        // Skip column 0 cleanly when every arm has a wildcard/variable pattern (works even on
-        // non-inductive types like `Type → Type` in `@fun | _, _, .a => ...`!)
-        var col0_all_irref = rec_ctx.fn_name.len() == 0 && scruts.len() > 1
-        if col0_all_irref {
-            for _, alt in alts {
-                if alt.pats.len() != scruts.len() {
-                    col0_all_irref = false
-                    break
-                }
-                let p0 = a2.pat(alt.pats[0])
-                if p0.kind == PatWild { continue }
-                if p0.kind == PatIdent && !self.pat_ident_is_ctor_for(p0, s0_ty) { continue }
-                col0_all_irref = false
-                break
-            }
-        }
-        if col0_all_irref {
-            var rest_sc List[TermId] = []
-            for si, st in scruts { if si > 0 { rest_sc.push(st) } }
-            var sub_alts List[MatchAlt] = []
-            for _, alt in alts {
-                let p0 = a2.pat(alt.pats[0])
-                var rhs_tm = alt.rhs
-                if p0.kind == PatIdent && p0.name != "_" && p0.name.len() > 0 {
-                    var ln = AstArena.mk_term_base(TmLet, line, col)
-                    ln.text_val = p0.name
-                    ln.b = scruts[0]
-                    ln.c = rhs_tm
-                    rhs_tm = a2.add_term(ln)
-                }
-                var tpats List[PatId] = []
-                for pi, tp in alt.pats { if pi > 0 { tpats.push(tp) } }
-                sub_alts.push(MatchAlt { pats = tpats, rhs = rhs_tm })
-            }
-            var sub_m = AstArena.mk_term_base(TmMatch, line, col)
-            sub_m.args = rest_sc
-            sub_m.match_alts = sub_alts
-            let sub_tid = a2.add_term(sub_m)
-            return self.elab_match(a2, sub_tid, expected)
-        }
-        let (sh, s0_args) = self.ks.exprs.unwind_app(s0_ty)
-        let shnd = self.ks.exprs.node(sh)
-        if shnd.tag != Const {
-            return Err(FrontError.new(FrontElabError, "multi-scrutinee `match` requires inductive scrutinee", line, col))
-        }
-        let ind_nm = NameId.from(shnd.a.as(Int))
-        let s0_us = self.ks.exprs.const_levels(sh)
-        let didx = self.ks.env.lookup_idx(ind_nm)
-        if didx < 0 || self.ks.env.get_decl(didx).kind != DeclInd {
-            return Err(FrontError.new(FrontElabError, "multi-scrutinee `match` scrutinee is not inductive", line, col))
-        }
-        let iinfo = self.ks.env.ind_infos[self.ks.env.get_decl(didx).aux_idx]
-        var s0_params List[ExprId] = []
-        var sp_i = 0
-        while sp_i < iinfo.num_params && sp_i < s0_args.len() {
-            s0_params.push(s0_args[sp_i])
-            sp_i = wrapping { sp_i + 1 }
-        }
-        var rest_scruts List[TermId] = []
-        for si, st in scruts { if si > 0 { rest_scruts.push(st) } }
-        if ind_nm == self.ks.wk.string_ty {
-            return self.elab_match_multi_str_lits(a2, s0_e, scruts[0], rest_scruts, alts, expected, line, col)
-        }
-        if ind_nm == self.ks.wk.nat {
-            var has_large_lit = false
-            for _, alt in alts {
-                if alt.pats.len() > 0 && a2.pat(alt.pats[0]).kind == PatNatLit && a2.pat(alt.pats[0]).int_val > 4 {
-                    has_large_lit = true; break
-                }
-            }
-            if has_large_lit {
-                return self.elab_match_multi_nat_lits(a2, s0_e, scruts[0], rest_scruts, alts, expected, line, col)
-            }
-        }
-        let wild_pid = a2.add_pat(PatNode { kind = PatWild, name = "_", int_val = 0, sub_pats = [], line, col })
-        var norm_p0s List[PatNode] = []
-        var norm_mcs List[Int] = []
-        for _, alt in alts {
-            if alt.pats.len() != scruts.len() {
-                return Err(FrontError.new(FrontElabError, "multi-scrutinee `match` arm arity mismatch", line, col))
-            }
-            var p0 = a2.pat(alt.pats[0])
-            var mc = find_ctor_idx_for_pat(self.ks, ind_nm, iinfo.ctors, p0)
-            if mc == -1 && ind_nm == self.ks.wk.nat && p0.kind == PatNatLit && p0.int_val > 0 {
-                let pred_p = a2.add_pat(PatNode {
-                        kind = PatNatLit, name = "", int_val = wrapping { p0.int_val - 1 }, sub_pats = [], line, col,
-                })
-                p0 = PatNode { kind = PatSucc, name = "Nat.succ", int_val = 0, sub_pats = [pred_p], line, col }
-                mc = find_ctor_idx_for_pat(self.ks, ind_nm, iinfo.ctors, p0)
-            }
-            if mc == -1 {
-                return Err(FrontError.new(FrontElabError, "unsupported pattern in multi-scrutinee `match`", p0.line, p0.col))
-            }
-            norm_p0s.push(p0)
-            norm_mcs.push(mc)
-        }
-        var outer_alts List[MatchAlt] = []
-        for ci, cnm in iinfo.ctors {
-            let cdecl = self.ks.env.get_decl(self.ks.env.lookup_idx(cnm))
-            let cinfo = self.ks.env.ctor_infos[cdecl.aux_idx]
-            let c_nf = cinfo.num_fields
-            var sub_pats List[PatId] = []
-            var canon_nms List[Text] = []
-            var fi = 0
-            while fi < c_nf {
-                let fnm = self.fresh_internal_name("ms")
-                canon_nms.push(fnm)
-                sub_pats.push(a2.add_pat(PatNode { kind = PatIdent, name = fnm, int_val = 0, sub_pats = [], line, col }))
-                fi = wrapping { fi + 1 }
-            }
-            let c_str = self.ks.names.format(cnm)
-            let outer_pat = if c_nf > 0 {
-                a2.add_pat(PatNode { kind = PatCtor, name = c_str, int_val = 0, sub_pats, line, col })
-            } else {
-                a2.add_pat(PatNode { kind = PatIdent, name = c_str, int_val = 0, sub_pats = [], line, col })
-            }
-            let c_ftys = self.ctor_field_types(cnm, s0_us, s0_params)
-            var has_nested = false
-            for ai, _ in alts {
-                if norm_mcs[ai] == ci && c_nf > 0 {
-                    for sfi, sp in norm_p0s[ai].sub_pats {
-                        let ft_opt = if sfi < c_ftys.len() { Some(c_ftys[sfi]) } else { None }
-                        if !self.pat_is_simple_var_or_wild(a2.pat(sp), ft_opt) {
-                            has_nested = true
-                            break
-                        }
-                    }
-                    if has_nested { break }
-                }
-            }
-            var inner_scruts List[TermId] = []
-            if has_nested {
-                for _, cnm_s in canon_nms {
-                    var vn = AstArena.mk_term_base(TmIdent, line, col)
-                    vn.text_val = cnm_s
-                    inner_scruts.push(a2.add_term(vn))
-                }
-            }
-            for _, st in rest_scruts { inner_scruts.push(st) }
-            var inner_alts List[MatchAlt] = []
-            for ai, alt in alts {
-                let p0 = norm_p0s[ai]
-                let mc = norm_mcs[ai]
-                if mc != ci && mc != -2 { continue }
-                var rhs_tm = alt.rhs
-                if !has_nested && mc == ci && c_nf > 0 {
-                    let orig_nms = self.pat_field_names(a2, p0, c_ftys, c_nf)
-                    var fk = wrapping { c_nf - 1 }
-                    while fk >= 0 {
-                        if orig_nms[fk] != "_" && orig_nms[fk] != canon_nms[fk] {
-                            var vn = AstArena.mk_term_base(TmIdent, line, col)
-                            vn.text_val = canon_nms[fk]
-                            let vtid = a2.add_term(vn)
-                            var ln = AstArena.mk_term_base(TmLet, line, col)
-                            ln.text_val = orig_nms[fk]
-                            ln.b = vtid
-                            ln.c = rhs_tm
-                            rhs_tm = a2.add_term(ln)
-                        }
-                        fk = wrapping { fk - 1 }
-                    }
-                } else if mc == -2 && p0.kind == PatIdent && p0.name != "_" {
-                    var ln = AstArena.mk_term_base(TmLet, line, col)
-                    ln.text_val = p0.name
-                    ln.b = scruts[0]
-                    ln.c = rhs_tm
-                    rhs_tm = a2.add_term(ln)
-                }
-                var tail_pats List[PatId] = []
-                if has_nested {
-                    var fk2 = 0
-                    while fk2 < c_nf {
-                        if mc == ci && fk2 < p0.sub_pats.len() {
-                            tail_pats.push(p0.sub_pats[fk2])
-                        } else {
-                            tail_pats.push(wild_pid)
-                        }
-                        fk2 = wrapping { fk2 + 1 }
-                    }
-                }
-                for pi, tp in alt.pats { if pi > 0 { tail_pats.push(tp) } }
-                inner_alts.push(MatchAlt { pats = tail_pats, rhs = rhs_tm })
-            }
-            if inner_alts.len() == 0 {
-                // Leave constructor `ci` omitted so `elab_match_on` attempts 0-axiom impossibility refutation
-                // (and fails closed with `non-exhaustive match` if the branch is reachable).
-                continue
-            }
-            var first_all_wild = true
-            for _, tp in inner_alts[0].pats {
-                if a2.pat(tp).kind != PatWild {
-                    first_all_wild = false
-                    break
-                }
-            }
-            let inner_tid = if first_all_wild {
-                inner_alts[0].rhs
-            } else {
-                var inner_m = AstArena.mk_term_base(TmMatch, line, col)
-                inner_m.args = inner_scruts
-                inner_m.match_alts = inner_alts
-                a2.add_term(inner_m)
-            }
-            outer_alts.push(MatchAlt { pats = [outer_pat], rhs = inner_tid })
-        }
-        if rec_ctx.fn_name.len() > 0 {
-            return self.elab_match_on(
-                a2,
-                s0_e,
-                s0_ty,
-                outer_alts,
-                expected,
-                rec_ctx,
-                extra_rest_fvs,
-                extra_rest_tys,
-                line,
-                col
-            )
-        }
-        var dep_rest_fvs List[FVarId] = []
-        var dep_rest_tys List[ExprId] = []
-        let s0_nd = self.ks.exprs.node(s0_e)
-        if s0_nd.tag == FVar {
-            let (df, dt) = self.collect_dep_locals(a2, outer_alts, FVarId.from(s0_nd.a.as(Int)))
-            dep_rest_fvs = df; dep_rest_tys = dt
-        }
-        let multi_rctx = MatchRecCtx {
-            fn_name = "", fixed_prefix = 0, fixed_prefix_fvs = [],
-            prefix_rest_count = dep_rest_fvs.len(), rec_arg_idx = 0, rec_slot = 0, idx_slots = [],
-        }
-        self.elab_match_on(a2, s0_e, s0_ty, outer_alts, expected, multi_rctx, dep_rest_fvs, dep_rest_tys, line, col)
     }
 }

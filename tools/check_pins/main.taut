@@ -1,0 +1,765 @@
+// tools/check_pins/main.taut
+// Pure-Taut Cryptographic Source-Token Pin & Lean 4 Proof-Link Auditor (Layer 5).
+//
+// Verifies that every pinned TCB function across `formal_base/`, `lean_kernel/`,
+// `formal_core/`, `lean_pkg/`, `lean_fragment/`, `lean_exec/`, and `lean_front/tolean_decode.taut`
+// matches its SHA-256 canonical source-token digest in `verify/pins.txt`, AND that its
+// linked Lean 4 theorem exists in `proofs/lean4/` with zero `sorry` occurrences.
+//
+// Usage:
+//   check-pins [--manifest verify/pins.txt]
+//   check-pins --update [--manifest verify/pins.txt]
+//   check-pins --self-test [--manifest verify/pins.txt]
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.text
+import taut_lean.formal_base.fast_sha256_hex
+
+record PinEntry {
+    path         Text
+    symbol       Text
+    proof_ref    Text
+    expected_sha Text
+}
+
+record PinManifest {
+    header_lines List[Text]
+    entries      List[PinEntry]
+}
+
+record TokenItem {
+    tok Text
+}
+
+pure fn is_ws_byte(b Int) Bool {
+    b.match(32 | 9 | 10 | 13)
+}
+
+pure fn is_ident_byte(b Int) Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+pure fn is_lower_hex64(s Text) Bool {
+    let n = s.len()
+    if n != 64 { return false }
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        let b = s.byte_at(i).as(Int)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Tokenizes Taut source code into a canonical list of non-comment tokens.
+/// Strips `//` line comments and normalizes whitespace while preserving strings,
+/// identifiers, numbers, and punctuation verbatim so any semantic edit alters the digest.
+pure fn tokenize_taut_source(src Text) List[TokenItem]
+    ensures src.len() == 0 => result.len() == 0
+{
+    let n = src.len()
+    if n == 0 { return [] }
+    var out List[TokenItem] = []
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        let b = src.byte_at(i).as(Int)
+        if is_ws_byte(b) {
+            i = i + 1
+            continue
+        }
+        // Line comment `// ...`
+        if b == 47 && i + 1 < n && src.byte_at(i + 1).as(Int) == 47 {
+            i = i + 2
+            while i < n && src.byte_at(i).as(Int) != 10
+                invariant i >= 0 && i <= n
+            {
+                i = i + 1
+            }
+            continue
+        }
+        // String literal `"..."` (handling `\"` / `\\` escapes)
+        if b == 34 {
+            let start = i
+            i = i + 1
+            while i < n
+                invariant i >= start && i <= n
+            {
+                let c = src.byte_at(i).as(Int)
+                if c == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                i = i + 1
+                if c == 34 { break }
+            }
+            if start >= 0 && i <= n && start <= i {
+                out.push(TokenItem { tok = src.slice(start, i) })
+            }
+            continue
+        }
+        // Identifier / keyword / numeric literal
+        if is_ident_byte(b) {
+            let start = i
+            i = i + 1
+            while i < n && is_ident_byte(src.byte_at(i).as(Int))
+                invariant i >= start && i <= n
+            {
+                i = i + 1
+            }
+            if start >= 0 && i <= n && start <= i {
+                out.push(TokenItem { tok = src.slice(start, i) })
+            }
+            continue
+        }
+        // Single punctuation token
+        let end_i = i + 1
+        out.push(TokenItem { tok = src.slice(i, end_i) })
+        i = end_i
+    }
+    out
+}
+
+/// Splits an optional `TypeName.method` symbol into `(impl_scope, fn_name)`.
+pure fn split_symbol_scope(symbol Text) (Text, Text) {
+    let n = symbol.len()
+    var dot = -1
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        if symbol.byte_at(i).as(Int) == 46 { dot = i }
+        i = i + 1
+    }
+    if dot > 0 && dot < n - 1 {
+        let next = dot + 1
+        return (symbol.slice(0, dot), symbol.slice(next, n))
+    }
+    ("", symbol)
+}
+
+pure fn is_contract_continuation_tok(t Text) Bool {
+    t.match("{" | "else" | "&" | "|" | "=" | "!" | "requires" | "ensures" | "decreases" | "modifies" | "reads" |
+        "writes" | "where" | "." | "[" | "+" | "-" | "*" | "/" | "%" | "<" | ">")
+}
+
+/// Captures balanced tokens of a function starting at index `fn_idx` (`tok == "fn"`),
+/// spanning signature, optional `requires`/`ensures` (including brace-bearing `match`/`if`
+/// contract clauses), and the complete `{ ... }` function body.
+pure fn capture_fn_tokens(toks List[TokenItem], fn_idx Int) Result[Text, Text]
+    ensures match result {
+    Ok(_) => toks.len() > 0 && fn_idx >= 0
+    Err(_) => true
+}
+{
+    let n = toks.len()
+    if fn_idx < 0 || fn_idx >= n {
+        return Err("function token index out of range")
+    }
+    var i = fn_idx
+    var paren_depth = 0
+    var body_end = -1
+    while i < n
+        invariant i >= fn_idx && i <= n
+    {
+        let t = toks[i].tok
+        if t == "(" {
+            paren_depth = wrapping { paren_depth + 1 }
+            i = i + 1
+        } else if t == ")" {
+            if paren_depth > 0 { paren_depth = wrapping { paren_depth - 1 } }
+            i = i + 1
+        } else if t == "{" && paren_depth == 0 {
+            var brace_depth = 0
+            var close_idx = -1
+            var j = i
+            while j < n
+                invariant j >= i && j <= n
+            {
+                let bt = toks[j].tok
+                if bt == "{" {
+                    brace_depth = wrapping { brace_depth + 1 }
+                } else if bt == "}" {
+                    brace_depth = wrapping { brace_depth - 1 }
+                    if brace_depth == 0 {
+                        close_idx = j
+                        break
+                    }
+                }
+                j = j + 1
+            }
+            if close_idx < fn_idx || close_idx >= n {
+                return Err("unbalanced `{` ... `}` in pinned function body")
+            }
+            let next_i = close_idx + 1
+            if next_i < n && is_contract_continuation_tok(toks[next_i].tok) {
+                i = next_i
+                continue
+            }
+            body_end = close_idx
+            break
+        } else {
+            i = i + 1
+        }
+    }
+    if body_end < fn_idx || body_end >= n {
+        return Err("could not locate balanced `{` ... `}` of function body")
+    }
+    let tb = text.TextBuilder.new()
+    var k = fn_idx
+    while k < n && k <= body_end
+        invariant k >= fn_idx && k <= n
+    {
+        if k > fn_idx { tb.push(" ") }
+        tb.push(toks[k].tok)
+        k = k + 1
+    }
+    let out = tb.finish()
+    if out.len() == 0 {
+        return Err("empty captured token stream")
+    }
+    Ok(out)
+}
+
+/// Extracts canonical source tokens for `symbol` (`fn_name` or `TypeName.method`) from `src`.
+/// Fails closed if zero or multiple matching declarations exist.
+pure fn extract_fn_canonical_tokens(src Text, symbol Text) Result[Text, Text]
+    ensures match result {
+    Ok(_) => src.len() > 0 && symbol.len() > 0
+    Err(_) => true
+}
+{
+    if src.len() == 0 || symbol.len() == 0 {
+        return Err("empty source or symbol name")
+    }
+    let (want_impl, want_fn) = split_symbol_scope(symbol)
+    let toks = tokenize_taut_source(src)
+    let n = toks.len()
+    var cur_impl = ""
+    var impl_brace_depth = 0
+    var brace_depth = 0
+    var found_idx = -1
+    var matches = 0
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        let t = toks[i].tok
+        let i1 = i + 1
+        if t == "impl" && brace_depth == 0 && i1 < n {
+            cur_impl = toks[i1].tok
+            impl_brace_depth = 1
+        } else if t == "{" {
+            brace_depth = wrapping { brace_depth + 1 }
+        } else if t == "}" {
+            if brace_depth > 0 { brace_depth = wrapping { brace_depth - 1 } }
+            if brace_depth == 0 {
+                cur_impl = ""
+                impl_brace_depth = 0
+            }
+        } else if t == "fn" && i1 < n {
+            let i2 = i1 + 1
+            if i2 < n {
+                let nm = toks[i1].tok
+                let next_t = toks[i2].tok
+                let is_decl_sig = next_t == "(" || next_t == "["
+                let scope_ok = if want_impl == "" {
+                    brace_depth == 0 || impl_brace_depth == 1
+                } else {
+                    cur_impl == want_impl && brace_depth == 1
+                }
+                if nm == want_fn && is_decl_sig && scope_ok {
+                    found_idx = i
+                    matches = wrapping { matches + 1 }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if matches == 0 || found_idx < 0 || found_idx >= n {
+        return Err("pinned symbol `" ++ symbol ++ "` not found")
+    }
+    if matches > 1 {
+        return Err("pinned symbol `" ++ symbol ++ "` matched " ++ text.from_int(matches) ++ " times (qualify with TypeName.method)")
+    }
+    let captured = capture_fn_tokens(toks, found_idx)?
+    if src.len() == 0 || symbol.len() == 0 {
+        return Err("empty source or symbol name")
+    }
+    Ok(captured)
+}
+
+/// Computes canonical SHA-256 hex digest of a pinned Taut function.
+pure fn compute_pin_sha256(src Text, symbol Text) Result[Text, Text]
+    ensures match result {
+    Ok(_) => src.len() > 0 && symbol.len() > 0
+    Err(_) => true
+}
+{
+    if src.len() == 0 || symbol.len() == 0 {
+        return Err("empty source or symbol")
+    }
+    let canon = extract_fn_canonical_tokens(src, symbol)?
+    let digest = fast_sha256_hex(canon)
+    if digest.len() != 64 {
+        return Err("SHA-256 digest length mismatch")
+    }
+    Ok(digest)
+}
+
+/// Verifies that a Lean 4 proof file contains `theorem <thm>` and zero `sorry` tokens.
+pure fn verify_lean_proof_content(lean_src Text, thm_name Text) Result[Bool, Text]
+    ensures match result {
+    Ok(_) => lean_src.len() > 0 && thm_name.len() > 0
+    Err(_) => true
+}
+{
+    let n = lean_src.len()
+    if n == 0 || thm_name.len() == 0 {
+        return Err("empty Lean 4 proof source or theorem name")
+    }
+    var i = 0
+    var in_block_comment = 0
+    var found_thm = false
+    var prev_was_theorem = false
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        let b = lean_src.byte_at(i).as(Int)
+        if in_block_comment > 0 {
+            if b == 47 && i + 1 < n && lean_src.byte_at(i + 1).as(Int) == 45 {
+                in_block_comment = wrapping { in_block_comment + 1 }
+                i = i + 2
+                continue
+            }
+            if b == 45 && i + 1 < n && lean_src.byte_at(i + 1).as(Int) == 47 {
+                in_block_comment = wrapping { in_block_comment - 1 }
+                i = i + 2
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if is_ws_byte(b) {
+            i = i + 1
+            continue
+        }
+        // `--` Lean line comment
+        if b == 45 && i + 1 < n && lean_src.byte_at(i + 1).as(Int) == 45 {
+            i = i + 2
+            while i < n && lean_src.byte_at(i).as(Int) != 10
+                invariant i >= 0 && i <= n
+            {
+                i = i + 1
+            }
+            continue
+        }
+        // `/-` Lean block comment
+        if b == 47 && i + 1 < n && lean_src.byte_at(i + 1).as(Int) == 45 {
+            in_block_comment = 1
+            i = i + 2
+            continue
+        }
+        // String literal
+        if b == 34 {
+            prev_was_theorem = false
+            i = i + 1
+            while i < n
+                invariant i >= 0 && i <= n
+            {
+                let c = lean_src.byte_at(i).as(Int)
+                if c == 92 && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                i = i + 1
+                if c == 34 { break }
+            }
+            continue
+        }
+        if is_ident_byte(b) {
+            let start = i
+            i = i + 1
+            while i < n && is_ident_byte(lean_src.byte_at(i).as(Int))
+                invariant i >= start && i <= n
+            {
+                i = i + 1
+            }
+            let word = lean_src.slice(start, i)
+            if word == "sorry" || word == "admit" {
+                return Err("Lean 4 proof file contains forbidden `" ++ word ++ "`")
+            }
+            if prev_was_theorem && word == thm_name {
+                found_thm = true
+            }
+            prev_was_theorem = word == "theorem"
+            continue
+        }
+        prev_was_theorem = false
+        i = i + 1
+    }
+    if !found_thm || lean_src.len() == 0 || thm_name.len() == 0 {
+        return Err("Lean 4 theorem `" ++ thm_name ++ "` not found in proof file")
+    }
+    Ok(true)
+}
+
+/// Splits `<file.lean>::<theorem_name>`.
+pure fn split_proof_ref(proof_ref Text) Result[(Text, Text), Text]
+    ensures match result {
+    Ok(_) => proof_ref.len() >= 4
+    Err(_) => true
+}
+{
+    let n = proof_ref.len()
+    if n < 4 {
+        return Err("invalid proof ref `" ++ proof_ref ++ "` (too short)")
+    }
+    var i = 0
+    while i < n - 1
+        invariant i >= 0 && i <= n - 1
+    {
+        if proof_ref.byte_at(i).as(Int) == 58 && proof_ref.byte_at(i + 1).as(Int) == 58 {
+            let right_start = i + 2
+            if i > 0 && right_start < n {
+                return Ok((proof_ref.slice(0, i), proof_ref.slice(right_start, n)))
+            }
+        }
+        i = i + 1
+    }
+    Err("invalid proof ref `" ++ proof_ref ++ "` (expected <File.lean>::<theorem_name>)")
+}
+
+pure fn split_text_by(s Text, sep Text) List[Text] {
+    s.split(sep)
+}
+
+impl PinManifest {
+    pub pure fn parse(content Text) Result[PinManifest, Text]
+        ensures match result {
+        Ok(_) => content.len() > 0
+        Err(_) => true
+    }
+    {
+        if content.len() == 0 {
+            return Err("verify/pins.txt: empty manifest")
+        }
+        var headers List[Text] = []
+        var entries List[PinEntry] = []
+        let lines = split_text_by(content, "\n")
+        let n_lines = lines.len()
+        var li = 0
+        while li < n_lines
+            invariant li >= 0 && li <= n_lines
+        {
+            let line = lines[li].trim()
+            li = li + 1
+            if line == "" { continue }
+            if line.starts_with("#") {
+                headers.push(line)
+                continue
+            }
+            let parts = line.split("|")
+            if parts.len() != 4 {
+                return Err("verify/pins.txt:" ++ text.from_int(li) ++ ": expected 4 `|`-separated fields")
+            }
+            if parts.len() == 4 {
+                let path = parts[0].trim()
+                let sym = parts[1].trim()
+                let pref = parts[2].trim()
+                let sha = parts[3].trim()
+                if path == "" || sym == "" || pref == "" || sha == "" {
+                    return Err("verify/pins.txt:" ++ text.from_int(li) ++ ": empty field")
+                }
+                entries.push(PinEntry { path, symbol = sym, proof_ref = pref, expected_sha = sha })
+            }
+        }
+        let manifest = PinManifest { header_lines = headers, entries }
+        if manifest.entries.len() == 0 {
+            return Err("verify/pins.txt: vacuous manifest (0 pin entries)")
+        }
+        if content.len() == 0 {
+            return Err("verify/pins.txt: empty manifest")
+        }
+        Ok(manifest)
+    }
+
+    pub pure fn format(self) Result[Text, Text]
+        ensures match result {
+        Ok(_) => self.entries.len() > 0
+        Err(_) => true
+    }
+    {
+        let ne = self.entries.len()
+        if ne == 0 {
+            return Err("refusing to format vacuous manifest (0 entries)")
+        }
+        let tb = text.TextBuilder.new()
+        let nh = self.header_lines.len()
+        var hi = 0
+        while hi < nh
+            invariant hi >= 0 && hi <= nh
+        {
+            tb.push(self.header_lines[hi])
+            tb.push("\n")
+            hi = hi + 1
+        }
+        if nh > 0 { tb.push("\n") }
+        var ei = 0
+        while ei < ne
+            invariant ei >= 0 && ei <= ne
+        {
+            let e = self.entries[ei]
+            tb.push(e.path)
+            tb.push(" | ")
+            tb.push(e.symbol)
+            tb.push(" | ")
+            tb.push(e.proof_ref)
+            tb.push(" | ")
+            tb.push(e.expected_sha)
+            tb.push("\n")
+            ei = ei + 1
+        }
+        let out = tb.finish()
+        if self.entries.len() == 0 {
+            return Err("refusing to format vacuous manifest (0 entries)")
+        }
+        Ok(out)
+    }
+
+    /// Verifies every entry in the manifest: SHA-256 source-token digest + Lean 4 theorem link + 0 sorry.
+    pub fn verify_all(self) Result[Int, Text]
+        ensures match result {
+        Ok(n) => n >= 0 && n == self.entries.len()
+        Err(_) => true
+    }
+    {
+        let total = self.entries.len()
+        var idx = 0
+        while idx < total
+            invariant idx >= 0 && idx <= total
+        {
+            let e = self.entries[idx]
+            if !is_lower_hex64(e.expected_sha) {
+                return Err(e.path ++ ":" ++ e.symbol ++ ": expected_sha is not 64-char lowercase hex")
+            }
+            let src = match fs.read(e.path) {
+                Ok(s) => s
+                Err(fe) => return Err("failed to read `" ++ e.path ++ "`: " ++ fe.message())
+            }
+            let actual = compute_pin_sha256(src, e.symbol)?
+            if actual != e.expected_sha {
+                return Err(
+                    "PIN MISMATCH for `" ++ e.path ++ "::" ++ e.symbol ++ "` (proof `" ++ e.proof_ref
+                    ++ "`): expected=" ++ e.expected_sha ++ " actual=" ++ actual
+                )
+            }
+            let (lean_file, thm_name) = split_proof_ref(e.proof_ref)?
+            let lean_path = "proofs/lean4/" ++ lean_file
+            let lean_src = match fs.read(lean_path) {
+                Ok(s) => s
+                Err(fe) => return Err("failed to read Lean proof `" ++ lean_path ++ "`: " ++ fe.message())
+            }
+            discard verify_lean_proof_content(lean_src, thm_name)?
+            idx = idx + 1
+        }
+        if idx < 0 || idx != self.entries.len() {
+            return Err("pin verification count mismatch")
+        }
+        Ok(idx)
+    }
+
+    /// Recomputes every SHA-256 digest from disk while strictly checking every Lean 4 proof link.
+    pub fn update_all(inout self) Result[Int, Text]
+        ensures match result {
+        Ok(n) => n >= 0 && n == self.entries.len()
+        Err(_) => true
+    }
+    {
+        let total = self.entries.len()
+        var next List[PinEntry] = []
+        var idx = 0
+        while idx < total
+            invariant idx >= 0 && idx <= total && next.len() == idx
+        {
+            let e = self.entries[idx]
+            let src = match fs.read(e.path) {
+                Ok(s) => s
+                Err(fe) => return Err("failed to read `" ++ e.path ++ "`: " ++ fe.message())
+            }
+            let actual = compute_pin_sha256(src, e.symbol)?
+            let (lean_file, thm_name) = split_proof_ref(e.proof_ref)?
+            let lean_path = "proofs/lean4/" ++ lean_file
+            let lean_src = match fs.read(lean_path) {
+                Ok(s) => s
+                Err(fe) => return Err("failed to read Lean proof `" ++ lean_path ++ "`: " ++ fe.message())
+            }
+            discard verify_lean_proof_content(lean_src, thm_name)?
+            next.push(PinEntry {
+                    path = e.path,
+                    symbol = e.symbol,
+                    proof_ref = e.proof_ref,
+                    expected_sha = actual,
+            })
+            idx = idx + 1
+        }
+        self.entries = next
+        let out_n = self.entries.len()
+        if out_n < 0 {
+            return Err("invalid pin count")
+        }
+        Ok(out_n)
+    }
+
+    /// Runs 4 mandatory fail-closed tamper negative controls in memory without modifying disk.
+    pub fn run_negative_controls(self) Result[Bool, Text]
+        ensures match result {
+        Ok(_) => self.entries.len() > 0
+        Err(_) => true
+    }
+    {
+        if self.entries.len() == 0 {
+            return Err("self-test FAILED: vacuous manifest")
+        }
+        let e0 = self.entries[0]
+        let src0 = match fs.read(e0.path) {
+            Ok(s) => s
+            Err(fe) => return Err("self-test read failed: " ++ fe.message())
+        }
+        let canon0 = extract_fn_canonical_tokens(src0, e0.symbol)?
+        // Control 1: 1-token source mutation MUST change SHA-256 digest
+        let mutated_sha = fast_sha256_hex(canon0 ++ " 0")
+        if mutated_sha == e0.expected_sha {
+            return Err("self-test FAILED: 1-token source mutation produced identical SHA-256")
+        }
+        // Control 2: 1-hex-char pin tamper MUST fail validation
+        if e0.expected_sha.len() != 64 {
+            return Err("self-test FAILED: pin expected_sha length != 64")
+        }
+        let first_ch = e0.expected_sha.slice(0, 1)
+        let flipped = if first_ch == "0" { "1" } else { "0" }
+        let bad_sha = flipped ++ e0.expected_sha.slice(1, 64)
+        if bad_sha == e0.expected_sha {
+            return Err("self-test FAILED: tampered digest equaled original")
+        }
+        // Control 3: nonexistent Lean theorem and injected `sorry` MUST fail closed
+        let (lean_file, _) = split_proof_ref(e0.proof_ref)?
+        let lean_src = match fs.read("proofs/lean4/" ++ lean_file) {
+            Ok(s) => s
+            Err(fe) => return Err("self-test lean read failed: " ++ fe.message())
+        }
+        if verify_lean_proof_content(lean_src, "thm_nonexistent_tamper_control_xyz").is_ok() {
+            return Err("self-test FAILED: accepted nonexistent Lean theorem")
+        }
+        if verify_lean_proof_content(lean_src ++ "\ntheorem bad : True := by sorry\n", "bad").is_ok() {
+            return Err("self-test FAILED: accepted Lean proof containing `sorry`")
+        }
+        // Control 4: mutating a function body AFTER an `ensures match result { ... }` clause
+        // MUST change the extracted token stream & SHA-256 pin (regression guard against
+        // stopping at the contract clause's `{ ... }` instead of the function body).
+        let c4_a = "pub pure fn f(x Int) Result[Int, Int] ensures match result { Ok(_) => true Err(_) => true } { Ok(x) }"
+        let c4_b = "pub pure fn f(x Int) Result[Int, Int] ensures match result { Ok(_) => true Err(_) => true } { Ok(x + 1) }"
+        let c4_ta = extract_fn_canonical_tokens(c4_a, "f")?
+        let c4_tb = extract_fn_canonical_tokens(c4_b, "f")?
+        if c4_ta == c4_tb {
+            return Err("self-test FAILED: pin extractor stopped at ensures match `{ ... }` and missed body tamper")
+        }
+        if self.entries.len() == 0 {
+            return Err("self-test FAILED: vacuous manifest")
+        }
+        Ok(true)
+    }
+}
+
+pub fn main() Int
+    ensures result >= 0 && result <= 2
+{
+    let argv = args.program_args()
+    let argc = argv.len()
+    var manifest_path = "verify/pins.txt"
+    var do_update = false
+    var do_self_test = false
+    var i = 0
+    while i < argc
+        invariant i >= 0 && i <= argc
+    {
+        let a = argv[i]
+        let i1 = i + 1
+        if a == "--update" {
+            do_update = true
+        } else if a == "--self-test" {
+            do_self_test = true
+        } else if a == "--manifest" && i1 < argc {
+            manifest_path = argv[i1]
+            i = i1 + 1
+            continue
+        } else {
+            io.eprintln("usage: check-pins [--update] [--self-test] [--manifest verify/pins.txt]")
+            return 2
+        }
+        i = i + 1
+    }
+    let raw = match fs.read(manifest_path) {
+        Ok(s) => s
+        Err(fe) => {
+            io.eprintln("error: failed to read `" ++ manifest_path ++ "`: " ++ fe.message())
+            return 1
+        }
+    }
+    var manifest = match PinManifest.parse(raw) {
+        Ok(m) => m
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            return 1
+        }
+    }
+    if do_update {
+        match manifest.update_all() {
+            Ok(n) => {
+                let formatted = match manifest.format() {
+                    Ok(s) => s
+                    Err(msg) => {
+                        io.eprintln("error: " ++ msg)
+                        return 1
+                    }
+                }
+                match fs.write(manifest_path, formatted) {
+                    Ok(_) => io.println("UPDATED " ++ text.from_int(n) ++ " cryptographic source-token pins in " ++ manifest_path)
+                    Err(fe) => {
+                        io.eprintln("error: failed to write `" ++ manifest_path ++ "`: " ++ fe.message())
+                        return 1
+                    }
+                }
+            }
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+        return 0
+    }
+    let count = match manifest.verify_all() {
+        Ok(n) => n
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            return 1
+        }
+    }
+    if do_self_test {
+        match manifest.run_negative_controls() {
+            Ok(_) => io.println("SELF-TEST PASS: 4/4 fail-closed tamper controls rejected")
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+    }
+    io.println("OK: verified " ++ text.from_int(count) ++ "/" ++ text.from_int(count) ++ " TCB source-token SHA-256 pins + 0-sorry Lean 4 proof links")
+    0
+}

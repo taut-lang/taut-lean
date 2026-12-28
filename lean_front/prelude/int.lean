@@ -534,7 +534,7 @@ theorem Nat.zero_div (b : Nat) : Nat.div 0 b = 0 := by
 
 theorem Nat.zero_mod (b : Nat) : Nat.mod 0 b = 0 := by
   dsimp only [Nat.mod]
-  rw [Nat.zero_div, Nat.mul_zero]; try rfl
+  rw [Nat.zero_div, Nat.mul_zero, Nat.sub_zero]
 
 theorem Nat.mod_zero (a : Nat) : Nat.mod a 0 = a := by
   dsimp only [Nat.mod]
@@ -810,7 +810,7 @@ theorem Int.neg_tdiv (a b : Int) : Int.tdiv (Int.neg a) b = Int.neg (Int.tdiv a 
 theorem Nat.lt_trans {n m k : Nat} (h1 : Nat.lt n m) (h2 : Nat.lt m k) : Nat.lt n k :=
   Nat.le_trans (Nat.le_step h1) h2
 
-theorem List.append_assoc {α : Type} (l₁ l₂ l₃ : List α) :
+theorem List.append_assoc {α : Type u} (l₁ l₂ l₃ : List α) :
     List.append (List.append l₁ l₂) l₃ = List.append l₁ (List.append l₂ l₃) := by
   induction l₁ with
   | nil => rfl
@@ -1236,10 +1236,10 @@ theorem List.length_drop {α : Type} {i : Nat} {l : List α} :
       dsimp only [List.drop, List.length]
       exact Eq.trans (ih (l := tl)) (Eq.symm (Nat.sub_succ_succ tl.length k))
 
-theorem List.getElem?_cons_zero {α : Type} {a : α} {l : List α} :
+theorem List.getElem?_cons_zero {α : Type u} {a : α} {l : List α} :
     List.getElem? (List.cons a l) 0 = Option.some a := rfl
 
-theorem List.getElem?_cons_succ {α : Type} {a : α} {l : List α} {n : Nat} :
+theorem List.getElem?_cons_succ {α : Type u} {a : α} {l : List α} {n : Nat} :
     List.getElem? (List.cons a l) (Nat.succ n) = List.getElem? l n := rfl
 
 theorem List.getElem_drop {α : Type} {xs : List α} {i j : Nat}
@@ -1923,3 +1923,18 @@ theorem Nat.sub_lt {n k : Nat} (h₁ : Nat.lt 0 n) (h₂ : Nat.lt 0 k) : Nat.lt 
 theorem Fin.zero_eta {n : Nat} : (Fin.mk 0 (Nat.zero_lt_succ n) : Fin (Nat.succ n)) = (0 : Fin (Nat.succ n)) := by
   apply Fin.ext
   exact Eq.symm Fin.val_zero
+
+theorem List.any_nil {α : Type} {p : α → Bool} : List.any ([] : List α) p = false := rfl
+
+theorem List.any_cons {α : Type} {p : α → Bool} {a : α} {l : List α} :
+    List.any (a :: l) p = (p a || List.any l p) := rfl
+
+theorem List.all_nil {α : Type} {p : α → Bool} : List.all ([] : List α) p = true := rfl
+
+theorem List.filter_append {α : Type} {p : α → Bool} {l₁ l₂ : List α} :
+    List.filter p (l₁ ++ l₂) = List.filter p l₁ ++ List.filter p l₂ := by
+  induction l₁ with
+  | nil => rfl
+  | cons a tl ih =>
+    rw [List.cons_append, List.filter_cons, List.filter_cons]
+    cases p a <;> simp [ih]

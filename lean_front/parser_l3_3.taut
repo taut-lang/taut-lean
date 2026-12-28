@@ -113,10 +113,10 @@ impl Parser {
                 }
                 break
             }
-            if self.cur().kind == TokHash {
+            if self.cur().kind == TokHash || (self.cur().kind == TokIdent && self.cur().text.starts_with("#")) {
                 // `grind [#hash]` anchor reference — skip hash token & identifier cleanly
-                discard self.bump()
-                if self.cur().kind.match(TokIdent | TokNatLit) { discard self.bump() }
+                let was_hash = self.bump().kind == TokHash
+                if was_hash && self.cur().kind.match(TokIdent | TokNatLit) { discard self.bump() }
                 discard self.eat(TokComma)
                 continue
             }
@@ -133,7 +133,7 @@ impl Parser {
         Ok(true)
     }
 
-    pure fn parse_grind_interactive_step(inout self, block_col Int) Result[TacId, FrontError] {
+    pure fn parse_grind_interactive_atom(inout self, block_col Int) Result[TacId, FrontError] {
         let t = self.cur()
         if t.kind == TokIdent && t.text.match("finish" | "finish?") {
             discard self.bump()
@@ -167,12 +167,44 @@ impl Parser {
             }
             return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSkip, t.line, t.col)))
         }
-        if t.kind == TokIdent && t.text == "cases" && self.peek_at(1).kind == TokHash {
-            discard self.bump(); discard self.bump()
-            if self.cur().kind.match(TokIdent | TokNatLit) { discard self.bump() }
+        if t.kind == TokIdent && t.text == "cases"
+            && (self.peek_at(1).kind == TokHash || (self.peek_at(1).kind == TokIdent && self.peek_at(1).text.starts_with("#")))
+        {
+            discard self.bump()
+            let was_h = self.bump().kind == TokHash
+            if was_h && self.cur().kind.match(TokIdent | TokNatLit) { discard self.bump() }
             return Ok(self.arena.add_tac(AstArena.mk_tac_base(TcSkip, t.line, t.col)))
         }
-        self.parse_tactic_seq_all(block_col)
+        self.parse_tactic_atom(block_col)
+    }
+
+    pure fn parse_grind_interactive_step(inout self, block_col Int) Result[TacId, FrontError] {
+        var lhs = self.parse_grind_interactive_atom(block_col)?
+        // Optional goal-state filter `| <filter>` on same line or indented past `block_col` (`grind_13822.lean`)
+        if self.cur().kind == TokPipe && (!self.is_new_line() || self.cur().col > block_col) {
+            discard self.bump()
+            while !self.at_eof() && !self.is_new_line()
+                && !self.cur().kind.match(TokSemi | TokSeqAll | TokRParen | TokRBracket | TokRBrace | TokComma)
+            {
+                discard self.bump()
+            }
+        }
+        while self.cur().kind == TokSeqAll {
+            let st = self.bump()
+            let rhs = self.parse_grind_interactive_atom(block_col)?
+            if self.cur().kind == TokPipe && (!self.is_new_line() || self.cur().col > block_col) {
+                discard self.bump()
+                while !self.at_eof() && !self.is_new_line()
+                    && !self.cur().kind.match(TokSemi | TokSeqAll | TokRParen | TokRBracket | TokRBrace | TokComma)
+                {
+                    discard self.bump()
+                }
+            }
+            var nd = AstArena.mk_tac_base(TcSeqAll, st.line, st.col)
+            nd.sub_tacs = [lhs, rhs]
+            lhs = self.arena.add_tac(nd)
+        }
+        Ok(lhs)
     }
 
     pub pure fn parse_grind_tactic(inout self, t Token, block_col Int) Result[TacId, FrontError] {
@@ -262,6 +294,17 @@ impl Parser {
                 gen_nms.push(self.bump().text)
             }
         }
+        if self.cur().kind == KwWith && self.peek_at(1).kind != TokPipe {
+            discard self.bump()
+            let post_tac = self.parse_tactic_block(t.col)?
+            var nd0 = AstArena.mk_tac_base(if is_cases { TcFunCases } else { TcFunInduction }, t.line, t.col)
+            nd0.term = call_tm
+            nd0.names = gen_nms
+            let fi_id = self.arena.add_tac(nd0)
+            var seq = AstArena.mk_tac_base(TcSeqAll, t.line, t.col)
+            seq.sub_tacs = [fi_id, post_tac]
+            return Ok(self.arena.add_tac(seq))
+        }
         let alts = self.parse_case_alts(t.col)?
         var nd = AstArena.mk_tac_base(if is_cases { TcFunCases } else { TcFunInduction }, t.line, t.col)
         nd.term = call_tm
@@ -298,7 +341,7 @@ impl Parser {
             }
         }
         let nm = if self.cur().kind.match(TokIdent | TokEscIdent | TokUnderscore) {
-            self.bump().text
+            self.parse_dotted_name()?
         } else {
             return Err(self.err_here("expected function name in `let rec`"))
         }
@@ -348,16 +391,21 @@ impl Parser {
             lt.binders = let_bs; lt.a = val
             val = self.arena.add_term(lt)
         }
-        discard self.skip_let_rec_termination(t.col)?
+        let lr_tb = self.parse_let_rec_termination(t.col)?
         discard self.eat(TokSemi)
         discard self.eat(KwIn)
         let body = self.parse_term(0)?
         var nd = AstArena.mk_term_base(TmLet, t.line, t.col)
         nd.text_val = nm
+        nd.text_aux = "let_rec"
         nd.flag = has_ty
         nd.a = ty
         nd.b = val
         nd.c = body
+        match lr_tb {
+            Some(tb_tid) => { nd.args = [tb_tid] }
+            None => {}
+        }
         Ok(self.arena.add_term(nd))
     }
 
@@ -409,7 +457,11 @@ impl Parser {
     ) Result[Bool, FrontError] {
         discard self.bump() // consume `try`
         let try_col = if block_col > 0 && block_col < t.col { block_col } else { t.col }
-        let body_stmts = self.parse_do_sub_block(da, try_col)?
+        let saved_try = self.in_do_try
+        self.in_do_try = true
+        let body_res = self.parse_do_sub_block(da, try_col)
+        self.in_do_try = saved_try
+        let body_stmts = body_res?
         var has_catch = false
         var catch_nm = "_"
         var catch_has_ty = false
@@ -748,12 +800,23 @@ impl Parser {
             val = self.parse_term(0)?
         }
         if let_bs.len() > 0 {
+            if has_ty {
+                var ft = AstArena.mk_term_base(TmForall, t.line, t.col)
+                ft.binders = let_bs; ft.a = ty
+                ty = self.arena.add_term(ft)
+            }
             var lt = AstArena.mk_term_base(TmLam, t.line, t.col)
             lt.binders = let_bs; lt.a = val
             val = self.arena.add_term(lt)
         }
+        let lr_tb = self.parse_let_rec_termination(t.col)?
         var nd = AstArena.mk_tac_base(TcLet, t.line, t.col)
         nd.name = nm; nd.flag = has_ty; nd.term = ty; nd.term2 = val
+        nd.names = ["let_rec"]
+        match lr_tb {
+            Some(tb) => { nd.scruts = [tb] }
+            None => {}
+        }
         Ok(self.arena.add_tac(nd))
     }
 
@@ -805,17 +868,48 @@ impl Parser {
     }
 
     /// Parses dependent Sigma / PSigma type `(x : A) × B` or `(x : A) ×' B`.
-    pub pure fn parse_sigma_times_body(inout self, bs List[BinderId], t Token) Result[TermId, FrontError] {
-        let is_psigma = self.eat(TokQuote)
-        let body = self.parse_term(35)?
-        var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
-        lnd.binders = bs
-        lnd.a = body
-        let lam_id = self.arena.add_term(lnd)
-        var sc = AstArena.mk_term_base(TmIdent, t.line, t.col)
-        sc.text_val = if is_psigma { "PSigma" } else { "Sigma" }
-        let sc_id = self.arena.add_term(sc)
-        Ok(self.mk_app_node(sc_id, lam_id, t.line, t.col))
+    pub pure fn parse_sigma_times_body(
+        inout self,
+        bs List[BinderId],
+        t Token,
+        is_prime Bool
+    ) Result[TermId, FrontError] {
+        let is_psigma = is_prime || self.eat(TokQuote)
+        var acc = self.parse_term(35)?
+        let sig_nm = if is_psigma { "PSigma" } else { "Sigma" }
+        var bi = wrapping { bs.len() - 1 }
+        while bi >= 0 {
+            let bn = self.arena.binder(bs[bi])
+            if bn.names.len() > 1 {
+                var ni = wrapping { bn.names.len() - 1 }
+                while ni >= 0 {
+                    let single_b = self.arena.add_binder(BinderNode {
+                            names = [bn.names[ni]], has_ty = bn.has_ty, ty = bn.ty,
+                            bi = bn.bi, line = bn.line, col = bn.col,
+                    })
+                    var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
+                    lnd.binders = [single_b]
+                    lnd.a = acc
+                    let lam_id = self.arena.add_term(lnd)
+                    var sc = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                    sc.text_val = sig_nm
+                    let sc_id = self.arena.add_term(sc)
+                    acc = self.mk_app_node(sc_id, lam_id, t.line, t.col)
+                    ni = wrapping { ni - 1 }
+                }
+            } else {
+                var lnd = AstArena.mk_term_base(TmLam, t.line, t.col)
+                lnd.binders = [bs[bi]]
+                lnd.a = acc
+                let lam_id = self.arena.add_term(lnd)
+                var sc = AstArena.mk_term_base(TmIdent, t.line, t.col)
+                sc.text_val = sig_nm
+                let sc_id = self.arena.add_term(sc)
+                acc = self.mk_app_node(sc_id, lam_id, t.line, t.col)
+            }
+            bi = wrapping { bi - 1 }
+        }
+        Ok(acc)
     }
 
     /// Parses `{ tac1; tac2 }` focused tactic block (`TcFocus`).

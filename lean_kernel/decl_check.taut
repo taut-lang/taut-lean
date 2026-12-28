@@ -1,0 +1,365 @@
+// lean_kernel/decl_check.taut
+// Lean 4.36.0 Declaration Verification (`axiom`, `def`, `thm`, `opaque`, `quot`)
+// and per-declaration scratch arena management shared with `typecheck.taut` and `inductive.taut`.
+
+import taut_lean.formal_base.{NameId, LevelId, ExprId, KernelError}
+
+impl KernelState {
+    pure fn check_decl_common_inner(
+        inout self,
+        name NameId,
+        level_params List[NameId],
+        ty ExprId,
+        is_unsafe Bool,
+    ) Result[Bool, KernelError] {
+        if self.env.has_decl(name) {
+            return Err(self.err(DuplicateDecl, "duplicate declaration: " ++ self.names.format(name)))
+        }
+        if (self.strict_mode || self.allow_all_axioms) && is_unsafe {
+            return Err(self.err(UnsafeDecl, "unsafe declaration rejected in strict mode: " ++ self.names.format(name)))
+        }
+        if !self.no_dup_names(level_params) {
+            return Err(self.err(UniverseError, "duplicate universe parameter in " ++ self.names.format(name)))
+        }
+        if !self.expr_in_bounds_and_valid(ty) {
+            return Err(self.err(ParseError, "out-of-bounds type expr in " ++ self.names.format(name)))
+        }
+        if self.exprs.has_loose_bvars(ty) || self.exprs.has_fvar(ty) || self.exprs.has_mvar(ty) {
+            return Err(self.err(LooseBVar, "open variable in type of " ++ self.names.format(name)))
+        }
+        if !self.exprs.all_lparams_defined(ty, level_params, self.levels) {
+            return Err(self.err(UniverseError, "undeclared universe param in type of " ++ self.names.format(name)))
+        }
+        Ok(true)
+    }
+
+    pub pure fn check_decl_common(
+        inout self,
+        name NameId,
+        level_params List[NameId],
+        ty ExprId,
+        is_unsafe Bool,
+    ) Result[Bool, KernelError] {
+        self.check_decl_common_inner(name, level_params, ty, is_unsafe)
+    }
+
+    pure fn finish_decl_scratch(inout self, mk ExprScratchMark, failed Bool) {
+        if !self.exprs.sealed && (failed || wrapping { self.exprs.num_nodes - mk.num_nodes } >= 256) {
+            self.exprs.restore_scratch(mk)
+        }
+        self.lctx.reset()
+        self.clear_kernel_caches()
+        self.active_lparams = []
+        self.rec_depth = 0
+        self.infer_depth = 0
+        self.nat_open_unfolds = 0
+        self.has_err = false
+    }
+
+    pure fn check_axiom_inner(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common_inner(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        if !self.is_axiom_permitted(raw.name) {
+            return Err(self.err(
+                    UnpermittedAxiom,
+                    "unpermitted axiom: " ++ self.names.format(raw.name),
+            ))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        let smk = self.exprs.mark_scratch()
+        match self.ensure_type_inner(raw.ty, false) {
+            Ok(_) => {}
+            Err(e) => {
+                self.finish_decl_scratch(smk, true)
+                return Err(e)
+            }
+        }
+        self.finish_decl_scratch(smk, false)
+        discard self.env_add_entry(DeclEntry {
+                kind = DeclAxiom,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = ExprId.from(0),
+                has_val = false,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = raw.is_unsafe,
+                aux_idx = -1,
+        })
+        self.checked_axioms = wrapping { self.checked_axioms + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_axiom(inout self, raw RawDecl) Result[Bool, KernelError] {
+        self.check_axiom_inner(raw)
+    }
+
+    pure fn check_val_against_ty(
+        inout self,
+        raw RawDecl,
+        require_prop Bool,
+        val_label Text,
+        mismatch_prefix Text,
+    ) Result[Bool, KernelError] {
+        if !self.expr_in_bounds_and_valid(raw.val) {
+            return Err(self.err(ParseError, "out-of-bounds value expr in " ++ val_label ++ " " ++ self.names.format(raw.name)))
+        }
+        if self.exprs.has_loose_bvars(raw.val) || self.exprs.has_fvar(raw.val) || self.exprs.has_mvar(raw.val) {
+            return Err(self.err(LooseBVar, "open variable in " ++ val_label ++ " " ++ self.names.format(raw.name)))
+        }
+        if !self.exprs.all_lparams_defined(raw.val, raw.level_params, self.levels) {
+            return Err(self.err(UniverseError, "undeclared universe param in " ++ val_label ++ " " ++ self.names.format(raw.name)))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        let smk = self.exprs.mark_scratch()
+        let chk_res = match self.ensure_type_inner(raw.ty, false) {
+            Err(e) => Err(e)
+            Ok(sort_u) => {
+                let norm_u = self.level_normalize(sort_u)
+                if require_prop && !self.levels.is_zero(norm_u) {
+                    Err(self.err(NonPropTheorem, "theorem type is not in Prop: " ++ self.names.format(raw.name)))
+                } else {
+                    match self.infer_type_check_inner(raw.val) {
+                        Err(e) => Err(e)
+                        Ok(val_ty) => match self.is_def_eq_inner(val_ty, raw.ty) {
+                            Err(e) => Err(e)
+                            Ok(eq_ok) => if eq_ok {
+                                Ok(true)
+                            } else {
+                                Err(self.err(TypeMismatch, mismatch_prefix ++ self.names.format(raw.name)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.finish_decl_scratch(smk, chk_res.is_err())
+        chk_res
+    }
+
+    pure fn check_def_inner(inout self, raw RawDecl) Result[Bool, KernelError] {
+        let is_bad_safety = raw.safety.tag() != 0u8 || raw.is_unsafe
+        discard self.check_decl_common_inner(raw.name, raw.level_params, raw.ty, is_bad_safety)?
+        discard self.check_val_against_ty(raw, false, "value of def", "def type mismatch for ")?
+        discard self.env_add_entry(DeclEntry {
+                kind = DeclDef,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = raw.hint_kind,
+                hint_height = raw.hint_height,
+                safety = raw.safety,
+                quot_kind = QuotType,
+                is_unsafe = is_bad_safety,
+                aux_idx = -1,
+        })
+        self.checked_defs = wrapping { self.checked_defs + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_def(inout self, raw RawDecl) Result[Bool, KernelError] {
+        self.check_def_inner(raw)
+    }
+
+    pure fn check_thm_inner(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common_inner(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        discard self.check_val_against_ty(raw, true, "proof of thm", "theorem proof type mismatch for ")?
+        discard self.env_add_entry(DeclEntry {
+                kind = DeclThm,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = false,
+                aux_idx = -1,
+        })
+        self.checked_thms = wrapping { self.checked_thms + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_thm(inout self, raw RawDecl) Result[Bool, KernelError] {
+        self.check_thm_inner(raw)
+    }
+
+    pure fn check_opaque_inner(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common_inner(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        discard self.check_val_against_ty(raw, false, "opaque", "opaque value type mismatch for ")?
+        discard self.env_add_entry(DeclEntry {
+                kind = DeclOpaque,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = raw.val,
+                has_val = true,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = QuotType,
+                is_unsafe = raw.is_unsafe,
+                aux_idx = -1,
+        })
+        self.checked_opaques = wrapping { self.checked_opaques + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_opaque(inout self, raw RawDecl) Result[Bool, KernelError] {
+        self.check_opaque_inner(raw)
+    }
+
+    pure fn build_expected_quot_type(inout self, qkind QuotKind, lps List[NameId]) Result[ExprId, KernelError] {
+        if lps.len() < 1 {
+            return Err(self.err(InvalidQuot, "quot missing universe parameter"))
+        }
+        let anon = self.names.anon()
+        let prop = self.expr_mk_sort(LevelId.from(0))
+        let u = self.level_mk_param(lps[0])
+        let sort_u = self.expr_mk_sort(u)
+        let bv0 = self.exprs.mk_bvar(0)
+        let bv1 = self.exprs.mk_bvar(1)
+        let bv2 = self.exprs.mk_bvar(2)
+        let r_inner = self.expr_mk_forall(anon, bv1, prop, Default)
+        let r_ty = self.expr_mk_forall(anon, bv0, r_inner, Default)
+        let qt = qkind.tag()
+        if qt == 0u8 {
+            let res_sort = if self.format_is_320 {
+                let l1 = self.levels.mk_nat(1)
+                let max_u = self.levels.mk_max(l1, u)
+                self.expr_mk_sort(max_u)
+            } else {
+                sort_u
+            }
+            let body = self.expr_mk_forall(anon, r_ty, res_sort, Default)
+            return Ok(self.expr_mk_forall(anon, sort_u, body, Implicit))
+        }
+        let quot_c = self.exprs.mk_const1(self.wk.quot_ty, u, self.levels)
+        if qt == 1u8 {
+            let q_app = self.expr_mk_apps(quot_c, [bv2, bv1])
+            let f_a = self.expr_mk_forall(anon, bv1, q_app, Default)
+            let f_r = self.expr_mk_forall(anon, r_ty, f_a, Default)
+            return Ok(self.expr_mk_forall(anon, sort_u, f_r, Implicit))
+        }
+        if qt == 2u8 {
+            if lps.len() < 2 {
+                return Err(self.err(InvalidQuot, "Quot.lift missing second universe parameter"))
+            }
+            let v = self.level_mk_param(lps[1])
+            let sort_v = self.expr_mk_sort(v)
+            let bv3 = self.exprs.mk_bvar(3)
+            let bv4 = self.exprs.mk_bvar(4)
+            let r_ab = self.expr_mk_apps(bv4, [bv1, bv0])
+            let eq_c = self.exprs.mk_const1(self.wk.eq_ty, v, self.levels)
+            let bv6_b = self.exprs.mk_bvar(4)
+            let f_a_sh = self.expr_mk_app(bv3, bv2)
+            let f_b_sh = self.expr_mk_app(bv3, bv1)
+            let eq_app = self.expr_mk_apps(eq_c, [bv6_b, f_a_sh, f_b_sh])
+            let h_inner = self.expr_mk_forall(anon, r_ab, eq_app, Default)
+            let h_b = self.expr_mk_forall(anon, bv4, h_inner, Default)
+            let h_ty = self.expr_mk_forall(anon, bv3, h_b, Default)
+            let q_ty = self.expr_mk_apps(quot_c, [bv4, bv3])
+            let out_b = self.expr_mk_forall(anon, q_ty, bv3, Default)
+            let f_h = self.expr_mk_forall(anon, h_ty, out_b, Default)
+            let f_ty = self.expr_mk_forall(anon, bv2, bv1, Default)
+            let f_f = self.expr_mk_forall(anon, f_ty, f_h, Default)
+            let f_beta = self.expr_mk_forall(anon, sort_v, f_f, Implicit)
+            let f_r = self.expr_mk_forall(anon, r_ty, f_beta, Implicit)
+            return Ok(self.expr_mk_forall(anon, sort_u, f_r, Implicit))
+        }
+        let bv3 = self.exprs.mk_bvar(3)
+        let q_under2 = self.expr_mk_apps(quot_c, [bv1, bv0])
+        let beta_ty = self.expr_mk_forall(anon, q_under2, prop, Default)
+        let qmk_c = self.exprs.mk_const1(self.wk.quot_mk, u, self.levels)
+        let mk_a = self.expr_mk_apps(qmk_c, [bv3, bv2, bv0])
+        let beta_mk_a = self.expr_mk_app(bv1, mk_a)
+        let h_ty = self.expr_mk_forall(anon, bv2, beta_mk_a, Default)
+        let q_under4 = self.expr_mk_apps(quot_c, [bv3, bv2])
+        let beta_q = self.expr_mk_app(bv2, bv0)
+        let f_q = self.expr_mk_forall(anon, q_under4, beta_q, Default)
+        let f_h = self.expr_mk_forall(anon, h_ty, f_q, Default)
+        let f_beta = self.expr_mk_forall(anon, beta_ty, f_h, Implicit)
+        let f_r = self.expr_mk_forall(anon, r_ty, f_beta, Implicit)
+        Ok(self.expr_mk_forall(anon, sort_u, f_r, Implicit))
+    }
+
+    pure fn check_quot_inner(inout self, raw RawDecl) Result[Bool, KernelError] {
+        discard self.check_decl_common_inner(raw.name, raw.level_params, raw.ty, raw.is_unsafe)?
+        let qt = raw.quot_kind.tag()
+        let expected_name = if qt == 0u8 {
+            self.wk.quot_ty
+        } else if qt == 1u8 {
+            self.wk.quot_mk
+        } else if qt == 2u8 {
+            self.wk.quot_lift
+        } else {
+            self.wk.quot_ind
+        }
+        let expected_lps = if qt == 2u8 { 2 } else { 1 }
+        if raw.name != expected_name || raw.level_params.len() != expected_lps {
+            return Err(self.err(InvalidQuot, "invalid quot declaration name or universe arity"))
+        }
+        if qt != 0u8 && self.env.lookup_kind_u8(self.wk.quot_ty) != DK_QUOT {
+            return Err(self.err(InvalidQuot, "Quot must be declared as quot before Quot.mk/lift/ind"))
+        }
+        if qt == 2u8 && self.env.lookup_kind_u8(self.wk.eq_ty) != DK_IND {
+            return Err(self.err(InvalidQuot, "Quot.lift requires inductive Eq to be declared"))
+        }
+        if qt == 3u8 && self.env.lookup_kind_u8(self.wk.quot_mk) != DK_QUOT {
+            return Err(self.err(InvalidQuot, "Quot.ind requires quot Quot.mk to be declared"))
+        }
+        self.reset_per_decl()
+        self.active_lparams = raw.level_params
+        let smk = self.exprs.mark_scratch()
+        let qchk = match self.ensure_type_inner(raw.ty, false) {
+            Err(e) => Err(e)
+            Ok(_) => match self.build_expected_quot_type(raw.quot_kind, raw.level_params) {
+                Err(e) => Err(e)
+                Ok(expected_ty) => match self.is_def_eq_inner(raw.ty, expected_ty) {
+                    Err(e) => Err(e)
+                    Ok(eq_ok) => if eq_ok {
+                        Ok(true)
+                    } else {
+                        Err(self.err(InvalidQuot, "quot type does not match canonical Lean 4 quotient axiom"))
+                    }
+                }
+            }
+        }
+        self.finish_decl_scratch(smk, qchk.is_err())
+        discard qchk?
+        discard self.env_add_entry(DeclEntry {
+                kind = DeclQuot,
+                name = raw.name,
+                level_params = raw.level_params,
+                ty = raw.ty,
+                val = ExprId.from(0),
+                has_val = false,
+                hint_kind = HintOpaque,
+                hint_height = 0,
+                safety = SafetySafe,
+                quot_kind = raw.quot_kind,
+                is_unsafe = false,
+                aux_idx = -1,
+        })
+        self.env.quot_inited = true
+        self.checked_quots = wrapping { self.checked_quots + 1 }
+        self.checked_decls = wrapping { self.checked_decls + 1 }
+        Ok(true)
+    }
+
+    pub pure fn check_quot(inout self, raw RawDecl) Result[Bool, KernelError] {
+        self.check_quot_inner(raw)
+    }
+}

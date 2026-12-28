@@ -1,0 +1,676 @@
+// lean_pkg/translate.taut
+// Lean 4 Expression Spine, De Bruijn Analysis & Supported Common-Fragment Translation.
+
+import std.ffi
+import std.text
+import taut_lean.formal_base.{NameId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, DK_IND,
+    TAG_BVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL, TAG_LET, TAG_PROJ, TAG_NAT_VAL,
+}
+
+// =========================================================================
+// 3. Expression Spine, De Bruijn Analysis & Supported Fragment Translation
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+enum BinderSlotKind {
+    SlotPropParam = 0
+    SlotTypeParam = 1
+    SlotNatVal    = 2
+    SlotIntVal    = 3
+    SlotBoolVal   = 4
+    SlotListVal   = 5
+    SlotOtherVal  = 6
+    SlotPropHyp   = 7
+    SlotOpaqueVal = 8
+}
+
+record BinderSlot {
+    kind      BinderSlotKind
+    taut_name Text
+    taut_ty   Text
+}
+
+record UserIndMapEntry {
+    lean_name   Text
+    module_path Text
+    taut_name   Text
+    num_params  Int
+    is_enum     Bool
+}
+
+pure fn unfold_app_spine(ks KernelState, e ExprId) (ExprId, List[ExprId]) {
+    var rev List[ExprId] = []
+    var cur = e
+    var guard = 0
+    while ks.exprs.tag_code(cur) == TAG_APP && guard < 128
+        invariant guard >= 0 && guard <= 128
+    {
+        rev.push(ExprId.from(ks.exprs.field_b(cur)))
+        cur = ExprId.from(ks.exprs.field_a(cur))
+        guard = guard + 1
+    }
+    var args List[ExprId] = []
+    var i = rev.len() - 1
+    while i >= 0
+        invariant i >= -1 && i < rev.len()
+    {
+        args.push(rev[i])
+        i = i - 1
+    }
+    (cur, args)
+}
+
+pure fn uses_bvar_at_rec(ks KernelState, e ExprId, target Int, depth Int) Int
+    ensures result >= 0 && result <= 1
+{
+    if depth > 192 || !ks.exprs.has_loose_bvars(e) {
+        return 0
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        if ks.exprs.field_a(e) == target {
+            return 1
+        }
+        return 0
+    }
+    if tag == TAG_APP {
+        if uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 }) == 1
+            || uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_b(e)), target, wrapping { depth + 1 }) == 1
+        {
+            return 1
+        }
+        return 0
+    }
+    if tag == TAG_LAM || tag == TAG_FORALL {
+        if uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 }) == 1
+            || uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { target + 1 }, wrapping { depth + 1 }) == 1
+        {
+            return 1
+        }
+        return 0
+    }
+    if tag == TAG_LET {
+        if uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 }) == 1
+            || uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_b(e)), target, wrapping { depth + 1 }) == 1
+            || uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_c(e)), wrapping { target + 1 }, wrapping { depth + 1 }) == 1
+        {
+            return 1
+        }
+        return 0
+    }
+    if tag == TAG_PROJ {
+        let r = uses_bvar_at_rec(ks, ExprId.from(ks.exprs.field_a(e)), target, wrapping { depth + 1 })
+        if r == 1 {
+            return 1
+        }
+        return 0
+    }
+    0
+}
+
+pure fn uses_bvar_at(ks KernelState, e ExprId, target Int, depth Int) Bool {
+    uses_bvar_at_rec(ks, e, target, depth) == 1
+}
+
+pure fn lookup_bvar_slot(binders List[BinderSlot], db_idx Int) Option[BinderSlot] {
+    let n = binders.len()
+    if db_idx < 0 || db_idx >= n {
+        return None
+    }
+    Some(binders[n - 1 - db_idx])
+}
+
+pure fn is_prop_expr_rec(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) Int
+    ensures result >= 0 && result <= 1
+{
+    if depth > 64 {
+        return 0
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        match lookup_bvar_slot(binders, ks.exprs.field_a(e)) {
+            Some(sl) => if sl.kind == SlotPropParam { return 1 }
+            None => {}
+        }
+        return 0
+    }
+    if tag == TAG_FORALL {
+        var next_b = binders
+        next_b.push(BinderSlot { kind = SlotOtherVal, taut_name = "_", taut_ty = "LeanOpaque" })
+        let r = is_prop_expr_rec(ks, ExprId.from(ks.exprs.field_b(e)), next_b, wrapping { depth + 1 })
+        if r == 1 {
+            return 1
+        }
+        return 0
+    }
+    let (head, _) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) == TAG_CONST {
+        let nm_id = NameId.from(ks.exprs.field_a(head))
+        let nm = ks.names.format(nm_id)
+        if nm.match("True" | "False" | "And" | "Or" | "Not" | "Iff" | "Eq" | "HEq" | "Exists" | "Nat.le" | "Nat.lt" |
+            "LE.le" | "LT.lt") {
+            return 1
+        }
+        let didx = ks.env.lookup_idx(nm_id)
+        if didx >= 0 && didx < ks.env.decl_kinds.len() && ks.env.decl_kinds[didx] == DK_IND {
+            let aux = ks.env.get_decl(didx).aux_idx
+            if aux >= 0 && aux < ks.env.ind_infos.len() {
+                if ks.env.ind_infos[aux].is_prop {
+                    return 1
+                }
+                return 0
+            }
+        }
+    }
+    0
+}
+
+pure fn is_prop_expr(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) Bool {
+    is_prop_expr_rec(ks, e, binders, depth) == 1
+}
+
+pure fn find_same_mod_user_ind(
+    user_inds List[UserIndMapEntry],
+    lean_name Text,
+    cur_mod Text,
+) Option[UserIndMapEntry] {
+    var i = 0
+    while i < user_inds.len() {
+        let u = user_inds[i]
+        if u.lean_name == lean_name && u.module_path == cur_mod && u.is_enum {
+            return Some(u)
+        }
+        i = wrapping { i + 1 }
+    }
+    None
+}
+
+record DataTypeRes {
+    status Int
+    ty     Text
+    slot   BinderSlotKind
+    opaque Bool
+}
+
+record PropWitnessRes {
+    status Int
+    ty     Text
+    head   Text
+    opaque Bool
+}
+
+record PropArgRes {
+    status Int
+    ty     Text
+    opaque Bool
+}
+
+record FoTermRes {
+    ok   Int
+    text Text
+    kind Int
+}
+
+record FoPropRes {
+    ok   Int
+    text Text
+}
+
+pure fn translate_data_type_rec(
+    ks KernelState,
+    e ExprId,
+    binders List[BinderSlot],
+    user_inds List[UserIndMapEntry],
+    cur_mod Text,
+    depth Int,
+) DataTypeRes
+    ensures result.status >= 0 && result.status <= 1
+{
+    if depth > 64 {
+        return DataTypeRes { status = 0, ty = "LeanOpaque", slot = SlotOpaqueVal, opaque = true }
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        match lookup_bvar_slot(binders, ks.exprs.field_a(e)) {
+            Some(sl) => {
+                if sl.kind == SlotTypeParam {
+                    return DataTypeRes { status = 1, ty = sl.taut_name, slot = SlotOtherVal, opaque = false }
+                }
+                if sl.kind == SlotPropParam {
+                    return DataTypeRes { status = 1, ty = "LeanProof[" ++ sl.taut_name ++ "]", slot = SlotPropHyp, opaque = false }
+                }
+                return DataTypeRes { status = 1, ty = "LeanOpaque", slot = SlotOpaqueVal, opaque = true }
+            }
+            None => return DataTypeRes { status = 1, ty = "LeanOpaque", slot = SlotOpaqueVal, opaque = true }
+        }
+    }
+    if tag == TAG_FORALL {
+        let dom = ExprId.from(ks.exprs.field_a(e))
+        let body = ExprId.from(ks.exprs.field_b(e))
+        // Dependent function types or higher-order Sort-returning arrows are honestly opaque.
+        if uses_bvar_at(ks, body, 0, 0) || ks.exprs.tag_code(dom) == TAG_SORT || ks.exprs.tag_code(body) == TAG_SORT {
+            return DataTypeRes { status = 1, ty = "LeanOpaque", slot = SlotOpaqueVal, opaque = true }
+        }
+        let dr = translate_data_type_rec(ks, dom, binders, user_inds, cur_mod, wrapping { depth + 1 })
+        var next_b = binders
+        next_b.push(BinderSlot { kind = SlotOtherVal, taut_name = "_", taut_ty = dr.ty })
+        let br = translate_data_type_rec(ks, body, next_b, user_inds, cur_mod, wrapping { depth + 1 })
+        if dr.opaque || br.opaque {
+            return DataTypeRes { status = 1, ty = "LeanOpaque", slot = SlotOpaqueVal, opaque = true }
+        }
+        return DataTypeRes { status = 1, ty = "fn(" ++ dr.ty ++ ") " ++ br.ty, slot = SlotOtherVal, opaque = false }
+    }
+    let (head, args) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) == TAG_CONST {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+        if nm == "Nat" && args.len() == 0 {
+            return DataTypeRes { status = 1, ty = "Int", slot = SlotNatVal, opaque = false }
+        }
+        if nm == "Bool" && args.len() == 0 {
+            return DataTypeRes { status = 1, ty = "Bool", slot = SlotBoolVal, opaque = false }
+        }
+        if nm == "Int" && args.len() == 0 {
+            return DataTypeRes { status = 1, ty = "Int", slot = SlotIntVal, opaque = false }
+        }
+        if nm == "String" && args.len() == 0 {
+            return DataTypeRes { status = 1, ty = "Text", slot = SlotOtherVal, opaque = false }
+        }
+        if nm == "List" && args.len() == 1 {
+            let er = translate_data_type_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return DataTypeRes { status = 1, ty = "List[" ++ er.ty ++ "]", slot = SlotListVal, opaque = er.opaque }
+        }
+        if nm == "Option" && args.len() == 1 {
+            let er = translate_data_type_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return DataTypeRes { status = 1, ty = "Option[" ++ er.ty ++ "]", slot = SlotOtherVal, opaque = er.opaque }
+        }
+        match find_same_mod_user_ind(user_inds, nm, cur_mod) {
+            Some(ui) => if ui.num_params == args.len() {
+                if args.len() == 0 {
+                    return DataTypeRes { status = 1, ty = ui.taut_name, slot = SlotOtherVal, opaque = false }
+                }
+                let tb = text.TextBuilder.new()
+                tb.push(ui.taut_name)
+                tb.push("[")
+                var op = false
+                var ai = 0
+                while ai < args.len()
+                    invariant ai >= 0 && ai <= args.len()
+                {
+                    if ai > 0 {
+                        tb.push(", ")
+                    }
+                    let ar = translate_data_type_rec(ks, args[ai], binders, user_inds, cur_mod, wrapping { depth + 1 })
+                    if ar.opaque {
+                        op = true
+                    }
+                    tb.push(ar.ty)
+                    ai = ai + 1
+                }
+                tb.push("]")
+                return DataTypeRes { status = 1, ty = tb.finish(), slot = SlotOtherVal, opaque = op }
+            }
+            None => {}
+        }
+    }
+    DataTypeRes { status = 1, ty = "LeanOpaque", slot = SlotOpaqueVal, opaque = true }
+}
+
+pure fn translate_data_type(
+    ks KernelState,
+    e ExprId,
+    binders List[BinderSlot],
+    user_inds List[UserIndMapEntry],
+    cur_mod Text,
+    depth Int,
+) (Text, BinderSlotKind, Bool) {
+    let r = translate_data_type_rec(ks, e, binders, user_inds, cur_mod, depth)
+    (r.ty, r.slot, r.opaque)
+}
+
+/// Translates a Lean `Prop` expression into a Taut ghost witness type (`LeanProof[P]`,
+/// `LeanAnd[P, Q]`, `LeanOr[P, Q]`, `LeanNot[P]`, `LeanIff[P, Q]`, `LeanEq[T]`, `LeanProp`),
+/// returning `(full_type_str, ctor_head_name, has_opaque)`.
+pure fn translate_prop_witness_rec(
+    ks KernelState,
+    e ExprId,
+    binders List[BinderSlot],
+    user_inds List[UserIndMapEntry],
+    cur_mod Text,
+    depth Int,
+) PropWitnessRes
+    ensures result.status >= 0 && result.status <= 1
+{
+    if depth > 64 {
+        return PropWitnessRes { status = 0, ty = "LeanProp", head = "LeanProp", opaque = true }
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        match lookup_bvar_slot(binders, ks.exprs.field_a(e)) {
+            Some(sl) => {
+                if sl.kind == SlotPropParam {
+                    return PropWitnessRes { status = 1, ty = "LeanProof[" ++ sl.taut_name ++ "]", head = "LeanProof", opaque = false }
+                }
+                return PropWitnessRes { status = 1, ty = "LeanProp", head = "LeanProp", opaque = true }
+            }
+            None => return PropWitnessRes { status = 1, ty = "LeanProp", head = "LeanProp", opaque = true }
+        }
+    }
+    if tag == TAG_FORALL {
+        let dom = ExprId.from(ks.exprs.field_a(e))
+        let body = ExprId.from(ks.exprs.field_b(e))
+        if uses_bvar_at(ks, body, 0, 0) {
+            return PropWitnessRes { status = 1, ty = "LeanProp", head = "LeanProp", opaque = true }
+        }
+        let dr = if is_prop_expr(ks, dom, binders, 0) {
+            translate_prop_witness_rec(ks, dom, binders, user_inds, cur_mod, wrapping { depth + 1 })
+        } else {
+            let dty = translate_data_type_rec(ks, dom, binders, user_inds, cur_mod, wrapping { depth + 1 })
+            PropWitnessRes { status = 1, ty = dty.ty, head = "", opaque = dty.opaque }
+        }
+        var next_b = binders
+        next_b.push(BinderSlot { kind = SlotPropHyp, taut_name = "_", taut_ty = dr.ty })
+        let br = translate_prop_witness_rec(ks, body, next_b, user_inds, cur_mod, wrapping { depth + 1 })
+        return PropWitnessRes { status = 1, ty = "fn(" ++ dr.ty ++ ") " ++ br.ty, head = "", opaque = dr.opaque || br.opaque }
+    }
+    let (head, args) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) == TAG_CONST {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+        if nm == "True" && args.len() == 0 {
+            return PropWitnessRes { status = 1, ty = "LeanProp", head = "LeanProp", opaque = false }
+        }
+        if nm == "False" && args.len() == 0 {
+            return PropWitnessRes { status = 1, ty = "LeanProof[LeanFalse]", head = "LeanProof", opaque = false }
+        }
+        if nm == "Not" && args.len() == 1 {
+            let pr = translate_prop_arg_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return PropWitnessRes { status = 1, ty = "LeanNot[" ++ pr.ty ++ "]", head = "LeanNot", opaque = pr.opaque }
+        }
+        if nm == "And" && args.len() == 2 {
+            let pr = translate_prop_arg_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            let qr = translate_prop_arg_rec(ks, args[1], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return PropWitnessRes { status = 1, ty = "LeanAnd[" ++ pr.ty ++ ", " ++ qr.ty ++ "]", head = "LeanAnd", opaque = pr.opaque || qr.opaque }
+        }
+        if nm == "Or" && args.len() == 2 {
+            let pr = translate_prop_arg_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            let qr = translate_prop_arg_rec(ks, args[1], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return PropWitnessRes { status = 1, ty = "LeanOr[" ++ pr.ty ++ ", " ++ qr.ty ++ "]", head = "LeanOr", opaque = pr.opaque || qr.opaque }
+        }
+        if nm == "Iff" && args.len() == 2 {
+            let pr = translate_prop_arg_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            let qr = translate_prop_arg_rec(ks, args[1], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return PropWitnessRes { status = 1, ty = "LeanIff[" ++ pr.ty ++ ", " ++ qr.ty ++ "]", head = "LeanIff", opaque = pr.opaque || qr.opaque }
+        }
+        if nm == "Eq" && args.len() == 3 {
+            let tr = translate_data_type_rec(ks, args[0], binders, user_inds, cur_mod, wrapping { depth + 1 })
+            return PropWitnessRes { status = 1, ty = "LeanEq[" ++ tr.ty ++ "]", head = "LeanEq", opaque = tr.opaque }
+        }
+    }
+    PropWitnessRes { status = 1, ty = "LeanProp", head = "LeanProp", opaque = true }
+}
+
+pure fn translate_prop_witness(
+    ks KernelState,
+    e ExprId,
+    binders List[BinderSlot],
+    user_inds List[UserIndMapEntry],
+    cur_mod Text,
+    depth Int,
+) (Text, Text, Bool) {
+    let r = translate_prop_witness_rec(ks, e, binders, user_inds, cur_mod, depth)
+    (r.ty, r.head, r.opaque)
+}
+
+/// Translates a `Prop` expression occurring inside `LeanAnd[_, _]` / `LeanNot[_]` etc.
+pure fn translate_prop_arg_rec(
+    ks KernelState,
+    e ExprId,
+    binders List[BinderSlot],
+    user_inds List[UserIndMapEntry],
+    cur_mod Text,
+    depth Int,
+) PropArgRes
+    ensures result.status >= 0 && result.status <= 1
+{
+    if depth > 64 {
+        return PropArgRes { status = 0, ty = "LeanProp", opaque = true }
+    }
+    if ks.exprs.tag_code(e) == TAG_BVAR {
+        match lookup_bvar_slot(binders, ks.exprs.field_a(e)) {
+            Some(sl) => if sl.kind == SlotPropParam {
+                return PropArgRes { status = 1, ty = sl.taut_name, opaque = false }
+            }
+            None => {}
+        }
+    }
+    let w = translate_prop_witness_rec(ks, e, binders, user_inds, cur_mod, depth)
+    PropArgRes { status = 1, ty = w.ty, opaque = w.opaque }
+}
+
+pure fn translate_prop_arg(
+    ks KernelState,
+    e ExprId,
+    binders List[BinderSlot],
+    user_inds List[UserIndMapEntry],
+    cur_mod Text,
+    depth Int,
+) (Text, Bool) {
+    let r = translate_prop_arg_rec(ks, e, binders, user_inds, cur_mod, depth)
+    (r.ty, r.opaque)
+}
+
+pure fn translate_fo_term_rec(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) FoTermRes
+    ensures result.ok >= 0 && result.ok <= 1
+{
+    if depth > 64 {
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        match lookup_bvar_slot(binders, ks.exprs.field_a(e)) {
+            Some(sl) => {
+                if sl.kind == SlotNatVal || sl.kind == SlotIntVal {
+                    return FoTermRes { ok = 1, text = sl.taut_name, kind = 1 }
+                }
+                if sl.kind == SlotBoolVal {
+                    return FoTermRes { ok = 1, text = sl.taut_name, kind = 2 }
+                }
+                if sl.kind == SlotListVal {
+                    return FoTermRes { ok = 1, text = sl.taut_name, kind = 3 }
+                }
+                return FoTermRes { ok = 0, text = "", kind = 0 }
+            }
+            None => return FoTermRes { ok = 0, text = "", kind = 0 }
+        }
+    }
+    if tag == TAG_NAT_VAL {
+        let dec = ks.exprs.nat_val(e).to_decimal()
+        if dec.len() <= 18 {
+            return FoTermRes { ok = 1, text = dec, kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    let (head, args) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) != TAG_CONST {
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+    if nm == "Nat.zero" && args.len() == 0 {
+        return FoTermRes { ok = 1, text = "0", kind = 1 }
+    }
+    if nm == "Nat.succ" && args.len() == 1 {
+        let xr = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if xr.ok == 1 && xr.kind == 1 { return FoTermRes { ok = 1, text = "(" ++ xr.text ++ " + 1)", kind = 1 } }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm == "Nat.add" || nm == "Int.add") && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " + " ++ br.text ++ ")", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm == "Nat.mul" || nm == "Int.mul") && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " * " ++ br.text ++ ")", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Nat.sub" && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoTermRes { ok = 1, text = "(if " ++ ar.text ++ " >= " ++ br.text ++ " { " ++ ar.text ++ " - " ++ br.text ++ " } else { 0 })", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Int.sub" && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " - " ++ br.text ++ ")", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Int.ofNat" && args.len() == 1 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && ar.kind == 1 { return FoTermRes { ok = 1, text = ar.text, kind = 1 } }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Bool.true" && args.len() == 0 {
+        return FoTermRes { ok = 1, text = "true", kind = 2 }
+    }
+    if nm == "Bool.false" && args.len() == 0 {
+        return FoTermRes { ok = 1, text = "false", kind = 2 }
+    }
+    if nm == "Bool.and" && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 2 && br.kind == 2 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " && " ++ br.text ++ ")", kind = 2 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Bool.or" && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 2 && br.kind == 2 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " || " ++ br.text ++ ")", kind = 2 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Bool.not" && args.len() == 1 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && ar.kind == 2 { return FoTermRes { ok = 1, text = "!(" ++ ar.text ++ ")", kind = 2 } }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "List.length" && args.len() == 2 {
+        let xr = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if xr.ok == 1 && xr.kind == 3 { return FoTermRes { ok = 1, text = xr.text ++ ".len()", kind = 1 } }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    FoTermRes { ok = 0, text = "", kind = 0 }
+}
+
+pure fn is_concrete_smt_eq_type(ks KernelState, ty ExprId) Bool {
+    if ks.exprs.tag_code(ty) != TAG_CONST {
+        return false
+    }
+    let nm = ks.names.format(NameId.from(ks.exprs.field_a(ty)))
+    nm.match("Nat" | "Int" | "Bool")
+}
+
+pure fn translate_fo_prop_rec(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) FoPropRes
+    ensures result.ok >= 0 && result.ok <= 1
+{
+    if depth > 64 {
+        return FoPropRes { ok = 0, text = "" }
+    }
+    let (head, args) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) != TAG_CONST {
+        return FoPropRes { ok = 0, text = "" }
+    }
+    let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+    if nm == "True" && args.len() == 0 {
+        return FoPropRes { ok = 1, text = "true" }
+    }
+    if nm == "Eq" && args.len() == 3 {
+        if !is_concrete_smt_eq_type(ks, args[0]) {
+            return FoPropRes { ok = 0, text = "" }
+        }
+        let ar = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[2], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == br.kind && (ar.kind == 1 || ar.kind == 2) {
+            return FoPropRes { ok = 1, text = ar.text ++ " == " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "And" && args.len() == 2 {
+        let pr = translate_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let qr = translate_fo_prop_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if pr.ok == 1 && qr.ok == 1 { return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " && " ++ qr.text ++ ")" } }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Or" && args.len() == 2 {
+        let pr = translate_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let qr = translate_fo_prop_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if pr.ok == 1 && qr.ok == 1 { return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " || " ++ qr.text ++ ")" } }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Not" && args.len() == 1 {
+        let pr = translate_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if pr.ok == 1 { return FoPropRes { ok = 1, text = "!(" ++ pr.text ++ ")" } }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Iff" && args.len() == 2 {
+        let pr = translate_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let qr = translate_fo_prop_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if pr.ok == 1 && qr.ok == 1 { return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " == " ++ qr.text ++ ")" } }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Nat.le" && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " <= " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Nat.lt" && args.len() == 2 {
+        let ar = translate_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " < " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "LE.le" && args.len() == 4 && is_concrete_smt_eq_type(ks, args[0]) {
+        let ar = translate_fo_term_rec(ks, args[2], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[3], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " <= " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "LT.lt" && args.len() == 4 && is_concrete_smt_eq_type(ks, args[0]) {
+        let ar = translate_fo_term_rec(ks, args[2], binders, wrapping { depth + 1 })
+        let br = translate_fo_term_rec(ks, args[3], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " < " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    FoPropRes { ok = 0, text = "" }
+}
+
+/// Translates a concrete first-order `Int`/`Bool` proposition into a Taut boolean expression
+/// suitable for `requires` / `ensures` (returns `None` on polymorphic, opaque, or `False` terms).
+pure fn translate_fo_prop(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) Option[Text] {
+    let r = translate_fo_prop_rec(ks, e, binders, depth)
+    if r.ok == 1 { Some(r.text) } else { None }
+}

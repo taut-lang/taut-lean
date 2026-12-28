@@ -1,0 +1,802 @@
+// lean_pkg/stubs.taut
+// P5a Layer-3 Pure-Taut Stub Renderer (`LeanTranslator` -> `stubs/<mod>.taut`).
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId}
+import taut_lean.lean_kernel.{KernelState, DeclEntry, DK_THM, DK_IND, TAG_FORALL, TAG_SORT}
+
+// =========================================================================
+// 4. Module Stub Rendering (`LeanTranslator`)
+// =========================================================================
+
+record TranslatedItem {
+    thm       ExportedTheorem
+    stub_code Text
+}
+
+pub record TranslationBundle {
+    pub exported_theorems List[ExportedTheorem]
+    pub stub_files        List[StubFile]
+    pub stubs_sha256      Text
+}
+
+pure fn format_axioms_inline(axs List[Text]) Text {
+    let tb = text.TextBuilder.new()
+    tb.push("[")
+    var i = 0
+    while i < axs.len() {
+        if i > 0 {
+            tb.push(", ")
+        }
+        tb.push(axs[i])
+        i = wrapping { i + 1 }
+    }
+    tb.push("]")
+    tb.finish()
+}
+
+pure fn all_axioms_are_std(axs List[Text]) Bool {
+    var i = 0
+    while i < axs.len() {
+        if !is_std_lean_axiom(axs[i]) {
+            return false
+        }
+        i = wrapping { i + 1 }
+    }
+    true
+}
+
+pure fn push_doc_header(
+    tb text.TextBuilder,
+    lean_name Text,
+    kind Text,
+    axioms List[Text],
+    type_sexp Text,
+    decl_sha256 Text,
+    opaque_note Text,
+) {
+    tb.push("/// Lean: `")
+    tb.push(lean_name)
+    tb.push("` | kind: `")
+    tb.push(kind)
+    tb.push("` | axioms: `")
+    tb.push(format_axioms_inline(axioms))
+    tb.push_line("`")
+    tb.push("/// Type: `")
+    tb.push(type_sexp)
+    tb.push_line("`")
+    if opaque_note.len() > 0 {
+        tb.push("/// Note: ")
+        tb.push_line(opaque_note)
+    }
+    tb.push("/// Seal: `")
+    tb.push(decl_sha256)
+    tb.push_line("`")
+}
+
+pure fn translate_user_inductive_item(
+    ks KernelState,
+    decl DeclEntry,
+    lean_name Text,
+    taut_name Text,
+    module_path Text,
+    axioms List[Text],
+    user_inds List[UserIndMapEntry],
+) TranslatedItem {
+    let type_sexp = decl_type_to_sexp(ks, decl)
+    if is_builtin_lean_inductive(lean_name) {
+        let sig = builtin_inductive_sig(lean_name)
+        let sealed = ExportedTheorem {
+            lean_name,
+            taut_name,
+            module_path,
+            kind = "inductive",
+            type_sexp,
+            taut_sig = sig,
+            axioms,
+            decl_sha256 = "",
+        }.sealed()
+        let tb = text.TextBuilder.new()
+        push_doc_header(tb, lean_name, "inductive", sealed.axioms, type_sexp, sealed.decl_sha256, sig)
+        tb.push("// ")
+        tb.push_line(sig)
+        return TranslatedItem { thm = sealed, stub_code = tb.finish() }
+    }
+
+    if decl.aux_idx < 0 || decl.aux_idx >= ks.env.ind_infos.len() {
+        let taut_sig = "pub ghost record " ++ taut_name ++ " { lean_type Text } /* opaque */"
+        let sealed = ExportedTheorem {
+            lean_name,
+            taut_name,
+            module_path,
+            kind = "inductive",
+            type_sexp,
+            taut_sig,
+            axioms,
+            decl_sha256 = "",
+        }.sealed()
+        let tb = text.TextBuilder.new()
+        push_doc_header(tb, lean_name, "inductive", sealed.axioms, type_sexp, sealed.decl_sha256, "opaque")
+        tb.push("pub ghost record ")
+        tb.push(taut_name)
+        tb.push_line(" {")
+        tb.push_line("    lean_type Text")
+        tb.push_line("}")
+        return TranslatedItem { thm = sealed, stub_code = tb.finish() }
+    }
+    let info = ks.env.ind_infos[decl.aux_idx]
+    var can_enum = !info.is_prop && info.num_indices == 0 && info.ctors.len() > 0
+    var tparams List[Text] = []
+    var param_binders List[BinderSlot] = []
+    var used_tp List[Text] = []
+    var cur_ty = decl.ty
+    var pi = 0
+    while pi < info.num_params && pi < 1024
+        invariant pi >= 0
+    {
+        if ks.exprs.tag_code(cur_ty) != TAG_FORALL {
+            can_enum = false
+            break
+        }
+        let dom = ExprId.from(ks.exprs.field_a(cur_ty))
+        let bnm = ks.names.format(NameId.from(ks.exprs.field_c(cur_ty)))
+        if ks.exprs.tag_code(dom) == TAG_SORT {
+            let tp = alloc_unique_name(sanitize_type_ident(bnm, "T" ++ text.from_int(pi)), used_tp)
+            tparams.push(tp)
+            param_binders.push(BinderSlot { kind = SlotTypeParam, taut_name = tp, taut_ty = tp })
+        } else {
+            can_enum = false
+            break
+        }
+        cur_ty = ExprId.from(ks.exprs.field_b(cur_ty))
+        pi = pi + 1
+    }
+
+    var variant_lines List[Text] = []
+    var variant_sigs List[Text] = []
+    var used_vars List[Text] = []
+    if can_enum {
+        var ci = 0
+        while ci < info.ctors.len()
+            invariant ci >= 0 && ci <= info.ctors.len()
+        {
+            let c_nm_id = info.ctors[ci]
+            let c_didx = ks.env.lookup_idx(c_nm_id)
+            if c_didx < 0 {
+                can_enum = false
+                break
+            }
+            let c_decl = ks.env.get_decl(c_didx)
+            let c_full = ks.names.format(c_nm_id)
+            let v_raw = taut_name ++ "_" ++ lean_base_name(c_full)
+            let v_name = alloc_unique_name(sanitize_type_ident(v_raw, taut_name ++ "_C" ++ text.from_int(ci)), used_vars)
+            var c_ty = c_decl.ty
+            var k = 0
+            while k < info.num_params && k < 1024 && ks.exprs.tag_code(c_ty) == TAG_FORALL
+                invariant k >= 0
+            {
+                c_ty = ExprId.from(ks.exprs.field_b(c_ty))
+                k = k + 1
+            }
+            var c_binders = param_binders
+            var field_tys List[Text] = []
+            var fguard = 0
+            while ks.exprs.tag_code(c_ty) == TAG_FORALL && fguard < 256
+                invariant fguard >= 0 && fguard <= 256
+            {
+                let fdom = ExprId.from(ks.exprs.field_a(c_ty))
+                let fbody = ExprId.from(ks.exprs.field_b(c_ty))
+                if uses_bvar_at(ks, fbody, 0, 0) {
+                    can_enum = false
+                    break
+                }
+                let (fty, _, fop) = translate_data_type(ks, fdom, c_binders, user_inds, module_path, 0)
+                if fop {
+                    can_enum = false
+                    break
+                }
+                field_tys.push(fty)
+                c_binders.push(BinderSlot { kind = SlotOtherVal, taut_name = "_", taut_ty = fty })
+                c_ty = fbody
+                fguard = fguard + 1
+            }
+            if !can_enum {
+                break
+            }
+            if field_tys.len() == 0 {
+                variant_lines.push("    " ++ v_name)
+                variant_sigs.push(v_name)
+            } else {
+                let ftb = text.TextBuilder.new()
+                ftb.push(v_name)
+                ftb.push("(")
+                var fi = 0
+                while fi < field_tys.len()
+                    invariant fi >= 0 && fi <= field_tys.len()
+                {
+                    if fi > 0 {
+                        ftb.push(", ")
+                    }
+                    ftb.push(field_tys[fi])
+                    fi = fi + 1
+                }
+                ftb.push(")")
+                let vs = ftb.finish()
+                variant_lines.push("    " ++ vs)
+                variant_sigs.push(vs)
+            }
+            ci = ci + 1
+        }
+    }
+
+    if can_enum {
+        let tp_str = if tparams.len() == 0 {
+            ""
+        } else {
+            let tpb = text.TextBuilder.new()
+            tpb.push("[")
+            var ti = 0
+            while ti < tparams.len()
+                invariant ti >= 0 && ti <= tparams.len()
+            {
+                if ti > 0 {
+                    tpb.push(", ")
+                }
+                tpb.push(tparams[ti])
+                ti = ti + 1
+            }
+            tpb.push("]")
+            tpb.finish()
+        }
+        let sig_tb = text.TextBuilder.new()
+        sig_tb.push("pub enum ")
+        sig_tb.push(taut_name)
+        sig_tb.push(tp_str)
+        sig_tb.push(" { ")
+        var vi = 0
+        while vi < variant_sigs.len()
+            invariant vi >= 0 && vi <= variant_sigs.len()
+        {
+            if vi > 0 {
+                sig_tb.push(" | ")
+            }
+            sig_tb.push(variant_sigs[vi])
+            vi = vi + 1
+        }
+        sig_tb.push(" }")
+        let taut_sig = sig_tb.finish()
+        let sealed = ExportedTheorem {
+            lean_name,
+            taut_name,
+            module_path,
+            kind = "inductive",
+            type_sexp,
+            taut_sig,
+            axioms,
+            decl_sha256 = "",
+        }.sealed()
+        let tb = text.TextBuilder.new()
+        push_doc_header(tb, lean_name, "inductive", sealed.axioms, type_sexp, sealed.decl_sha256, "")
+        tb.push("pub enum ")
+        tb.push(taut_name)
+        tb.push(tp_str)
+        tb.push_line(" {")
+        vi = 0
+        while vi < variant_lines.len()
+            invariant vi >= 0 && vi <= variant_lines.len()
+        {
+            tb.push_line(variant_lines[vi])
+            vi = vi + 1
+        }
+        tb.push_line("}")
+        return TranslatedItem { thm = sealed, stub_code = tb.finish() }
+    }
+
+    // Honest opaque ghost record for indexed, Prop, or higher-order dependent inductives.
+    let taut_sig = "pub ghost record " ++ taut_name ++ " { lean_type Text } /* opaque */"
+    let sealed = ExportedTheorem {
+        lean_name,
+        taut_name,
+        module_path,
+        kind = "inductive",
+        type_sexp,
+        taut_sig,
+        axioms,
+        decl_sha256 = "",
+    }.sealed()
+    let tb = text.TextBuilder.new()
+    push_doc_header(
+        tb,
+        lean_name,
+        "inductive",
+        sealed.axioms,
+        type_sexp,
+        sealed.decl_sha256,
+        "indexed/Prop/higher-order Lean inductive mapped honestly to opaque ghost record (no unsound erasure)",
+    )
+    tb.push("pub ghost record ")
+    tb.push(taut_name)
+    tb.push_line(" {")
+    tb.push_line("    lean_type Text")
+    tb.push_line("}")
+    TranslatedItem { thm = sealed, stub_code = tb.finish() }
+}
+
+pure fn translate_theorem_item(
+    ks KernelState,
+    decl DeclEntry,
+    lean_name Text,
+    taut_name Text,
+    module_path Text,
+    axioms List[Text],
+    user_inds List[UserIndMapEntry],
+) TranslatedItem {
+    let type_sexp = decl_type_to_sexp(ks, decl)
+    let all_std = all_axioms_are_std(axioms)
+    var binders List[BinderSlot] = []
+    var tparams List[Text] = []
+    var val_param_names List[Text] = []
+    var val_param_tys List[Text] = []
+    var req_clauses List[Text] = []
+    var used_tp List[Text] = []
+    var used_vp List[Text] = []
+    var has_opaque = false
+    var has_prop_val_param = false
+    var cur = decl.ty
+    var bidx = 0
+
+    while ks.exprs.tag_code(cur) == TAG_FORALL && bidx < 64
+        invariant bidx >= 0 && bidx <= 64 && val_param_tys.len() == val_param_names.len()
+    {
+        let dom = ExprId.from(ks.exprs.field_a(cur))
+        let body = ExprId.from(ks.exprs.field_b(cur))
+        let raw_bnm = ks.names.format(NameId.from(ks.exprs.field_c(cur)))
+        let dom_tag = ks.exprs.tag_code(dom)
+
+        if dom_tag == TAG_SORT {
+            let lvl = LevelId.from(ks.exprs.field_a(dom))
+            let is_prop_sort = ks.levels.is_zero(lvl)
+            let fb = if is_prop_sort { "P" ++ text.from_int(bidx) } else { "T" ++ text.from_int(bidx) }
+            let tp = alloc_unique_name(sanitize_type_ident(raw_bnm, fb), used_tp)
+            tparams.push(tp)
+            let sk = if is_prop_sort { SlotPropParam } else { SlotTypeParam }
+            binders.push(BinderSlot { kind = sk, taut_name = tp, taut_ty = tp })
+        } else if is_prop_expr(ks, dom, binders, 0) {
+            let body_uses = uses_bvar_at(ks, body, 0, 0)
+            let fo_opt = if !body_uses && all_std { translate_fo_prop(ks, dom, binders, 0) } else { None }
+            match fo_opt {
+                Some(pred) => {
+                    req_clauses.push(pred)
+                    binders.push(BinderSlot { kind = SlotPropHyp, taut_name = "_", taut_ty = "Bool" })
+                }
+                None => {
+                    let (pty, _, pop) = translate_prop_witness(ks, dom, binders, user_inds, module_path, 0)
+                    if pop {
+                        has_opaque = true
+                    }
+                    let pn = alloc_unique_name(sanitize_param_ident(raw_bnm, "h" ++ text.from_int(bidx)), used_vp)
+                    val_param_names.push(pn)
+                    val_param_tys.push(pty)
+                    has_prop_val_param = true
+                    binders.push(BinderSlot { kind = SlotPropHyp, taut_name = pn, taut_ty = pty })
+                }
+            }
+        } else {
+            let (dty, dk, dop) = translate_data_type(ks, dom, binders, user_inds, module_path, 0)
+            if dop {
+                has_opaque = true
+            }
+            let pn = alloc_unique_name(sanitize_param_ident(raw_bnm, "x" ++ text.from_int(bidx)), used_vp)
+            val_param_names.push(pn)
+            val_param_tys.push(dty)
+            if dk == SlotNatVal {
+                req_clauses.push(pn ++ " >= 0")
+            }
+            binders.push(BinderSlot { kind = dk, taut_name = pn, taut_ty = dty })
+        }
+        cur = body
+        bidx = bidx + 1
+    }
+
+    let fo_concl = if all_std && !has_opaque && !has_prop_val_param {
+        translate_fo_prop(ks, cur, binders, 0)
+    } else {
+        None
+    }
+
+    let tp_str = if tparams.len() == 0 {
+        ""
+    } else {
+        let tpb = text.TextBuilder.new()
+        tpb.push("[")
+        var i = 0
+        while i < tparams.len()
+            invariant i >= 0 && i <= tparams.len()
+        {
+            if i > 0 {
+                tpb.push(", ")
+            }
+            tpb.push(tparams[i])
+            i = i + 1
+        }
+        tpb.push("]")
+        tpb.finish()
+    }
+    let ps_tb = text.TextBuilder.new()
+    ps_tb.push("(")
+    var pi = 0
+    while pi < val_param_names.len() && pi < val_param_tys.len()
+        invariant pi >= 0 && pi <= val_param_names.len() && pi <= val_param_tys.len()
+    {
+        if pi > 0 {
+            ps_tb.push(", ")
+        }
+        ps_tb.push(val_param_names[pi])
+        ps_tb.push(" ")
+        ps_tb.push(val_param_tys[pi])
+        pi = pi + 1
+    }
+    ps_tb.push(")")
+    let params_str = ps_tb.finish()
+
+    match fo_concl {
+        Some(concl_expr) => {
+            let sig_tb = text.TextBuilder.new()
+            sig_tb.push("pub ghost pure fn ")
+            sig_tb.push(taut_name)
+            sig_tb.push(tp_str)
+            sig_tb.push(params_str)
+            var ri = 0
+            while ri < req_clauses.len() {
+                sig_tb.push(" requires ")
+                sig_tb.push(req_clauses[ri])
+                ri = wrapping { ri + 1 }
+            }
+            sig_tb.push(" ensures ")
+            sig_tb.push(concl_expr)
+            let taut_sig = sig_tb.finish()
+            let sealed = ExportedTheorem {
+                lean_name,
+                taut_name,
+                module_path,
+                kind = "theorem",
+                type_sexp,
+                taut_sig,
+                axioms,
+                decl_sha256 = "",
+            }.sealed()
+            let tb = text.TextBuilder.new()
+            push_doc_header(tb, lean_name, "theorem", sealed.axioms, type_sexp, sealed.decl_sha256, "")
+            tb.push_line("@verify.opaque")
+            tb.push("pub ghost pure fn ")
+            tb.push(taut_name)
+            tb.push(tp_str)
+            tb.push_line(params_str)
+            ri = 0
+            while ri < req_clauses.len() {
+                tb.push("    requires ")
+                tb.push_line(req_clauses[ri])
+                ri = wrapping { ri + 1 }
+            }
+            tb.push("    ensures ")
+            tb.push_line(concl_expr)
+            tb.push_line("{}")
+            TranslatedItem { thm = sealed, stub_code = tb.finish() }
+        }
+        None => {
+            let (ret_ty, ctor_hd, rop) = translate_prop_witness(ks, cur, binders, user_inds, module_path, 0)
+            let final_ret_ty = if ctor_hd.len() > 0 { ret_ty } else { "LeanProp" }
+            let final_ctor = if ctor_hd.len() > 0 { ctor_hd } else { "LeanProp" }
+            let any_opaque = has_opaque || rop || ctor_hd.len() == 0
+            let sig_tb = text.TextBuilder.new()
+            sig_tb.push("pub ghost pure fn ")
+            sig_tb.push(taut_name)
+            sig_tb.push(tp_str)
+            sig_tb.push(params_str)
+            sig_tb.push(" ")
+            sig_tb.push(final_ret_ty)
+            var ri = 0
+            while ri < req_clauses.len() {
+                sig_tb.push(" requires ")
+                sig_tb.push(req_clauses[ri])
+                ri = wrapping { ri + 1 }
+            }
+            if any_opaque {
+                sig_tb.push(" /* opaque */")
+            }
+            let taut_sig = sig_tb.finish()
+            let sealed = ExportedTheorem {
+                lean_name,
+                taut_name,
+                module_path,
+                kind = "theorem",
+                type_sexp,
+                taut_sig,
+                axioms,
+                decl_sha256 = "",
+            }.sealed()
+            let note = if any_opaque {
+                "contains higher-order/dependent Lean type mapped honestly to LeanOpaque/LeanProp (no unsound erasure)"
+            } else {
+                ""
+            }
+            let tb = text.TextBuilder.new()
+            push_doc_header(tb, lean_name, "theorem", sealed.axioms, type_sexp, sealed.decl_sha256, note)
+            tb.push_line("@verify.opaque")
+            tb.push("pub ghost pure fn ")
+            tb.push(taut_name)
+            tb.push(tp_str)
+            tb.push(params_str)
+            tb.push(" ")
+            tb.push(final_ret_ty)
+            if req_clauses.len() == 0 {
+                tb.push_line(" {")
+            } else {
+                tb.push_byte(10)
+                ri = 0
+                while ri < req_clauses.len() {
+                    tb.push("    requires ")
+                    tb.push_line(req_clauses[ri])
+                    ri = wrapping { ri + 1 }
+                }
+                tb.push_line("{")
+            }
+            var di = 0
+            while di < val_param_names.len() {
+                tb.push("    discard ")
+                tb.push_line(val_param_names[di])
+                di = wrapping { di + 1 }
+            }
+            tb.push("    ")
+            tb.push(final_ctor)
+            tb.push(" { lean_name = ")
+            tb.push(pkg_json_escape(lean_name))
+            tb.push(", decl_sha256 = ")
+            tb.push(pkg_json_escape(sealed.decl_sha256))
+            tb.push_line(" }")
+            tb.push_line("}")
+            TranslatedItem { thm = sealed, stub_code = tb.finish() }
+        }
+    }
+}
+
+pure fn render_module_stub_file(
+    pkg_name Text,
+    pkg_version Text,
+    export_format Text,
+    module_path Text,
+    items List[TranslatedItem],
+) Text {
+    let tb = text.TextBuilder.new()
+    tb.push_line("// Auto-generated by `taut-lean pack-lib` (P5a Offline Lean Library Reuse).")
+    tb.push_line("// DO NOT EDIT MANUALLY — sealed against `lean-pkg.json` (`stubs_sha256` & `bundle_sha256`).")
+    tb.push("// Package: ")
+    tb.push(pkg_name)
+    tb.push("@")
+    tb.push(pkg_version)
+    tb.push(" | Module: ")
+    tb.push(module_path)
+    tb.push(" | Export: leanexport ")
+    tb.push_line(export_format)
+    tb.push_byte(10)
+    tb.push_line("import std.proof")
+    tb.push_line("import std.verify")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanOpaque {")
+    tb.push_line("    lean_type Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanProp {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanFalse {")
+    tb.push_line("    tag Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanProof[P] {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanAnd[P, Q] {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanOr[P, Q] {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanNot[P] {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanIff[P, Q] {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    tb.push_byte(10)
+    tb.push_line("pub ghost record LeanEq[T] {")
+    tb.push_line("    lean_name   Text")
+    tb.push_line("    decl_sha256 Text")
+    tb.push_line("}")
+    var i = 0
+    while i < items.len() {
+        tb.push_byte(10)
+        tb.push(items[i].stub_code)
+        i = wrapping { i + 1 }
+    }
+    tb.finish()
+}
+
+pub record LeanTranslator {
+    pub pkg_name      Text
+    pub pkg_version   Text
+    pub module_prefix Text
+    pub export_format Text
+}
+
+impl LeanTranslator {
+    pub pure fn new(
+        pkg_name Text,
+        pkg_version Text,
+        module_prefix Text,
+        export_format Text,
+    ) LeanTranslator {
+        LeanTranslator { pkg_name, pkg_version, module_prefix, export_format }
+    }
+
+    /// Deterministically translates every verified `DK_IND` and `DK_THM` in `ks.env`
+    /// together with exact kernel-audited per-declaration axioms into `ExportedTheorem`s
+    /// and canonical Pure-Taut Layer-3 stub files under `stubs/<mod>.taut`.
+    pub pure fn translate_verified_env(
+        self,
+        ks KernelState,
+        decl_indices List[Int],
+        decl_axioms List[List[Text]],
+    ) Result[TranslationBundle, PkgError]
+        requires decl_indices.len() == decl_axioms.len()
+        ensures match result {
+        Ok(_) => decl_indices.len() == decl_axioms.len() && self.pkg_name.len() >= 1
+        Err(_) => true
+    }
+    {
+        if self.pkg_name.len() == 0 {
+            return Err(PkgError.new(PkgInvalidName, "empty package name"))
+        }
+        // Pass 1: assign canonical `(module_path, taut_name)` per exported decl & register simple user inductives.
+        var mods_assigned List[Text] = []
+        var names_assigned List[Text] = []
+        var used_keys List[Text] = []
+        var user_inds List[UserIndMapEntry] = []
+
+        var i = 0
+        while i < decl_indices.len()
+            invariant i >= 0 && i <= decl_indices.len() && mods_assigned.len() == i && names_assigned.len() == i
+        {
+            let didx = decl_indices[i]
+            if didx < 0 || didx >= ks.env.decl_kinds.len() {
+                return Err(PkgError.new(PkgBadSchema, "declaration index out of range"))
+            }
+            let decl = ks.env.get_decl(didx)
+            let dk = ks.env.decl_kinds[didx]
+            let lnm = ks.names.format(decl.name)
+            discard validate_lean_name(lnm)?
+            let mp = derive_module_path(lnm, self.pkg_name, self.module_prefix)
+            discard validate_module_path(mp)?
+            let base = lean_base_name(lnm)
+            let raw_taut = if dk == DK_IND {
+                sanitize_type_ident(base, "LeanInd")
+            } else {
+                sanitize_fn_ident(base)
+            }
+            var cand = raw_taut
+            var suffix = 1
+            while suffix < 2147483647 && list_contains_text(used_keys, mp ++ "::" ++ cand)
+                invariant suffix >= 1
+            {
+                cand = raw_taut ++ "_" ++ text.from_int(suffix)
+                suffix = suffix + 1
+            }
+            used_keys.push(mp ++ "::" ++ cand)
+            mods_assigned.push(mp)
+            names_assigned.push(cand)
+            if dk == DK_IND && !is_builtin_lean_inductive(lnm)
+                && decl.aux_idx >= 0 && decl.aux_idx < ks.env.ind_infos.len()
+            {
+                let info = ks.env.ind_infos[decl.aux_idx]
+                user_inds.push(UserIndMapEntry {
+                        lean_name = lnm,
+                        module_path = mp,
+                        taut_name = cand,
+                        num_params = info.num_params,
+                        is_enum = !info.is_prop && info.num_indices == 0 && info.ctors.len() > 0,
+                })
+            }
+            i = i + 1
+        }
+
+        // Pass 2: translate each declaration & seal `decl_sha256`.
+        var all_items List[TranslatedItem] = []
+        var exported List[ExportedTheorem] = []
+        var raw_mods List[Text] = []
+        i = 0
+        while i < decl_indices.len()
+            invariant i >= 0 && i <= decl_indices.len()
+            && decl_indices.len() == decl_axioms.len()
+            && mods_assigned.len() == decl_indices.len()
+            && names_assigned.len() == decl_indices.len()
+            && exported.len() == i
+        {
+            let didx = decl_indices[i]
+            if didx < 0 || didx >= ks.env.decl_kinds.len() {
+                return Err(PkgError.new(PkgBadSchema, "declaration index out of range"))
+            }
+            let decl = ks.env.get_decl(didx)
+            let dk = ks.env.decl_kinds[didx]
+            let lnm = ks.names.format(decl.name)
+            let mp = mods_assigned[i]
+            let tnm = names_assigned[i]
+            let axs = decl_axioms[i]
+            let item = if dk == DK_IND {
+                translate_user_inductive_item(ks, decl, lnm, tnm, mp, axs, user_inds)
+            } else if dk == DK_THM {
+                translate_theorem_item(ks, decl, lnm, tnm, mp, axs, user_inds)
+            } else {
+                return Err(PkgError.new(PkgBadSchema, "unexpected non-theorem/non-inductive export decl"))
+            }
+            all_items.push(item)
+            exported.push(item.thm)
+            raw_mods.push(mp)
+            i = i + 1
+        }
+
+        // Pass 3: group deterministically by sorted `module_path` and render stub files.
+        let sorted_mods = sort_dedup_pkg_texts(raw_mods)
+        var stub_files List[StubFile] = []
+        var mi = 0
+        while mi < sorted_mods.len()
+            invariant mi >= 0 && mi <= sorted_mods.len()
+        {
+            let mod_p = sorted_mods[mi]
+            let rel_p = module_path_to_stub_rel(mod_p)?
+            var mod_items List[TranslatedItem] = []
+            var ji = 0
+            while ji < all_items.len()
+                invariant ji >= 0 && ji <= all_items.len()
+            {
+                if all_items[ji].thm.module_path == mod_p {
+                    mod_items.push(all_items[ji])
+                }
+                ji = ji + 1
+            }
+            let content = render_module_stub_file(
+                self.pkg_name,
+                self.pkg_version,
+                self.export_format,
+                mod_p,
+                mod_items,
+            )
+            stub_files.push(StubFile {
+                    rel_path = rel_p,
+                    module_path = mod_p,
+                    content,
+            })
+            mi = mi + 1
+        }
+        let sorted_stubs = StubFile.sort_files(stub_files)
+        let stubs_sha = StubFile.compute_stubs_sha256(sorted_stubs)
+        if stubs_sha.len() != 64 {
+            return Err(PkgError.new(PkgBadSchema, "invalid stubs_sha256 digest length"))
+        }
+        Ok(TranslationBundle {
+                exported_theorems = exported,
+                stub_files = sorted_stubs,
+                stubs_sha256 = stubs_sha,
+        })
+    }
+}

@@ -1,0 +1,1137 @@
+// lean_fragment/translator.taut
+// Untrusted Pure-Taut Translator from `taut-cic-fragment-v1` AST to `taut-lean`'s
+// Independent Kernel (`lean_kernel/`). Zero modifications to `lean_kernel/` TCB:
+// every translated Inductive (with synthesized canonical recursor + iota rules),
+// Def, Theorem, and Axiom is independently re-checked from scratch by `KernelState`.
+
+import std.text
+import taut_lean.formal_base.{
+    NameId, LevelId, ExprId, FVarId, BinderInfo, KernelError,
+}
+import taut_lean.lean_kernel.{
+    KernelState, DeclKind, HintKind, DefSafety, QuotKind,
+    RawDecl, RawIndBlock, RawIndType, RawCtor, RawRec, RecRule, IndFlags320,
+    DK_DEF, DK_IND, TAG_FORALL, TAG_CONST, TAG_FVAR, TAG_SORT,
+}
+
+// =========================================================================
+// 1. Verification Options & Summary
+// =========================================================================
+
+pub record FragCheckOptions {
+    pub strict_no_sorry Bool
+    pub allow_axioms    List[Text]
+}
+
+impl FragCheckOptions {
+    pub pure fn strict() FragCheckOptions {
+        FragCheckOptions { strict_no_sorry = true, allow_axioms = [] }
+    }
+
+    pub pure fn with_allow_axioms(self, axs List[Text]) FragCheckOptions {
+        FragCheckOptions { strict_no_sorry = self.strict_no_sorry, allow_axioms = axs }
+    }
+}
+
+pub record FragVerifySummary {
+    pub decls_checked      Int
+    pub inductives_checked Int
+    pub defs_checked       Int
+    pub theorems_checked   Int
+    pub axioms_checked     Int
+    pub transitive_axioms  List[Text]
+}
+
+// =========================================================================
+// 2. Internal Inductive Synthesis Helpers (Untrusted; Re-Checked by TCB)
+// =========================================================================
+
+record SynthField {
+    fv       FVarId
+    fv_e     ExprId
+    name     NameId
+    ty       ExprId
+    is_prop  Bool
+    is_rec   Bool
+    rec_idx  List[ExprId]
+}
+
+record SynthCtor {
+    name     NameId
+    raw_ty   ExprId
+    fields   List[SynthField]
+    ret_idx  List[ExprId]
+    has_rec  Bool
+}
+
+pure fn is_forbidden_sorry_name(name Text) Bool {
+    name.match("sorry" | "sorryAx" | "admit" | "Lean.ofReduceBool" | "Lean.trustCompiler")
+}
+
+pure fn map_ke_to_frag(ke KernelError) FragError {
+    if ke.kind == UnpermittedAxiom {
+        FragError.new(FragForbiddenAxiom, ke.format())
+    } else {
+        FragError.new(FragKernelRejected, ke.format())
+    }
+}
+
+pure fn text_in_list(xs List[Text], target Text) Bool {
+    var i = 0
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i = wrapping { i + 1 }
+    }
+    false
+}
+
+// =========================================================================
+// 3. Translator & Kernel Replay Driver (`FragTranslator`)
+// =========================================================================
+
+pub record FragTranslator {
+    pub opts FragCheckOptions
+}
+
+impl FragTranslator {
+    pub pure fn new(opts FragCheckOptions) FragTranslator {
+        FragTranslator { opts }
+    }
+
+    pure fn intern_opt_name(inout ks KernelState, s Text) NameId {
+        if s.len() == 0 {
+            ks.names.anon()
+        } else {
+            ks.names.intern_dotted(s)
+        }
+    }
+
+    pure fn translate_level(
+        self,
+        inout ks KernelState,
+        arena FragLevelArena,
+        id FragLevelId,
+        depth Int,
+    ) Result[LevelId, FragError]
+        ensures match result {
+        Ok(_) => depth <= 64
+        Err(_) => true
+    }
+    {
+        if depth > 64 {
+            return Err(FragError.new(FragBadSchema, "level translation exceeded depth 64"))
+        }
+        let nd = arena.node(id)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FLZero => Ok(ks.levels.zero())
+            FLSucc => {
+                let inner = self.translate_level(ks, arena, nd.a, d1)?
+                Ok(ks.levels.mk_succ(inner))
+            }
+            FLMax => {
+                let la = self.translate_level(ks, arena, nd.a, d1)?
+                let lb = self.translate_level(ks, arena, nd.b, d1)?
+                Ok(ks.levels.mk_max(la, lb))
+            }
+            FLIMax => {
+                let la = self.translate_level(ks, arena, nd.a, d1)?
+                let lb = self.translate_level(ks, arena, nd.b, d1)?
+                Ok(ks.levels.mk_imax(la, lb))
+            }
+            FLParam => {
+                let nm = ks.names.intern_dotted(nd.name)
+                Ok(ks.levels.mk_param(nm))
+            }
+        }
+    }
+
+    pure fn translate_term(
+        self,
+        inout ks KernelState,
+        levels FragLevelArena,
+        terms FragTermArena,
+        id FragTermId,
+        depth Int,
+    ) Result[ExprId, FragError]
+        ensures match result {
+        Ok(_) => depth <= 128
+        Err(_) => true
+    }
+    {
+        if depth > 128 {
+            return Err(FragError.new(FragBadSchema, "term translation exceeded depth 128"))
+        }
+        let nd = terms.node(id)
+        let d1 = wrapping { depth + 1 }
+        match nd.tag {
+            FTSort => {
+                let lv = self.translate_level(ks, levels, nd.level, 0)?
+                Ok(ks.expr_mk_sort(lv))
+            }
+            FTBVar => {
+                if nd.idx < 0 {
+                    return Err(FragError.new(FragBadSchema, "negative BVar index"))
+                }
+                Ok(ks.exprs.mk_bvar(nd.idx))
+            }
+            FTConst => {
+                let nm = ks.names.intern_dotted(nd.name)
+                var lvs List[LevelId] = []
+                var i = 0
+                while i < nd.levels.len()
+                    invariant i >= 0 && i <= nd.levels.len()
+                {
+                    let lv = self.translate_level(ks, levels, nd.levels[i], 0)?
+                    lvs.push(lv)
+                    i = i + 1
+                }
+                Ok(ks.expr_mk_const(nm, lvs))
+            }
+            FTApp => {
+                let f = self.translate_term(ks, levels, terms, nd.t0, d1)?
+                let a = self.translate_term(ks, levels, terms, nd.t1, d1)?
+                Ok(ks.exprs.mk_app(f, a))
+            }
+            FTLam => {
+                let nm = FragTranslator.intern_opt_name(ks, nd.name)
+                let ty = self.translate_term(ks, levels, terms, nd.t0, d1)?
+                let bd = self.translate_term(ks, levels, terms, nd.t1, d1)?
+                Ok(ks.exprs.mk_lam(nm, ty, bd, BinderInfo.Default))
+            }
+            FTPi => {
+                let nm = FragTranslator.intern_opt_name(ks, nd.name)
+                let ty = self.translate_term(ks, levels, terms, nd.t0, d1)?
+                let bd = self.translate_term(ks, levels, terms, nd.t1, d1)?
+                Ok(ks.exprs.mk_forall(nm, ty, bd, BinderInfo.Default))
+            }
+            FTLet => {
+                let nm = FragTranslator.intern_opt_name(ks, nd.name)
+                let ty = self.translate_term(ks, levels, terms, nd.t0, d1)?
+                let vl = self.translate_term(ks, levels, terms, nd.t1, d1)?
+                let bd = self.translate_term(ks, levels, terms, nd.t2, d1)?
+                Ok(ks.exprs.mk_let(nm, ty, vl, bd, false))
+            }
+        }
+    }
+
+    pure fn wrap_forall_fvs(
+        self,
+        inout ks KernelState,
+        fvs List[FVarId],
+        nms List[NameId],
+        tys List[ExprId],
+        body0 ExprId,
+    ) ExprId
+        requires fvs.len() == nms.len() && fvs.len() == tys.len()
+    {
+        var res = body0
+        var i = fvs.len() - 1
+        while i >= 0
+            invariant i >= -1 && i < fvs.len() && fvs.len() == nms.len() && fvs.len() == tys.len()
+        {
+            let abs_b = ks.exprs.abstract_fvars(res, [fvs[i]])
+            res = ks.exprs.mk_forall(nms[i], tys[i], abs_b, BinderInfo.Default)
+            i = i - 1
+        }
+        res
+    }
+
+    pure fn wrap_lam_fvs(
+        self,
+        inout ks KernelState,
+        fvs List[FVarId],
+        nms List[NameId],
+        tys List[ExprId],
+        body0 ExprId,
+    ) ExprId
+        requires fvs.len() == nms.len() && fvs.len() == tys.len()
+    {
+        var res = body0
+        var i = fvs.len() - 1
+        while i >= 0
+            invariant i >= -1 && i < fvs.len() && fvs.len() == nms.len() && fvs.len() == tys.len()
+        {
+            let abs_b = ks.exprs.abstract_fvars(res, [fvs[i]])
+            res = ks.exprs.mk_lam(nms[i], tys[i], abs_b, BinderInfo.Default)
+            i = i - 1
+        }
+        res
+    }
+
+    /// Computes Lean 4 `HintRegular(height)` for a `Def` body (`1 + max` of referenced `DeclDef` heights).
+    pure fn compute_def_height(self, ks KernelState, root ExprId) Int
+        ensures result >= 1
+    {
+        var max_h = 0
+        var stack List[ExprId] = [root]
+        var steps = 0
+        while stack.len() > 0 && steps < 16384
+            invariant steps >= 0 && steps <= 16384 && max_h >= 0
+        {
+            steps = steps + 1
+            let cur = stack.pop() ?? break
+            let tag = ks.exprs.tag_code(cur)
+            if tag == TAG_CONST {
+                let nm = NameId.from(ks.exprs.field_a(cur))
+                let didx = ks.env.lookup_idx(nm)
+                if didx >= 0 && didx < ks.env.decl_kinds.len() && ks.env.decl_kinds[didx] == DK_DEF {
+                    let decl = ks.env.get_decl(didx)
+                    if decl.hint_height > max_h && decl.hint_height >= 0 {
+                        max_h = decl.hint_height
+                    }
+                }
+            } else if tag.match(4 | 5 | 6) {
+                stack.push(ExprId.from(ks.exprs.field_a(cur)))
+                stack.push(ExprId.from(ks.exprs.field_b(cur)))
+            } else if tag == 7 {
+                stack.push(ExprId.from(ks.exprs.field_a(cur)))
+                stack.push(ExprId.from(ks.exprs.field_b(cur)))
+                stack.push(ExprId.from(ks.exprs.field_c(cur)))
+            }
+        }
+        if max_h >= 0 && max_h < 2147483646 { max_h + 1 } else { 2147483647 }
+    }
+
+    /// Classifies a constructor field mentioning `ind_name`:
+    ///   - Strictly-positive higher-order (`A -> I ...`): rejected as `FragOutOfFragment` (reflexive inductive)
+    ///   - Strictly-positive nested container (`List I`): rejected as `FragOutOfFragment` (nested inductive)
+    ///   - Direct first-order recursive (`I params indices`): returns `Ok((true, rec_idx))`
+    ///   - Non-positive / malformed: returns `Ok((false, []))` so `lean_kernel` rejects with `InvalidInductive`!
+    pure fn inspect_rec_field(
+        self,
+        inout ks KernelState,
+        fdom ExprId,
+        ind_name NameId,
+        num_params Int,
+    ) Result[(Bool, List[ExprId]), FragError] {
+        let empty_idx List[ExprId] = []
+        let targets = [ind_name]
+        if !ks.exprs.mentions_any_const(fdom, targets) {
+            return Ok((false, empty_idx))
+        }
+        let w = match ks.whnf(fdom) {
+            Ok(e) => e
+            Err(_) => return Ok((false, empty_idx))
+        }
+        if ks.exprs.tag_code(w) == TAG_FORALL {
+            // Walk arrow spine to distinguish strictly-positive reflexive `(A -> I)` from
+            // negative `(I -> A) -> B` (which MUST be rejected by `lean_kernel` as `InvalidInductive`).
+            var cur = w
+            var steps = 0
+            while ks.exprs.tag_code(cur) == TAG_FORALL && steps < 64
+                invariant steps >= 0 && steps <= 64
+            {
+                let dom = ExprId.from(ks.exprs.field_a(cur))
+                if ks.exprs.mentions_any_const(dom, targets) {
+                    // Negative occurrence: delegate to `lean_kernel` for `InvalidInductive` rejection.
+                    return Ok((false, empty_idx))
+                }
+                let fv = ks.lctx.push_decl(dom)
+                let fv_e = ks.exprs.mk_fvar(fv)
+                let body = ks.exprs.instantiate1(ExprId.from(ks.exprs.field_b(cur)), fv_e)
+                cur = match ks.whnf(body) {
+                    Ok(e) => e
+                    Err(_) => return Ok((false, empty_idx))
+                }
+                steps = steps + 1
+            }
+            let (hd, _) = ks.exprs.unwind_app(cur)
+            if ks.exprs.tag_code(hd) == TAG_CONST && NameId.from(ks.exprs.field_a(hd)) == ind_name {
+                return Err(FragError.new(
+                        FragOutOfFragment,
+                        "reflexive (higher-order recursive) inductive `"
+                        ++ ks.names.format(ind_name) ++ "` is outside taut-cic-fragment-v1",
+                ))
+            }
+            return Ok((false, empty_idx))
+        }
+        let (hd, args) = ks.exprs.unwind_app(w)
+        if ks.exprs.tag_code(hd) == TAG_CONST {
+            let hnm = NameId.from(ks.exprs.field_a(hd))
+            if hnm == ind_name {
+                var ridx List[ExprId] = []
+                if num_params >= 0 {
+                    var j = num_params
+                    while j < args.len()
+                        invariant j >= 0
+                    {
+                        if ks.exprs.mentions_any_const(args[j], targets) {
+                            return Ok((false, empty_idx))
+                        }
+                        ridx.push(args[j])
+                        j = j + 1
+                    }
+                }
+                return Ok((true, ridx))
+            }
+            if ks.env.lookup_kind_u8(hnm) == DK_IND {
+                return Err(FragError.new(
+                        FragOutOfFragment,
+                        "nested inductive `" ++ ks.names.format(ind_name)
+                        ++ "` under `" ++ ks.names.format(hnm)
+                        ++ "` is outside taut-cic-fragment-v1",
+                ))
+            }
+        }
+        Ok((false, empty_idx))
+    }
+
+    pure fn build_fallback_ind_block(
+        self,
+        inout ks KernelState,
+        ind_name NameId,
+        lps List[NameId],
+        num_params Int,
+        ind_ty ExprId,
+        ctor_names List[NameId],
+        ctor_tys List[ExprId],
+    ) RawIndBlock
+        requires ctor_names.len() == ctor_tys.len()
+    {
+        let ind_t = RawIndType {
+            name = ind_name,
+            level_params = lps,
+            ty = ind_ty,
+            num_params,
+            num_indices = 0,
+            num_nested = 0,
+            is_rec = false,
+            is_reflexive = false,
+            is_unsafe = false,
+            ctors = ctor_names,
+            all = [ind_name],
+        }
+        var raw_ctors List[RawCtor] = []
+        var i = 0
+        while i < ctor_names.len()
+            invariant i >= 0 && i <= ctor_names.len() && ctor_names.len() == ctor_tys.len()
+        {
+            raw_ctors.push(RawCtor {
+                    name = ctor_names[i],
+                    level_params = lps,
+                    ty = ctor_tys[i],
+                    induct = ind_name,
+                    cidx = i,
+                    num_params,
+                    num_fields = 0,
+                    is_unsafe = false,
+            })
+            i = i + 1
+        }
+        let rec_name = ks.names.mk_str(ind_name, "rec")
+        let empty_rules List[RecRule] = []
+        let dummy_rec = RawRec {
+            name = rec_name,
+            level_params = lps,
+            ty = ind_ty,
+            all = [ind_name],
+            num_params,
+            num_indices = 0,
+            num_motives = 1,
+            num_minors = ctor_names.len(),
+            k = false,
+            is_unsafe = false,
+            rules = empty_rules,
+        }
+        RawIndBlock { types = [ind_t], ctors = raw_ctors, recs = [dummy_rec] }
+    }
+
+    pure fn translate_and_check_inductive(
+        self,
+        inout ks KernelState,
+        bundle FragBundle,
+        decl FragDecl,
+    ) Result[Bool, FragError] {
+        let ind_name = ks.names.intern_dotted(decl.name)
+        var lps List[NameId] = []
+        var i = 0
+        while i < decl.level_params.len()
+            invariant i >= 0 && i <= decl.level_params.len()
+        {
+            lps.push(ks.names.intern_dotted(decl.level_params[i]))
+            i = i + 1
+        }
+        let ind_ty = self.translate_term(ks, bundle.levels, bundle.terms, decl.ty, 0)?
+        var ctor_names List[NameId] = []
+        var ctor_tys List[ExprId] = []
+        i = 0
+        while i < decl.ctors.len()
+            invariant i >= 0 && i <= decl.ctors.len() && ctor_names.len() == i && ctor_tys.len() == i
+        {
+            ctor_names.push(ks.names.intern_dotted(decl.ctors[i].name))
+            let cty = self.translate_term(ks, bundle.levels, bundle.terms, decl.ctors[i].ty, 0)?
+            ctor_tys.push(cty)
+            i = i + 1
+        }
+
+        // Peel params, indices, and result sort from `ind_ty` (read-only analysis before TCB check).
+        ks.reset_per_decl()
+        ks.active_lparams = lps
+        let np = decl.num_params
+        var cur = ind_ty
+        var param_fvs List[FVarId] = []
+        var param_fves List[ExprId] = []
+        var param_nms List[NameId] = []
+        var param_tys List[ExprId] = []
+        var idx_fvs List[FVarId] = []
+        var idx_fves List[ExprId] = []
+        var idx_nms List[NameId] = []
+        var idx_tys List[ExprId] = []
+        var arity_pos = 0
+        var peel_ok = true
+        while arity_pos < 128
+            invariant arity_pos >= 0 && arity_pos <= 128
+            && param_fves.len() == param_fvs.len()
+            && param_nms.len() == param_fvs.len()
+            && param_tys.len() == param_fvs.len()
+            && idx_fves.len() == idx_fvs.len()
+            && idx_nms.len() == idx_fvs.len()
+            && idx_tys.len() == idx_fvs.len()
+        {
+            cur = match ks.whnf(cur) {
+                Ok(e) => e
+                Err(_) => {
+                    peel_ok = false
+                    break
+                }
+            }
+            if ks.exprs.tag_code(cur) != TAG_FORALL {
+                break
+            }
+            let dom = ExprId.from(ks.exprs.field_a(cur))
+            let bnm = NameId.from(ks.exprs.field_c(cur))
+            let fv = ks.lctx.push_decl(dom)
+            let fv_e = ks.exprs.mk_fvar(fv)
+            if arity_pos < np {
+                param_fvs.push(fv)
+                param_fves.push(fv_e)
+                param_nms.push(bnm)
+                param_tys.push(dom)
+            } else {
+                idx_fvs.push(fv)
+                idx_fves.push(fv_e)
+                idx_nms.push(bnm)
+                idx_tys.push(dom)
+            }
+            cur = ks.exprs.instantiate1(ExprId.from(ks.exprs.field_b(cur)), fv_e)
+            arity_pos = arity_pos + 1
+        }
+        if !peel_ok || param_fvs.len() != np || ks.exprs.tag_code(cur) != TAG_SORT {
+            let fb = self.build_fallback_ind_block(ks, ind_name, lps, np, ind_ty, ctor_names, ctor_tys)
+            match ks.check_inductive_block(fb) {
+                Ok(b) => return Ok(b)
+                Err(ke) => return Err(map_ke_to_frag(ke))
+            }
+        }
+        let res_u = LevelId.from(ks.exprs.field_a(cur))
+        let res_u_norm = ks.levels.normalize(res_u)
+        let is_prop = ks.levels.is_zero(res_u_norm)
+        let is_not_zero = ks.levels.is_not_zero(res_u_norm)
+        let num_indices = idx_fvs.len()
+
+        // Parse constructors (fields, recursive positions, return indices).
+        var synth_ctors List[SynthCtor] = []
+        var any_rec = false
+        var ctors_well_shaped = true
+        var ci = 0
+        while ci < ctor_names.len()
+            invariant ci >= 0 && ci <= ctor_names.len() && ctor_names.len() == ctor_tys.len() && synth_ctors.len() == ci
+            && param_fves.len() == np && np >= 0
+        {
+            var ccur = ctor_tys[ci]
+            var p = 0
+            while p < np && p < param_fves.len()
+                invariant p >= 0 && p <= param_fves.len()
+            {
+                ccur = match ks.whnf(ccur) {
+                    Ok(e) => e
+                    Err(_) => {
+                        ctors_well_shaped = false
+                        break
+                    }
+                }
+                if ks.exprs.tag_code(ccur) != TAG_FORALL {
+                    ctors_well_shaped = false
+                    break
+                }
+                ccur = ks.exprs.instantiate1(ExprId.from(ks.exprs.field_b(ccur)), param_fves[p])
+                p = p + 1
+            }
+            var fields List[SynthField] = []
+            var ctor_has_rec = false
+            var fg = 0
+            while ctors_well_shaped && fg < 128
+                invariant fg >= 0 && fg <= 128
+            {
+                ccur = match ks.whnf(ccur) {
+                    Ok(e) => e
+                    Err(_) => {
+                        ctors_well_shaped = false
+                        break
+                    }
+                }
+                if ks.exprs.tag_code(ccur) != TAG_FORALL {
+                    break
+                }
+                let fdom = ExprId.from(ks.exprs.field_a(ccur))
+                let fnm = NameId.from(ks.exprs.field_c(ccur))
+                let (is_rec, rec_idx) = self.inspect_rec_field(ks, fdom, ind_name, np)?
+                if is_rec {
+                    ctor_has_rec = true
+                    any_rec = true
+                }
+                var field_is_prop = false
+                if is_rec {
+                    field_is_prop = is_prop
+                } else if !ks.exprs.mentions_any_const(fdom, [ind_name]) {
+                    match ks.is_prop(fdom) {
+                        Ok(b) => { field_is_prop = b }
+                        Err(_) => {
+                            ctors_well_shaped = false
+                            break
+                        }
+                    }
+                }
+                let ffv = ks.lctx.push_decl(fdom)
+                let ffv_e = ks.exprs.mk_fvar(ffv)
+                fields.push(SynthField {
+                        fv = ffv,
+                        fv_e = ffv_e,
+                        name = fnm,
+                        ty = fdom,
+                        is_prop = field_is_prop,
+                        is_rec,
+                        rec_idx,
+                })
+                ccur = ks.exprs.instantiate1(ExprId.from(ks.exprs.field_b(ccur)), ffv_e)
+                fg = fg + 1
+            }
+            var ret_idx List[ExprId] = []
+            if ctors_well_shaped {
+                match ks.whnf(ccur) {
+                    Ok(ret_w) => {
+                        let (_, rargs) = ks.exprs.unwind_app(ret_w)
+                        if np >= 0 {
+                            var ri = np
+                            while ri < rargs.len()
+                                invariant ri >= 0
+                            {
+                                ret_idx.push(rargs[ri])
+                                ri = ri + 1
+                            }
+                        }
+                    }
+                    Err(_) => { ctors_well_shaped = false }
+                }
+            }
+            synth_ctors.push(SynthCtor {
+                    name = ctor_names[ci],
+                    raw_ty = ctor_tys[ci],
+                    fields,
+                    ret_idx,
+                    has_rec = ctor_has_rec,
+            })
+            ci = ci + 1
+        }
+
+        if !ctors_well_shaped {
+            let fb = self.build_fallback_ind_block(ks, ind_name, lps, np, ind_ty, ctor_names, ctor_tys)
+            match ks.check_inductive_block(fb) {
+                Ok(b) => return Ok(b)
+                Err(ke) => return Err(map_ke_to_frag(ke))
+            }
+        }
+
+        // Determine subsingleton large-elimination permission (exact Lean 4 & common-fragment rule).
+        var can_large_elim = is_not_zero
+        if !is_not_zero {
+            if synth_ctors.len() == 0 {
+                can_large_elim = true
+            } else if synth_ctors.len() == 1 {
+                let c0 = synth_ctors[0]
+                var all_ok = true
+                var fi = 0
+                while fi < c0.fields.len()
+                    invariant fi >= 0 && fi <= c0.fields.len()
+                {
+                    let fld = c0.fields[fi]
+                    if !fld.is_prop {
+                        var in_ret = false
+                        var ri = 0
+                        while ri < c0.ret_idx.len()
+                            invariant ri >= 0 && ri <= c0.ret_idx.len()
+                        {
+                            let r_e = c0.ret_idx[ri]
+                            if ks.exprs.tag_code(r_e) == TAG_FVAR
+                                && FVarId.from(ks.exprs.field_a(r_e)) == fld.fv
+                            {
+                                in_ret = true
+                                break
+                            }
+                            ri = ri + 1
+                        }
+                        if !in_ret {
+                            all_ok = false
+                            break
+                        }
+                    }
+                    fi = fi + 1
+                }
+                can_large_elim = all_ok
+            }
+        }
+
+        // Synthesize canonical recursor type and every iota reduction rule RHS.
+        var rec_lps List[NameId] = []
+        var elim_u = ks.levels.zero()
+        if can_large_elim {
+            let u_elim_str = if text_in_list(decl.level_params, "u_elim") { "u_elim_0" } else { "u_elim" }
+            let u_elim_nm = ks.names.intern_dotted(u_elim_str)
+            rec_lps.push(u_elim_nm)
+            elim_u = ks.levels.mk_param(u_elim_nm)
+        }
+        i = 0
+        while i < lps.len()
+            invariant i >= 0 && i <= lps.len()
+        {
+            rec_lps.push(lps[i])
+            i = i + 1
+        }
+        let ind_lvls = ks.make_param_levels(lps)
+        let rec_lvls = ks.make_param_levels(rec_lps)
+        let rec_name = ks.names.mk_str(ind_name, "rec")
+        let anon = ks.names.anon()
+
+        let ind_c = ks.expr_mk_const(ind_name, ind_lvls)
+        var ind_app = ks.exprs.mk_apps(ind_c, param_fves)
+        ind_app = ks.exprs.mk_apps(ind_app, idx_fves)
+        let maj_motive_fv = ks.lctx.push_decl(ind_app)
+        var m_fvs List[FVarId] = []
+        var m_nms List[NameId] = []
+        var m_tys List[ExprId] = []
+        i = 0
+        while i < idx_fvs.len()
+            invariant i >= 0 && i <= idx_fvs.len()
+            && idx_nms.len() == idx_fvs.len() && idx_tys.len() == idx_fvs.len()
+            && m_fvs.len() == i && m_nms.len() == i && m_tys.len() == i
+        {
+            m_fvs.push(idx_fvs[i])
+            m_nms.push(idx_nms[i])
+            m_tys.push(idx_tys[i])
+            i = i + 1
+        }
+        m_fvs.push(maj_motive_fv)
+        m_nms.push(anon)
+        m_tys.push(ind_app)
+        let elim_sort = ks.expr_mk_sort(elim_u)
+        let motive_ty = self.wrap_forall_fvs(ks, m_fvs, m_nms, m_tys, elim_sort)
+        let motive_fv = ks.lctx.push_decl(motive_ty)
+        let motive_fve = ks.exprs.mk_fvar(motive_fv)
+
+        var minor_fvs List[FVarId] = []
+        var minor_fves List[ExprId] = []
+        var minor_nms List[NameId] = []
+        var minor_tys List[ExprId] = []
+        ci = 0
+        while ci < synth_ctors.len()
+            invariant ci >= 0 && ci <= synth_ctors.len()
+            && minor_fvs.len() == ci && minor_fves.len() == ci
+            && minor_nms.len() == ci && minor_tys.len() == ci
+        {
+            let sc = synth_ctors[ci]
+            var all_fvs List[FVarId] = []
+            var all_nms List[NameId] = []
+            var all_tys List[ExprId] = []
+            var fld_fves List[ExprId] = []
+            var fi = 0
+            while fi < sc.fields.len()
+                invariant fi >= 0 && fi <= sc.fields.len()
+                && all_fvs.len() == fi && all_nms.len() == fi && all_tys.len() == fi
+            {
+                let fld = sc.fields[fi]
+                all_fvs.push(fld.fv)
+                all_nms.push(fld.name)
+                all_tys.push(fld.ty)
+                fld_fves.push(fld.fv_e)
+                fi = fi + 1
+            }
+            fi = 0
+            while fi < sc.fields.len()
+                invariant fi >= 0 && fi <= sc.fields.len()
+                && all_nms.len() == all_fvs.len() && all_tys.len() == all_fvs.len()
+            {
+                let fld = sc.fields[fi]
+                if fld.is_rec {
+                    var ih_ty = ks.exprs.mk_apps(motive_fve, fld.rec_idx)
+                    ih_ty = ks.exprs.mk_app(ih_ty, fld.fv_e)
+                    let ih_fv = ks.lctx.push_decl(ih_ty)
+                    all_fvs.push(ih_fv)
+                    all_nms.push(anon)
+                    all_tys.push(ih_ty)
+                }
+                fi = fi + 1
+            }
+            let ctor_c = ks.expr_mk_const(sc.name, ind_lvls)
+            var ctor_app = ks.exprs.mk_apps(ctor_c, param_fves)
+            ctor_app = ks.exprs.mk_apps(ctor_app, fld_fves)
+            var target = ks.exprs.mk_apps(motive_fve, sc.ret_idx)
+            target = ks.exprs.mk_app(target, ctor_app)
+            let min_ty = self.wrap_forall_fvs(ks, all_fvs, all_nms, all_tys, target)
+            let min_fv = ks.lctx.push_decl(min_ty)
+            minor_fvs.push(min_fv)
+            minor_fves.push(ks.exprs.mk_fvar(min_fv))
+            minor_nms.push(anon)
+            minor_tys.push(min_ty)
+            ci = ci + 1
+        }
+
+        let maj_fv = ks.lctx.push_decl(ind_app)
+        let maj_fve = ks.exprs.mk_fvar(maj_fv)
+        var rec_res = ks.exprs.mk_apps(motive_fve, idx_fves)
+        rec_res = ks.exprs.mk_app(rec_res, maj_fve)
+        var r_fvs List[FVarId] = []
+        var r_nms List[NameId] = []
+        var r_tys List[ExprId] = []
+        i = 0
+        while i < param_fvs.len()
+            invariant i >= 0 && i <= param_fvs.len()
+            && param_nms.len() == param_fvs.len() && param_tys.len() == param_fvs.len()
+            && r_fvs.len() == i && r_nms.len() == i && r_tys.len() == i
+        {
+            r_fvs.push(param_fvs[i])
+            r_nms.push(param_nms[i])
+            r_tys.push(param_tys[i])
+            i = i + 1
+        }
+        r_fvs.push(motive_fv)
+        r_nms.push(anon)
+        r_tys.push(motive_ty)
+        i = 0
+        while i < minor_fvs.len()
+            invariant i >= 0 && i <= minor_fvs.len()
+            && minor_nms.len() == minor_fvs.len() && minor_tys.len() == minor_fvs.len()
+            && r_nms.len() == r_fvs.len() && r_tys.len() == r_fvs.len()
+        {
+            r_fvs.push(minor_fvs[i])
+            r_nms.push(minor_nms[i])
+            r_tys.push(minor_tys[i])
+            i = i + 1
+        }
+        i = 0
+        while i < idx_fvs.len()
+            invariant i >= 0 && i <= idx_fvs.len()
+            && idx_nms.len() == idx_fvs.len() && idx_tys.len() == idx_fvs.len()
+            && r_nms.len() == r_fvs.len() && r_tys.len() == r_fvs.len()
+        {
+            r_fvs.push(idx_fvs[i])
+            r_nms.push(idx_nms[i])
+            r_tys.push(idx_tys[i])
+            i = i + 1
+        }
+        r_fvs.push(maj_fv)
+        r_nms.push(anon)
+        r_tys.push(ind_app)
+        let rec_ty = self.wrap_forall_fvs(ks, r_fvs, r_nms, r_tys, rec_res)
+
+        // Build each iota reduction rule RHS: `λ params motive minors fields => minor fields (I.rec ...)`
+        let rec_c = ks.expr_mk_const(rec_name, rec_lvls)
+        var rules List[RecRule] = []
+        ci = 0
+        while ci < synth_ctors.len()
+            invariant ci >= 0 && ci <= synth_ctors.len()
+            && minor_fves.len() == synth_ctors.len()
+            && minor_fvs.len() == synth_ctors.len()
+            && minor_nms.len() == synth_ctors.len()
+            && minor_tys.len() == synth_ctors.len()
+            && param_nms.len() == param_fvs.len()
+            && param_tys.len() == param_fvs.len()
+        {
+            let sc = synth_ctors[ci]
+            var rhs_body = minor_fves[ci]
+            var fi = 0
+            while fi < sc.fields.len()
+                invariant fi >= 0 && fi <= sc.fields.len()
+            {
+                rhs_body = ks.exprs.mk_app(rhs_body, sc.fields[fi].fv_e)
+                fi = fi + 1
+            }
+            fi = 0
+            while fi < sc.fields.len()
+                invariant fi >= 0 && fi <= sc.fields.len()
+            {
+                let fld = sc.fields[fi]
+                if fld.is_rec {
+                    var call = ks.exprs.mk_apps(rec_c, param_fves)
+                    call = ks.exprs.mk_app(call, motive_fve)
+                    call = ks.exprs.mk_apps(call, minor_fves)
+                    call = ks.exprs.mk_apps(call, fld.rec_idx)
+                    call = ks.exprs.mk_app(call, fld.fv_e)
+                    rhs_body = ks.exprs.mk_app(rhs_body, call)
+                }
+                fi = fi + 1
+            }
+            var l_fvs List[FVarId] = []
+            var l_nms List[NameId] = []
+            var l_tys List[ExprId] = []
+            i = 0
+            while i < param_fvs.len()
+                invariant i >= 0 && i <= param_fvs.len()
+                && param_nms.len() == param_fvs.len() && param_tys.len() == param_fvs.len()
+                && l_fvs.len() == i && l_nms.len() == i && l_tys.len() == i
+            {
+                l_fvs.push(param_fvs[i])
+                l_nms.push(param_nms[i])
+                l_tys.push(param_tys[i])
+                i = i + 1
+            }
+            l_fvs.push(motive_fv)
+            l_nms.push(anon)
+            l_tys.push(motive_ty)
+            i = 0
+            while i < minor_fvs.len()
+                invariant i >= 0 && i <= minor_fvs.len()
+                && minor_nms.len() == minor_fvs.len() && minor_tys.len() == minor_fvs.len()
+                && l_nms.len() == l_fvs.len() && l_tys.len() == l_fvs.len()
+            {
+                l_fvs.push(minor_fvs[i])
+                l_nms.push(minor_nms[i])
+                l_tys.push(minor_tys[i])
+                i = i + 1
+            }
+            fi = 0
+            while fi < sc.fields.len()
+                invariant fi >= 0 && fi <= sc.fields.len()
+                && l_nms.len() == l_fvs.len() && l_tys.len() == l_fvs.len()
+            {
+                let fld = sc.fields[fi]
+                l_fvs.push(fld.fv)
+                l_nms.push(fld.name)
+                l_tys.push(fld.ty)
+                fi = fi + 1
+            }
+            let rhs = self.wrap_lam_fvs(ks, l_fvs, l_nms, l_tys, rhs_body)
+            rules.push(RecRule { ctor = sc.name, nfields = sc.fields.len(), rhs })
+            ci = ci + 1
+        }
+
+        // Assemble RawIndBlock and verify through the real independent `lean_kernel` TCB!
+        var raw_ctors List[RawCtor] = []
+        ci = 0
+        while ci < synth_ctors.len()
+            invariant ci >= 0 && ci <= synth_ctors.len()
+        {
+            raw_ctors.push(RawCtor {
+                    name = synth_ctors[ci].name,
+                    level_params = lps,
+                    ty = synth_ctors[ci].raw_ty,
+                    induct = ind_name,
+                    cidx = ci,
+                    num_params = np,
+                    num_fields = synth_ctors[ci].fields.len(),
+                    is_unsafe = false,
+            })
+            ci = ci + 1
+        }
+        let raw_ind = RawIndType {
+            name = ind_name,
+            level_params = lps,
+            ty = ind_ty,
+            num_params = np,
+            num_indices,
+            num_nested = 0,
+            is_rec = any_rec,
+            is_reflexive = false,
+            is_unsafe = false,
+            ctors = ctor_names,
+            all = [ind_name],
+        }
+        let raw_rec = RawRec {
+            name = rec_name,
+            level_params = rec_lps,
+            ty = rec_ty,
+            all = [ind_name],
+            num_params = np,
+            num_indices,
+            num_motives = 1,
+            num_minors = synth_ctors.len(),
+            k = false,
+            is_unsafe = false,
+            rules,
+        }
+        let block = RawIndBlock { types = [raw_ind], ctors = raw_ctors, recs = [raw_rec] }
+        // For non-Prop (`Type u`) inductives, pass explicit Export 3.2.0 flags with
+        // `has_eta = false, has_projections = false, is_k = false` so unit/structure eta
+        // stays strictly disabled, matching `taut-kernel` 100% with zero TCB changes!
+        let chk = if is_not_zero {
+            let flags = [
+                IndFlags320 {
+                    is_impredicative = false,
+                    is_k = false,
+                    has_projections = false,
+                    has_eta = false,
+                    has_large_elim = true,
+                },
+            ]
+            ks.check_inductive_block_with_flags(block, flags)
+        } else {
+            ks.check_inductive_block(block)
+        }
+        match chk {
+            Ok(b) => Ok(b)
+            Err(ke) => Err(map_ke_to_frag(ke))
+        }
+    }
+
+    /// Replays every declaration of a validated `FragBundle` through `taut-lean`'s independent kernel.
+    pub pure fn verify_bundle(self, bundle FragBundle) Result[FragVerifySummary, FragError]
+        ensures match result {
+        Ok(s) => s.decls_checked == bundle.decls.len() && s.inductives_checked >= 0 && s.defs_checked >= 0
+            && s.theorems_checked >= 0 && s.axioms_checked >= 0
+        Err(_) => true
+    }
+    {
+        var ks = KernelState.new()
+        ks.strict_mode = self.opts.strict_no_sorry
+        // Common CIC fragment defaults to 0 axioms (pure constructive, zero sorry);
+        // only explicitly requested non-sorry axioms are permitted.
+        ks.allowed_axioms = []
+        var ai = 0
+        while ai < self.opts.allow_axioms.len()
+            invariant ai >= 0 && ai <= self.opts.allow_axioms.len()
+        {
+            let ax = self.opts.allow_axioms[ai]
+            if self.opts.strict_no_sorry && is_forbidden_sorry_name(ax) {
+                return Err(FragError.new(
+                        FragForbiddenAxiom,
+                        "forbidden sorry/escape axiom `" ++ ax ++ "` in no-sorry mode",
+                ))
+            }
+            ks.allow_axiom_name(ax)
+            ai = ai + 1
+        }
+        ks.strict_mode = self.opts.strict_no_sorry
+
+        var inds = 0
+        var defs = 0
+        var thms = 0
+        var axs = 0
+        var di = 0
+        while di < bundle.decls.len()
+            invariant di >= 0 && di <= bundle.decls.len() && inds >= 0 && defs >= 0 && thms >= 0 && axs >= 0
+        {
+            let d = bundle.decls[di]
+            match d.kind {
+                FDInductive => {
+                    discard self.translate_and_check_inductive(ks, bundle, d)?
+                    inds = inds + 1
+                }
+                FDDef => {
+                    let nm = ks.names.intern_dotted(d.name)
+                    var lps List[NameId] = []
+                    var li = 0
+                    while li < d.level_params.len()
+                        invariant li >= 0 && li <= d.level_params.len()
+                    {
+                        lps.push(ks.names.intern_dotted(d.level_params[li]))
+                        li = li + 1
+                    }
+                    let ty = self.translate_term(ks, bundle.levels, bundle.terms, d.ty, 0)?
+                    let val = self.translate_term(ks, bundle.levels, bundle.terms, d.val, 0)?
+                    if d.is_theorem {
+                        let raw = RawDecl {
+                            kind = DeclKind.DeclThm,
+                            name = nm,
+                            level_params = lps,
+                            ty,
+                            val,
+                            hint_kind = HintKind.HintOpaque,
+                            hint_height = 0,
+                            safety = DefSafety.SafetySafe,
+                            quot_kind = QuotKind.QuotType,
+                            is_unsafe = false,
+                            ind_idx = -1,
+                        }
+                        match ks.check_thm(raw) {
+                            Ok(_) => { thms = thms + 1 }
+                            Err(ke) => return Err(map_ke_to_frag(ke))
+                        }
+                    } else {
+                        let h = self.compute_def_height(ks, val)
+                        let raw = RawDecl {
+                            kind = DeclKind.DeclDef,
+                            name = nm,
+                            level_params = lps,
+                            ty,
+                            val,
+                            hint_kind = HintKind.HintRegular,
+                            hint_height = h,
+                            safety = DefSafety.SafetySafe,
+                            quot_kind = QuotKind.QuotType,
+                            is_unsafe = false,
+                            ind_idx = -1,
+                        }
+                        match ks.check_def(raw) {
+                            Ok(_) => { defs = defs + 1 }
+                            Err(ke) => return Err(map_ke_to_frag(ke))
+                        }
+                    }
+                }
+                FDAxiom => {
+                    if self.opts.strict_no_sorry && is_forbidden_sorry_name(d.name) {
+                        return Err(FragError.new(
+                                FragForbiddenAxiom,
+                                "forbidden sorry/escape axiom `" ++ d.name ++ "` rejected in no-sorry mode",
+                        ))
+                    }
+                    let nm = ks.names.intern_dotted(d.name)
+                    var lps List[NameId] = []
+                    var li = 0
+                    while li < d.level_params.len()
+                        invariant li >= 0 && li <= d.level_params.len()
+                    {
+                        lps.push(ks.names.intern_dotted(d.level_params[li]))
+                        li = li + 1
+                    }
+                    let ty = self.translate_term(ks, bundle.levels, bundle.terms, d.ty, 0)?
+                    let raw = RawDecl {
+                        kind = DeclKind.DeclAxiom,
+                        name = nm,
+                        level_params = lps,
+                        ty,
+                        val = ExprId.from(0),
+                        hint_kind = HintKind.HintOpaque,
+                        hint_height = 0,
+                        safety = DefSafety.SafetySafe,
+                        quot_kind = QuotKind.QuotType,
+                        is_unsafe = false,
+                        ind_idx = -1,
+                    }
+                    match ks.check_axiom(raw) {
+                        Ok(_) => { axs = axs + 1 }
+                        Err(ke) => return Err(map_ke_to_frag(ke))
+                    }
+                }
+            }
+            di = di + 1
+        }
+
+        // Defense-in-depth transitive axiom audit on the final verified environment.
+        let empty_roots List[Text] = []
+        let ax_rep = match ks.audit_axioms(empty_roots) {
+            Ok(r) => r
+            Err(ke) => return Err(map_ke_to_frag(ke))
+        }
+
+        Ok(FragVerifySummary {
+                decls_checked = bundle.decls.len(),
+                inductives_checked = inds,
+                defs_checked = defs,
+                theorems_checked = thms,
+                axioms_checked = axs,
+                transitive_axioms = ax_rep.union_axioms,
+        })
+    }
+}

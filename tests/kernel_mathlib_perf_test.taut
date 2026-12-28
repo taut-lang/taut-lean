@@ -1,0 +1,644 @@
+// tests/kernel_mathlib_perf_test.taut
+// FTDD Step 3 Adversarial Soundness Negative Controls & Perf Regressions for
+// Wave 3 Kernel Arena / Full-mathlib Optimizations:
+//   1. `FastIntCache` / `FastPairCache` exact 31-bit injectivity, grow-before-evict,
+//      per-bucket eviction, out-of-range fail-closed, and O(1) gen-bump invalidation.
+//   2. 4-way 16-bit-fingerprint `ExprArena` hash-consing & lazy `memo_work >= 12`
+//      DAG substitution soundness on both small trees and depth-40 exponential DAGs.
+//   3. Adversarial cache-poisoning negative controls at `infer_depth >= 20` (`IcApp`,
+//      `IcLamDom`, `IcLetVal`, `open_check_cache`, `open_infer_cache`, `open_inst_cache`),
+//      loose-`BVar` non-capture, and external `sync_cache_epoch()` invalidation.
+//   4. Proof-irrelevance, `Opaque` vs `Regular` lazy-delta, non-discarding vs discarding
+//      def chains, and nested dependent beta-ladder soundness.
+//   5. Perf & LPT parallel-scheduling regressions (`app-lam`, `let-ladder`, `beta-ladder`,
+//      transitive `discarded-argument-chain`, and deterministic lowest-index failure under 4T).
+
+import std.testing
+import std.text
+import taut_lean.formal_base.{LevelId, ExprId, validate_utf8_bytes}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, RawDecl, HintKind, FastIntCache, FastPairCache,
+    RawIndBlock, RawIndType, RawCtor, RawRec, RecRule,
+}
+
+pure fn kmp_add_axiom(inout ks KernelState, nm Text, ty ExprId) ExprId {
+    ks.allow_all_axioms = true
+    let nid = ks.names.intern_dotted(nm)
+    let raw = RawDecl {
+        kind = DeclAxiom,
+        name = nid,
+        level_params = [],
+        ty,
+        val = ExprId.from(0),
+        hint_kind = HintOpaque,
+        hint_height = 0,
+        safety = SafetySafe,
+        quot_kind = QuotType,
+        is_unsafe = false,
+        ind_idx = -1,
+    }
+    discard ks.check_axiom(raw)
+    ks.exprs.mk_const0(nid)
+}
+
+pure fn kmp_add_def(
+    inout ks KernelState,
+    nm Text,
+    ty ExprId,
+    val ExprId,
+    hk HintKind,
+    height Int,
+) ExprId {
+    let nid = ks.names.intern_dotted(nm)
+    let raw = RawDecl {
+        kind = DeclDef,
+        name = nid,
+        level_params = [],
+        ty,
+        val,
+        hint_kind = hk,
+        hint_height = height,
+        safety = SafetySafe,
+        quot_kind = QuotType,
+        is_unsafe = false,
+        ind_idx = -1,
+    }
+    discard ks.check_def(raw)
+    ks.exprs.mk_const0(nid)
+}
+
+pure fn kmp_add_opaque(inout ks KernelState, nm Text, ty ExprId, val ExprId) ExprId {
+    let nid = ks.names.intern_dotted(nm)
+    let raw = RawDecl {
+        kind = DeclOpaque,
+        name = nid,
+        level_params = [],
+        ty,
+        val,
+        hint_kind = HintOpaque,
+        hint_height = 0,
+        safety = SafetySafe,
+        quot_kind = QuotType,
+        is_unsafe = false,
+        ind_idx = -1,
+    }
+    discard ks.check_opaque(raw)
+    ks.exprs.mk_const0(nid)
+}
+
+pure fn kmp_app2(inout ks KernelState, f ExprId, a ExprId, b ExprId) ExprId {
+    let fa = ks.exprs.mk_app(f, a)
+    ks.exprs.mk_app(fa, b)
+}
+
+pure fn kmp_arrow(inout ks KernelState, a ExprId, b ExprId) ExprId {
+    let anon = ks.names.anon()
+    ks.exprs.mk_forall(anon, a, b, Default)
+}
+
+@test
+fn test_fast_caches_injectivity_eviction_and_bounds() {
+    // 1. FastIntCache bounds, growth, and gen-bump clear
+    var ic = FastIntCache.with_cap(64, 256)
+    testing.assert_eq_int(ic.get(-1), -1, "negative key fails closed")
+    testing.assert_eq_int(ic.get(2147483648), -1, "key >= 2^31 fails closed")
+    ic.set(-1, 42)
+    ic.set(1, -5)
+    testing.assert_eq_int(ic.get(-1), -1, "negative key never stored")
+    testing.assert_eq_int(ic.get(1), -1, "negative val never stored")
+
+    var i = 0
+    while i < 128 {
+        ic.set(i, wrapping { i * 3 + 7 })
+        i = wrapping { i + 1 }
+    }
+    var hits = 0
+    i = 0
+    while i < 128 {
+        if ic.get(i) == wrapping { i * 3 + 7 } {
+            hits = wrapping { hits + 1 }
+        }
+        i = wrapping { i + 1 }
+    }
+    testing.assert_true(hits >= 115, "FastIntCache grow-before-evict preserves entries at 50% load")
+    while i < 320 {
+        ic.set(i, wrapping { i + 1 })
+        i = wrapping { i + 1 }
+    }
+    var post_hits = 0
+    i = 0
+    while i < 320 {
+        if ic.get(i) >= 0 {
+            post_hits = wrapping { post_hits + 1 }
+        }
+        i = wrapping { i + 1 }
+    }
+    testing.assert_true(post_hits >= 160, "FastIntCache per-bucket rotation avoids global wipe")
+    ic.clear()
+    testing.assert_eq_int(ic.get(0), -1, "clear invalidates old generation")
+    testing.assert_eq_int(ic.get(319), -1, "clear invalidates latest entry")
+
+    // 2. FastPairCache asymmetry, (0, 0), and exact 31-bit non-collision
+    var pc = FastPairCache.with_cap(64, 256)
+    pc.set(0, 0, 11)
+    pc.set(1, 2, 22)
+    pc.set(2, 1, 33)
+    pc.set(0, 1, 44)
+    pc.set(1, 0, 55)
+    testing.assert_eq_int(pc.get(0, 0), 11, "(0, 0) stored accurately")
+    testing.assert_eq_int(pc.get(1, 2), 22, "(1, 2) distinct from (2, 1)")
+    testing.assert_eq_int(pc.get(2, 1), 33, "(2, 1) distinct from (1, 2)")
+    testing.assert_eq_int(pc.get(0, 1), 44, "(0, 1) distinct from (1, 0)")
+    testing.assert_eq_int(pc.get(1, 0), 55, "(1, 0) distinct from (0, 1)")
+    testing.assert_eq_int(pc.get(-1, 0), -1, "negative pair key fails closed")
+    testing.assert_eq_int(pc.get(0, 2147483648), -1, "overflow pair key fails closed")
+    pc.clear()
+    testing.assert_eq_int(pc.get(0, 0), -1, "FastPairCache clear invalidates (0, 0)")
+    testing.assert_eq_int(pc.get(1, 2), -1, "FastPairCache clear invalidates (1, 2)")
+}
+
+@test
+fn test_expr_hashcons_fingerprint_and_lazy_memo_dag() {
+    var ks = KernelState.new()
+    let l1 = ks.levels.mk_nat(1)
+    let type0 = ks.expr_mk_sort(l1)
+    let t_a = kmp_add_axiom(ks, "KmpA", type0)
+    let a_to_a = kmp_arrow(ks, t_a, t_a)
+    let fn_ty = kmp_arrow(ks, t_a, a_to_a)
+    let pair_fn = kmp_add_axiom(ks, "kmpPair", fn_ty)
+    let a0 = kmp_add_axiom(ks, "kmpA0", t_a)
+    let a1 = kmp_add_axiom(ks, "kmpA1", t_a)
+
+    ks.exprs.seal_base()
+
+    // 1. 4-way 16-bit fingerprint hash-consing hits on identical terms & separates distinct terms
+    let e1 = kmp_app2(ks, pair_fn, a0, a1)
+    let e2 = kmp_app2(ks, pair_fn, a0, a1)
+    let e3 = kmp_app2(ks, pair_fn, a1, a0)
+    testing.assert_eq_int(e1.raw(), e2.raw(), "identical transient App must hash-cons to same ExprId")
+    testing.assert_true(e1.raw() != e3.raw(), "distinct operand order must produce distinct ExprId")
+
+    // 2. Depth-40 exponential DAG (2^40 paths) instantiates in O(N) via lazy `memo_work >= 12`
+    var dag = ks.exprs.mk_bvar(0)
+    var d = 0
+    while d < 40 {
+        dag = kmp_app2(ks, pair_fn, dag, dag)
+        d = wrapping { d + 1 }
+    }
+    let inst_a0 = ks.exprs.instantiate1(dag, a0)
+    let inst_a1 = ks.exprs.instantiate1(dag, a1)
+    testing.assert_true(!ks.exprs.has_loose_bvars(inst_a0), "instantiated depth-40 DAG must be closed")
+    testing.assert_true(inst_a0.raw() != inst_a1.raw(), "distinct substitutions on DAG must remain distinct")
+    let eq_same = match ks.is_def_eq(inst_a0, inst_a0) {
+        Ok(b) => b
+        Err(_) => false
+    }
+    let eq_diff = match ks.is_def_eq(inst_a0, inst_a1) {
+        Ok(b) => b
+        Err(_) => true
+    }
+    testing.assert_true(eq_same, "DAG equals itself")
+    testing.assert_true(!eq_diff, "DAGs with distinct leaves must NOT be def-eq")
+
+    // 3. Rollback bumps hc_gen and reclaims transient nodes
+    let base_n = ks.exprs.num_nodes
+    ks.exprs.rollback_to_base()
+    testing.assert_true(ks.exprs.num_nodes < base_n, "rollback reclaims transient nodes")
+}
+
+@test
+fn test_adversarial_open_dag_cache_poisoning_negative_controls() {
+    var ks = KernelState.new()
+    let l1 = ks.levels.mk_nat(1)
+    let type0 = ks.expr_mk_sort(l1)
+    let t_a = kmp_add_axiom(ks, "PoisonA", type0)
+    let t_b = kmp_add_axiom(ks, "PoisonB", type0)
+    let a0 = kmp_add_axiom(ks, "poisonA0", t_a)
+    let b0 = kmp_add_axiom(ks, "poisonB0", t_b)
+    let anon = ks.names.anon()
+
+    // wrap : (PoisonA -> PoisonA) -> PoisonA
+    let a_to_a = kmp_arrow(ks, t_a, t_a)
+    let wrap_ty = kmp_arrow(ks, a_to_a, t_a)
+    let wrap = kmp_add_axiom(ks, "poisonWrap", wrap_ty)
+    let id_a = kmp_add_axiom(ks, "poisonIdA", a_to_a)
+    let pair_ty = kmp_arrow(ks, t_a, a_to_a)
+    let pair_a = kmp_add_axiom(ks, "poisonPairA", pair_ty)
+    // depId : (T : Type) -> T -> T
+    let bv0 = ks.exprs.mk_bvar(0)
+    let bv1 = ks.exprs.mk_bvar(1)
+    let dep_inner = ks.exprs.mk_forall(anon, bv0, bv1, Default)
+    let dep_ty = ks.exprs.mk_forall(anon, type0, dep_inner, Default)
+    let dep_id = kmp_add_axiom(ks, "poisonDepId", dep_ty)
+
+    // Negative Control 1: Shared open `App(idA, BVar(0))` checked FIRST under `x : A` (valid),
+    // THEN under `y : B` (INVALID — must NOT hit poisoned `open_check_cache`!).
+    let good_leaf = ks.exprs.mk_app(id_a, bv0)
+    let ok_branch = ks.exprs.mk_lam(anon, t_a, good_leaf, Default)
+    let bad_branch = ks.exprs.mk_lam(anon, t_b, good_leaf, Default)
+    let ok_app = ks.exprs.mk_app(ok_branch, a0)
+    let bad_app = ks.exprs.mk_app(bad_branch, b0)
+    let combined_bad = kmp_app2(ks, pair_a, ok_app, bad_app)
+    var deep_poison = combined_bad
+    var i = 0
+    while i < 22 {
+        let lam_step = ks.exprs.mk_lam(anon, t_a, deep_poison, Default)
+        deep_poison = ks.exprs.mk_app(wrap, lam_step)
+        i = wrapping { i + 1 }
+    }
+    ks.reset_per_decl()
+    testing.assert_true(
+        ks.infer_type_check(deep_poison).is_err(),
+        "ADVERSARIAL: same syntactic `idA #0` under `x : B` MUST be rejected despite prior `x : A` check",
+    )
+
+    // Negative Control 2: Ill-typed `let x : A := b0 in x` at depth >= 22 (`IcLetVal` path)
+    let bad_let = ks.exprs.mk_let(anon, t_a, b0, bv0, false)
+    var deep_bad_let = bad_let
+    i = 0
+    while i < 22 {
+        let lam_step = ks.exprs.mk_lam(anon, t_a, deep_bad_let, Default)
+        deep_bad_let = ks.exprs.mk_app(wrap, lam_step)
+        i = wrapping { i + 1 }
+    }
+    ks.reset_per_decl()
+    testing.assert_true(
+        ks.infer_type_check(deep_bad_let).is_err(),
+        "ADVERSARIAL: ill-typed deep `let x : A := b0` at depth >= 22 MUST be rejected",
+    )
+
+    // Negative Control 3: Ill-typed dependent `App`: `depId PoisonA b0` at depth >= 22 (`IcApp` materialize-first)
+    let bad_dep_app = kmp_app2(ks, dep_id, t_a, b0)
+    var deep_bad_dep = bad_dep_app
+    i = 0
+    while i < 22 {
+        let lam_step = ks.exprs.mk_lam(anon, t_a, deep_bad_dep, Default)
+        deep_bad_dep = ks.exprs.mk_app(wrap, lam_step)
+        i = wrapping { i + 1 }
+    }
+    ks.reset_per_decl()
+    testing.assert_true(
+        ks.infer_type_check(deep_bad_dep).is_err(),
+        "ADVERSARIAL: ill-typed deep dependent app `depId A b0` MUST be rejected",
+    )
+
+    // Negative Control 4: Loose `BVar(99)` inside dependent app arg at depth >= 22 (`lbr(arg) > subst.len()`)
+    let bv99 = ks.exprs.mk_bvar(99)
+    let loose_dep_app = kmp_app2(ks, dep_id, t_a, bv99)
+    var deep_loose = loose_dep_app
+    i = 0
+    while i < 22 {
+        let lam_step = ks.exprs.mk_lam(anon, t_a, deep_loose, Default)
+        deep_loose = ks.exprs.mk_app(wrap, lam_step)
+        i = wrapping { i + 1 }
+    }
+    ks.reset_per_decl()
+    testing.assert_true(
+        ks.infer_type_check(deep_loose).is_err(),
+        "ADVERSARIAL: loose BVar(99) in deep dependent app MUST fail closed with LooseBVar",
+    )
+
+    // Negative Control 5: External direct `whnf_cache.clear()` triggers full `sync_cache_epoch()`
+    ks.open_check_cache.set(10, 1, 99)
+    ks.open_inst_cache.set(10, 1, 88)
+    ks.whnf_lazy_cache.set(10, 77)
+    ks.rec_rhs_cache.set(10, 1, 66)
+    ks.whnf_cache.clear()
+    ks.sync_cache_epoch()
+    testing.assert_eq_int(ks.open_check_cache.get(10, 1), -1, "sync_cache_epoch clears open_check_cache")
+    testing.assert_eq_int(ks.open_inst_cache.get(10, 1), -1, "sync_cache_epoch clears open_inst_cache")
+    testing.assert_eq_int(ks.whnf_lazy_cache.get(10), -1, "sync_cache_epoch clears whnf_lazy_cache")
+    testing.assert_eq_int(ks.rec_rhs_cache.get(10, 1), -1, "sync_cache_epoch clears rec_rhs_cache")
+}
+
+@test
+fn test_proof_irrel_opaque_discard_chain_and_beta_ladder_soundness() {
+    var ks = KernelState.new()
+    let prop = ks.expr_mk_sort(LevelId.from(0))
+    let l1 = ks.levels.mk_nat(1)
+    let type0 = ks.expr_mk_sort(l1)
+    let anon = ks.names.anon()
+
+    let t_a = kmp_add_axiom(ks, "IrrelA", type0)
+    let a1 = kmp_add_axiom(ks, "irrelA1", t_a)
+    let a2 = kmp_add_axiom(ks, "irrelA2", t_a)
+    let p_prop = kmp_add_axiom(ks, "IrrelP", prop)
+    let q_prop = kmp_add_axiom(ks, "IrrelQ", prop)
+    let hp1 = kmp_add_axiom(ks, "irrelHp1", p_prop)
+    let hp2 = kmp_add_axiom(ks, "irrelHp2", p_prop)
+    let hq1 = kmp_add_axiom(ks, "irrelHq1", q_prop)
+
+    // 1. Proof irrelevance: Prop proofs of SAME Prop are equal; Type 0 or distinct Prop MUST fail!
+    testing.assert_true(
+        match ks.is_def_eq(hp1, hp2) { Ok(b) => b Err(_) => false },
+        "proof irrelevance: two proofs of same Prop are def-eq",
+    )
+    testing.assert_true(
+        match ks.is_def_eq(a1, a2) { Ok(b) => !b Err(_) => false },
+        "ADVERSARIAL: distinct Type 0 inhabitants MUST NOT be def-eq",
+    )
+    testing.assert_true(
+        match ks.is_def_eq(hp1, hq1) { Ok(b) => !b Err(_) => false },
+        "ADVERSARIAL: proofs of distinct Props P != Q MUST NOT be def-eq",
+    )
+
+    // 2. Opaque vs Regular def height / opacity soundness
+    let op_a1 = kmp_add_opaque(ks, "opaqueA1", t_a, a1)
+    let reg_a1 = kmp_add_def(ks, "regA1", t_a, a1, HintRegular, 1)
+    testing.assert_true(
+        match ks.is_def_eq(reg_a1, a1) { Ok(b) => b Err(_) => false },
+        "Regular def unfolds to its body",
+    )
+    testing.assert_true(
+        match ks.is_def_eq(op_a1, a1) { Ok(b) => !b Err(_) => false },
+        "ADVERSARIAL: Opaque declaration MUST NOT unfold in is_def_eq",
+    )
+    testing.assert_true(
+        match ks.is_def_eq(op_a1, reg_a1) { Ok(b) => !b Err(_) => false },
+        "ADVERSARIAL: Opaque declaration MUST NOT equal Regular def with same body",
+    )
+
+    // 3. Transitive discarding chain vs non-discarding identity chain
+    let a_to_a = kmp_arrow(ks, t_a, t_a)
+    let bv0 = ks.exprs.mk_bvar(0)
+    let disc0_val = ks.exprs.mk_lam(anon, t_a, a1, Default)
+    let disc0 = kmp_add_def(ks, "kmpDisc0", a_to_a, disc0_val, HintRegular, 1)
+    var disc_cur = disc0
+    var k = 1
+    while k <= 20 {
+        let nm = "kmpDisc" ++ text.from_int(k)
+        let call_prev = ks.exprs.mk_app(disc_cur, bv0)
+        let body = ks.exprs.mk_lam(anon, t_a, call_prev, Default)
+        disc_cur = kmp_add_def(ks, nm, a_to_a, body, HintRegular, wrapping { k + 1 })
+        k = wrapping { k + 1 }
+    }
+    let nondisc_val = ks.exprs.mk_lam(anon, t_a, bv0, Default)
+    let nondisc = kmp_add_def(ks, "kmpNonDisc", a_to_a, nondisc_val, HintRegular, 1)
+    let d_app1 = ks.exprs.mk_app(disc_cur, a1)
+    let d_app2 = ks.exprs.mk_app(disc_cur, a2)
+    let n_app1 = ks.exprs.mk_app(nondisc, a1)
+    let n_app2 = ks.exprs.mk_app(nondisc, a2)
+    testing.assert_true(
+        match ks.is_def_eq(d_app1, d_app2) { Ok(b) => b Err(_) => false },
+        "transitive 20-step discarded-argument chain equates arguments cleanly",
+    )
+    testing.assert_true(
+        match ks.is_def_eq(n_app1, n_app2) { Ok(b) => !b Err(_) => false },
+        "ADVERSARIAL: non-discarding function MUST reject distinct arguments",
+    )
+
+    // 4. Nested dependent beta-ladder soundness: `(fun x => (fun y => x) a1) a2 == a2`, `!= a1`
+    let bv1 = ks.exprs.mk_bvar(1)
+    let inner_lam = ks.exprs.mk_lam(anon, t_a, bv1, Default)
+    let inner_red = ks.exprs.mk_app(inner_lam, a1)
+    let outer_lam = ks.exprs.mk_lam(anon, t_a, inner_red, Default)
+    let ladder_term = ks.exprs.mk_app(outer_lam, a2)
+    testing.assert_true(
+        match ks.is_def_eq(ladder_term, a2) { Ok(b) => b Err(_) => false },
+        "nested beta-ladder `(fun x => (fun y => x) a1) a2` equals `a2`",
+    )
+    testing.assert_true(
+        match ks.is_def_eq(ladder_term, a1) { Ok(b) => !b Err(_) => false },
+        "ADVERSARIAL: nested beta-ladder `(fun x => (fun y => x) a1) a2` MUST NOT equal `a1`",
+    )
+}
+
+@test
+fn test_deep_app_lam_let_beta_perf_and_lpt_parallel_determinism() {
+    var ks = KernelState.new()
+    let l1 = ks.levels.mk_nat(1)
+    let type0 = ks.expr_mk_sort(l1)
+    let t_a = kmp_add_axiom(ks, "PerfA", type0)
+    let a0 = kmp_add_axiom(ks, "perfA0", t_a)
+    let anon = ks.names.anon()
+    let a_to_a = kmp_arrow(ks, t_a, t_a)
+    let wrap_ty = kmp_arrow(ks, a_to_a, t_a)
+    let wrap = kmp_add_axiom(ks, "perfWrap", wrap_ty)
+    let comb_ty = kmp_arrow(ks, t_a, a_to_a)
+    let comb = kmp_add_axiom(ks, "perfComb", comb_ty)
+    let bv0 = ks.exprs.mk_bvar(0)
+
+    var app_lam = bv0
+    var i = 0
+    while i < 200 {
+        let lam_step = ks.exprs.mk_lam(anon, t_a, app_lam, Default)
+        app_lam = ks.exprs.mk_app(wrap, lam_step)
+        i = wrapping { i + 1 }
+    }
+    app_lam = ks.exprs.mk_lam(anon, t_a, app_lam, Default)
+    ks.reset_per_decl()
+    testing.assert_true(ks.infer_type_check(app_lam).is_ok(), "200-deep app-lam verifies in O(N)")
+
+    var let_lad = a0
+    i = 0
+    while i < 200 {
+        let body = kmp_app2(ks, comb, bv0, let_lad)
+        let_lad = ks.exprs.mk_let(anon, t_a, a0, body, false)
+        i = wrapping { i + 1 }
+    }
+    ks.reset_per_decl()
+    testing.assert_true(ks.infer_type_check(let_lad).is_ok(), "200-deep let-ladder verifies in O(N)")
+
+    var beta_lad = bv0
+    i = 0
+    while i < 200 {
+        let lam_step = ks.exprs.mk_lam(anon, t_a, beta_lad, Default)
+        beta_lad = ks.exprs.mk_app(lam_step, a0)
+        i = wrapping { i + 1 }
+    }
+    let beta_outer = ks.exprs.mk_lam(anon, t_a, beta_lad, Default)
+    let beta_full = ks.exprs.mk_app(beta_outer, a0)
+    ks.reset_per_decl()
+    testing.assert_true(ks.infer_type_check(beta_full).is_ok(), "200-deep beta-ladder typechecks in O(N)")
+    testing.assert_true(
+        match ks.is_def_eq(beta_full, a0) { Ok(b) => b Err(_) => false },
+        "200-deep beta-ladder reduces to a0 in O(N)",
+    )
+
+    // Parallel 4T LPT scheduling deterministic lowest-index error parity
+    let bad_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Q\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n"
+        ++ "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"EarlyBad\"}}\n"
+        ++ "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"LateOk\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"bvar\":1}\n"
+        ++ "{\"ie\":3,\"forallE\":{\"name\":3,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":4,\"forallE\":{\"name\":1,\"type\":0,\"body\":3,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":5,\"lam\":{\"name\":3,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":6,\"lam\":{\"name\":1,\"type\":0,\"body\":5,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":7,\"forallE\":{\"name\":2,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"thm\":{\"name\":4,\"levelParams\":[],\"type\":7,\"value\":6}}\n"
+        ++ "{\"thm\":{\"name\":5,\"levelParams\":[],\"type\":4,\"value\":6}}\n"
+    let bad_bytes = Bytes.from_text(bad_ndjson)
+    var ks_1t = KernelState.new()
+    var ks_4t = KernelState.new()
+    let r1 = ks_1t.check_bundle_parallel(bad_bytes, CheckOptions.default(), 1)
+    let r4 = ks_4t.check_bundle_parallel(bad_bytes, CheckOptions.default(), 4)
+    testing.assert_true(r1.is_err(), "1T must reject EarlyBad")
+    testing.assert_true(r4.is_err(), "4T LPT must reject EarlyBad")
+    match (r1, r4) {
+        (Err(e1), Err(e4)) => {
+            testing.assert_eq_text(e4.format(), e1.format(), "4T LPT error must match 1T lowest-index error")
+        }
+        (Ok(_), _) | (_, Ok(_)) => {
+            testing.assert_true(false, "expected both 1T and 4T to fail")
+        }
+    }
+}
+
+@test
+fn test_l37_swar_utf8_inst2_app_arg_exact_and_nonproof_controls() {
+    // 1. SWAR 8-byte UTF-8 fast-path: boundary lengths 0..24 + non-ASCII in every lane 0..7
+    var len = 0
+    while len >= 0 && len <= 24 {
+        var bs = Bytes.with_capacity(len)
+        var j = 0
+        while j < len {
+            bs.push(65u8)
+            j = wrapping { j + 1 }
+        }
+        testing.assert_true(validate_utf8_bytes(bs).is_ok(), "pure ASCII len should pass SWAR UTF-8")
+        len = wrapping { len + 1 }
+    }
+    var lane = 0
+    while lane < 8 {
+        // Place valid 2-byte UTF-8 (0xC3 0xA9 = 'é') inside an 18-byte buffer at `lane`
+        var ok_b = Bytes.with_capacity(18)
+        var bad_ff = Bytes.with_capacity(18)
+        var bad_surr = Bytes.with_capacity(18)
+        var k = 0
+        while k < 18 {
+            if k == lane {
+                ok_b.push(195u8)
+                bad_ff.push(255u8)
+                bad_surr.push(237u8)
+            } else if k == wrapping { lane + 1 } {
+                ok_b.push(169u8)
+                bad_ff.push(65u8)
+                bad_surr.push(160u8)
+            } else if k == wrapping { lane + 2 } {
+                ok_b.push(65u8)
+                bad_ff.push(65u8)
+                bad_surr.push(128u8)
+            } else {
+                ok_b.push(65u8)
+                bad_ff.push(65u8)
+                bad_surr.push(65u8)
+            }
+            k = wrapping { k + 1 }
+        }
+        testing.assert_true(validate_utf8_bytes(ok_b).is_ok(), "valid 2-byte UTF-8 at lane must pass")
+        testing.assert_true(validate_utf8_bytes(bad_ff).is_err(), "ADVERSARIAL: 0xFF at lane must reject")
+        testing.assert_true(validate_utf8_bytes(bad_surr).is_err(), "ADVERSARIAL: surrogate U+D800 at lane must reject")
+        lane = wrapping { lane + 1 }
+    }
+
+    // 2. Zero-alloc `instantiate2` exact equivalence with `instantiate_rev(e, [a0, a1])`
+    var ks = KernelState.new()
+    ks.exprs.enable_hashcons()
+    let l1 = ks.levels.mk_nat(1)
+    let type0 = ks.expr_mk_sort(l1)
+    let t_a = kmp_add_axiom(ks, "Inst2A", type0)
+    let a0 = kmp_add_axiom(ks, "inst2A0", t_a)
+    let a1 = kmp_add_axiom(ks, "inst2A1", t_a)
+    let a_to_a = kmp_arrow(ks, t_a, t_a)
+    let f2_ty = kmp_arrow(ks, t_a, a_to_a)
+    let f2 = kmp_add_axiom(ks, "inst2F", f2_ty)
+    let anon = ks.names.anon()
+    let bv0 = ks.exprs.mk_bvar(0)
+    let bv1 = ks.exprs.mk_bvar(1)
+    let bv2 = ks.exprs.mk_bvar(2)
+    let body_pair = kmp_app2(ks, f2, bv1, bv0)
+    let lam_body = kmp_app2(ks, f2, bv2, bv1)
+    let under_lam = ks.exprs.mk_lam(anon, t_a, lam_body, Default)
+    let r2_a = ks.exprs.instantiate2(body_pair, a0, a1)
+    let r2_b = ks.exprs.instantiate_rev(body_pair, [a0, a1])
+    testing.assert_eq_int(r2_a.raw(), r2_b.raw(), "instantiate2 matches instantiate_rev on App")
+    let r2_c = ks.exprs.instantiate2(under_lam, a0, a1)
+    let r2_d = ks.exprs.instantiate_rev(under_lam, [a0, a1])
+    testing.assert_eq_int(r2_c.raw(), r2_d.raw(), "instantiate2 matches instantiate_rev under Lam binder")
+    let r2_shift = ks.exprs.instantiate2(bv2, a0, a1)
+    testing.assert_eq_int(r2_shift.raw(), bv0.raw(), "instantiate2 shifts BVar(2) -> BVar(0)")
+
+    // 3. Zero-alloc `app_arg_exact` exact-arity bounds & negative controls
+    let a2 = kmp_add_axiom(ks, "inst2A2", t_a)
+    let spine3 = ks.exprs.mk_apps(f2, [a0, a1, a2])
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 3, 0), a0.raw(), "app_arg_exact[0] == a0")
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 3, 1), a1.raw(), "app_arg_exact[1] == a1")
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 3, 2), a2.raw(), "app_arg_exact[2] == a2")
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 2, 0), -1, "ADVERSARIAL: arity mismatch 2 vs 3 rejects")
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 4, 0), -1, "ADVERSARIAL: arity mismatch 4 vs 3 rejects")
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 3, 3), -1, "ADVERSARIAL: target_idx == total rejects")
+    testing.assert_eq_int(ks.exprs.app_arg_exact(spine3, 0, 0), -1, "ADVERSARIAL: total == 0 rejects")
+}
+
+@test
+fn test_l37_9089_let_rec_app_repro() {
+    var ks = KernelState.new()
+    let l1 = ks.levels.mk_nat(1)
+    let type0 = ks.expr_mk_sort(l1)
+    let u_nm = ks.names.intern_dotted("u")
+    let lu = ks.levels.mk_param(u_nm)
+    let sort_u = ks.expr_mk_sort(lu)
+    let myb_nm = ks.names.intern_dotted("MyB9089")
+    let myb_a_nm = ks.names.intern_dotted("MyB9089.a")
+    let myb_b_nm = ks.names.intern_dotted("MyB9089.b")
+    let myb_rec_nm = ks.names.intern_dotted("MyB9089.rec")
+    let myb_c = ks.exprs.mk_const0(myb_nm)
+    let anon = ks.names.anon()
+    let bv0 = ks.exprs.mk_bvar(0)
+    let bv1 = ks.exprs.mk_bvar(1)
+    let bv2 = ks.exprs.mk_bvar(2)
+    let bv3 = ks.exprs.mk_bvar(3)
+    let myb_a_c = ks.exprs.mk_const0(myb_a_nm)
+    let myb_b_c = ks.exprs.mk_const0(myb_b_nm)
+    let mot_ty = ks.exprs.mk_forall(anon, myb_c, sort_u, Default)
+    let t_body = ks.exprs.mk_app(bv3, bv0)
+    let pi_t = ks.exprs.mk_forall(anon, myb_c, t_body, Default)
+    let mb_ty = ks.exprs.mk_app(bv1, myb_b_c)
+    let pi_mb = ks.exprs.mk_forall(anon, mb_ty, pi_t, Default)
+    let ma_ty = ks.exprs.mk_app(bv0, myb_a_c)
+    let pi_ma = ks.exprs.mk_forall(anon, ma_ty, pi_mb, Default)
+    let rec_ty = ks.exprs.mk_forall(anon, mot_ty, pi_ma, Default)
+    let ra1 = ks.exprs.mk_lam(anon, mb_ty, bv1, Default)
+    let ra2 = ks.exprs.mk_lam(anon, ma_ty, ra1, Default)
+    let rhs_a = ks.exprs.mk_lam(anon, mot_ty, ra2, Default)
+    let rb1 = ks.exprs.mk_lam(anon, mb_ty, bv0, Default)
+    let rb2 = ks.exprs.mk_lam(anon, ma_ty, rb1, Default)
+    let rhs_b = ks.exprs.mk_lam(anon, mot_ty, rb2, Default)
+    let blk = RawIndBlock {
+        types = [RawIndType {
+                name = myb_nm, level_params = [], ty = type0,
+                num_params = 0, num_indices = 0, num_nested = 0,
+                is_rec = false, is_reflexive = false, is_unsafe = false,
+                ctors = [myb_a_nm, myb_b_nm], all = [myb_nm],
+        }],
+        ctors = [
+            RawCtor { name = myb_a_nm, level_params = [], ty = myb_c, induct = myb_nm, cidx = 0, num_params = 0, num_fields = 0, is_unsafe = false },
+            RawCtor { name = myb_b_nm, level_params = [], ty = myb_c, induct = myb_nm, cidx = 1, num_params = 0, num_fields = 0, is_unsafe = false },
+        ],
+        recs = [RawRec {
+                name = myb_rec_nm, level_params = [u_nm], ty = rec_ty, all = [myb_nm],
+                num_params = 0, num_indices = 0, num_motives = 1, num_minors = 2,
+                k = false, is_unsafe = false,
+                rules = [
+                    RecRule { ctor = myb_a_nm, nfields = 0, rhs = rhs_a },
+                    RecRule { ctor = myb_b_nm, nfields = 0, rhs = rhs_b },
+                ],
+        }],
+    }
+    testing.assert_true(ks.check_inductive_block(blk).is_ok(), "register MyB9089")
+    let rec_c = ks.exprs.mk_const(myb_rec_nm, [l1], ks.levels)
+    let mot = ks.exprs.mk_lam(anon, myb_c, myb_c, Default)
+    let val = ks.exprs.mk_apps(rec_c, [mot, myb_a_c, myb_b_c])
+    let fn_ty = ks.exprs.mk_forall(anon, myb_c, myb_c, Default)
+    let let_e = ks.exprs.mk_let(anon, fn_ty, val, bv0, false)
+    let app_e = ks.exprs.mk_app(let_e, myb_a_c)
+    let w = match ks.whnf(app_e) { Ok(x) => x Err(_) => { testing.assert_true(false, "whnf err"); app_e } }
+    let deq = match ks.is_def_eq(app_e, myb_a_c) { Ok(b) => b Err(_) => { testing.assert_true(false, "defeq err"); false } }
+    testing.assert_true(w == myb_a_c, "whnf((let f := MyB.rec ...; f) MyB.a) must equal MyB.a, got: " ++ ks.exprs.format_short(w, ks.names, ks.levels, 0))
+    testing.assert_true(deq, "is_def_eq((let f := MyB.rec ...; f) MyB.a, MyB.a) must be true")
+}

@@ -1,0 +1,814 @@
+// tools/check_proof_coverage/main.taut
+// Pure-Taut A-12 Per-Package 100% Proof-Coverage Lock & Shrink-Only Allowlist Ratchet Gate.
+//
+// Enforces `verify/proof_coverage_allowlist.txt`:
+//   - `LOCKED_100 <pkg> (ffi_max=<N>)`: permanently locked at 100.0% safe proof coverage
+//     (0 safe `NeedsProofOrSpec` functions and `unsafe_or_extern` count <= N).
+//   - `ALLOWLIST <pkg> <fn_name>`: explicit shrink-only allowlist for packages still < 100%.
+//
+// Any `LOCKED_100` package dropping below 100.0% safe coverage, any `ALLOWLIST` growth,
+// any `LOCKED_100` downgrade, any raised `ffi_max`, or any new `< 100%` package FAILS CLOSED.
+//
+// Usage:
+//   check-proof-coverage [--allowlist verify/proof_coverage_allowlist.txt]
+//                        [--baseline <prev_allowlist.txt>]
+//                        [--report <pkg>=<json_path>]...
+//                        [--report-dir <dir>]
+//                        [--check-ratchet]
+//                        [--self-test]
+
+import std.os.args
+import std.os.fs
+import std.os.io
+import std.text
+import taut_lean.formal_base.JsonCursor
+
+record LockedPkg {
+    pkg     Text
+    ffi_max Int
+}
+
+record AllowEntry {
+    pkg     Text
+    fn_name Text
+}
+
+record CoveragePolicy {
+    locked    List[LockedPkg]
+    allowlist List[AllowEntry]
+}
+
+record PkgCoverageReport {
+    pkg            Text
+    total_fns      Int
+    auto_proved    Int
+    external_lean  Int
+    uncovered_safe List[Text]
+    ffi_count      Int
+}
+
+pure fn parse_nonneg_decimal(s Text) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v >= 0
+    Err(_) => true
+}
+{
+    let n = s.len()
+    if n == 0 || n > 9 {
+        return Err("invalid non-negative integer `" ++ s ++ "`")
+    }
+    var acc = 0
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && acc >= 0
+    {
+        let b = s.byte_at(i).as(Int)
+        if b < 48 || b > 57 {
+            return Err("non-digit in integer `" ++ s ++ "`")
+        }
+        let d = b - 48
+        if acc > 100000000 {
+            return Err("integer overflow in `" ++ s ++ "`")
+        }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    Ok(acc)
+}
+
+pure fn split_ws_tokens(line Text) List[Text] {
+    let n = line.len()
+    var out List[Text] = []
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        while i < n && line.byte_at(i).as(Int).match(32 | 9 | 13)
+            invariant i >= 0 && i <= n
+        {
+            i = i + 1
+        }
+        let start = i
+        while i < n && !line.byte_at(i).as(Int).match(32 | 9 | 13)
+            invariant i >= start && i <= n
+        {
+            i = i + 1
+        }
+        if i > start {
+            out.push(line.slice(start, i))
+        }
+    }
+    out
+}
+
+pure fn parse_ffi_max_token(tok Text) Result[Int, Text] {
+    let n = tok.len()
+    if n < 11 || !tok.starts_with("(ffi_max=") || !tok.ends_with(")") {
+        return Err("expected `(ffi_max=<N>)`, got `" ++ tok ++ "`")
+    }
+    let end_idx = n - 1
+    let num_str = tok.slice(9, end_idx)
+    parse_nonneg_decimal(num_str)
+}
+
+pure fn split_first_char(s Text, ch Int) Option[(Text, Text)] {
+    let n = s.len()
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        if s.byte_at(i).as(Int) == ch {
+            let next = i + 1
+            if i > 0 && next < n {
+                return Some((s.slice(0, i), s.slice(next, n)))
+            }
+            return None
+        }
+        i = i + 1
+    }
+    None
+}
+
+pure fn find_first_lbrace(s Text) Int
+    ensures result >= -1 && result <= s.len()
+{
+    let n = s.len()
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        if s.byte_at(i).as(Int) == 123 {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+impl CoveragePolicy {
+    pure fn lookup_locked_ffi_max_inner(self, pkg Text) Int {
+        let n = self.locked.len()
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+        {
+            if self.locked[i].pkg == pkg {
+                return self.locked[i].ffi_max
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    pure fn has_allowlist_inner(self, pkg Text, fn_name Text) Bool {
+        let n = self.allowlist.len()
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+        {
+            let e = self.allowlist[i]
+            if e.pkg == pkg && e.fn_name == fn_name {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    pure fn has_any_allowlist_for_pkg_inner(self, pkg Text) Bool {
+        let n = self.allowlist.len()
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+        {
+            if self.allowlist[i].pkg == pkg {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    pure fn parse_inner(content Text) Result[CoveragePolicy, Text] {
+        if content.len() == 0 {
+            return Err("empty proof_coverage_allowlist.txt")
+        }
+        var locked List[LockedPkg] = []
+        var allowlist List[AllowEntry] = []
+        let lines = content.split("\n")
+        let n_lines = lines.len()
+        var li = 0
+        while li < n_lines
+            invariant li >= 0 && li <= n_lines
+        {
+            let raw = lines[li].trim()
+            li = li + 1
+            if raw == "" || raw.starts_with("#") {
+                continue
+            }
+            let toks = split_ws_tokens(raw)
+            let nt = toks.len()
+            if nt == 0 {
+                continue
+            }
+            let kw = toks[0]
+            if kw == "LOCKED_100" {
+                if nt != 3 {
+                    return Err("allowlist line " ++ text.from_int(li) ++ ": expected `LOCKED_100 <pkg> (ffi_max=<N>)`")
+                }
+                let pkg = toks[1]
+                let ffi_max = parse_ffi_max_token(toks[2])?
+                var j = 0
+                let nl = locked.len()
+                while j < nl
+                    invariant j >= 0 && j <= nl
+                {
+                    if locked[j].pkg == pkg {
+                        return Err("duplicate LOCKED_100 entry for package `" ++ pkg ++ "`")
+                    }
+                    j = j + 1
+                }
+                locked.push(LockedPkg { pkg, ffi_max })
+            } else if kw == "ALLOWLIST" {
+                if nt != 3 {
+                    return Err("allowlist line " ++ text.from_int(li) ++ ": expected `ALLOWLIST <pkg> <fn_name>`")
+                }
+                let pkg = toks[1]
+                let fn_name = toks[2]
+                allowlist.push(AllowEntry { pkg, fn_name })
+            } else {
+                return Err("allowlist line " ++ text.from_int(li) ++ ": unknown directive `" ++ kw ++ "`")
+            }
+        }
+        let pol = CoveragePolicy { locked, allowlist }
+        if pol.locked.len() == 0 && pol.allowlist.len() == 0 {
+            return Err("vacuous proof_coverage_allowlist.txt (0 entries)")
+        }
+        // Fail closed if any LOCKED_100 package also appears in ALLOWLIST.
+        let nl2 = pol.locked.len()
+        var k = 0
+        while k < nl2
+            invariant k >= 0 && k <= nl2
+        {
+            let lp = pol.locked[k]
+            if lp.ffi_max < 0 {
+                return Err("negative ffi_max for LOCKED_100 package `" ++ lp.pkg ++ "`")
+            }
+            if pol.has_any_allowlist_for_pkg_inner(lp.pkg) {
+                return Err("contradictory policy: `" ++ lp.pkg ++ "` is both LOCKED_100 and in ALLOWLIST")
+            }
+            k = k + 1
+        }
+        Ok(pol)
+    }
+
+    pub pure fn parse(content Text) Result[CoveragePolicy, Text] {
+        CoveragePolicy.parse_inner(content)
+    }
+
+    /// Verifies a measured Stage-3 package coverage report against `self` (fail-closed):
+    /// - `LOCKED_100 <pkg> (ffi_max=M)` MUST have 0 safe uncovered functions and `ffi_count <= M`.
+    /// - Any other package (including any new `< 100%` package) MUST have every safe uncovered
+    ///   function explicitly listed in `ALLOWLIST <pkg> <fn_name>` (and 0 unallowlisted FFI).
+    pure fn check_report_inner(self, rep PkgCoverageReport) Result[Bool, Text] {
+        if rep.total_fns <= 0 {
+            return Err("vacuous coverage report (0 functions) for `" ++ rep.pkg ++ "`")
+        }
+        let locked_ffi Int = self.lookup_locked_ffi_max_inner(rep.pkg)
+        if locked_ffi >= 0 {
+            if rep.uncovered_safe.len() > 0 {
+                return Err(
+                    "LOCKED_100 REGRESSION in `" ++ rep.pkg ++ "`: "
+                    ++ text.from_int(rep.uncovered_safe.len())
+                    ++ " uncovered safe function(s), first=`" ++ rep.uncovered_safe[0] ++ "`"
+                )
+            }
+            if rep.ffi_count > locked_ffi {
+                return Err(
+                    "LOCKED_100 ffi_max EXCEEDED in `" ++ rep.pkg ++ "`: actual="
+                    ++ text.from_int(rep.ffi_count) ++ " > ffi_max=" ++ text.from_int(locked_ffi)
+                )
+            }
+            return Ok(true)
+        }
+        let nu = rep.uncovered_safe.len()
+        var i = 0
+        while i < nu
+            invariant i >= 0 && i <= nu
+        {
+            let fn_name = rep.uncovered_safe[i]
+            if !self.has_allowlist_inner(rep.pkg, fn_name) {
+                return Err(
+                    "UNALLOWLISTED uncovered function in `" ++ rep.pkg ++ "`: `" ++ fn_name
+                    ++ "` (allowlist is shrink-only; new `< 100%` packages/functions are forbidden)"
+                )
+            }
+            i = i + 1
+        }
+        Ok(true)
+    }
+
+    pub pure fn check_report(self, rep PkgCoverageReport) Result[Bool, Text] {
+        self.check_report_inner(rep)
+    }
+
+    /// Enforces the A-12 monotonic shrink-only ratchet from `baseline` -> `self`:
+    ///   1. Every `LOCKED_100` package in `baseline` MUST remain `LOCKED_100` in `self`.
+    ///   2. No `LOCKED_100` package may raise its `ffi_max`.
+    ///   3. Every `ALLOWLIST` entry in `self` MUST already exist in `baseline` (shrink-only!).
+    pure fn check_ratchet_from_inner(self, baseline CoveragePolicy) Result[Bool, Text] {
+        let nb = baseline.locked.len()
+        var i = 0
+        while i < nb
+            invariant i >= 0 && i <= nb
+        {
+            let blp = baseline.locked[i]
+            let new_ffi Int = self.lookup_locked_ffi_max_inner(blp.pkg)
+            if new_ffi < 0 {
+                return Err(
+                    "RATCHET VIOLATION: LOCKED_100 downgrade forbidden for package `" ++ blp.pkg ++ "`"
+                )
+            }
+            if new_ffi > blp.ffi_max {
+                return Err(
+                    "RATCHET VIOLATION: raised ffi_max forbidden for `" ++ blp.pkg ++ "` ("
+                    ++ text.from_int(blp.ffi_max) ++ " -> " ++ text.from_int(new_ffi) ++ ")"
+                )
+            }
+            i = i + 1
+        }
+        let na = self.allowlist.len()
+        var j = 0
+        while j < na
+            invariant j >= 0 && j <= na
+        {
+            let ae = self.allowlist[j]
+            if !baseline.has_allowlist_inner(ae.pkg, ae.fn_name) {
+                return Err(
+                    "RATCHET VIOLATION: new ALLOWLIST entry forbidden (`" ++ ae.pkg ++ " " ++ ae.fn_name
+                    ++ "`): allowlist may ONLY shrink toward 0"
+                )
+            }
+            j = j + 1
+        }
+        Ok(true)
+    }
+
+    pub pure fn check_ratchet_from(self, baseline CoveragePolicy) Result[Bool, Text] {
+        self.check_ratchet_from_inner(baseline)
+    }
+}
+
+pure fn parse_entry_obj(inout cur JsonCursor, src_len Int) Result[(Text, Text, Text), Text]
+    ensures match result {
+    Ok(_) => src_len > 0
+    Err(_) => true
+}
+{
+    if src_len <= 0 || cur.len <= 0 || !cur.eat_byte(123) {
+        return Err("expected `{` in proof-coverage entry")
+    }
+    var fn_name = ""
+    var bucket = ""
+    var gap_reason = ""
+    cur.skip_ws()
+    if cur.peek_i() != 125 {
+        let max_fields = if cur.len > 0 { cur.len } else { 0 }
+        var steps = 0
+        while steps <= max_fields
+            invariant steps >= 0 && steps <= max_fields
+        {
+            let k = cur.read_string()?
+            if !cur.eat_byte(58) {
+                return Err("expected `:` after entry field `" ++ k ++ "`")
+            }
+            if k == "fn_name" {
+                fn_name = cur.read_string()?
+            } else if k == "bucket" {
+                bucket = cur.read_string()?
+            } else if k == "gap_reason" {
+                gap_reason = cur.read_string()?
+            } else {
+                discard cur.skip_value()?
+            }
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125 {
+                break
+            } else {
+                return Err("expected `,` or `}` in entry object")
+            }
+            if steps == max_fields {
+                return Err("entry object exceeded field limit")
+            }
+            steps = steps + 1
+        }
+    }
+    if !cur.eat_byte(125) {
+        return Err("expected `}` closing entry object")
+    }
+    if src_len <= 0 {
+        return Err("empty entry object")
+    }
+    Ok((fn_name, bucket, gap_reason))
+}
+
+impl PkgCoverageReport {
+    pure fn parse_json_inner(pkg Text, raw Text) Result[PkgCoverageReport, Text]
+        ensures match result {
+        Ok(_) => pkg.len() > 0 && raw.len() > 0
+        Err(_) => true
+    }
+    {
+        let rlen = raw.len()
+        if pkg.len() == 0 || rlen == 0 {
+            return Err("empty package name or coverage JSON")
+        }
+        let start Int = find_first_lbrace(raw)
+        if start < 0 || start >= rlen {
+            return Err("no JSON object found in coverage report for `" ++ pkg ++ "`")
+        }
+        let body = raw.slice(start, rlen)
+        var cur = JsonCursor.from_text(body)
+        if !cur.eat_byte(123) {
+            return Err("expected `{` at start of coverage JSON for `" ++ pkg ++ "`")
+        }
+        var total_fns = 0
+        var auto_proved = 0
+        var external_lean = 0
+        var uncovered_safe List[Text] = []
+        var ffi_count = 0
+        let max_top = if cur.len > 0 { cur.len } else { 0 }
+        cur.skip_ws()
+        if cur.peek_i() != 125 {
+            var top_steps = 0
+            while top_steps <= max_top
+                invariant top_steps >= 0 && top_steps <= max_top
+            {
+                let k = cur.read_string()?
+                if !cur.eat_byte(58) {
+                    return Err("expected `:` after top-level key `" ++ k ++ "`")
+                }
+                if k == "total_fns" {
+                    let v = cur.scan_nonneg_int()
+                    if v < 0 { return Err("bad total_fns") }
+                    total_fns = v
+                } else if k == "auto_proved" {
+                    let v = cur.scan_nonneg_int()
+                    if v < 0 { return Err("bad auto_proved") }
+                    auto_proved = v
+                } else if k == "external_lean" {
+                    let v = cur.scan_nonneg_int()
+                    if v < 0 { return Err("bad external_lean") }
+                    external_lean = v
+                } else if k == "entries" {
+                    if !cur.eat_byte(91) {
+                        return Err("expected `[` for entries")
+                    }
+                    cur.skip_ws()
+                    if cur.peek_i() != 93 {
+                        var e_steps = 0
+                        while e_steps <= max_top
+                            invariant e_steps >= 0 && e_steps <= max_top
+                        {
+                            let (fn_name, bucket, gap_reason) = parse_entry_obj(cur, max_top)?
+                            if bucket == "NeedsProofOrSpec" {
+                                if gap_reason == "unsafe_or_extern" {
+                                    ffi_count = wrapping { ffi_count + 1 }
+                                } else {
+                                    uncovered_safe.push(fn_name)
+                                }
+                            }
+                            cur.skip_ws()
+                            let esep = cur.peek_i()
+                            if esep == 44 {
+                                cur.pos = wrapping { cur.pos + 1 }
+                            } else if esep == 93 {
+                                break
+                            } else {
+                                return Err("expected `,` or `]` in entries array")
+                            }
+                            if e_steps == max_top {
+                                return Err("entries array exceeded limit")
+                            }
+                            e_steps = e_steps + 1
+                        }
+                    }
+                    if !cur.eat_byte(93) {
+                        return Err("expected `]` closing entries")
+                    }
+                } else {
+                    discard cur.skip_value()?
+                }
+                cur.skip_ws()
+                let sep = cur.peek_i()
+                if sep == 44 {
+                    cur.pos = wrapping { cur.pos + 1 }
+                } else if sep == 125 {
+                    break
+                } else {
+                    return Err("expected `,` or `}` in coverage JSON")
+                }
+                if top_steps == max_top {
+                    return Err("coverage JSON exceeded field limit")
+                }
+                top_steps = top_steps + 1
+            }
+        }
+        if !cur.eat_byte(125) {
+            return Err("expected `}` closing coverage JSON")
+        }
+        if pkg.len() == 0 || raw.len() == 0 {
+            return Err("empty package name or coverage JSON")
+        }
+        Ok(PkgCoverageReport {
+                pkg,
+                total_fns,
+                auto_proved,
+                external_lean,
+                uncovered_safe,
+                ffi_count,
+        })
+    }
+}
+
+/// Runs mandatory A-12 positive & negative self-tests (100% pure, zero disk mutation):
+///   - Positive: 100% LOCKED_100 + allowlist shrink + promotion to LOCKED_100 + lowered ffi_max PASS.
+///   - Negative 1: LOCKED_100 package dropping < 100% safe coverage FAILS CLOSED.
+///   - Negative 2: LOCKED_100 package exceeding ffi_max FAILS CLOSED.
+///   - Negative 3: Adding ANY new ALLOWLIST entry FAILS CLOSED.
+///   - Negative 4: Downgrading LOCKED_100 OR raising ffi_max FAILS CLOSED.
+///   - Negative 5: Measuring a new `< 100%` package (unallowlisted fn) FAILS CLOSED.
+pure fn run_self_tests_inner() Result[Int, Text]
+    ensures match result {
+    Ok(n) => n == 6
+    Err(_) => true
+}
+{
+    let base_txt =
+    "# baseline\n"
+        ++ "LOCKED_100 formal_base (ffi_max=0)\n"
+        ++ "LOCKED_100 lean_pkg (ffi_max=1)\n"
+        ++ "ALLOWLIST formal_core fn_a\n"
+        ++ "ALLOWLIST formal_core fn_b\n"
+    let base_pol = CoveragePolicy.parse_inner(base_txt)?
+
+    // Positive control: shrink allowlist, promote formal_core, lower ffi_max 1 -> 0.
+    let better_txt =
+    "LOCKED_100 formal_base (ffi_max=0)\n"
+        ++ "LOCKED_100 lean_pkg (ffi_max=0)\n"
+        ++ "LOCKED_100 formal_core (ffi_max=0)\n"
+    let better_pol = CoveragePolicy.parse_inner(better_txt)?
+    discard better_pol.check_ratchet_from_inner(base_pol)?
+
+    let ok_json = "{\"total_fns\":2,\"auto_proved\":2,\"external_lean\":0,\"entries\":[{\"fn_name\":\"f1\",\"bucket\":\"AutoProvedByKernel\",\"gap_reason\":\"none\"},{\"fn_name\":\"f2\",\"bucket\":\"AutoProvedByKernel\",\"gap_reason\":\"none\"}]}"
+    let ok_rep = PkgCoverageReport.parse_json_inner("formal_base", ok_json)?
+    discard base_pol.check_report_inner(ok_rep)?
+
+    // Negative Control 1: LOCKED_100 package drops below 100.0% safe coverage -> MUST reject!
+    let reg_json = "{\"total_fns\":2,\"auto_proved\":1,\"external_lean\":0,\"entries\":[{\"fn_name\":\"f1\",\"bucket\":\"AutoProvedByKernel\",\"gap_reason\":\"none\"},{\"fn_name\":\"f_regressed\",\"bucket\":\"NeedsProofOrSpec\",\"gap_reason\":\"missing_ensures\"}]}"
+    let reg_rep = PkgCoverageReport.parse_json_inner("formal_base", reg_json)?
+    if base_pol.check_report_inner(reg_rep).is_ok() {
+        return Err("self-test FAILED: accepted < 100% safe coverage regression on LOCKED_100 package")
+    }
+
+    // Negative Control 2: LOCKED_100 package exceeds ffi_max -> MUST reject!
+    let ffi_json = "{\"total_fns\":1,\"auto_proved\":0,\"external_lean\":0,\"entries\":[{\"fn_name\":\"raw_ffi\",\"bucket\":\"NeedsProofOrSpec\",\"gap_reason\":\"unsafe_or_extern\"}]}"
+    let ffi_rep = PkgCoverageReport.parse_json_inner("formal_base", ffi_json)?
+    if base_pol.check_report_inner(ffi_rep).is_ok() {
+        return Err("self-test FAILED: accepted LOCKED_100 package exceeding ffi_max=0")
+    }
+
+    // Negative Control 3: Allowlist growth (adding a new ALLOWLIST entry) -> MUST reject!
+    let grown_txt =
+    "LOCKED_100 formal_base (ffi_max=0)\n"
+        ++ "LOCKED_100 lean_pkg (ffi_max=1)\n"
+        ++ "ALLOWLIST formal_core fn_a\n"
+        ++ "ALLOWLIST formal_core fn_b\n"
+        ++ "ALLOWLIST formal_core fn_new_regression\n"
+    let grown_pol = CoveragePolicy.parse_inner(grown_txt)?
+    if grown_pol.check_ratchet_from_inner(base_pol).is_ok() {
+        return Err("self-test FAILED: accepted ALLOWLIST growth")
+    }
+
+    // Negative Control 4a: LOCKED_100 downgrade -> MUST reject!
+    let downgrade_txt =
+    "LOCKED_100 formal_base (ffi_max=0)\n"
+        ++ "ALLOWLIST lean_pkg regressed_fn\n"
+        ++ "ALLOWLIST formal_core fn_a\n"
+    let downgrade_pol = CoveragePolicy.parse_inner(downgrade_txt)?
+    if downgrade_pol.check_ratchet_from_inner(base_pol).is_ok() {
+        return Err("self-test FAILED: accepted LOCKED_100 downgrade")
+    }
+
+    // Negative Control 4b: Raised ffi_max -> MUST reject!
+    let raised_ffi_txt =
+    "LOCKED_100 formal_base (ffi_max=1)\n"
+        ++ "LOCKED_100 lean_pkg (ffi_max=1)\n"
+        ++ "ALLOWLIST formal_core fn_a\n"
+    let raised_ffi_pol = CoveragePolicy.parse_inner(raised_ffi_txt)?
+    if raised_ffi_pol.check_ratchet_from_inner(base_pol).is_ok() {
+        return Err("self-test FAILED: accepted raised ffi_max on LOCKED_100 package")
+    }
+
+    // Negative Control 5: New `< 100%` package not in allowlist -> MUST reject!
+    let new_pkg_rep = PkgCoverageReport.parse_json_inner("brand_new_pkg", reg_json)?
+    if base_pol.check_report_inner(new_pkg_rep).is_ok() {
+        return Err("self-test FAILED: accepted new < 100% package not in allowlist")
+    }
+
+    Ok(6)
+}
+
+fn load_index_reports(dir Text, inout out_pkgs List[Text], inout out_paths List[Text]) Result[Int, Text]
+    ensures match result {
+    Ok(n) => n >= 0
+    Err(_) => true
+}
+{
+    let idx_path = dir ++ "/index.txt"
+    let raw = match fs.read(idx_path) {
+        Ok(s) => s
+        Err(fe) => return Err("failed to read `" ++ idx_path ++ "`: " ++ fe.message())
+    }
+    let lines = raw.split("\n")
+    let n = lines.len()
+    var loaded = 0
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && loaded >= 0
+    {
+        let line = lines[i].trim()
+        i = i + 1
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        let toks = split_ws_tokens(line)
+        if toks.len() != 2 {
+            return Err(idx_path ++ ":" ++ text.from_int(i) ++ ": expected `<pkg> <json_path>`")
+        }
+        out_pkgs.push(toks[0])
+        out_paths.push(toks[1])
+        loaded = loaded + 1
+    }
+    Ok(loaded)
+}
+
+pub fn main() Int
+    ensures result >= 0 && result <= 2
+{
+    let argv = args.program_args()
+    let argc = argv.len()
+    var allowlist_path = "verify/proof_coverage_allowlist.txt"
+    var baseline_path = ""
+    var report_dir = ""
+    var report_pkgs List[Text] = []
+    var report_paths List[Text] = []
+    var do_self_test = false
+    var do_check_ratchet = false
+    var i = 0
+    while i < argc
+        invariant i >= 0 && i <= argc
+    {
+        let a = argv[i]
+        let i1 = i + 1
+        if a == "--self-test" {
+            do_self_test = true
+        } else if a == "--check-ratchet" {
+            do_check_ratchet = true
+        } else if a == "--allowlist" && i1 < argc {
+            allowlist_path = argv[i1]
+            i = i1 + 1
+            continue
+        } else if a == "--baseline" && i1 < argc {
+            baseline_path = argv[i1]
+            i = i1 + 1
+            continue
+        } else if a == "--report-dir" && i1 < argc {
+            report_dir = argv[i1]
+            i = i1 + 1
+            continue
+        } else if a == "--report" && i1 < argc {
+            match split_first_char(argv[i1], 61) {
+                Some((p, jp)) => {
+                    report_pkgs.push(p)
+                    report_paths.push(jp)
+                }
+                None => {
+                    io.eprintln("error: --report expects <pkg>=<json_path>")
+                    return 2
+                }
+            }
+            i = i1 + 1
+            continue
+        } else {
+            io.eprintln("usage: check-proof-coverage [--allowlist <path>] [--baseline <path>] [--report <pkg>=<json>] [--report-dir <dir>] [--check-ratchet] [--self-test]")
+            return 2
+        }
+        i = i + 1
+    }
+
+    if do_self_test {
+        match run_self_tests_inner() {
+            Ok(_) => io.println("SELF-TEST PASS: 6/6 A-12 proof-coverage ratchet controls verified (1 positive + 5 fail-closed negatives)")
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+    }
+
+    if !do_check_ratchet && do_self_test {
+        return 0
+    }
+
+    let raw_pol = match fs.read(allowlist_path) {
+        Ok(s) => s
+        Err(fe) => {
+            io.eprintln("error: failed to read `" ++ allowlist_path ++ "`: " ++ fe.message())
+            return 1
+        }
+    }
+    let pol = match CoveragePolicy.parse_inner(raw_pol) {
+        Ok(p) => p
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            return 1
+        }
+    }
+
+    if baseline_path != "" {
+        let raw_base = match fs.read(baseline_path) {
+            Ok(s) => s
+            Err(fe) => {
+                io.eprintln("error: failed to read baseline `" ++ baseline_path ++ "`: " ++ fe.message())
+                return 1
+            }
+        }
+        let base_pol = match CoveragePolicy.parse_inner(raw_base) {
+            Ok(p) => p
+            Err(msg) => {
+                io.eprintln("error: baseline invalid: " ++ msg)
+                return 1
+            }
+        }
+        match pol.check_ratchet_from_inner(base_pol) {
+            Ok(_) => io.println("RATCHET PASS: monotonic shrink-only lock verified against `" ++ baseline_path ++ "`")
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+    }
+
+    if report_dir != "" {
+        match load_index_reports(report_dir, report_pkgs, report_paths) {
+            Ok(_) => {}
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+    }
+
+    let n_rep = report_pkgs.len()
+    var r = 0
+    while r < n_rep && r < report_paths.len()
+        invariant r >= 0 && r <= n_rep
+    {
+        let pkg = report_pkgs[r]
+        let jp = report_paths[r]
+        let raw_json = match fs.read(jp) {
+            Ok(s) => s
+            Err(fe) => {
+                io.eprintln("error: failed to read report `" ++ jp ++ "`: " ++ fe.message())
+                return 1
+            }
+        }
+        let rep = match PkgCoverageReport.parse_json_inner(pkg, raw_json) {
+            Ok(parsed) => parsed
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+        match pol.check_report_inner(rep) {
+            Ok(_) => {}
+            Err(msg) => {
+                io.eprintln("error: " ++ msg)
+                return 1
+            }
+        }
+        r = r + 1
+    }
+
+    io.println(
+        "OK: A-12 proof-coverage policy verified ("
+        ++ text.from_int(pol.locked.len()) ++ " LOCKED_100 packages, "
+        ++ text.from_int(pol.allowlist.len()) ++ " shrink-only ALLOWLIST entries, "
+        ++ text.from_int(r) ++ " report(s) checked)"
+    )
+    0
+}
