@@ -20,6 +20,19 @@ record PendingMerge {
     assert_idx Int
 }
 
+@inline
+pure fn hash_sig1(sym Int, a0 Int) Int {
+    let h0 = wrapping { sym * 11400714819323198485 ^ 1469598103934665603 }
+    wrapping { (h0 ^ a0) * 1099511628211 }
+}
+
+@inline
+pure fn hash_sig2(sym Int, a0 Int, a1 Int) Int {
+    let h0 = wrapping { sym * 11400714819323198485 ^ 1469598103934665603 }
+    let h1 = wrapping { (h0 ^ a0) * 1099511628211 }
+    wrapping { (h1 ^ a1) * 1099511628211 }
+}
+
 pure fn hash_sig(sym Int, args List[Int]) Int {
     var h = wrapping { sym * 11400714819323198485 ^ 1469598103934665603 }
     var i = 0
@@ -52,22 +65,16 @@ pub record EGraph {
     sig_slots        List[Int]
     sig_mask         Int
     sig_count        Int
-    // Dirty worklists
+    // Dirty worklists + O(1) generation-stamped dedup array
     pending_merges   List[PendingMerge]
     dirty_classes    List[EClassId]
+    dirty_seen       List[Int]
+    dirty_epoch      Int
 }
 
 impl EGraph {
-    pub pure fn new() EGraph {
+    pure fn new_inner() EGraph {
         let init_cap = 256
-        var raw_slots List[Int] = []
-        var sig_slots List[Int] = []
-        var i = 0
-        while i < init_cap {
-            raw_slots.push(-1)
-            sig_slots.push(-1)
-            i = wrapping { i + 1 }
-        }
         EGraph {
             nodes = [],
             asserted_eqs = [],
@@ -80,15 +87,21 @@ impl EGraph {
             pf_is_congr = [],
             pf_assert_idx = [],
             pf_flipped = [],
-            raw_slots,
+            raw_slots = List.filled(init_cap, -1),
             raw_mask = wrapping { init_cap - 1 },
             raw_count = 0,
-            sig_slots,
+            sig_slots = List.filled(init_cap, -1),
             sig_mask = wrapping { init_cap - 1 },
             sig_count = 0,
             pending_merges = [],
             dirty_classes = [],
+            dirty_seen = [],
+            dirty_epoch = 1,
         }
+    }
+
+    pub pure fn new() EGraph {
+        EGraph.new_inner()
     }
 
     pub pure fn num_nodes(self) Int {
@@ -130,6 +143,7 @@ impl EGraph {
         self.find_inner(id)
     }
 
+    @inline
     pure fn find_ro_inner(self, idx Int) Int {
         let np = self.uf_parent.len()
         if idx < 0 || idx >= np {
@@ -345,6 +359,57 @@ impl EGraph {
         0
     }
 
+    pure fn sig_insert_or_queue_fast(inout self, nid Int, sym Int, arity Int, c0 Int, c1 Int, h Int) {
+        let cap = self.sig_slots.len()
+        if cap <= 0 { return }
+        if wrapping { (self.sig_count + 1) * 10 } >= wrapping { cap * 7 } {
+            let nc = wrapping { cap * 2 }
+            if nc > 0 && nc <= 1073741824 {
+                discard self.rebuild_sig_table(nc)
+            }
+            return
+        }
+        var slot = h & self.sig_mask
+        var probes = 0
+        while probes < cap
+            invariant probes >= 0 && probes <= cap
+        {
+            if slot < 0 || slot >= self.sig_slots.len() { return }
+            let cand = self.sig_slots[slot]
+            if cand < 0 {
+                self.sig_slots[slot] = nid
+                self.sig_count = wrapping { self.sig_count + 1 }
+                return
+            }
+            if cand == nid { return }
+            if cand < self.nodes.len() {
+                let cnd = self.nodes[cand]
+                if cnd.sym == sym && cnd.args.len() == arity {
+                    let eq = if arity == 1 && cnd.args.len() >= 1 {
+                        self.find_ro_inner(cnd.args[0].raw()) == c0
+                    } else if arity == 2 && cnd.args.len() >= 2 {
+                        self.find_ro_inner(cnd.args[0].raw()) == c0 && self.find_ro_inner(cnd.args[1].raw()) == c1
+                    } else {
+                        false
+                    }
+                    if eq {
+                        if self.find_ro_inner(cand) != self.find_ro_inner(nid) {
+                            self.pending_merges.push(PendingMerge {
+                                    a = nid,
+                                    b = cand,
+                                    is_congr = true,
+                                    assert_idx = -1,
+                            })
+                        }
+                        return
+                    }
+                }
+            }
+            slot = wrapping { slot + 1 } & self.sig_mask
+            probes = probes + 1
+        }
+    }
+
     pure fn sig_insert_or_queue(inout self, nid Int, sym Int, cargs List[Int]) {
         discard self.sig_insert_or_queue_inner(nid, sym, cargs, 0)
     }
@@ -390,6 +455,7 @@ impl EGraph {
         self.pf_is_congr.push(0u8)
         self.pf_assert_idx.push(-1)
         self.pf_flipped.push(0u8)
+        self.dirty_seen.push(0)
         if found_empty && slot >= 0 && slot < self.raw_slots.len() {
             self.raw_slots[slot] = id
         }
@@ -571,11 +637,30 @@ impl EGraph {
             if self.dirty_classes.len() > 0 {
                 let dirty = self.dirty_classes
                 self.dirty_classes = []
+                self.dirty_epoch = wrapping { self.dirty_epoch + 1 }
+                if self.dirty_epoch <= 0 {
+                    var zi = 0
+                    while zi < self.dirty_seen.len()
+                        invariant zi >= 0 && zi <= self.dirty_seen.len()
+                    {
+                        self.dirty_seen[zi] = 0
+                        zi = zi + 1
+                    }
+                    self.dirty_epoch = 1
+                }
+                let ep = self.dirty_epoch
                 var di = 0
                 while di < dirty.len()
                     invariant di >= 0 && di <= dirty.len()
                 {
                     let root = self.find_inner(dirty[di]).raw()
+                    if root >= 0 && root < self.dirty_seen.len() {
+                        if self.dirty_seen[root] == ep {
+                            di = di + 1
+                            continue
+                        }
+                        self.dirty_seen[root] = ep
+                    }
                     if root >= 0 && root < self.class_parents.len() {
                         let pars = self.class_parents[root]
                         var pi = 0
@@ -585,7 +670,15 @@ impl EGraph {
                             let pnid = pars[pi]
                             if pnid >= 0 && pnid < self.nodes.len() {
                                 let pnd = self.nodes[pnid]
-                                if pnd.args.len() > 0 {
+                                let alen = pnd.args.len()
+                                if alen == 1 {
+                                    let c0 = self.find_inner(EClassId.from(pnd.args[0].raw())).raw()
+                                    self.sig_insert_or_queue_fast(pnid, pnd.sym, 1, c0, 0, hash_sig1(pnd.sym, c0))
+                                } else if alen == 2 {
+                                    let c0 = self.find_inner(EClassId.from(pnd.args[0].raw())).raw()
+                                    let c1 = self.find_inner(EClassId.from(pnd.args[1].raw())).raw()
+                                    self.sig_insert_or_queue_fast(pnid, pnd.sym, 2, c0, c1, hash_sig2(pnd.sym, c0, c1))
+                                } else if alen > 0 {
                                     let cargs = self.canonical_args(pnd.args)
                                     self.sig_insert_or_queue(pnid, pnd.sym, cargs)
                                 }
