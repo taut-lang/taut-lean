@@ -21,6 +21,16 @@ taut-lean verify-lib <dir> [--strict] [--json]
 
 # 3. Inspect verified theorems & axioms (verifies canonical manifest seals first)
 taut-lean list-lib <dir> [--module <Mod>] [--json]
+
+# 4. Export kernel-verified Lean 4 theorems (`.ndjson` or `.lean`) to a sealed `.tautlean.json`
+#    offline receipt bundle + canonical Taut D-85 v2 `@verify.lean_import` stubs
+taut-lean export-theorems <input.ndjson|input.lean> --out <bundle.tautlean.json> \
+  [--stubs-out <stubs.taut>] [--name <bundle>] [--module <mod>] \
+  [--roots <file>] [--threads <n>] [--strict] [--ndjson] [--json]
+
+# 5. Verify a sealed `.tautlean.json` (or `.tautlean.ndjson`) receipt bundle 100% offline
+#    (zero Lean 4 re-checking required; fail-closed on tamper, disallowed axioms, duplicates)
+taut-lean verify-bundle <bundle.tautlean.json> [--stubs <stubs.taut>] [--json]
 ```
 
 ## 3. Sealed Package Layout
