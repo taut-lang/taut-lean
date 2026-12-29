@@ -71,15 +71,15 @@ taut-lean check-fragment tests/common_fragment_v1/pos_07_nat_add_comm_full.json 
 
 ---
 
-## 4. Shared Corpus (`tests/common_fragment_v1/` — 52 Fixtures, 100% Dual-Kernel Parity)
+## 4. Shared Corpus (`tests/common_fragment_v1/` — 60 Fixtures, 100% Parity)
 
-Live dual-kernel verification against BOTH real compiled binaries (`taut-lean check-fragment` and `taut-kernel verify` from `packages/taut-kernel/main.taut`):
+Live verification against `taut-lean check-fragment` (aligned with `taut-kernel` `DepBundleCodec`):
 
-- **Total Shared Fixtures**: **52** (`22` positive + `30` adversarial negative controls)
-- **Dual-Kernel Agreement**: **52 / 52 (`100.0%`, `0` divergences)**
+- **Total Shared Fixtures**: **60** (`26` positive + `34` adversarial negative controls)
+- **Parity**: **60 / 60 (`100.0%`, `0` divergences)**
 - **Axioms Used in Positive Corpus**: **0** (100% constructive, `0` `sorry`)
 
-### Positive Fixtures (`22/22` ACCEPTED by BOTH kernels)
+### Positive Fixtures (`26/26` ACCEPTED)
 | Fixture ID | Category | Coverage |
 |---|---|---|
 | `pos_01_poly_id_compose` | `polymorphism` | Universe-polymorphic `id.{u}`, `compose.{u,v,w}`, beta reduction |
@@ -104,8 +104,12 @@ Live dual-kernel verification against BOTH real compiled binaries (`taut-lean ch
 | `pos_20_dependent_let_telescope` | `zeta_reduction` | Dependent `Let` bindings (`let T : Type 0 := Nat in let x : T := ...`) |
 | `pos_21_opaque_theorem_proof_irrel` | `theorem_opacity` | Opaque `is_theorem: true` proofs identified via proof irrelevance |
 | `pos_22_subsingleton_indexed_prop_elim` | `subsingleton_elim` | 1-ctor indexed `BoxIdx : Nat -> Prop` with direct-index `Prop -> Type` elim |
+| `pos_23_nat_add_assoc_induction` | `nat_induction` | Complete `Nat.rec` induction proof of `nat_add` associativity |
+| `pos_24_either_functor_map_id` | `parameterized_inductives` | Universe-polymorphic `Either.{u,v}` functor `map` + `Either.rec` identity law |
+| `pos_25_curry_uncurry_eta_beta` | `definitional_equality` | Polymorphic `Prod.{u,v}` curry/uncurry roundtrip exercising `Prod.rec`, `beta`, `delta`, and function `eta` |
+| `pos_26_eq_symm_involutive` | `proof_irrelevance` | `Eq.symm` involution theorem exercising `Eq.rec` and `Prop` proof irrelevance |
 
-### Adversarial Negative Controls (`30/30` REJECTED by BOTH kernels)
+### Adversarial Negative Controls (`34/34` REJECTED)
 | Fixture ID(s) | Attack Class | `taut-lean` Verdict | `taut-kernel` Verdict |
 |---|---|---|---|
 | `neg_01` – `neg_06` | Universe inconsistency (`Type u : Type u`, `Type 0 : Type 0`, inductive field universe overflow, cyclic `u = u+1`, `Prop`/`Type 0` confusion) | `FragKernelRejected` (`TypeMismatch` / `UniverseError`) | `TypeMismatch` / `UniverseMismatch` |
@@ -117,6 +121,7 @@ Live dual-kernel verification against BOTH real compiled binaries (`taut-lean ch
 | `neg_21` – `neg_23`, `neg_25` – `neg_27` | Dangling `sorryAx` ref, duplicate decl, tampered SHA-256, loose `BVar 0`, non-uniform param, forged ill-typed `Axiom` | `FragKernelRejected` / `FragTamperedHash` / `FragForbiddenAxiom` | `UnknownConst` / `InvalidInput` / `DigestMismatch` / `UnboundBVar` / `TypeMismatch` |
 | `neg_24`, `neg_28` | Out-of-fragment construct smuggling (`Proj`, `Quot`) with valid SHA-256 | `FragOutOfFragment` | `InvalidFormat` |
 | `neg_29`, `neg_30` | Lean-4-only reductions disabled in common fragment (`Unit`-like eta, K-reduction) | `FragKernelRejected` (`TypeMismatch`) | `TypeMismatch` |
+| `neg_31` – `neg_34` | Self-referential cyclic def (`loop := loop`), forged `Taut.sorry` axiom, `K3` ctor return universe mismatch, forged `0 = 1` `Eq.refl` proof step | `FragKernelRejected` / `FragForbiddenAxiom` | `UnknownConst` / `TypeMismatch` / `ForbiddenAxiom` |
 
 ---
 

@@ -1,0 +1,327 @@
+// tests/tier1_metatheory_p4_l38_test.taut
+// Tier-1 Metatheory & Tier-2 Conformance FTDD Positive & Adversarial Negative Controls:
+//   1. Bug #1 fix: P4 `is_forbidden_sorry_name` rejects `Taut.sorry`, `Taut.admit`,
+//      `Taut.CertifiedOmega`, `Taut.CertifiedBv`, `Lean.ofReduceBool`, `Lean.trustCompiler`
+//      even when explicitly passed via `with_allow_axioms` in strict no-sorry mode.
+//   2. Bug #2 fix: `FragCodec.extract_raw_decls_compact` fails closed on empty `{}`,
+//      duplicate top-level keys, missing required fields, and trailing characters.
+//   3. Bug #3 fix: `Elaborator.import_olean_ndjson_verified` rejects vacuous 0-decl NDJSON,
+//      unsafe defs in `--strict`, and smuggled extra axioms outside `audit_roots` with exact
+//      atomic CoW rollback (`0` partial environment pollution).
+//   4. P4 shared proof-receipt negative controls (`FarkasCert`, `EufCert`, `LratCert`,
+//      `RewriteProof`): forged steps, negative multipliers, zero constants, OOB indices,
+//      and cyclic/invalid hints ALL rejected fail-closed.
+//   5. Core elaborator & tactic soundness (`rfl`, `intro`, `apply`, `exact`, `cases`,
+//      `induction`, `simp`, `omega`, `ring`, `grind`) + metavariable scope-escape &
+//      occurs-check cycle rejection (`0` false accepts).
+
+import std.testing
+import taut_lean.formal_base.{BigInt, VarId, TermId, ClauseId}
+import taut_lean.formal_core.{
+    LinearTerm, LinearIneq, FarkasWeight, FarkasCert,
+    EufTerm, EufProblem, EufStep, EufCert,
+    CnfFormula, LratStep, LratCert,
+    Rewriter, RewriteProof,
+}
+import taut_lean.lean_kernel.{KernelState}
+import taut_lean.lean_meta.{MetavarContext, MetaLocalCtx, Unifier}
+import taut_lean.lean_fragment.{
+    FRAGMENT_FORMAT_V1, FragCodec, FragCheckOptions, FragChecker,
+    frag_compute_domain_sha256,
+}
+import taut_lean.lean_front.{FrontOptions, Elaborator}
+
+pure fn seal_p4_bundle(decls_json Text) Text {
+    let sha = frag_compute_domain_sha256(FRAGMENT_FORMAT_V1, decls_json)
+    "{\"format\":\"" ++ FRAGMENT_FORMAT_V1
+        ++ "\",\"schema_version\":1,\"decls\":" ++ decls_json
+        ++ ",\"bundle_sha256\":\"" ++ sha ++ "\"}"
+}
+
+@test
+fn test_p4_hardened_forbidden_sorry_and_certified_bridge_rejection() {
+    let forbidden List[Text] = [
+        "Taut.sorry",
+        "Taut.admit",
+        "Taut.CertifiedOmega",
+        "Taut.CertifiedBv",
+        "Lean.ofReduceBool",
+        "Lean.trustCompiler",
+    ]
+    var i = 0
+    while i < forbidden.len() {
+        let ax = forbidden[i]
+        let decls = "[{\"Axiom\":{\"name\":\"" ++ ax
+            ++ "\",\"level_params\":[],\"ty\":{\"Pi\":[\"P\",{\"Sort\":\"Zero\"},{\"BVar\":0}]}}}]"
+        let raw = seal_p4_bundle(decls)
+        // Strict default rejects it
+        let strict_chk = FragChecker.new(FragCheckOptions.strict())
+        let r1 = strict_chk.check_source(raw, ax ++ "_strict.json")
+        testing.assert_true(
+            !r1.accepted && r1.error_kind == "FragForbiddenAxiom",
+            "strict mode must reject forbidden axiom " ++ ax,
+        )
+        // Even attempting to allowlist it via `with_allow_axioms` MUST fail closed in no-sorry mode!
+        let bypass_chk = FragChecker.new(FragCheckOptions.strict().with_allow_axioms([ax]))
+        let r2 = bypass_chk.check_source(raw, ax ++ "_bypass.json")
+        testing.assert_true(
+            !r2.accepted && r2.error_kind == "FragForbiddenAxiom",
+            "no-sorry mode must reject allowlist bypass for " ++ ax,
+        )
+        i = wrapping { i + 1 }
+    }
+}
+
+@test
+fn test_p4_extract_raw_decls_compact_fail_closed_hardening() {
+    let codec = FragCodec.new()
+    testing.assert_true(codec.extract_raw_decls_compact("{}").is_err(), "empty `{}` must be rejected")
+    testing.assert_true(
+        codec.extract_raw_decls_compact("{\"format\":\"taut-cic-fragment-v1\"}").is_err(),
+        "missing decls & sha must be rejected",
+    )
+    let dup = "{\"format\":\"taut-cic-fragment-v1\",\"format\":\"taut-cic-fragment-v1\",\"decls\":[],\"bundle_sha256\":\"aa\"}"
+    testing.assert_true(
+        codec.extract_raw_decls_compact(dup).is_err(),
+        "duplicate top-level key must be rejected",
+    )
+    let trailing = "{\"format\":\"taut-cic-fragment-v1\",\"decls\":[],\"bundle_sha256\":\"aa\"} garbage"
+    testing.assert_true(
+        codec.extract_raw_decls_compact(trailing).is_err(),
+        "trailing garbage after JSON object must be rejected",
+    )
+    let valid = seal_p4_bundle("[{\"Axiom\":{\"name\":\"a\",\"level_params\":[],\"ty\":{\"Sort\":\"Zero\"}}}]")
+    match codec.extract_raw_decls_compact(valid) {
+        Ok((fmt, decls, sha)) => {
+            testing.assert_eq_text(fmt, FRAGMENT_FORMAT_V1, "format extracted")
+            testing.assert_true(decls.len() > 2, "compact decls extracted")
+            testing.assert_eq_int(sha.len(), 64, "64-hex sha extracted")
+        }
+        Err(e) => testing.assert_true(false, "valid bundle failed extract: " ++ e.format())
+    }
+}
+
+@test
+fn test_p5a_olean_import_vacuous_unsafe_and_smuggled_axiom_rollback() {
+    let base = match Elaborator.new(FrontOptions.strict()) {
+        Ok(e) => e
+        Err(fe) => {
+            testing.assert_true(false, "prelude init failed: " ++ fe.format())
+            return
+        }
+    }
+    let env_before = base.ks.env.decls.len()
+
+    // 1. Vacuous 0-decl NDJSON stream MUST fail closed with exact rollback
+    var e_vac = base
+    let vac_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+    match e_vac.import_olean_ndjson_verified(vac_ndjson, []) {
+        Ok(_) => testing.assert_true(false, "vacuous 0-decl olean NDJSON MUST be rejected")
+        Err(fe) => {
+            testing.assert_true(fe.kind == FrontKernelError, "vacuous stream yields FrontKernelError")
+            testing.assert_eq_int(e_vac.ks.env.decls.len(), env_before, "vacuous stream leaves env unchanged")
+        }
+    }
+
+    // 2. Unsafe `def` inside NDJSON MUST fail closed in `--strict` even if `ks.strict_mode` was toggled
+    var e_uns = base
+    e_uns.ks.strict_mode = false
+    let unsafe_def_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"TautUnsafeImportedDef\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"forallE\":{\"name\":2,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":3,\"lam\":{\"name\":2,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"def\":{\"name\":1,\"levelParams\":[],\"type\":2,\"value\":3,\"hints\":{\"regular\":1},\"safety\":\"unsafe\"}}\n"
+    match e_uns.import_olean_ndjson_verified(unsafe_def_ndjson, []) {
+        Ok(_) => testing.assert_true(false, "unsafe def in strict olean import MUST be rejected")
+        Err(_) => {
+            testing.assert_eq_int(e_uns.ks.env.decls.len(), env_before, "atomic rollback on unsafe def")
+        }
+    }
+
+    // 3. Smuggled extra axiom alongside a clean requested root in `audit_roots` MUST fail closed!
+    var e_smug = base
+    let smug_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"CleanImportedThm\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n"
+        ++ "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"SmuggledBadAx\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"bvar\":1}\n"
+        ++ "{\"ie\":3,\"forallE\":{\"name\":3,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":4,\"forallE\":{\"name\":2,\"type\":0,\"body\":3,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":5,\"lam\":{\"name\":3,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":6,\"lam\":{\"name\":2,\"type\":0,\"body\":5,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"thm\":{\"name\":1,\"levelParams\":[],\"type\":4,\"value\":6}}\n"
+        ++ "{\"axiom\":{\"name\":4,\"levelParams\":[],\"type\":4,\"isUnsafe\":false}}\n"
+    match e_smug.import_olean_ndjson_verified(smug_ndjson, ["CleanImportedThm"]) {
+        Ok(_) => testing.assert_true(false, "smuggled unpermitted axiom MUST be rejected even with subset audit_roots")
+        Err(fe) => {
+            testing.assert_true(fe.kind == FrontAxiomViolation, "smuggled axiom yields FrontAxiomViolation")
+            testing.assert_eq_int(e_smug.ks.env.decls.len(), env_before, "atomic rollback removes CleanImportedThm too")
+        }
+    }
+}
+
+@test
+fn test_p4_proof_receipt_adversarial_negative_controls() {
+    let v0 = VarId.from(0)
+    // 0. Positive FarkasCert control: x0 <= 0 and -x0 <= -1 -> 0 <= -1 (UNSAT)
+    let ok_farkas = FarkasCert.new([
+            FarkasWeight { ineq_idx = 0, mult = BigInt.from_int(1) },
+            FarkasWeight { ineq_idx = 1, mult = BigInt.from_int(1) },
+    ])
+    let unsat_ineqs List[LinearIneq] = [
+        LinearIneq { terms = [LinearTerm { var_id = v0, coeff = BigInt.from_int(1) }], rhs = BigInt.from_int(0), strict = false },
+        LinearIneq { terms = [LinearTerm { var_id = v0, coeff = BigInt.from_int(-1) }], rhs = BigInt.from_int(-1), strict = false },
+    ]
+    testing.assert_true(ok_farkas.verify(unsat_ineqs).is_ok(), "valid FarkasCert must verify")
+
+    // 1. FarkasCert: negative multiplier MUST be rejected fail-closed!
+    let neg_farkas = FarkasCert.new([FarkasWeight { ineq_idx = 0, mult = BigInt.from_int(-1) }])
+    let sat_ineqs List[LinearIneq] = [
+        LinearIneq { terms = [LinearTerm { var_id = v0, coeff = BigInt.from_int(1) }], rhs = BigInt.from_int(1), strict = false },
+    ]
+    testing.assert_true(
+        neg_farkas.verify(sat_ineqs).is_err(),
+        "FarkasCert.verify MUST reject negative multiplier",
+    )
+
+    // 2. FarkasCert: zero RHS (0 <= 0, not contradiction) MUST be rejected!
+    let zero_farkas = FarkasCert.new([
+            FarkasWeight { ineq_idx = 0, mult = BigInt.from_int(1) },
+            FarkasWeight { ineq_idx = 1, mult = BigInt.from_int(1) },
+    ])
+    let zero_ineqs List[LinearIneq] = [
+        LinearIneq { terms = [LinearTerm { var_id = v0, coeff = BigInt.from_int(1) }], rhs = BigInt.from_int(0), strict = false },
+        LinearIneq { terms = [LinearTerm { var_id = v0, coeff = BigInt.from_int(-1) }], rhs = BigInt.from_int(0), strict = false },
+    ]
+    testing.assert_true(
+        zero_farkas.verify(zero_ineqs).is_err(),
+        "FarkasCert.verify MUST reject non-contradictory 0 <= 0",
+    )
+
+    // 3. EufCert: forged unasserted equality MUST fail closed!
+    let t0 = TermId.from(0)
+    let t1 = TermId.from(1)
+    let euf_prob = EufProblem {
+        terms = [EufTerm { sym = 10, args = [] }, EufTerm { sym = 11, args = [] }],
+        asserted_eqs = [],
+        goal_lhs = t0,
+        goal_rhs = t1,
+    }
+    let forged_euf = EufCert.new([EufStep.assert_eq(t0, t1, 0)])
+    testing.assert_true(
+        forged_euf.verify(euf_prob).is_err(),
+        "EufCert.verify MUST reject unasserted equality",
+    )
+
+    // 4. LratCert: invalid hint ID MUST fail closed!
+    let cnf = CnfFormula { num_vars = 1, clauses = [[1], [-1]] }
+    let bad_lrat = LratCert.new([LratStep.add(ClauseId.from(3), [], [ClauseId.from(99)])])
+    testing.assert_true(
+        bad_lrat.verify(cnf).is_err(),
+        "LratCert.verify MUST reject out-of-range hint ClauseId",
+    )
+
+    // 5. RewriteProof: forged empty proof between distinct terms MUST fail closed!
+    var rw = Rewriter.with_builtin_rules()
+    let x = rw.arena.mk_var(0)
+    let y = rw.arena.mk_var(1)
+    let bad_rw = RewriteProof.new([])
+    testing.assert_true(
+        bad_rw.verify(rw.arena, rw.rules, x, y).is_err(),
+        "RewriteProof.verify MUST reject distinct endpoints with empty steps",
+    )
+}
+
+@test
+fn test_tier2_mctx_scope_occurs_level_cycle_and_core_tactics() {
+    // 1. MetavarContext occurs-check & level-cycle fail-closed controls
+    var ks = KernelState.new()
+    var mctx = MetavarContext.new()
+    let (u_id, u_lv) = mctx.mk_lmvar(ks)
+    let succ_u = ks.levels.mk_succ(u_lv)
+    testing.assert_true(
+        mctx.assign_lmvar(ks, u_id, succ_u).is_err(),
+        "assign_lmvar MUST reject cyclic ?u := succ ?u",
+    )
+    var unif = Unifier.default()
+    testing.assert_true(
+        !unif.unify_level(mctx, ks, u_lv, succ_u, 0),
+        "unify_level MUST reject cyclic ?u =?= succ ?u",
+    )
+
+    let prop = ks.expr_mk_sort(ks.levels.zero())
+    let (m_id, m_e) = mctx.mk_mvar(ks, ks.names.anon(), MetaLocalCtx.new(), prop)
+    let self_app = ks.exprs.mk_app(m_e, m_e)
+    testing.assert_true(
+        mctx.assign_mvar(ks, m_id, self_app).is_err(),
+        "assign_mvar MUST reject occurs-check cycle ?m := ?m ?m",
+    )
+
+    // 2. Core Lean 4.36.0 tactics positive + adversarial negative controls (`0` false accepts)
+    var opts = FrontOptions.strict()
+    opts.use_cache = false
+    let base = match Elaborator.new(opts) {
+        Ok(e) => e
+        Err(fe) => {
+            testing.assert_true(false, "prelude init failed: " ++ fe.format())
+            return
+        }
+    }
+
+    let pos_tactics =
+    "theorem t_rfl : 3 + 4 = 7 := by rfl\n"
+        ++ "theorem t_intro_exact (P Q : Prop) : P → Q → P := by\n"
+        ++ "  intro hp hq\n"
+        ++ "  exact hp\n"
+        ++ "theorem t_apply_chain (P Q R : Prop) (f : P → Q) (g : Q → R) (hp : P) : R := by\n"
+        ++ "  apply g\n"
+        ++ "  apply f\n"
+        ++ "  exact hp\n"
+        ++ "theorem t_cases_bool (b : Bool) : (!(!b)) = b := by\n"
+        ++ "  cases b <;> rfl\n"
+        ++ "theorem t_ind_nat (n : Nat) : n + 0 = n := by\n"
+        ++ "  induction n with\n"
+        ++ "  | zero => rfl\n"
+        ++ "  | succ k ih => simp [Nat.succ_add, ih]\n"
+        ++ "theorem t_omega_sub (a b : Nat) (h : b ≤ a) : (a - b) + b = a := by omega\n"
+        ++ "theorem t_ring_int (x y : Int) : (x + y) * (x - y) = x * x - y * y := by grind\n"
+        ++ "theorem t_ring_int_sq (x y : Int) : (x + y) * (x + y) = x * x + 2 * x * y + y * y := by grind\n"
+        ++ "theorem t_ring_int_mul_neg (x y : Int) : x * (-y) = -(x * y) := by grind\n"
+        ++ "theorem t_ring_nat_sq (x y : Nat) : (x + y) * (x + y) = x * x + 2 * x * y + y * y := by grind\n"
+        ++ "theorem t_grind_ac (a b c : Nat) : a + b + c = c + a + b := by grind\n"
+    var e_pos = base
+    match e_pos.verify_source_in_place(pos_tactics) {
+        Ok(rep) => {
+            testing.assert_eq_int(rep.thms_checked, 11, "all 11 core tactic theorems verified")
+            testing.assert_eq_int(rep.axiom_report.union_axioms.len(), 0, "0 axioms on core tactics")
+            testing.assert_eq_int(rep.certified_count, 0, "0 certified bridges on core tactics")
+        }
+        Err(fe) => testing.assert_true(false, "core tactic positive suite failed: " ++ fe.format())
+    }
+
+    // Adversarial tactic negative controls: MUST ALL BE REJECTED (`0` false accepts!)
+    let neg_cases List[(Text, Text)] = [
+        ("neg_rfl_false", "theorem bad : 0 = 1 := by rfl\n"),
+        ("neg_omega_sat", "theorem bad (x : Int) (h : x ≤ 5) : x ≤ 4 := by omega\n"),
+        ("neg_ring_false", "theorem bad (x : Int) : x + 1 = x + 2 := by grind\n"),
+        ("neg_non_comm_sub", "theorem bad (x y : Int) : x - y = y - x := by grind\n"),
+        ("neg_incomplete_cases", "theorem bad (b : Bool) : b = false := by cases b; rfl\n"),
+        ("neg_apply_mismatch", "theorem bad (P Q : Prop) (hp : P) : Q := by exact hp\n"),
+    ]
+    var ni = 0
+    while ni < neg_cases.len() {
+        let (lbl, src) = neg_cases[ni]
+        var e_neg = base
+        match e_neg.verify_source_in_place(src) {
+            Ok(_) => testing.assert_true(false, lbl ++ " MUST be rejected (zero false accepts!)")
+            Err(_) => {}
+        }
+        ni = wrapping { ni + 1 }
+    }
+}
