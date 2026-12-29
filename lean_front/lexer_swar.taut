@@ -1,0 +1,293 @@
+// lean_front/lexer_swar.taut
+// Borrow-Free 64-Bit SWAR `.lean` Frontend Lexer Accelerators (zero unsafe blocks).
+//
+// Accelerates the 5 hottest `.lean` lexical runs 8 bytes per iteration using
+// `formal_base/swar_scan.taut`, preserving 100% bit-exact parity (kind, text, line,
+// col, start_off, end_off) against the scalar reference lexer (`Lexer.new_scalar`):
+//   1. Horizontal whitespace (`' '`, `'\t'`, `'\r'`) via `swar_skip_hws`.
+//   2. `--` single-line comments via `swar_scan_ascii_until_nl` + UTF-8 fallback.
+//   3. Lean identifier continuation runs (`[A-Za-z0-9_'!?]`) via `swar_scan_lean_ident_cont`.
+//   4. Decimal digit runs (`[0-9]`) via `swar_scan_ascii_digits` (zero `TextBuilder` alloc when no `_`).
+//   5. Plain ASCII string runs via `swar_scan_lean_str_plain` (1-shot slice, zero `TextBuilder` alloc).
+
+import std.text
+import taut_lean.formal_base.{
+    swar_skip_hws, swar_scan_ascii_until_nl, swar_scan_lean_ident_cont,
+    swar_scan_ascii_digits, swar_scan_lean_str_plain,
+}
+
+impl Lexer {
+    @inline
+    pure fn has_swar_raw(self) Bool {
+        self.raw.len() == self.src.len()
+    }
+
+    /// 64-bit SWAR horizontal whitespace skip (`' '`, `'\t'`, `'\r'`, exact 1:1 byte/col).
+    @inline
+    pure fn skip_hws_swar(inout self) {
+        let n = self.src.len()
+        if self.has_swar_raw() && n >= 8 && self.pos <= n - 8 {
+            let np = swar_skip_hws(self.raw, self.pos, n)
+            if np > self.pos && np <= n {
+                let d = wrapping { np - self.pos }
+                self.advance_n(d, d)
+            }
+            return
+        }
+        while self.pos < n {
+            let b = self.src.byte_at(self.pos)
+            if b.match(32 | 9 | 13) {
+                self.advance_n(1, 1)
+            } else {
+                break
+            }
+        }
+    }
+
+    /// 64-bit SWAR `-- ...` line comment skip (stops at `'\n'` or non-ASCII so Unicode col stays exact).
+    pure fn skip_line_comment_swar(inout self) {
+        let n = self.src.len()
+        let use_swar = self.has_swar_raw()
+        while self.pos < n {
+            let b = self.src.byte_at(self.pos)
+            if b == 10 {
+                break
+            }
+            if b < 128 {
+                if use_swar && n >= 8 && self.pos <= n - 8 {
+                    let np = swar_scan_ascii_until_nl(self.raw, self.pos, n)
+                    if np > self.pos && np <= n {
+                        let d = wrapping { np - self.pos }
+                        self.advance_n(d, d)
+                        continue
+                    }
+                }
+                self.advance_n(1, 1)
+            } else {
+                let (_, sz) = decode_utf8(self.src, self.pos)
+                let step = if sz > 0 { sz } else { 1 }
+                self.advance_n(step, 1)
+            }
+        }
+    }
+
+    /// 64-bit SWAR Lean identifier continuation scan (`[A-Za-z0-9_'!?]` + Unicode continuation).
+    pure fn scan_ident_cont_swar(inout self) {
+        let n = self.src.len()
+        let use_swar = self.has_swar_raw()
+        while self.pos < n {
+            let b = self.src.byte_at(self.pos)
+            if b < 128 {
+                if use_swar && n >= 8 && self.pos <= n - 8 {
+                    let np = swar_scan_lean_ident_cont(self.raw, self.pos, n)
+                    if np > self.pos && np <= n {
+                        let d = wrapping { np - self.pos }
+                        self.advance_n(d, d)
+                        if self.pos >= n || self.src.byte_at(self.pos) < 128 {
+                            break
+                        }
+                        continue
+                    }
+                }
+                if is_ascii_alpha(b) || is_ascii_digit(b) || b.match(95 | 39 | 33 | 63) {
+                    self.advance_n(1, 1)
+                } else {
+                    break
+                }
+            } else if is_ident_cont(self.src, self.pos) {
+                let (_, sz) = decode_utf8(self.src, self.pos)
+                let step = if sz > 0 { sz } else { 1 }
+                self.advance_n(step, 1)
+            } else {
+                break
+            }
+        }
+    }
+
+    /// 64-bit SWAR decimal digit scan with zero-allocation fast path when no `'_'` separator occurs.
+    pure fn scan_decimal_digits_swar(inout self) Text {
+        let n = self.src.len()
+        let dstart = self.pos
+        if self.has_swar_raw() && n >= 8 && self.pos <= n - 8 {
+            let np = swar_scan_ascii_digits(self.raw, self.pos, n)
+            if np > self.pos && np <= n {
+                let d = wrapping { np - self.pos }
+                self.advance_n(d, d)
+            }
+        }
+        while self.pos < n && is_ascii_digit(self.src.byte_at(self.pos)) {
+            self.advance_n(1, 1)
+        }
+        if self.pos >= n || self.src.byte_at(self.pos) != 95 {
+            return self.src[dstart..self.pos]
+        }
+        let tb = text.TextBuilder.new()
+        if self.pos > dstart {
+            tb.push(self.src[dstart..self.pos])
+        }
+        while self.pos < n {
+            let b = self.src.byte_at(self.pos)
+            if is_ascii_digit(b) {
+                tb.push_byte(b)
+                self.advance_n(1, 1)
+            } else if b == 95 {
+                self.advance_n(1, 1)
+            } else {
+                break
+            }
+        }
+        tb.finish()
+    }
+
+    /// Scans a maximal plain ASCII run inside a Lean string literal (`"`/`\`/`\n`/optional `{`/`>=0x80` stop).
+    @inline
+    pure fn scan_lean_str_plain_run(inout self, stop_lbrace Bool) Int {
+        let n = self.src.len()
+        let p0 = self.pos
+        if self.has_swar_raw() && n >= 8 && self.pos <= n - 8 {
+            let np = swar_scan_lean_str_plain(self.raw, self.pos, n, stop_lbrace)
+            if np > self.pos && np <= n {
+                let d = wrapping { np - self.pos }
+                self.advance_n(d, d)
+            }
+        }
+        while self.pos < n {
+            let b = self.src.byte_at(self.pos)
+            if b >= 128 || b.match(34 | 92 | 10) || (stop_lbrace && b == 123) {
+                break
+            }
+            self.advance_n(1, 1)
+        }
+        p0
+    }
+
+    /// 64-bit SWAR Lean string literal lexer: 1-shot zero-`TextBuilder` slice for plain ASCII
+    /// strings, chunked `tb.push` on escaped/interpolated/UTF-8 strings (100% scalar-identical).
+    pure fn lex_string_swar(inout self) Result[Token, LexError] {
+        let sl = self.line
+        let sc = self.col
+        let so = self.pos
+        let is_interp = so >= 1 && self.src.byte_at(wrapping { so - 1 }) == 33
+        discard self.advance_byte() // opening `"`
+        let pstart = self.scan_lean_str_plain_run(is_interp)
+        if !self.at_end() && self.peek_byte(0) == 34 {
+            let pend = self.pos
+            discard self.advance_byte()
+            return Ok(Token {
+                    kind = TokStrLit,
+                    text = self.src[pstart..pend],
+                    line = sl,
+                    col = sc,
+                    start_off = so,
+                    end_off = self.pos,
+            })
+        }
+        let tb = text.TextBuilder.new()
+        if self.pos > pstart {
+            tb.push(self.src[pstart..self.pos])
+        }
+        var brace_depth = 0
+        var in_inner_str = false
+        while !self.at_end() {
+            let b = self.peek_byte(0)
+            if is_interp && brace_depth > 0 {
+                if b == 92 && in_inner_str {
+                    tb.push_byte(self.advance_byte())
+                    if !self.at_end() { tb.push_byte(self.advance_byte()) }
+                    continue
+                }
+                if b == 34 { in_inner_str = !in_inner_str }
+                else if !in_inner_str && b == 123 { brace_depth = wrapping { brace_depth + 1 } }
+                else if !in_inner_str && b == 125 { brace_depth = wrapping { brace_depth - 1 } }
+                if b == 10 {
+                    tb.push_byte(self.advance_byte())
+                } else {
+                    let (_, sz_i) = decode_utf8(self.src, self.pos)
+                    let st_i = if sz_i > 0 { sz_i } else { 1 }
+                    tb.push(self.src[self.pos..wrapping { self.pos + st_i }])
+                    self.advance_n(st_i, 1)
+                }
+                continue
+            }
+            if b == 34 {
+                discard self.advance_byte()
+                return Ok(Token {
+                        kind = TokStrLit,
+                        text = tb.finish(),
+                        line = sl,
+                        col = sc,
+                        start_off = so,
+                        end_off = self.pos,
+                })
+            }
+            if is_interp && b == 123 {
+                brace_depth = 1
+                tb.push_byte(self.advance_byte())
+                continue
+            }
+            if b == 92 {
+                discard self.advance_byte()
+                if self.at_end() {
+                    return Err(LexError { message = "unterminated escape in string", line = sl, col = sc })
+                }
+                let esc = self.advance_byte()
+                if is_interp && esc == 123 {
+                    tb.push_byte(1)
+                } else if esc == 110 {
+                    tb.push_byte(10)
+                } else if esc == 116 {
+                    tb.push_byte(9)
+                } else if esc == 114 {
+                    tb.push_byte(13)
+                } else if esc == 92 {
+                    tb.push_byte(92)
+                } else if esc == 34 {
+                    tb.push_byte(34)
+                } else if esc == 120 && is_hex_digit(self.peek_byte(0)) && is_hex_digit(self.peek_byte(1)) {
+                    let h1 = hex_val(self.advance_byte())
+                    let h2 = hex_val(self.advance_byte())
+                    let cp = wrapping { (h1 << 4) | h2 }
+                    if cp < 128 {
+                        tb.push_byte(cp)
+                    } else {
+                        tb.push_byte(wrapping { 192 | (cp >> 6) })
+                        tb.push_byte(wrapping { 128 | (cp & 63) })
+                    }
+                } else if esc == 117 && is_hex_digit(self.peek_byte(0)) && is_hex_digit(self.peek_byte(1))
+                    && is_hex_digit(self.peek_byte(2)) && is_hex_digit(self.peek_byte(3))
+                {
+                    let h1 = hex_val(self.advance_byte())
+                    let h2 = hex_val(self.advance_byte())
+                    let h3 = hex_val(self.advance_byte())
+                    let h4 = hex_val(self.advance_byte())
+                    let cp = wrapping { (h1 << 12) | (h2 << 8) | (h3 << 4) | h4 }
+                    if cp < 128 {
+                        tb.push_byte(cp)
+                    } else if cp < 2048 {
+                        tb.push_byte(wrapping { 192 | (cp >> 6) })
+                        tb.push_byte(wrapping { 128 | (cp & 63) })
+                    } else {
+                        tb.push_byte(wrapping { 224 | (cp >> 12) })
+                        tb.push_byte(wrapping { 128 | ((cp >> 6) & 63) })
+                        tb.push_byte(wrapping { 128 | (cp & 63) })
+                    }
+                } else {
+                    tb.push_byte(esc)
+                }
+            } else if b == 10 {
+                tb.push_byte(self.advance_byte())
+            } else if b < 128 {
+                let rs = self.scan_lean_str_plain_run(is_interp)
+                if self.pos > rs {
+                    tb.push(self.src[rs..self.pos])
+                }
+            } else {
+                let (_, sz) = decode_utf8(self.src, self.pos)
+                let step = if sz > 0 { sz } else { 1 }
+                tb.push(self.src[self.pos..wrapping { self.pos + step }])
+                self.advance_n(step, 1)
+            }
+        }
+        Err(LexError { message = "unterminated string literal", line = sl, col = sc })
+    }
+}

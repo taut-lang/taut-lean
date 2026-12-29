@@ -1,0 +1,483 @@
+// tests/tier3_swar_parallel_test.taut
+// Tier-3 Extreme Velocity Differential Parity, Negative Control & Formal Soundness Tests:
+//   1. Borrow-free 64-bit SWAR word predicates across all 256 byte values x all 8 lanes
+//      with adversarial neighbor lanes (0x00, 0x01, 0x7F, 0x80, 0xFF).
+//   2. Bit-exact SWAR vs scalar differential parity for `JsonCursor`, `swar_find_nl`,
+//      `swar_rfind_nl`, `swar_hash_bytes`, `swar_hash_text`, and RFC 8259 control-byte rejection.
+//   3. Bit-exact `.lean` lexer parity (`Lexer.new` SWAR vs `Lexer.new_scalar`) across
+//      synthetic torture cases + all 9 real `proofs/lean4/*.lean` metatheory files.
+//   4. Compact SWAR NDJSON `parse_line` fast-path + `BundleStreamLoader.feed_validated_bytes_chunk`
+//      + dynamic atomic work-stealing `--threads 1/4/8` deterministic equivalence & fail-closed rejection.
+//   5. Optimized `EGraph` congruence closure + independent `EufCert.verify` soundness.
+
+import std.os.fs
+import std.testing
+import std.text
+import taut_lean.formal_base.{
+    SWAR_REP_NL, SWAR_REP_DQ,
+    swar64_has_zero_byte, swar64_has_byte, swar64_has_lt_const, swar64_has_lt_0x20,
+    swar64_json_str_stop_mask, swar64_json_key_stop_mask, swar64_json_ws_mask, swar64_hws_mask,
+    swar64_ascii_range_mask, swar64_ascii_alpha_mask, swar64_ascii_digit_mask,
+    swar64_ascii_ident_mask, swar64_lean_ident_cont_mask,
+    swar64_find_first_match, swar64_find_last_match,
+    swar_find_nl, swar_rfind_nl,
+    swar_hash_bytes, swar_hash_text,
+    JsonCursor, NameArena, ENodeId,
+}
+import taut_lean.formal_core.{EGraph}
+import taut_lean.lean_kernel.{KernelState, CheckOptions, BundleStreamLoader}
+import taut_lean.lean_front.{Lexer, Token}
+
+pure fn lane_bit(mask Int, lane Int) Bool {
+    ((mask >> wrapping { lane * 8 + 7 }) & 1) != 0
+}
+
+pure fn pack_lane_with_fill(lane Int, byte_val Int, fill Int) Int {
+    var w = 0
+    var k = 0
+    while k < 8 {
+        let bv = if k == lane { byte_val & 255 } else { fill & 255 }
+        w = w | wrapping { bv << (k * 8) }
+        k = wrapping { k + 1 }
+    }
+    w
+}
+
+fn assert_tokens_bit_exact(label Text, got List[Token], ref_toks List[Token]) {
+    testing.assert_eq_int(got.len(), ref_toks.len(), label ++ ": token count mismatch")
+    let n = if got.len() < ref_toks.len() { got.len() } else { ref_toks.len() }
+    var i = 0
+    while i < n {
+        let a = got[i]
+        let b = ref_toks[i]
+        if a.kind != b.kind || a.text != b.text || a.line != b.line || a.col != b.col
+            || a.start_off != b.start_off || a.end_off != b.end_off
+        {
+            testing.assert_true(
+                false,
+                label ++ ": token #" ++ text.from_int(i) ++ " diverged: got='" ++ a.text
+                ++ "' (" ++ text.from_int(a.line) ++ ":" ++ text.from_int(a.col) ++ ")"
+                ++ " ref='" ++ b.text
+                ++ "' (" ++ text.from_int(b.line) ++ ":" ++ text.from_int(b.col) ++ ")",
+            )
+            return
+        }
+        i = wrapping { i + 1 }
+    }
+}
+
+@test
+fn test_swar64_word_predicates_all_256_bytes_and_lanes() {
+    let fills = [0, 1, 127, 128, 255]
+    for _, fill in fills {
+        var lane = 0
+        while lane < 8 {
+            var b = 0
+            while b < 256 {
+                let w = pack_lane_with_fill(lane, b, fill)
+                testing.assert_true(
+                    lane_bit(swar64_has_zero_byte(w), lane) == (b == 0),
+                    "has_zero_byte exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_has_byte(w, SWAR_REP_NL), lane) == (b == 10),
+                    "has_byte NL exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_has_byte(w, SWAR_REP_DQ), lane) == (b == 34),
+                    "has_byte DQ exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_has_lt_0x20(w), lane) == (b < 32),
+                    "has_lt_0x20 exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_has_lt_const(w, 128), lane) == (b < 128),
+                    "has_lt_const(128) exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_json_str_stop_mask(w), lane) == (b == 34 || b == 92 || b < 32),
+                    "json_str_stop_mask exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_json_key_stop_mask(w), lane) == (b == 34 || b == 92),
+                    "json_key_stop_mask exact",
+                )
+                let is_ws = b.match(32 | 9 | 13 | 10)
+                let is_hws = b.match(32 | 9 | 13)
+                testing.assert_true(
+                    lane_bit(swar64_json_ws_mask(w), lane) == is_ws,
+                    "json_ws_mask exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_hws_mask(w), lane) == is_hws,
+                    "hws_mask exact",
+                )
+                let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                let is_digit = b >= 48 && b <= 57
+                let is_ident = is_alpha || is_digit || b == 95 || b == 39
+                let is_lean_cont = is_ident || b == 33 || b == 63
+                testing.assert_true(
+                    lane_bit(swar64_ascii_alpha_mask(w), lane) == is_alpha,
+                    "ascii_alpha_mask exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_ascii_digit_mask(w), lane) == is_digit,
+                    "ascii_digit_mask exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_ascii_ident_mask(w), lane) == is_ident,
+                    "ascii_ident_mask exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_lean_ident_cont_mask(w), lane) == is_lean_cont,
+                    "lean_ident_cont_mask exact",
+                )
+                testing.assert_true(
+                    lane_bit(swar64_ascii_range_mask(w, 65, 70), lane) == (b >= 65 && b <= 70),
+                    "ascii_range_mask [A-F] exact",
+                )
+                b = wrapping { b + 1 }
+            }
+            lane = wrapping { lane + 1 }
+        }
+    }
+    // Verify `find_first_match` & `find_last_match` across empty, single-lane, and multi-lane masks
+    testing.assert_eq_int(swar64_find_first_match(0), 8, "first_match empty")
+    testing.assert_eq_int(swar64_find_last_match(0), -1, "last_match empty")
+    var lo = 0
+    while lo < 8 {
+        var hi = lo
+        while hi < 8 {
+            let m = wrapping { (128 << (lo * 8)) | (128 << (hi * 8)) }
+            testing.assert_eq_int(swar64_find_first_match(m), lo, "first_match pair")
+            testing.assert_eq_int(swar64_find_last_match(m), hi, "last_match pair")
+            hi = wrapping { hi + 1 }
+        }
+        lo = wrapping { lo + 1 }
+    }
+}
+
+@test
+fn test_swar_ndjson_differential_parity_and_neg_controls() {
+    // 1. Differential parity for JSON whitespace & line counting across all lengths 0..45
+    var pad = ""
+    var k = 0
+    while k <= 40 {
+        let ch = if (k % 5) == 0 { "\n" } else if (k % 3) == 0 { "\t" } else if (k % 4) == 0 { "\r" } else { " " }
+        pad = pad ++ ch
+        let sample = pad ++ "\"value_0123456789_abcdef\""
+        let raw = Bytes.from_text(sample)
+        var c_swar = JsonCursor.from_bytes_and_text_at_line(raw, sample, 1)
+        var c_scal = JsonCursor.from_text_scalar(sample)
+        c_swar.skip_ws()
+        c_scal.skip_ws()
+        testing.assert_eq_int(c_swar.pos, c_scal.pos, "skip_ws pos parity")
+        testing.assert_eq_int(c_swar.line, c_scal.line, "skip_ws line parity")
+        let s1 = match c_swar.read_string() { Ok(v) => v Err(_) => "" }
+        let s2 = match c_scal.read_string() { Ok(v) => v Err(_) => "" }
+        testing.assert_eq_text(s1, s2, "read_string parity")
+        testing.assert_eq_int(c_swar.pos, c_scal.pos, "read_string pos parity")
+        k = wrapping { k + 1 }
+    }
+
+    // 2. Differential parity for escaped strings, UTF-8, surrogates, and all tail lengths 0..7
+    let str_cases = [
+        "\"\"",
+        "\"a\"",
+        "\"0123456\"",
+        "\"01234567\"",
+        "\"012345678\"",
+        "\"0123456789abcdef_long_plain_json_string_tail123\"",
+        "\"0123456789abcdef\\n\\t\\\"\\\\\\u00E9\\uD83D\\uDE00tail\"",
+        "\"∀ x : Nat, x ≤ x + 1 — UTF-8 multi-byte string\"",
+    ]
+    for _, sc in str_cases {
+        let padded = "        " ++ sc
+        let raw = Bytes.from_text(padded)
+        var c1 = JsonCursor.from_bytes_and_text_at_line(raw, padded, 1)
+        var c2 = JsonCursor.from_text_scalar(padded)
+        let r1 = c1.read_string()
+        let r2 = c2.read_string()
+        testing.assert_true(r1.is_ok() && r2.is_ok(), "valid string accepted by both")
+        let s1 = match r1 { Ok(v) => v Err(_) => "" }
+        let s2 = match r2 { Ok(v) => v Err(_) => "" }
+        testing.assert_eq_text(s1, s2, "string value exact parity")
+        testing.assert_eq_int(c1.pos, c2.pos, "string end pos parity")
+    }
+
+    // 3. Negative control: RFC 8259 unescaped control bytes `< 0x20` MUST be rejected at ANY offset 0..15!
+    var off = 0
+    while off < 16 {
+        var b = Bytes.with_capacity(32)
+        b.push(34u8) // '"'
+        var j = 0
+        while j < off {
+            b.push(97u8) // 'a'
+            j = wrapping { j + 1 }
+        }
+        b.push(7u8) // BEL control byte (< 0x20)
+        b.push(98u8)
+        b.push(34u8)
+        let s = b.to_text()
+        var c_sw = JsonCursor.from_bytes_and_text_at_line(b, s, 1)
+        var c_sc = JsonCursor.from_text_scalar(s)
+        testing.assert_true(c_sw.read_string().is_err(), "SWAR rejects control byte < 0x20")
+        testing.assert_true(c_sc.read_string().is_err(), "scalar rejects control byte < 0x20")
+        off = wrapping { off + 1 }
+    }
+
+    // 4. `swar_find_nl` and `swar_rfind_nl` across all alignments 0..25
+    var nlen = 0
+    while nlen <= 25 {
+        var pos = 0
+        while pos <= nlen {
+            var buf = Bytes.with_capacity(32)
+            var j = 0
+            while j < nlen {
+                buf.push(if j == pos { 10u8 } else { 120u8 })
+                j = wrapping { j + 1 }
+            }
+            let want_fwd = if pos < nlen { pos } else { nlen }
+            let want_rev = if pos < nlen { pos } else { -1 }
+            testing.assert_eq_int(swar_find_nl(buf, 0, nlen), want_fwd, "swar_find_nl exact")
+            testing.assert_eq_int(swar_rfind_nl(buf, nlen), want_rev, "swar_rfind_nl exact")
+            pos = wrapping { pos + 1 }
+        }
+        nlen = wrapping { nlen + 1 }
+    }
+
+    // 5. `swar_hash_bytes` / `swar_hash_text` determinism & `NameArena` interning
+    let ht = "Init.Data.Nat.Basic.add_assoc_very_long_name_01234567"
+    let hb = Bytes.from_text(ht)
+    testing.assert_eq_int(swar_hash_text(ht, 17), swar_hash_text(ht, 17), "swar_hash_text deterministic")
+    testing.assert_eq_int(
+        swar_hash_bytes(hb, 0, hb.len(), 17),
+        swar_hash_bytes(hb, 0, hb.len(), 17),
+        "swar_hash_bytes deterministic"
+    )
+    var na = NameArena.new()
+    let n1 = na.mk_str(na.anon(), ht)
+    let n2 = na.mk_str(na.anon(), ht)
+    testing.assert_true(n1 == n2, "NameArena SWAR hash dedup exact")
+}
+
+@test
+fn test_swar_lean_lexer_bit_exact_parity() {
+    // 1. Synthetic torture suite covering every `.lean` lexical construct
+    let torture = "-- Pure ASCII line comment longer than 64 bytes: 0123456789abcdef0123456789abcdef\n"
+        ++ "-- Unicode comment: ∀ x : Nat, λ y => x ≤ y ↔ y ≥ x — end\n"
+        ++ "        \t\r   theorem thm_very_long_ident_0123456789'!? (α₀ : Nat) (n : Nat) : Prop := by\n"
+        ++ "  let s1 := \"plain_ascii_string_longer_than_32_bytes_0123456789abcdef\"\n"
+        ++ "  let s2 := \"escaped\\n\\t\\r\\\\\\\"\\x41\\u03B1_tail_0123456789\"\n"
+        ++ "  let s3 := s!\"interp {n + 123456789012} \\{escaped} {s1} end\"\n"
+        ++ "  let s4 := r#\"raw \"quoted\" string 0123456789\"#\n"
+        ++ "  let k1 := 1234567890123456789\n"
+        ++ "  let k2 := 1_000_000_000\n"
+        ++ "  let k3 := 0xdead_beef#64\n"
+        ++ "  let k4 := 3.14159e-2\n"
+        ++ "  /- nested /- block comment with ∀ λ -/ still inside -/\n"
+        ++ "  exact `Nat.add_comm\n"
+        ++ "-- EOF comment without trailing newline 0123456789abcdef"
+
+    var l_swar = Lexer.new(torture)
+    var l_scal = Lexer.new_scalar(torture)
+    let t_swar = match l_swar.tokenize() {
+        Ok(ts) => ts
+        Err(e) => {
+            testing.assert_true(false, "SWAR lex failed: " ++ e.message)
+            return
+        }
+    }
+    let t_scal = match l_scal.tokenize() {
+        Ok(ts) => ts
+        Err(e) => {
+            testing.assert_true(false, "scalar lex failed: " ++ e.message)
+            return
+        }
+    }
+    assert_tokens_bit_exact("synthetic_torture", t_swar, t_scal)
+
+    // 2. Bit-exact token stream parity across ALL 9 Lean 4 metatheory files in `proofs/lean4/`!
+    let lean_files = [
+        "proofs/lean4/ArenaKernelSoundness.lean",
+        "proofs/lean4/DefEqFragmentSpec.lean",
+        "proofs/lean4/FormalCoreAndPkgSoundness.lean",
+        "proofs/lean4/KernelAndSolverAlgebra.lean",
+        "proofs/lean4/CertAndExecAlgebra.lean",
+        "proofs/lean4/KernelMetatheoryExt.lean",
+        "proofs/lean4/P4SharedFragmentSoundness.lean",
+        "proofs/lean4/ElabTacticAndOleanSoundness.lean",
+        "proofs/lean4/SwarAndParallelSoundness.lean",
+    ]
+    for _, path in lean_files {
+        let src = match fs.read(path) {
+            Ok(s) => s
+            Err(_) => {
+                testing.assert_true(false, "failed reading " ++ path)
+                return
+            }
+        }
+        var ls1 = Lexer.new(src)
+        var ls2 = Lexer.new_scalar(src)
+        let r1 = match ls1.tokenize() {
+            Ok(ts) => ts
+            Err(e) => {
+                testing.assert_true(false, "SWAR lex failed on " ++ path ++ ": " ++ e.message)
+                return
+            }
+        }
+        let r2 = match ls2.tokenize() {
+            Ok(ts) => ts
+            Err(e) => {
+                testing.assert_true(false, "scalar lex failed on " ++ path ++ ": " ++ e.message)
+                return
+            }
+        }
+        assert_tokens_bit_exact(path, r1, r2)
+    }
+}
+
+pure fn make_compact_export_bundle(n_thms Int, bad_idx1 Int, bad_idx2 Int) Text {
+    // Compact Lean 4.36 alphabetical-key format exercising SWAR fast-path (`app`, `forallE`, `lam`, `const`)
+    let tb = text.TextBuilder.new()
+    tb.push("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n")
+    tb.push("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n")
+    tb.push("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n")
+    tb.push("{\"in\":3,\"str\":{\"pre\":0,\"str\":\"idProp\"}}\n")
+    tb.push("{\"ie\":0,\"sort\":0}\n")
+    tb.push("{\"bvar\":0,\"ie\":1}\n")
+    tb.push("{\"bvar\":1,\"ie\":2}\n")
+    tb.push("{\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":2,\"type\":1},\"ie\":3}\n")
+    tb.push("{\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":1,\"type\":0},\"ie\":4}\n")
+    tb.push("{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":2,\"type\":1}}\n")
+    tb.push("{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":1,\"type\":0}}\n")
+    tb.push("{\"const\":{\"name\":3,\"us\":[]},\"ie\":7}\n")
+    // `app` node: `(λ P x => x) P` (not used as proof unless needed, exercises `{"app":{"arg":...,"fn":...},"ie":...}`)
+    tb.push("{\"app\":{\"arg\":0,\"fn\":6},\"ie\":8}\n")
+    tb.push("{\"def\":{\"name\":3,\"levelParams\":[],\"type\":4,\"value\":6,\"hints\":{\"regular\":1},\"safety\":\"safe\"}}\n")
+    var i = 0
+    while i < n_thms {
+        let nid = wrapping { 10 + i }
+        tb.push("{\"in\":" ++ text.from_int(nid) ++ ",\"str\":{\"pre\":0,\"str\":\"T_" ++ text.from_int(i) ++ "\"}}\n")
+        let val_ie = if i == bad_idx1 || i == bad_idx2 { 0 } else { 7 }
+        tb.push("{\"thm\":{\"name\":" ++ text.from_int(nid) ++ ",\"levelParams\":[],\"type\":4,\"value\":" ++ text.from_int(val_ie) ++ "}}\n")
+        i = wrapping { i + 1 }
+    }
+    tb.finish()
+}
+
+@test
+fn test_compact_swar_loader_and_dynamic_workstealing_determinism() {
+    // 1. Valid 48-theorem compact bundle: `threads=1 == threads=4 == threads=8` + zero-copy `feed_validated_bytes_chunk`
+    let ok_txt = make_compact_export_bundle(48, -1, -1)
+    let ok_bytes = Bytes.from_text(ok_txt)
+
+    var ks1 = KernelState.new()
+    let s1 = match ks1.check_bundle_parallel(ok_bytes, CheckOptions.default(), 1) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "1T failed: " ++ e.format())
+            return
+        }
+    }
+    var ks4 = KernelState.new()
+    let s4 = match ks4.check_bundle_parallel(ok_bytes, CheckOptions.default(), 4) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "4T failed: " ++ e.format())
+            return
+        }
+    }
+    var ks8 = KernelState.new()
+    let s8 = match ks8.check_bundle_parallel(ok_bytes, CheckOptions.default(), 8) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "8T failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_int(s4.decls_checked, s1.decls_checked, "4T decls == 1T")
+    testing.assert_eq_int(s8.decls_checked, s1.decls_checked, "8T decls == 1T")
+    testing.assert_eq_int(s8.stats.exprs_count, s1.stats.exprs_count, "8T exprs == 1T")
+
+    // Zero-copy streaming `feed_validated_bytes_chunk` matches `check_bundle_with_options`
+    var ks_st = KernelState.new()
+    var loader = BundleStreamLoader.new()
+    testing.assert_true(loader.feed_validated_bytes_chunk(ks_st, ok_bytes).is_ok(), "bytes chunk feed ok")
+    let (_, recs, rds, ris) = match loader.finish(ks_st) {
+        Ok(v) => v
+        Err(e) => {
+            testing.assert_true(false, "stream finish failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_int(recs, s1.records_parsed, "stream bytes record parity")
+    testing.assert_true(ks_st.verify_parsed_decls_parallel(rds, ris, 4).is_ok(), "stream bytes 4T verify ok")
+
+    // 2. Adversarial dual-failure negative control: failures at T_7 and T_35 MUST deterministically
+    //    report the exact lowest failing declaration (`T_7`) across 1T, 4T, and 8T!
+    let bad_bytes = Bytes.from_text(make_compact_export_bundle(48, 7, 35))
+    var kb1 = KernelState.new()
+    var kb4 = KernelState.new()
+    var kb8 = KernelState.new()
+    let e1 = match kb1.check_bundle_parallel(bad_bytes, CheckOptions.default(), 1) {
+        Ok(_) => {
+            testing.assert_true(false, "1T must reject invalid bundle")
+            return
+        }
+        Err(e) => e.format()
+    }
+    let e4 = match kb4.check_bundle_parallel(bad_bytes, CheckOptions.default(), 4) {
+        Ok(_) => {
+            testing.assert_true(false, "4T must reject invalid bundle")
+            return
+        }
+        Err(e) => e.format()
+    }
+    let e8 = match kb8.check_bundle_parallel(bad_bytes, CheckOptions.default(), 8) {
+        Ok(_) => {
+            testing.assert_true(false, "8T must reject invalid bundle")
+            return
+        }
+        Err(e) => e.format()
+    }
+    testing.assert_eq_text(e4, e1, "4T deterministic lowest-index failure == 1T")
+    testing.assert_eq_text(e8, e1, "8T deterministic lowest-index failure == 1T")
+    testing.assert_true(e8.contains("T_7"), "lowest failing theorem T_7 reported")
+}
+
+@test
+fn test_egraph_dedup_and_fast_congruence_cert_soundness() {
+    var eg = EGraph.new()
+    var base List[ENodeId] = []
+    var i = 0
+    while i < 64 {
+        base.push(eg.add_const(wrapping { 100 + i }))
+        i = wrapping { i + 1 }
+    }
+    let unmerged = eg.add_const(9999)
+    var g1 List[ENodeId] = []
+    var g2 List[ENodeId] = []
+    i = 0
+    while i < 64 {
+        let n1 = eg.add_term(500, [base[i]])
+        let n2 = eg.add_term(600, [base[i], n1])
+        g1.push(n1)
+        g2.push(n2)
+        i = wrapping { i + 1 }
+    }
+    i = 0
+    while i < 63 {
+        discard eg.assert_eq(base[i], base[wrapping { i + 1 }])
+        i = wrapping { i + 1 }
+    }
+    eg.rebuild()
+    match eg.certify_eq(g2[0], g2[63]) {
+        Ok((prob, cert)) => {
+            testing.assert_true(cert.verify(prob).is_ok(), "EufCert independently verified for 64-chain binary congruence")
+        }
+        Err(e) => testing.assert_true(false, "EGraph.certify_eq failed: " ++ e.format())
+    }
+    testing.assert_true(eg.certify_eq(g2[0], unmerged).is_err(), "non-equivalent term must fail closed")
+}

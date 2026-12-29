@@ -49,6 +49,8 @@ record SharedKernelBase {
     nat_op_ok_lims    List[Int]
     items             List[PendingCheck]
     sched_order       List[Int]
+    heavy_end         Int
+    med_end           Int
 }
 
 pure fn clamp_nonneg_int(v Int) Int
@@ -70,16 +72,32 @@ pure fn min_fail_index(cur Int, candidate Int) Int
     cur
 }
 
-/// Worker loop executed on each parallel thread: claims LPT-ordered slots via lock-free
-/// round-robin striding (`worker_id, worker_id + num_workers, ...`), checks pending
-/// `def`/`opaque`/`thm` entries with prefix visibility, and returns either `-1` (all
-/// assigned items passed) or a packed `(err_kind << 32) | min_idx`.
+/// Dynamic adaptive work-stealing chunk size: 1 for heavy `b0` proofs, 2 for medium `b1`,
+/// 16 for light `b2`/`b3` (pinned to `SwarAndParallelSoundness.thm_adaptive_chunk_pos`).
+pure fn adaptive_chunk_size(slot Int, total Int, heavy_end Int, med_end Int) Int
+    ensures result >= 1
+{
+    if slot < heavy_end {
+        return 1
+    }
+    if slot < med_end {
+        return 2
+    }
+    if total >= 16 && slot <= total - 16 {
+        return 16
+    }
+    1
+}
+
+/// Worker loop executed on each parallel thread: claims LPT-ordered adaptive chunks via
+/// lock-free atomic work-stealing (`next_slot.fetch_add(chunk)`), prunes slots `>= global_min_fail`,
+/// verifies pending `def`/`opaque`/`thm` entries with prefix visibility, and returns `-1`
+/// or packed `(err_kind << 32) | min_idx` matching `--threads 1` deterministically.
 fn run_parallel_worker(
     frozen_base sync.Frozen[SharedKernelBase],
-    worker_id Int,
-    num_workers Int,
+    next_slot AtomicInt,
+    global_min_fail AtomicInt,
 ) Int
-    requires worker_id >= 0 && num_workers >= 1
     ensures result >= -1
 {
     let base SharedKernelBase = frozen_base.get()
@@ -88,27 +106,63 @@ fn run_parallel_worker(
     let order List[Int] = base.sched_order
     let total Int = items.len()
     let n_ord Int = order.len()
-    let stride Int = if num_workers > n_ord { n_ord } else { num_workers }
+    let heavy_end Int = base.heavy_end
+    let med_end Int = base.med_end
     var local_fail Int = total
     var local_kind_tag Int = 7
-    if stride > 0 {
-        var slot Int = worker_id
-        while slot < n_ord
-            invariant slot >= 0
-        {
-            let idx Int = order[slot]
-            if idx >= 0 && idx < total && idx < local_fail {
-                let item = items[idx]
-                match wks.check_pending_with_limit(item) {
-                    Ok(_) => {}
-                    Err(we) => {
-                        local_fail = min_fail_index(local_fail, idx)
-                        local_kind_tag = we.kind.tag().as(Int)
+    var batches = 0
+    while batches < n_ord
+        invariant batches >= 0 && batches <= n_ord
+    {
+        let peek = next_slot.load(sync.ORDER_RELAXED)
+        if peek < 0 || peek >= n_ord {
+            break
+        }
+        let chunk = adaptive_chunk_size(peek, n_ord, heavy_end, med_end)
+        let start = next_slot.fetch_add(chunk, sync.ORDER_RELAXED)
+        if start < 0 || start >= n_ord {
+            break
+        }
+        let raw_end = wrapping { start + chunk }
+        let end = if raw_end >= start && raw_end < n_ord { raw_end } else { n_ord }
+        let gfail Int = global_min_fail.load(sync.ORDER_ACQUIRE)
+        var cut Int = if gfail < local_fail { gfail } else { local_fail }
+        if start <= end {
+            var slot Int = start
+            while slot < end
+                invariant slot >= 0 && slot <= end
+            {
+                if slot >= 0 && slot < order.len() {
+                    let idx Int = order[slot]
+                    if idx >= 0 && idx < total && idx < items.len() && idx < cut {
+                        let item = items[idx]
+                        match wks.check_pending_with_limit(item) {
+                            Ok(_) => {}
+                            Err(we) => {
+                                local_fail = min_fail_index(local_fail, idx)
+                                cut = min_fail_index(cut, local_fail)
+                                local_kind_tag = we.kind.tag().as(Int)
+                                var tries = 0
+                                while tries < 64
+                                    invariant tries >= 0 && tries <= 64
+                                {
+                                    let cur_g = global_min_fail.load(sync.ORDER_ACQUIRE)
+                                    if local_fail >= cur_g {
+                                        break
+                                    }
+                                    if global_min_fail.cas(cur_g, local_fail, sync.ORDER_ACQ_REL) {
+                                        break
+                                    }
+                                    tries = tries + 1
+                                }
+                            }
+                        }
                     }
                 }
+                slot = slot + 1
             }
-            slot = slot + stride
         }
+        batches = batches + 1
     }
     if local_fail < total {
         let packed = wrapping { (local_kind_tag << 32) | (local_fail & 4294967295) }
@@ -547,15 +601,17 @@ impl KernelState {
                 nat_op_ok_lims = self.nat_op_ok_lims,
                 items = pending,
                 sched_order,
+                heavy_end = n_b0,
+                med_end = wrapping { n_b0 + n_b1 },
         })
+        let next_slot = AtomicInt.new(0)
+        let global_min_fail = AtomicInt.new(n_items)
         var scope = sync.LinearTaskScope.new()
         var w Int = 0
         while w < workers
             invariant w >= 0 && w <= workers
         {
-            let wid Int = w
-            let nw Int = workers
-            scope.spawn(|| { run_parallel_worker(frozen_base, wid, nw) })
+            scope.spawn(|| { run_parallel_worker(frozen_base, next_slot, global_min_fail) })
             w = w + 1
         }
         let results = scope.join_all()
