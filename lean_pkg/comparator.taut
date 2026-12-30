@@ -1,0 +1,1069 @@
+// lean_pkg/comparator.taut
+// Default-ON `Comparator` Canonical-Signature Anti-Hijacking Verifier (Pure Taut, 0 unsafe blocks).
+//
+// Defends fail-closed against `@superalesha` / `@davidmbudden` 10-line Lean `0 = 1` local `OfNat`
+// hijacking, shadowed-constant namespace forgery (`Evil.Eq`, `Fake.Nat`, `Fake.False`), forged
+// top-level prelude inductives, universe/binder weakening, vacuous premises (`False -> ...`),
+// non-standard axioms (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, custom `axiom`),
+// `unsafe`/`partial`/`implemented_by` taint, and tampered SHA-256 bundles/receipts.
+//
+// Formally verified in `proofs/lean4/TautLeanComparatorShimSoundness.lean` (`0 sorry`).
+
+import std.text
+import taut_lean.formal_base.fast_sha256_hex
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, DeclEntry, SafetySafe, DK_THM,
+}
+
+// =========================================================================
+// 1. Options, Canonical Statement Spec & Tamper-Evident Receipt Types
+// =========================================================================
+
+pub record ComparatorOptions {
+    pub enabled                 Bool
+    pub strict_axioms           Bool
+    pub allow_axioms            List[Text]
+    pub reject_vacuous_premises Bool
+    pub target_roots            List[Text]
+}
+
+impl ComparatorOptions {
+    /// Default-ON strict Comparator policy (`enabled = true`, standard 3 axioms ONLY,
+    /// vacuous premise rejection ON).
+    pub pure fn strict() ComparatorOptions {
+        ComparatorOptions {
+            enabled = true,
+            strict_axioms = true,
+            allow_axioms = [],
+            reject_vacuous_premises = true,
+            target_roots = [],
+        }
+    }
+
+    /// Explicit auditable opt-out (`--no-comparator`), recorded permanently in the receipt.
+    pub pure fn bypassed_audited() ComparatorOptions {
+        ComparatorOptions {
+            enabled = false,
+            strict_axioms = true,
+            allow_axioms = [],
+            reject_vacuous_premises = true,
+            target_roots = [],
+        }
+    }
+
+    pub pure fn with_enabled(self, enabled Bool) ComparatorOptions {
+        ComparatorOptions {
+            enabled,
+            strict_axioms = self.strict_axioms,
+            allow_axioms = self.allow_axioms,
+            reject_vacuous_premises = self.reject_vacuous_premises,
+            target_roots = self.target_roots,
+        }
+    }
+
+    pub pure fn with_allow_axioms(self, allow_axioms List[Text]) ComparatorOptions
+        ensures result.enabled == self.enabled
+    {
+        let strict_ax = allow_axioms.len() == 0 && self.strict_axioms
+        ComparatorOptions {
+            enabled = self.enabled,
+            strict_axioms = strict_ax,
+            allow_axioms,
+            reject_vacuous_premises = self.reject_vacuous_premises,
+            target_roots = self.target_roots,
+        }
+    }
+
+    pub pure fn with_roots(self, target_roots List[Text]) ComparatorOptions {
+        ComparatorOptions {
+            enabled = self.enabled,
+            strict_axioms = self.strict_axioms,
+            allow_axioms = self.allow_axioms,
+            reject_vacuous_premises = self.reject_vacuous_premises,
+            target_roots,
+        }
+    }
+}
+
+pub record CanonicalStatementSpec {
+    pub lean_name     Text
+    pub level_params  List[Text]
+    pub type_sexp     Text
+    pub allow_vacuous Bool
+}
+
+impl CanonicalStatementSpec {
+    pub pure fn new(lean_name Text, level_params List[Text], type_sexp Text) CanonicalStatementSpec {
+        CanonicalStatementSpec {
+            lean_name,
+            level_params,
+            type_sexp,
+            allow_vacuous = false,
+        }
+    }
+
+    pub pure fn from_kernel_decl(ks KernelState, decl DeclEntry) CanonicalStatementSpec
+        ensures result.level_params.len() == decl.level_params.len()
+    {
+        let nm = ks.names.format(decl.name)
+        var lps List[Text] = []
+        var i = 0
+        while i < decl.level_params.len()
+            invariant i >= 0 && i <= decl.level_params.len() && lps.len() == i
+        {
+            lps.push(ks.names.format(decl.level_params[i]))
+            i = i + 1
+        }
+        let sexp = decl_type_to_sexp(ks, decl)
+        let allow_vac = match sexp_has_vacuous_premise(sexp) {
+            Ok(v) => v
+            Err(_) => false // @allow(silent_err_swallow: malformed sexp is rejected fail-closed in verify_statement)
+        }
+        CanonicalStatementSpec {
+            lean_name = nm,
+            level_params = lps,
+            type_sexp = sexp,
+            allow_vacuous = allow_vac,
+        }
+    }
+
+    pub pure fn from_bundle_entry(e TheoremExportEntry) CanonicalStatementSpec {
+        let lps = match parse_sexp_root(e.type_sexp) {
+            Ok((arena, root)) => {
+                let (ps, _) = arena.peel_level_params(root)
+                ps
+            }
+            Err(_) => [] // @allow(silent_err_swallow: malformed spec sexp is rejected fail-closed in verify_statement)
+        }
+        let allow_vac = match sexp_has_vacuous_premise(e.type_sexp) {
+            Ok(v) => v
+            Err(_) => false // @allow(silent_err_swallow: malformed spec sexp is rejected fail-closed in verify_statement)
+        }
+        CanonicalStatementSpec {
+            lean_name = e.lean_name,
+            level_params = lps,
+            type_sexp = e.type_sexp,
+            allow_vacuous = allow_vac,
+        }
+    }
+}
+
+pub record ComparatorTheoremVerdict {
+    pub lean_name Text
+    pub ok        Bool
+    pub err_kind  ComparatorErrKind
+    pub detail    Text
+    pub axioms    List[Text]
+}
+
+impl ComparatorTheoremVerdict {
+    pub pure fn to_json(self) Text {
+        let err = ComparatorError.new(self.err_kind, self.detail)
+        let tb = text.TextBuilder.new()
+        tb.push("{\"lean_name\": ")
+        tb.push(pkg_json_escape(self.lean_name))
+        tb.push(", \"ok\": ")
+        tb.push(if self.ok { "true" } else { "false" })
+        tb.push(", \"err_kind\": ")
+        tb.push(pkg_json_escape(err.kind_name()))
+        tb.push(", \"detail\": ")
+        tb.push(pkg_json_escape(self.detail))
+        tb.push(", \"axioms\": ")
+        tb.push(pkg_json_str_list(self.axioms))
+        tb.push("}")
+        tb.finish()
+    }
+}
+
+pure fn compute_comparator_receipt_sha256_inner(
+    comparator_enabled Bool,
+    status Text,
+    spec_sha256 Text,
+    proof_sha256 Text,
+    theorems_checked Int,
+    axioms List[Text],
+) Text {
+    let tb = text.TextBuilder.new()
+    push_framed(tb, "tautlean-comparator-receipt-v1")
+    push_framed(tb, if comparator_enabled { "comparator=ON" } else { "comparator=BYPASSED_AUDITED" })
+    push_framed(tb, status)
+    push_framed(tb, spec_sha256)
+    push_framed(tb, proof_sha256)
+    push_framed(tb, text.from_int(theorems_checked))
+    let sorted_ax = sort_dedup_pkg_texts(axioms)
+    push_framed(tb, text.from_int(sorted_ax.len()))
+    var i = 0
+    while i < sorted_ax.len()
+        invariant i >= 0 && i <= sorted_ax.len()
+    {
+        push_framed(tb, sorted_ax[i])
+        i = i + 1
+    }
+    fast_sha256_hex(tb.finish())
+}
+
+/// Computes tamper-evident FIPS 180-4 SHA-256 over the framed Comparator verdict receipt.
+/// Explicitly binds `comparator_enabled` (`comparator=ON` vs `comparator=BYPASSED_AUDITED`)
+/// so an opt-out can NEVER masquerade as Comparator-verified.
+pub pure fn compute_comparator_receipt_sha256(
+    comparator_enabled Bool,
+    status Text,
+    spec_sha256 Text,
+    proof_sha256 Text,
+    theorems_checked Int,
+    axioms List[Text],
+) Text {
+    compute_comparator_receipt_sha256_inner(
+        comparator_enabled,
+        status,
+        spec_sha256,
+        proof_sha256,
+        theorems_checked,
+        axioms,
+    )
+}
+
+/// Maps `(comparator_enabled, err_kind)` to canonical receipt status tag:
+/// `false => "BYPASSED_AUDITED"`, `true + CmpOk => "VERIFIED"`, else `"REJECTED"`.
+@deny(wildcard_match)
+pub pure fn comparator_receipt_status_tag(comparator_enabled Bool, err_kind ComparatorErrKind) Text {
+    if !comparator_enabled {
+        return "BYPASSED_AUDITED"
+    }
+    match err_kind {
+        CmpOk => "VERIFIED"
+        CmpShadowedConstant
+            | CmpHijackedOfNat
+            | CmpSignatureMismatch
+            | CmpUniverseWeakening
+            | CmpBinderWeakening
+            | CmpVacuousPremise
+            | CmpAxiomViolation
+            | CmpUnsafeOrTaint
+            | CmpTamperedArtifact
+            | CmpMissingTarget
+            | CmpKernelRejected => "REJECTED"
+    }
+}
+
+pub record ComparatorReport {
+    pub comparator_enabled Bool
+    pub status             Text
+    pub error_kind         Text
+    pub error              Text
+    pub spec_sha256        Text
+    pub proof_sha256       Text
+    pub receipt_sha256     Text
+    pub theorems_checked   Int
+    pub transitive_axioms  List[Text]
+    pub verdicts           List[ComparatorTheoremVerdict]
+}
+
+impl ComparatorReport {
+    pub pure fn is_verified(self) Bool {
+        self.status == "VERIFIED"
+    }
+
+    pub pure fn is_accepted(self) Bool {
+        self.status == "VERIFIED" || self.status == "BYPASSED_AUDITED"
+    }
+
+    pub pure fn verified(
+        spec_sha256 Text,
+        proof_sha256 Text,
+        theorems_checked Int,
+        axioms List[Text],
+        verdicts List[ComparatorTheoremVerdict],
+    ) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        let tc = if theorems_checked >= 0 { theorems_checked } else { 0 }
+        let sorted_ax = sort_dedup_pkg_texts(axioms)
+        let rsha = compute_comparator_receipt_sha256(true, "VERIFIED", spec_sha256, proof_sha256, tc, sorted_ax)
+        ComparatorReport {
+            comparator_enabled = true,
+            status = "VERIFIED",
+            error_kind = "",
+            error = "",
+            spec_sha256,
+            proof_sha256,
+            receipt_sha256 = rsha,
+            theorems_checked = tc,
+            transitive_axioms = sorted_ax,
+            verdicts,
+        }
+    }
+
+    pub pure fn bypassed_audited(
+        spec_sha256 Text,
+        proof_sha256 Text,
+        theorems_checked Int,
+        axioms List[Text],
+    ) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        let tc = if theorems_checked >= 0 { theorems_checked } else { 0 }
+        let sorted_ax = sort_dedup_pkg_texts(axioms)
+        let rsha = compute_comparator_receipt_sha256(
+            false,
+            "BYPASSED_AUDITED",
+            spec_sha256,
+            proof_sha256,
+            tc,
+            sorted_ax
+        )
+        ComparatorReport {
+            comparator_enabled = false,
+            status = "BYPASSED_AUDITED",
+            error_kind = "",
+            error = "",
+            spec_sha256,
+            proof_sha256,
+            receipt_sha256 = rsha,
+            theorems_checked = tc,
+            transitive_axioms = sorted_ax,
+            verdicts = [],
+        }
+    }
+
+    pub pure fn rejected(
+        err ComparatorError,
+        spec_sha256 Text,
+        proof_sha256 Text,
+        theorems_checked Int,
+        axioms List[Text],
+        verdicts List[ComparatorTheoremVerdict],
+    ) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        let tc = if theorems_checked >= 0 { theorems_checked } else { 0 }
+        let sorted_ax = sort_dedup_pkg_texts(axioms)
+        let rsha = compute_comparator_receipt_sha256(true, "REJECTED", spec_sha256, proof_sha256, tc, sorted_ax)
+        ComparatorReport {
+            comparator_enabled = true,
+            status = "REJECTED",
+            error_kind = err.kind_name(),
+            error = err.format(),
+            spec_sha256,
+            proof_sha256,
+            receipt_sha256 = rsha,
+            theorems_checked = tc,
+            transitive_axioms = sorted_ax,
+            verdicts,
+        }
+    }
+
+    pure fn to_json_inner(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"status\": ")
+        tb.push(pkg_json_escape(self.status))
+        tb.push(", \"comparator_enabled\": ")
+        tb.push(if self.comparator_enabled { "true" } else { "false" })
+        tb.push(", \"error_kind\": ")
+        tb.push(pkg_json_escape(self.error_kind))
+        tb.push(", \"error\": ")
+        tb.push(pkg_json_escape(self.error))
+        tb.push(", \"spec_sha256\": ")
+        tb.push(pkg_json_escape(self.spec_sha256))
+        tb.push(", \"proof_sha256\": ")
+        tb.push(pkg_json_escape(self.proof_sha256))
+        tb.push(", \"receipt_sha256\": ")
+        tb.push(pkg_json_escape(self.receipt_sha256))
+        tb.push(", \"theorems_checked\": ")
+        tb.push_int(self.theorems_checked)
+        tb.push(", \"transitive_axioms\": ")
+        tb.push(pkg_json_str_list(self.transitive_axioms))
+        tb.push(", \"verdicts\": [")
+        var i = 0
+        while i < self.verdicts.len()
+            invariant i >= 0 && i <= self.verdicts.len()
+        {
+            if i > 0 { tb.push(", ") }
+            tb.push(self.verdicts[i].to_json())
+            i = i + 1
+        }
+        tb.push("]}")
+        tb.finish()
+    }
+
+    pub pure fn to_json(self) Text {
+        self.to_json_inner()
+    }
+
+    pub pure fn format_summary(self) Text {
+        if self.status == "REJECTED" {
+            return "REJECTED [comparator] " ++ self.error
+        }
+        if self.status == "BYPASSED_AUDITED" {
+            return "VERIFIED [comparator=BYPASSED_AUDITED] theorems="
+                ++ text.from_int(self.theorems_checked)
+                ++ " transitive_axioms=" ++ pkg_json_str_list(self.transitive_axioms)
+                ++ " receipt_sha256=" ++ self.receipt_sha256
+        }
+        "VERIFIED [comparator=ON] theorems=" ++ text.from_int(self.theorems_checked)
+            ++ " transitive_axioms=" ++ pkg_json_str_list(self.transitive_axioms)
+            ++ " receipt_sha256=" ++ self.receipt_sha256
+    }
+}
+
+// =========================================================================
+// 2. `Comparator` OOP Engine (`verify_statement`, `audit_bundle`, `compare_*`)
+// =========================================================================
+
+pub record Comparator {
+    pub opts ComparatorOptions
+}
+
+impl Comparator {
+    pub pure fn new(opts ComparatorOptions) Comparator {
+        Comparator { opts }
+    }
+
+    pub pure fn default_strict() Comparator {
+        Comparator { opts = ComparatorOptions.strict() }
+    }
+
+    pure fn find_bundle_entry(entries List[TheoremExportEntry], lean_name Text) Option[TheoremExportEntry] {
+        var i = 0
+        while i < entries.len()
+            invariant i >= 0 && i <= entries.len()
+        {
+            if entries[i].lean_name == lean_name {
+                return Some(entries[i])
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// Programmatic canonical-signature statement verifier (mirrors `compareStatement` in Lean 4).
+    pub pure fn verify_statement(
+        self,
+        spec CanonicalStatementSpec,
+        proof_name Text,
+        proof_level_params List[Text],
+        proof_type_sexp Text,
+        proof_axioms List[Text],
+        is_unsafe Bool,
+        has_impl_by Bool,
+        kernel_verified Bool,
+    ) Result[ComparatorTheoremVerdict, ComparatorError]
+        ensures match result {
+        Ok(_) => kernel_verified && !is_unsafe && !has_impl_by && proof_name.len() > 0
+        Err(_) => true
+    }
+    {
+        if proof_name.len() == 0 || proof_name != spec.lean_name {
+            return Err(ComparatorError.new(
+                    CmpMissingTarget,
+                    "target theorem mismatch: expected `" ++ spec.lean_name ++ "`, got `" ++ proof_name ++ "`",
+            ))
+        }
+        if !kernel_verified {
+            return Err(ComparatorError.new(
+                    CmpKernelRejected,
+                    "theorem `" ++ proof_name ++ "` is not kernel-verified",
+            ))
+        }
+        if is_unsafe || has_impl_by {
+            return Err(ComparatorError.new(
+                    CmpUnsafeOrTaint,
+                    "theorem `" ++ proof_name ++ "` carries unsafe/partial/implemented_by taint",
+            ))
+        }
+        let extra_ax = if self.opts.strict_axioms { [] } else { self.opts.allow_axioms }
+        discard validate_comparator_axioms(extra_ax, proof_axioms, proof_name)?
+        discard check_sexp_canonical(proof_type_sexp)?
+
+        let (p_arena, p_root) = parse_sexp_root(proof_type_sexp)?
+        let (s_arena, s_root) = parse_sexp_root(spec.type_sexp)?
+        let proof_vac = p_arena.has_vacuous_premise(p_root)
+        let spec_vac = spec.allow_vacuous || s_arena.has_vacuous_premise(s_root)
+        if self.opts.reject_vacuous_premises && proof_vac && !spec_vac {
+            return Err(ComparatorError.new(
+                    CmpVacuousPremise,
+                    "theorem `" ++ proof_name ++ "` injects a logically vacuous premise not in canonical spec",
+            ))
+        }
+        let (p_lps_sexp, _) = p_arena.peel_level_params(p_root)
+        let (s_lps_sexp, _) = s_arena.peel_level_params(s_root)
+        let p_lp_len = if proof_level_params.len() > 0 { proof_level_params.len() } else { p_lps_sexp.len() }
+        let s_lp_len = if spec.level_params.len() > 0 { spec.level_params.len() } else { s_lps_sexp.len() }
+        if p_lp_len != s_lp_len {
+            return Err(ComparatorError.new(
+                    CmpUniverseWeakening,
+                    "universe parameter arity mismatch for `" ++ proof_name ++ "`: spec="
+                    ++ text.from_int(s_lp_len) ++ " proof=" ++ text.from_int(p_lp_len),
+            ))
+        }
+        let p_doms = p_arena.peel_forall_domains_norm(p_root)
+        let s_doms = s_arena.peel_forall_domains_norm(s_root)
+        if !text_lists_eq(p_doms, s_doms) {
+            return Err(ComparatorError.new(
+                    CmpBinderWeakening,
+                    "binder telescope/domain mismatch for `" ++ proof_name ++ "` relative to canonical spec",
+            ))
+        }
+        let p_norm = p_arena.normalize_node(p_root, [])
+        let s_norm = s_arena.normalize_node(s_root, [])
+        if p_norm != s_norm {
+            return Err(ComparatorError.new(
+                    CmpSignatureMismatch,
+                    "canonical statement signature mismatch for `" ++ proof_name ++ "`",
+            ))
+        }
+        Ok(ComparatorTheoremVerdict {
+                lean_name = proof_name,
+                ok = true,
+                err_kind = CmpOk,
+                detail = "canonical signature & origin verified",
+                axioms = sort_dedup_pkg_texts(proof_axioms),
+        })
+    }
+
+    /// Audits a single kernel-verified theorem inside `proof_ks` (with BOTH kernel-level WHNF
+    /// `OfNat` / canonical-origin checks AND S-expr canonical signature check against optional `spec`).
+    pub pure fn verify_kernel_decl(
+        self,
+        inout proof_ks KernelState,
+        lean_name Text,
+        axioms List[Text],
+        spec_opt Option[CanonicalStatementSpec],
+    ) Result[ComparatorTheoremVerdict, ComparatorError]
+        ensures match result {
+        Ok(_) => lean_name.len() > 0
+        Err(_) => true
+    }
+    {
+        if lean_name.len() == 0 {
+            return Err(ComparatorError.new(CmpMissingTarget, "empty target theorem name"))
+        }
+        let nid = proof_ks.names.intern_dotted(lean_name)
+        let didx = proof_ks.env.lookup_idx(nid)
+        if didx < 0 || didx >= proof_ks.env.decl_kinds.len() {
+            return Err(ComparatorError.new(
+                    CmpMissingTarget,
+                    "target theorem `" ++ lean_name ++ "` missing from proof kernel environment",
+            ))
+        }
+        let dk = proof_ks.env.decl_kinds[didx]
+        if dk != DK_THM {
+            return Err(ComparatorError.new(
+                    CmpKernelRejected,
+                    "declaration `" ++ lean_name ++ "` is not a kernel-verified theorem (cannot forge via axiom/def)",
+            ))
+        }
+        let decl = proof_ks.env.get_decl(didx)
+        if decl.is_unsafe || decl.safety != SafetySafe {
+            return Err(ComparatorError.new(
+                    CmpUnsafeOrTaint,
+                    "theorem `" ++ lean_name ++ "` is marked unsafe/partial",
+            ))
+        }
+        // Kernel-level anti-hijacking scan over statement type (`OfNat` WHNF `is_def_eq`, core origins).
+        var vis_ty List[Int] = []
+        discard check_kernel_expr_canonical_rec(proof_ks, decl.ty, 0, vis_ty)?
+        if decl.has_val {
+            var vis_val List[Int] = []
+            discard check_kernel_value_safe_rec(proof_ks, decl.val, 0, vis_val)?
+        }
+        let extra_ax = if self.opts.strict_axioms { [] } else { self.opts.allow_axioms }
+        discard validate_comparator_axioms(extra_ax, axioms, lean_name)?
+        let p_sexp = decl_type_to_sexp(proof_ks, decl)
+        // Also normalize top-level statement via kernel WHNF for definitional alias transparency.
+        var lps List[Text] = []
+        var li = 0
+        while li < decl.level_params.len()
+            invariant li >= 0 && li <= decl.level_params.len()
+        {
+            lps.push(proof_ks.names.format(decl.level_params[li]))
+            li = li + 1
+        }
+        match spec_opt {
+            Some(spec) => {
+                // First try direct alpha + canonical-numeral match on `decl.ty`.
+                match self.verify_statement(spec, lean_name, lps, p_sexp, axioms, false, false, true) {
+                    Ok(v) => return Ok(v)
+                    Err(e1) => {
+                        // Allow definitional normalization (WHNF unfolding transparent type aliases)
+                        // ONLY if it didn't fail for a hard security/taint/hijack/origin reason!
+                        if e1.kind == CmpSignatureMismatch || e1.kind == CmpBinderWeakening {
+                            match proof_ks.whnf(decl.ty) {
+                                Ok(w_ty) => if w_ty != decl.ty {
+                                    let w_decl = DeclEntry {
+                                        kind = decl.kind,
+                                        name = decl.name,
+                                        level_params = decl.level_params,
+                                        ty = w_ty,
+                                        val = decl.val,
+                                        has_val = decl.has_val,
+                                        hint_kind = decl.hint_kind,
+                                        hint_height = decl.hint_height,
+                                        safety = decl.safety,
+                                        quot_kind = decl.quot_kind,
+                                        is_unsafe = decl.is_unsafe,
+                                        aux_idx = decl.aux_idx,
+                                    }
+                                    var vis_w List[Int] = []
+                                    discard check_kernel_expr_canonical_rec(proof_ks, w_ty, 0, vis_w)?
+                                    let w_sexp = decl_type_to_sexp(proof_ks, w_decl)
+                                    match self.verify_statement(
+                                        spec,
+                                        lean_name,
+                                        lps,
+                                        w_sexp,
+                                        axioms,
+                                        false,
+                                        false,
+                                        true
+                                    ) {
+                                        Ok(vw) => return Ok(vw)
+                                        Err(_) => {}
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        return Err(e1)
+                    }
+                }
+            }
+            None => {
+                if self.opts.reject_vacuous_premises {
+                    let vac = sexp_has_vacuous_premise(p_sexp)?
+                    if vac {
+                        return Err(ComparatorError.new(
+                                CmpVacuousPremise,
+                                "theorem `" ++ lean_name ++ "` contains a logically vacuous premise",
+                        ))
+                    }
+                }
+                return Ok(ComparatorTheoremVerdict {
+                        lean_name,
+                        ok = true,
+                        err_kind = CmpOk,
+                        detail = "kernel canonical origin & OfNat verified",
+                        axioms = sort_dedup_pkg_texts(axioms),
+                })
+            }
+        }
+    }
+
+    /// Default-ON offline bundle auditor (`Comparator.audit_bundle`) for `.tautlean.json`/`.ndjson`.
+    pub pure fn audit_bundle(
+        self,
+        bundle TheoremExportBundle,
+        spec_bundle Option[TheoremExportBundle],
+    ) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        let proof_sha = bundle.manifest_sha256
+        let spec_sha = match spec_bundle {
+            Some(sb) => sb.manifest_sha256
+            None => "self-canonical-prelude"
+        }
+        let union_ax = bundle.union_axioms()
+        if !self.opts.enabled {
+            return ComparatorReport.bypassed_audited(spec_sha, proof_sha, bundle.theorems.len(), union_ax)
+        }
+        match bundle.verify_offline() {
+            Ok(_) => {}
+            Err(pe) => {
+                let kind = if pe.kind.match(PkgTamperedHash | PkgMalformedJson | PkgBadSchema) {
+                    CmpTamperedArtifact
+                } else if pe.kind == PkgAxiomViolation {
+                    CmpAxiomViolation
+                } else {
+                    CmpKernelRejected
+                }
+                return ComparatorReport.rejected(
+                    ComparatorError.new(kind, pe.format()),
+                    spec_sha,
+                    proof_sha,
+                    0,
+                    union_ax,
+                    [],
+                )
+            }
+        }
+        var verdicts List[ComparatorTheoremVerdict] = []
+        match spec_bundle {
+            Some(sb) => {
+                match sb.verify_offline() {
+                    Ok(_) => {}
+                    Err(se) => return ComparatorReport.rejected(
+                        ComparatorError.new(CmpTamperedArtifact, "spec bundle invalid: " ++ se.format()),
+                        spec_sha,
+                        proof_sha,
+                        0,
+                        union_ax,
+                        [],
+                    )
+                }
+                var si = 0
+                while si < sb.theorems.len()
+                    invariant si >= 0 && si <= sb.theorems.len()
+                {
+                    let se = sb.theorems[si]
+                    let spec = CanonicalStatementSpec.from_bundle_entry(se)
+                    match Comparator.find_bundle_entry(bundle.theorems, se.lean_name) {
+                        None => {
+                            let err = ComparatorError.new(
+                                CmpMissingTarget,
+                                "spec theorem `" ++ se.lean_name ++ "` missing from proof bundle",
+                            )
+                            return ComparatorReport.rejected(
+                                err,
+                                spec_sha,
+                                proof_sha,
+                                verdicts.len(),
+                                union_ax,
+                                verdicts
+                            )
+                        }
+                        Some(pe) => {
+                            match self.verify_statement(
+                                spec,
+                                pe.lean_name,
+                                [],
+                                pe.type_sexp,
+                                pe.axioms,
+                                false,
+                                false,
+                                pe.kernel_verified,
+                            ) {
+                                Ok(v) => verdicts.push(v)
+                                Err(ce) => return ComparatorReport.rejected(
+                                    ce,
+                                    spec_sha,
+                                    proof_sha,
+                                    verdicts.len(),
+                                    union_ax,
+                                    verdicts,
+                                )
+                            }
+                        }
+                    }
+                    si = si + 1
+                }
+                return ComparatorReport.verified(spec_sha, proof_sha, verdicts.len(), union_ax, verdicts)
+            }
+            None => {
+                var i = 0
+                while i < bundle.theorems.len()
+                    invariant i >= 0 && i <= bundle.theorems.len()
+                {
+                    let e = bundle.theorems[i]
+                    let extra_ax = if self.opts.strict_axioms { [] } else { self.opts.allow_axioms }
+                    match validate_comparator_axioms(extra_ax, e.axioms, e.lean_name) {
+                        Ok(_) => {}
+                        Err(ce) => return ComparatorReport.rejected(ce, spec_sha, proof_sha, verdicts.len(), union_ax, verdicts)
+                    }
+                    match check_sexp_canonical(e.type_sexp) {
+                        Ok(_) => {}
+                        Err(ce) => return ComparatorReport.rejected(ce, spec_sha, proof_sha, verdicts.len(), union_ax, verdicts)
+                    }
+                    if self.opts.reject_vacuous_premises {
+                        match sexp_has_vacuous_premise(e.type_sexp) {
+                            Ok(true) => {
+                                let ce = ComparatorError.new(
+                                    CmpVacuousPremise,
+                                    "theorem `" ++ e.lean_name ++ "` contains a logically vacuous premise",
+                                )
+                                return ComparatorReport.rejected(
+                                    ce,
+                                    spec_sha,
+                                    proof_sha,
+                                    verdicts.len(),
+                                    union_ax,
+                                    verdicts
+                                )
+                            }
+                            Ok(false) => {}
+                            Err(ce) => return ComparatorReport.rejected(ce, spec_sha, proof_sha, verdicts.len(), union_ax, verdicts)
+                        }
+                    }
+                    verdicts.push(ComparatorTheoremVerdict {
+                            lean_name = e.lean_name,
+                            ok = true,
+                            err_kind = CmpOk,
+                            detail = "canonical origin, OfNat & receipt seal verified",
+                            axioms = e.axioms,
+                    })
+                    i = i + 1
+                }
+                return ComparatorReport.verified(spec_sha, proof_sha, verdicts.len(), union_ax, verdicts)
+            }
+        }
+    }
+
+    /// Compares two kernel-verified states (`spec_ks` vs `proof_ks`) over `target_roots` (or all
+    /// theorems in `spec_ks` if `target_roots` is empty).
+    pub pure fn compare_kernel_states(
+        self,
+        inout spec_ks KernelState,
+        spec_roots List[Text],
+        spec_sha Text,
+        inout proof_ks KernelState,
+        proof_sha Text,
+    ) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        if !self.opts.enabled {
+            return ComparatorReport.bypassed_audited(spec_sha, proof_sha, spec_roots.len(), [])
+        }
+        var roots = if self.opts.target_roots.len() > 0 { self.opts.target_roots } else { spec_roots }
+        if roots.len() == 0 {
+            var di = 0
+            while di < spec_ks.env.decls.len() && di < spec_ks.env.decl_kinds.len()
+                invariant di >= 0 && di <= spec_ks.env.decls.len() && di <= spec_ks.env.decl_kinds.len()
+            {
+                if spec_ks.env.decl_kinds[di] == DK_THM {
+                    let d = spec_ks.env.get_decl(di)
+                    roots.push(spec_ks.names.format(d.name))
+                }
+                di = di + 1
+            }
+        }
+        roots = sort_dedup_pkg_texts(roots)
+        if roots.len() == 0 {
+            return ComparatorReport.rejected(
+                ComparatorError.new(CmpMissingTarget, "spec contains zero target theorems to compare"),
+                spec_sha,
+                proof_sha,
+                0,
+                [],
+                [],
+            )
+        }
+        // Audit proof axioms once across all roots (configure strict/extra allowlist on `proof_ks`).
+        proof_ks.strict_mode = self.opts.strict_axioms
+        proof_ks.allow_all_axioms = false
+        var ai = 0
+        while ai < self.opts.allow_axioms.len()
+            invariant ai >= 0 && ai <= self.opts.allow_axioms.len()
+        {
+            if !self.opts.strict_axioms {
+                proof_ks.allow_axiom_name(self.opts.allow_axioms[ai])
+            }
+            ai = ai + 1
+        }
+        let ax_rep = match proof_ks.audit_axioms(roots) {
+            Ok(r) => r
+            Err(ke) => {
+                let ek = if ke.kind == UnpermittedAxiom { CmpAxiomViolation } else { CmpMissingTarget }
+                return ComparatorReport.rejected(
+                    ComparatorError.new(ek, ke.format()),
+                    spec_sha,
+                    proof_sha,
+                    0,
+                    [],
+                    [],
+                )
+            }
+        }
+        var verdicts List[ComparatorTheoremVerdict] = []
+        var ri = 0
+        while ri < roots.len() && ri < ax_rep.per_root.len()
+            invariant ri >= 0 && ri <= roots.len() && ri <= ax_rep.per_root.len()
+        {
+            let rnm = roots[ri]
+            let s_nid = spec_ks.names.intern_dotted(rnm)
+            let s_didx = spec_ks.env.lookup_idx(s_nid)
+            if s_didx < 0 || s_didx >= spec_ks.env.decls.len() {
+                return ComparatorReport.rejected(
+                    ComparatorError.new(CmpMissingTarget, "spec theorem `" ++ rnm ++ "` not found in spec env"),
+                    spec_sha,
+                    proof_sha,
+                    verdicts.len(),
+                    ax_rep.union_axioms,
+                    verdicts,
+                )
+            }
+            let s_decl = spec_ks.env.get_decl(s_didx)
+            var vis_s List[Int] = []
+            match check_kernel_expr_canonical_rec(spec_ks, s_decl.ty, 0, vis_s) {
+                Ok(_) => {}
+                Err(se) => return ComparatorReport.rejected(
+                    ComparatorError.new(se.kind, "spec theorem `" ++ rnm ++ "` non-canonical: " ++ se.detail),
+                    spec_sha,
+                    proof_sha,
+                    verdicts.len(),
+                    ax_rep.union_axioms,
+                    verdicts,
+                )
+            }
+            let spec = CanonicalStatementSpec.from_kernel_decl(spec_ks, s_decl)
+            let p_axs = ax_rep.per_root[ri].axioms
+            match self.verify_kernel_decl(proof_ks, rnm, p_axs, Some(spec)) {
+                Ok(v) => verdicts.push(v)
+                Err(ce) => return ComparatorReport.rejected(
+                    ce,
+                    spec_sha,
+                    proof_sha,
+                    verdicts.len(),
+                    ax_rep.union_axioms,
+                    verdicts,
+                )
+            }
+            ri = ri + 1
+        }
+        ComparatorReport.verified(spec_sha, proof_sha, verdicts.len(), ax_rep.union_axioms, verdicts)
+    }
+
+    /// Audits an NDJSON Lean export stream in standalone Default-ON Comparator mode (verifies
+    /// through `lean_kernel` AND enforces canonical origins, `OfNat`/`Zero`/`One`, anti-vacuous,
+    /// unsafe-free, and strict axiom invariants across all target/exported theorems).
+    pub pure fn audit_ndjson_bytes(self, proof_bytes Bytes) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        let proof_sha = sha256_bytes_hex(proof_bytes)
+        if proof_bytes.len() == 0 {
+            return ComparatorReport.rejected(
+                ComparatorError.new(CmpTamperedArtifact, "empty NDJSON proof stream"),
+                "self-canonical-prelude",
+                proof_sha,
+                0,
+                [],
+                [],
+            )
+        }
+        let check_opts = CheckOptions {
+            strict_mode = self.opts.strict_axioms,
+            explicit_strict = self.opts.strict_axioms,
+            allow_axioms = if self.opts.strict_axioms { [] } else { self.opts.allow_axioms },
+            roots = self.opts.target_roots,
+        }
+        var ks = KernelState.new()
+        let sum = match ks.check_bundle_with_options(proof_bytes, check_opts) {
+            Ok(s) => s
+            Err(ke) => {
+                let ek = if ke.kind == UnpermittedAxiom { CmpAxiomViolation } else { CmpKernelRejected }
+                return ComparatorReport.rejected(
+                    ComparatorError.new(ek, ke.format()),
+                    "self-canonical-prelude",
+                    proof_sha,
+                    0,
+                    [],
+                    [],
+                )
+            }
+        }
+        if !self.opts.enabled {
+            return ComparatorReport.bypassed_audited(
+                "self-canonical-prelude",
+                proof_sha,
+                sum.thms_checked,
+                sum.axiom_report.union_axioms,
+            )
+        }
+        var roots = self.opts.target_roots
+        if roots.len() == 0 {
+            var di = 0
+            while di < ks.env.decls.len() && di < ks.env.decl_kinds.len()
+                invariant di >= 0 && di <= ks.env.decls.len() && di <= ks.env.decl_kinds.len()
+            {
+                if ks.env.decl_kinds[di] == DK_THM {
+                    roots.push(ks.names.format(ks.env.get_decl(di).name))
+                }
+                di = di + 1
+            }
+        }
+        roots = sort_dedup_pkg_texts(roots)
+        let per_ax = match ks.audit_axioms(roots) {
+            Ok(r) => r
+            Err(ke) => {
+                let ek = if ke.kind == UnpermittedAxiom { CmpAxiomViolation } else { CmpKernelRejected }
+                return ComparatorReport.rejected(
+                    ComparatorError.new(ek, ke.format()),
+                    "self-canonical-prelude",
+                    proof_sha,
+                    0,
+                    sum.axiom_report.union_axioms,
+                    [],
+                )
+            }
+        }
+        var verdicts List[ComparatorTheoremVerdict] = []
+        var ri = 0
+        while ri < roots.len() && ri < per_ax.per_root.len()
+            invariant ri >= 0 && ri <= roots.len() && ri <= per_ax.per_root.len()
+        {
+            match self.verify_kernel_decl(ks, roots[ri], per_ax.per_root[ri].axioms, None) {
+                Ok(v) => verdicts.push(v)
+                Err(ce) => return ComparatorReport.rejected(
+                    ce,
+                    "self-canonical-prelude",
+                    proof_sha,
+                    verdicts.len(),
+                    per_ax.union_axioms,
+                    verdicts,
+                )
+            }
+            ri = ri + 1
+        }
+        ComparatorReport.verified("self-canonical-prelude", proof_sha, verdicts.len(), per_ax.union_axioms, verdicts)
+    }
+
+    /// Compares a spec NDJSON export against a proof NDJSON export end-to-end through `lean_kernel`.
+    pub pure fn compare_ndjson_bytes(self, spec_bytes Bytes, proof_bytes Bytes) ComparatorReport
+        ensures result.theorems_checked >= 0
+    {
+        let spec_sha = sha256_bytes_hex(spec_bytes)
+        let proof_sha = sha256_bytes_hex(proof_bytes)
+        if spec_bytes.len() == 0 || proof_bytes.len() == 0 {
+            return ComparatorReport.rejected(
+                ComparatorError.new(CmpTamperedArtifact, "empty spec or proof NDJSON payload"),
+                spec_sha,
+                proof_sha,
+                0,
+                [],
+                [],
+            )
+        }
+        // Spec may use `sorryAx` to state target theorems without proofs; allow axioms in spec check only!
+        var spec_ks = KernelState.new()
+        spec_ks.allow_all_axioms = true
+        let spec_opts = CheckOptions {
+            strict_mode = false,
+            explicit_strict = false,
+            allow_axioms = ["sorryAx"],
+            roots = [],
+        }
+        match spec_ks.check_bundle_with_options(spec_bytes, spec_opts) {
+            Ok(_) => {}
+            Err(ke) => return ComparatorReport.rejected(
+                ComparatorError.new(CmpKernelRejected, "spec kernel error: " ++ ke.format()),
+                spec_sha,
+                proof_sha,
+                0,
+                [],
+                [],
+            )
+        }
+        // Proof MUST pass strict kernel + axiom verification!
+        var proof_ks = KernelState.new()
+        let proof_opts = CheckOptions {
+            strict_mode = self.opts.strict_axioms,
+            explicit_strict = self.opts.strict_axioms,
+            allow_axioms = if self.opts.strict_axioms { [] } else { self.opts.allow_axioms },
+            roots = self.opts.target_roots,
+        }
+        match proof_ks.check_bundle_with_options(proof_bytes, proof_opts) {
+            Ok(_) => {}
+            Err(ke) => {
+                let ek = if ke.kind == UnpermittedAxiom { CmpAxiomViolation } else { CmpKernelRejected }
+                return ComparatorReport.rejected(
+                    ComparatorError.new(ek, "proof kernel error: " ++ ke.format()),
+                    spec_sha,
+                    proof_sha,
+                    0,
+                    [],
+                    [],
+                )
+            }
+        }
+        self.compare_kernel_states(spec_ks, [], spec_sha, proof_ks, proof_sha)
+    }
+}

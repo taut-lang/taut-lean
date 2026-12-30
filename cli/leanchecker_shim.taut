@@ -1,0 +1,703 @@
+// cli/leanchecker_shim.taut
+// Opt-In Drop-In `leanchecker` / `lake` CLI Compatibility Shim (Layer 4 CLI, 0 unsafe blocks).
+//
+// Supports standard `leanchecker` & `lean-kernel-arena` invocations with zero behavior change
+// and zero overhead for native `taut-lean` subcommands:
+//   taut-lean --leanchecker-compat [--fresh] [--root <dir>] [--from-export <file.ndjson>]
+//             [--spec-file <spec>] [--no-comparator] [--strict | --arena]
+//             [--allow-axiom <name>]... [--threads <n>] [--json] [--verbose] [<ModuleName>...]
+//   taut-lean leanchecker ...
+//   taut-lean shim-info [--json]
+//   taut-lean --version | -V
+//
+// Formally verified in `proofs/lean4/TautLeanComparatorShimSoundness.lean` (`0 sorry`).
+
+import std.os.env
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+import taut_lean.lean_front.{FrontOptions, Elaborator, find_olean_toolchain_paths}
+import taut_lean.lean_kernel.{KernelState, CheckOptions}
+import taut_lean.lean_pkg.{
+    Comparator, ComparatorOptions, pkg_json_escape,
+    TAUT_LEAN_VERSION, shim_has_ctrl_byte, validate_leanchecker_module_name,
+    module_name_to_rel_path, validate_olean_header_bytes,
+    resolve_leanchecker_search_paths, scan_lean_source_anti_hijack,
+}
+
+pub pure fn taut_lean_version_line() Text {
+    "taut-lean " ++ TAUT_LEAN_VERSION
+        ++ " (Lean 4.36.0 independent kernel, leanexport 3.1.0/3.2.0, Comparator=default-ON, leanchecker-compat)"
+}
+
+pub record LeancheckerConfig {
+    pub show_help          Bool
+    pub show_version       Bool
+    pub fresh              Bool
+    pub root_dir           Text
+    pub from_export        Text
+    pub spec_file          Text
+    pub comparator_enabled Bool
+    pub strict             Bool
+    pub arena_mode         Bool
+    pub allow_axioms       List[Text]
+    pub threads            Int
+    pub json_out           Bool
+    pub verbose            Bool
+    pub modules            List[Text]
+}
+
+record ShimModuleResult {
+    module_name Text
+    source_kind Text
+    source_path Text
+    ok          Bool
+    decls       Int
+    thms        Int
+    detail      Text
+}
+
+impl ShimModuleResult {
+    pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{\"module\": ")
+        tb.push(pkg_json_escape(self.module_name))
+        tb.push(", \"source_kind\": ")
+        tb.push(pkg_json_escape(self.source_kind))
+        tb.push(", \"source_path\": ")
+        tb.push(pkg_json_escape(self.source_path))
+        tb.push(", \"ok\": ")
+        tb.push(if self.ok { "true" } else { "false" })
+        tb.push(", \"decls\": ")
+        tb.push_int(self.decls)
+        tb.push(", \"thms\": ")
+        tb.push_int(self.thms)
+        tb.push(", \"detail\": ")
+        tb.push(pkg_json_escape(self.detail))
+        tb.push("}")
+        tb.finish()
+    }
+}
+
+impl LeancheckerConfig {
+    pub pure fn defaults() LeancheckerConfig {
+        LeancheckerConfig {
+            show_help = false,
+            show_version = false,
+            fresh = false,
+            root_dir = "",
+            from_export = "",
+            spec_file = "",
+            comparator_enabled = true,
+            strict = true,
+            arena_mode = false,
+            allow_axioms = [],
+            threads = 1,
+            json_out = false,
+            verbose = false,
+            modules = [],
+        }
+    }
+
+    pub pure fn usage() Text {
+        "taut-lean --leanchecker-compat — Drop-In Lean 4 `leanchecker` / `lake` Compatibility Shim\n"
+            ++ "USAGE:\n"
+            ++ "  taut-lean --leanchecker-compat [--fresh] [--root <dir>] [--from-export <file.ndjson>] "
+            ++ "[--spec-file <spec>] [--no-comparator] [--strict | --arena] [--allow-axiom <name>]... "
+            ++ "[--threads <n>] [--json] [--verbose] [<ModuleName>...]\n"
+            ++ "  taut-lean shim-info [--json]\n"
+            ++ "  taut-lean --version\n"
+    }
+
+    pub pure fn parse(argv List[Text]) Result[LeancheckerConfig, Text] {
+        var cfg = LeancheckerConfig.defaults()
+        let n = argv.len()
+        var i = 0
+        while i < n
+            invariant i >= 0
+        {
+            let tok = argv[i]
+            if tok.match("--leanchecker-compat" | "leanchecker") {
+                i = i + 1
+                continue
+            }
+            if tok.match("-h" | "--help") {
+                cfg.show_help = true
+                i = i + 1
+                continue
+            }
+            if tok.match("-V" | "--version") {
+                cfg.show_version = true
+                i = i + 1
+                continue
+            }
+            if tok == "--fresh" {
+                cfg.fresh = true
+                i = i + 1
+                continue
+            }
+            if tok == "--no-comparator" {
+                cfg.comparator_enabled = false
+                i = i + 1
+                continue
+            }
+            if tok == "--strict" {
+                cfg.strict = true
+                cfg.arena_mode = false
+                i = i + 1
+                continue
+            }
+            if tok == "--arena" {
+                cfg.arena_mode = true
+                cfg.strict = true
+                i = i + 1
+                continue
+            }
+            if tok == "--json" {
+                cfg.json_out = true
+                i = i + 1
+                continue
+            }
+            if tok == "--verbose" || tok == "-v" {
+                cfg.verbose = true
+                i = i + 1
+                continue
+            }
+            match take_flag_val(argv, i, "--root")? {
+                Some(v) => {
+                    if v.len() == 0 || shim_has_ctrl_byte(v) {
+                        return Err("invalid --root directory path")
+                    }
+                    cfg.root_dir = v
+                    continue
+                }
+                None => {}
+            }
+            match take_flag_val(argv, i, "--from-export")? {
+                Some(v) => {
+                    if v.len() == 0 || shim_has_ctrl_byte(v) {
+                        return Err("invalid --from-export path")
+                    }
+                    cfg.from_export = v
+                    continue
+                }
+                None => {}
+            }
+            match take_flag_val(argv, i, "--spec-file")? {
+                Some(v) => {
+                    cfg.spec_file = v
+                    continue
+                }
+                None => {}
+            }
+            match take_flag_val(argv, i, "--allow-axiom")? {
+                Some(v) => {
+                    cfg.strict = false
+                    cfg.allow_axioms.push(v)
+                    continue
+                }
+                None => {}
+            }
+            if tok == "-j" {
+                let next_i = i + 1
+                if next_i >= n { return Err("missing value for -j") }
+                let nt = parse_nonneg_flag_int(argv[next_i])?
+                if nt < 1 || nt > 64 { return Err("-j/--threads must be between 1 and 64") }
+                cfg.threads = nt
+                i = next_i + 1
+                continue
+            }
+            match take_flag_val(argv, i, "--threads")? {
+                Some(v) => {
+                    let nt = parse_nonneg_flag_int(v)?
+                    if nt < 1 || nt > 64 { return Err("--threads must be between 1 and 64") }
+                    cfg.threads = nt
+                    continue
+                }
+                None => {}
+            }
+            if tok.starts_with("-") {
+                return Err("unknown leanchecker option: " ++ tok)
+            }
+            discard validate_leanchecker_module_name(tok)?
+            cfg.modules.push(tok)
+            i = i + 1
+        }
+        if !cfg.show_help && !cfg.show_version && cfg.from_export.len() == 0 && cfg.modules.len() == 0 {
+            return Err("leanchecker-compat requires at least one <ModuleName> or --from-export <file.ndjson>")
+        }
+        Ok(cfg)
+    }
+
+    fn verify_ndjson_artifact(self, mod_name Text, path Text) ShimModuleResult {
+        let data = match fs.read_bytes(path) {
+            Ok(b) => b
+            Err(e) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "ndjson",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "failed to read `" ++ path ++ "`: " ++ e.message(),
+            }
+        }
+        let check_opts = CheckOptions {
+            strict_mode = self.strict,
+            explicit_strict = self.strict && !self.arena_mode,
+            allow_axioms = if self.strict { [] } else { self.allow_axioms },
+            roots = [],
+        }
+        var ks = KernelState.new()
+        ks.configure_options(check_opts)
+        if self.arena_mode {
+            ks.allow_all_axioms = true
+        }
+        let sum = match ks.check_bundle_parallel(data, check_opts, self.threads) {
+            Ok(s) => s
+            Err(ke) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "ndjson",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = ke.format(),
+            }
+        }
+        if self.comparator_enabled {
+            let cmp_opts = ComparatorOptions.strict()
+            .with_enabled(true)
+            .with_allow_axioms(if self.strict { [] } else { self.allow_axioms })
+            let cmp_rep = Comparator.new(cmp_opts).audit_ndjson_bytes(data)
+            if !cmp_rep.is_accepted() {
+                return ShimModuleResult {
+                    module_name = mod_name,
+                    source_kind = "ndjson",
+                    source_path = path,
+                    ok = false,
+                    decls = sum.decls_checked,
+                    thms = sum.thms_checked,
+                    detail = cmp_rep.error,
+                }
+            }
+        }
+        ShimModuleResult {
+            module_name = mod_name,
+            source_kind = "ndjson",
+            source_path = path,
+            ok = true,
+            decls = sum.decls_checked,
+            thms = sum.thms_checked,
+            detail = "verified",
+        }
+    }
+
+    fn verify_lean_artifact(self, mod_name Text, path Text) ShimModuleResult {
+        let src = match fs.read(path) {
+            Ok(s) => s
+            Err(e) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "lean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "failed to read `" ++ path ++ "`: " ++ e.message(),
+            }
+        }
+        if self.comparator_enabled {
+            match scan_lean_source_anti_hijack(src) {
+                Ok(_) => {}
+                Err(ce) => return ShimModuleResult {
+                    module_name = mod_name,
+                    source_kind = "lean",
+                    source_path = path,
+                    ok = false,
+                    decls = 0,
+                    thms = 0,
+                    detail = ce.format(),
+                }
+            }
+        }
+        // `--fresh` forces `use_cache = false` and fresh isolated `Elaborator`/`KernelState`!
+        let fopts = FrontOptions {
+            strict_mode = self.strict,
+            allow_axioms = if self.strict { [] } else { self.allow_axioms },
+            allow_certified = !self.strict,
+            allow_sorry = false,
+            use_cache = !self.fresh,
+            cache_dir = "",
+        }
+        var elab = match Elaborator.new(fopts) {
+            Ok(e) => e
+            Err(fe) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "lean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = fe.format(),
+            }
+        }
+        let rep = match elab.verify_path_in_place(path, src) {
+            Ok(r) => r
+            Err(fe) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "lean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = fe.format(),
+            }
+        }
+        if self.comparator_enabled {
+            let cmp_opts = ComparatorOptions.strict()
+            .with_enabled(true)
+            .with_allow_axioms(if self.strict { [] } else { self.allow_axioms })
+            let cmp = Comparator.new(cmp_opts)
+            var ti = 0
+            while ti < elab.user_thms.len()
+                invariant ti >= 0 && ti <= elab.user_thms.len()
+            {
+                let tnm = elab.user_thms[ti]
+                match cmp.verify_kernel_decl(elab.ks, tnm, rep.axiom_report.union_axioms, None) {
+                    Ok(_) => {}
+                    Err(ce) => return ShimModuleResult {
+                        module_name = mod_name,
+                        source_kind = "lean",
+                        source_path = path,
+                        ok = false,
+                        decls = rep.decls_checked,
+                        thms = rep.thms_checked,
+                        detail = ce.format(),
+                    }
+                }
+                ti = ti + 1
+            }
+        }
+        ShimModuleResult {
+            module_name = mod_name,
+            source_kind = "lean",
+            source_path = path,
+            ok = true,
+            decls = rep.decls_checked,
+            thms = rep.thms_checked,
+            detail = "verified",
+        }
+    }
+
+    fn verify_olean_artifact(self, mod_name Text, path Text, search_roots List[Text]) ShimModuleResult {
+        let st = fs.stat(path)
+        if !st.exists {
+            return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "olean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "missing .olean file: `" ++ path ++ "`",
+            }
+        }
+        let f = match fs.File.open(path, "rb") {
+            Ok(fh) => fh
+            Err(e) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "olean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "failed to open .olean `" ++ path ++ "`: " ++ e.message(),
+            }
+        }
+        let hdr = f.read(16)
+        discard f.close()
+        match validate_olean_header_bytes(hdr, st.size) {
+            Ok(_) => {}
+            Err(msg) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "olean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "[CorruptOlean] " ++ msg,
+            }
+        }
+        let tc = match find_olean_toolchain_paths() {
+            Some(p) => p
+            None => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "olean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "[OleanToolchainMissing] valid .olean header verified, but `leanexport` not found "
+                    ++ "(set LEAN_EXPORT_BIN + LEAN_LIB_DIR or provide `<Module>.ndjson` / `--from-export`)",
+            }
+        }
+        let lp_tb = text.TextBuilder.new()
+        var ri = 0
+        while ri < search_roots.len()
+            invariant ri >= 0 && ri <= search_roots.len()
+        {
+            if ri > 0 { lp_tb.push(":") }
+            lp_tb.push(search_roots[ri])
+            ri = ri + 1
+        }
+        lp_tb.push(":")
+        lp_tb.push(tc.lean_lib_dir)
+        let args List[Text] = ["LEAN_PATH=" ++ lp_tb.finish(), tc.leanexport_bin, mod_name]
+        let out = process.Process.spawn_capture("env", args)
+        if !out.is_ok() {
+            return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "olean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = "leanexport failed for `" ++ mod_name ++ "`: " ++ out.stderr,
+            }
+        }
+        let export_bytes = Bytes.from_text(out.stdout)
+        let check_opts = CheckOptions {
+            strict_mode = self.strict,
+            explicit_strict = self.strict && !self.arena_mode,
+            allow_axioms = if self.strict { [] } else { self.allow_axioms },
+            roots = [],
+        }
+        var ks = KernelState.new()
+        ks.configure_options(check_opts)
+        if self.arena_mode { ks.allow_all_axioms = true }
+        let sum = match ks.check_bundle_parallel(export_bytes, check_opts, self.threads) {
+            Ok(s) => s
+            Err(ke) => return ShimModuleResult {
+                module_name = mod_name,
+                source_kind = "olean",
+                source_path = path,
+                ok = false,
+                decls = 0,
+                thms = 0,
+                detail = ke.format(),
+            }
+        }
+        if self.comparator_enabled {
+            let cmp_opts = ComparatorOptions.strict()
+            .with_enabled(true)
+            .with_allow_axioms(if self.strict { [] } else { self.allow_axioms })
+            let cmp_rep = Comparator.new(cmp_opts).audit_ndjson_bytes(export_bytes)
+            if !cmp_rep.is_accepted() {
+                return ShimModuleResult {
+                    module_name = mod_name,
+                    source_kind = "olean",
+                    source_path = path,
+                    ok = false,
+                    decls = sum.decls_checked,
+                    thms = sum.thms_checked,
+                    detail = cmp_rep.error,
+                }
+            }
+        }
+        ShimModuleResult {
+            module_name = mod_name,
+            source_kind = "olean",
+            source_path = path,
+            ok = true,
+            decls = sum.decls_checked,
+            thms = sum.thms_checked,
+            detail = "verified",
+        }
+    }
+
+    fn check_one_module(self, mod_name Text, search_roots List[Text]) ShimModuleResult {
+        let rel = module_name_to_rel_path(mod_name)
+        var i = 0
+        while i < search_roots.len()
+            invariant i >= 0 && i <= search_roots.len()
+        {
+            let base = search_roots[i] ++ "/" ++ rel
+            if fs.exists(base ++ ".ndjson") {
+                return self.verify_ndjson_artifact(mod_name, base ++ ".ndjson")
+            }
+            if fs.exists(base ++ ".lean") {
+                return self.verify_lean_artifact(mod_name, base ++ ".lean")
+            }
+            if fs.exists(base ++ ".olean") {
+                return self.verify_olean_artifact(mod_name, base ++ ".olean", search_roots)
+            }
+            i = i + 1
+        }
+        ShimModuleResult {
+            module_name = mod_name,
+            source_kind = "missing",
+            source_path = rel,
+            ok = false,
+            decls = 0,
+            thms = 0,
+            detail = "[MissingModule] could not locate `" ++ mod_name
+                ++ "` (.ndjson / .lean / .olean) in search paths",
+        }
+    }
+
+    fn run(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        if self.show_help {
+            io.print(LeancheckerConfig.usage())
+            return 0
+        }
+        if self.show_version {
+            io.println(taut_lean_version_line())
+            return 0
+        }
+        if self.root_dir.len() > 0 && !fs.is_dir(self.root_dir) {
+            let msg = "root directory does not exist: `" ++ self.root_dir ++ "`"
+            if self.json_out {
+                io.println("{\"mode\": \"leanchecker-compat\", \"status\": \"REJECTED\", \"error\": " ++ pkg_json_escape(msg) ++ "}")
+            } else {
+                io.eprintln("REJECTED [leanchecker-compat] " ++ msg)
+            }
+            return 1
+        }
+        let lean_path_env = env.Env.get("LEAN_PATH") ?? ""
+        let search_roots = resolve_leanchecker_search_paths(self.root_dir, lean_path_env)
+        var results List[ShimModuleResult] = []
+        var total_decls = 0
+        var total_thms = 0
+        var all_ok = true
+        var first_err = ""
+        if self.from_export.len() > 0 {
+            let r = self.verify_ndjson_artifact(self.from_export, self.from_export)
+            total_decls = wrapping { total_decls + r.decls }
+            total_thms = wrapping { total_thms + r.thms }
+            if !r.ok {
+                all_ok = false
+                if first_err.len() == 0 { first_err = r.detail }
+            }
+            results.push(r)
+        }
+        var mi = 0
+        while mi < self.modules.len()
+            invariant mi >= 0 && mi <= self.modules.len()
+        {
+            let r = self.check_one_module(self.modules[mi], search_roots)
+            total_decls = wrapping { total_decls + r.decls }
+            total_thms = wrapping { total_thms + r.thms }
+            if !r.ok {
+                all_ok = false
+                if first_err.len() == 0 { first_err = r.detail }
+            }
+            results.push(r)
+            mi = mi + 1
+        }
+        let cmp_tag = if self.comparator_enabled { "ON" } else { "BYPASSED_AUDITED" }
+        if self.json_out {
+            let tb = text.TextBuilder.new()
+            tb.push("{\"mode\": \"leanchecker-compat\", \"version\": ")
+            tb.push(pkg_json_escape(TAUT_LEAN_VERSION))
+            tb.push(", \"status\": ")
+            tb.push(if all_ok { "\"VERIFIED\"" } else { "\"REJECTED\"" })
+            tb.push(", \"fresh\": ")
+            tb.push(if self.fresh { "true" } else { "false" })
+            tb.push(", \"comparator_enabled\": ")
+            tb.push(if self.comparator_enabled { "true" } else { "false" })
+            tb.push(", \"comparator_status\": ")
+            tb.push(pkg_json_escape(if all_ok { if self.comparator_enabled { "VERIFIED" } else { "BYPASSED_AUDITED" } } else { "REJECTED" }))
+            tb.push(", \"modules_checked\": ")
+            tb.push_int(results.len())
+            tb.push(", \"decls_checked\": ")
+            tb.push_int(total_decls)
+            tb.push(", \"thms_checked\": ")
+            tb.push_int(total_thms)
+            tb.push(", \"error\": ")
+            tb.push(pkg_json_escape(first_err))
+            tb.push(", \"results\": [")
+            var ri = 0
+            while ri < results.len()
+                invariant ri >= 0 && ri <= results.len()
+            {
+                if ri > 0 { tb.push(", ") }
+                tb.push(results[ri].to_json())
+                ri = ri + 1
+            }
+            tb.push("]}")
+            io.println(tb.finish())
+            return if all_ok { 0 } else { 1 }
+        }
+        if all_ok {
+            io.println(
+                "VERIFIED [leanchecker-compat, fresh="
+                ++ (if self.fresh { "true" } else { "false" })
+                ++ ", comparator=" ++ cmp_tag ++ "] modules="
+                ++ text.from_int(results.len())
+                ++ " decls=" ++ text.from_int(total_decls)
+                ++ " thms=" ++ text.from_int(total_thms),
+            )
+            if self.verbose {
+                var vi = 0
+                while vi < results.len()
+                    invariant vi >= 0 && vi <= results.len()
+                {
+                    let r = results[vi]
+                    io.println(
+                        "  module " ++ r.module_name ++ " [" ++ r.source_kind ++ "] decls="
+                        ++ text.from_int(r.decls) ++ " thms=" ++ text.from_int(r.thms),
+                    )
+                    vi = vi + 1
+                }
+            }
+            return 0
+        }
+        io.eprintln("REJECTED [leanchecker-compat] " ++ first_err)
+        1
+    }
+}
+
+pub fn run_leanchecker_shim(argv List[Text]) Int
+    ensures result >= 0 && result <= 2
+{
+    let cfg = match LeancheckerConfig.parse(argv) {
+        Ok(c) => c
+        Err(msg) => {
+            io.eprintln("error: " ++ msg)
+            io.eprintln(LeancheckerConfig.usage())
+            return 2
+        }
+    }
+    cfg.run()
+}
+
+pub fn run_shim_info(json_out Bool) Int
+    ensures result >= 0 && result <= 2
+{
+    if json_out {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"tool\": \"taut-lean\"")
+        tb.push(", \"version\": ")
+        tb.push(pkg_json_escape(TAUT_LEAN_VERSION))
+        tb.push(", \"lean_compat\": \"4.36.0\"")
+        tb.push(", \"export_formats\": [\"3.1.0\", \"3.2.0\"]")
+        tb.push(", \"comparator_default\": \"ON\"")
+        tb.push(", \"comparator_opt_out_flag\": \"--no-comparator\"")
+        tb.push(", \"shim_flags\": [\"--leanchecker-compat\", \"--fresh\", \"--root\", \"--from-export\", \"--spec-file\", \"--no-comparator\", \"--strict\", \"--arena\", \"--allow-axiom\", \"--threads\", \"--json\", \"--verbose\", \"--version\"]")
+        tb.push(", \"search_paths\": [\"<root>/.lake/build/lib/lean\", \"<root>/build/lib/lean\", \"$LEAN_PATH\", \".lake/build/lib/lean\"]")
+        tb.push(", \"exit_codes\": {\"verified\": 0, \"rejected_or_missing\": 1, \"invalid_cli_arg\": 2}")
+        tb.push("}")
+        io.println(tb.finish())
+        return 0
+    }
+    io.println(taut_lean_version_line())
+    io.println("  shim-flags:   --leanchecker-compat --fresh --root <dir> --from-export <file.ndjson> --spec-file <spec> --no-comparator --strict --arena --allow-axiom <ax> --threads <n> --json --verbose")
+    io.println("  search-paths: <root>/.lake/build/lib/lean -> <root>/build/lib/lean -> $LEAN_PATH -> .lake/build/lib/lean")
+    io.println("  comparator:   Default-ON (anti-hijacking canonical signature + OfNat/origin verification; opt-out ONLY via auditable --no-comparator)")
+    io.println("  exit-codes:   0=VERIFIED, 1=REJECTED/MISSING/CORRUPT, 2=INVALID_CLI_ARG")
+    0
+}
