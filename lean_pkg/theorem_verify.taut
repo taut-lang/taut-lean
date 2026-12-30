@@ -1,0 +1,521 @@
+// lean_pkg/theorem_verify.taut
+// P5a Offline Receipt Replay Verifier (`taut-lean verify-bundle`, `TheoremExportBundle.verify_offline`,
+// Strict NDJSON Bundle Parser `parse_ndjson`/`parse_auto`, `VerifyBundleReport`, `TheoremBundleVerifier`).
+
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{JsonCursor, validate_utf8_text}
+
+impl TheoremExportBundle {
+    /// Complete fail-closed offline verification of a `.tautlean.json` / NDJSON receipt bundle:
+    ///   1. Structural schema checks (`schema_version == 1`, non-empty theorems, valid hex digests).
+    ///   2. Cryptographic seal checks FIRST (per-entry `entry_sha256`, D-85 `taut_stub`, `stubs_sha256`,
+    ///      `manifest_sha256`) so any 1-byte tamper ALWAYS fails with `PkgTamperedHash`.
+    ///   3. Duplicate symbol rejection (zero duplicate `lean_name` and zero duplicate `module#taut_name`).
+    ///   4. Strict mode, `kernel_verified == true`, and closed axiom whitelist `{propext, Classical.choice, Quot.sound}`.
+    pub pure fn verify_offline(self) Result[Bool, PkgError]
+        ensures match result {
+        Ok(_) => self.schema_version == TAUTLEAN_BUNDLE_SCHEMA_VERSION
+            && self.strict_mode && self.verified_decl_count > 0
+            && self.theorems.len() > 0 && self.manifest_sha256.len() == 64
+        Err(_) => true
+    }
+    {
+        if self.schema_version != TAUTLEAN_BUNDLE_SCHEMA_VERSION || self.verified_decl_count <= 0
+            || self.theorems.len() == 0 || self.manifest_sha256.len() != 64 {
+            return Err(PkgError.new(PkgBadSchema, "invalid theorem receipt bundle structure"))
+        }
+        discard self.validate_structure()?
+
+        // Stage 1: Verify cryptographic hashes BEFORE policy so any 1-byte tamper -> PkgTamperedHash!
+        var i = 0
+        while i < self.theorems.len()
+            invariant i >= 0 && i <= self.theorems.len()
+        {
+            let e = self.theorems[i]
+            let expected_sha = e.compute_entry_sha256_inner()
+            if e.entry_sha256 != expected_sha {
+                return Err(PkgError.new(
+                        PkgTamperedHash,
+                        "entry_sha256 mismatch for `" ++ e.lean_name ++ "`: receipt="
+                        ++ e.entry_sha256 ++ " computed=" ++ expected_sha,
+                ))
+            }
+            if e.taut_stub != e.expected_d85_stub() {
+                return Err(PkgError.new(
+                        PkgTamperedHash,
+                        "taut_stub mismatch for `" ++ e.lean_name ++ "` (tampered @verify.lean_import stub)",
+                ))
+            }
+            i = i + 1
+        }
+        let computed_stubs_sha = self.compute_stubs_sha256()
+        if self.stubs_sha256 != computed_stubs_sha {
+            return Err(PkgError.new(
+                    PkgTamperedHash,
+                    "stubs_sha256 mismatch: receipt=" ++ self.stubs_sha256 ++ " computed=" ++ computed_stubs_sha,
+            ))
+        }
+        let computed_manifest_sha = self.compute_manifest_sha256()
+        if self.manifest_sha256 != computed_manifest_sha {
+            return Err(PkgError.new(
+                    PkgTamperedHash,
+                    "manifest_sha256 mismatch: receipt=" ++ self.manifest_sha256 ++ " computed=" ++ computed_manifest_sha,
+            ))
+        }
+
+        // Stage 2: Reject duplicate theorem symbols (fail-closed).
+        discard check_no_duplicate_symbols_inner(self.theorems)?
+
+        // Stage 3: Strict soundness policy (`strict_mode == true`, `kernel_verified == true`, std axioms ONLY).
+        if !self.strict_mode {
+            return Err(PkgError.new(PkgAxiomViolation, "non-strict theorem export bundle rejected fail-closed"))
+        }
+        discard validate_strict_axioms(self.allowed_axioms, self.bundle_name)?
+        var j = 0
+        while j < self.theorems.len()
+            invariant j >= 0 && j <= self.theorems.len()
+        {
+            discard self.theorems[j].verify_offline()?
+            j = j + 1
+        }
+        Ok(true)
+    }
+
+    pub pure fn parse_ndjson(raw Text) Result[TheoremExportBundle, PkgError]
+        ensures match result {
+        Ok(_) => raw.len() > 0
+        Err(_) => true
+    }
+    {
+        if raw.len() == 0 {
+            return Err(PkgError.new(PkgMalformedJson, "empty .tautlean.ndjson bundle"))
+        }
+        match validate_utf8_text(raw) {
+            Ok(_) => {}
+            Err(e) => return Err(PkgError.new(PkgMalformedJson, "invalid UTF-8 in NDJSON bundle: " ++ e))
+        }
+        let lines = raw.split("\n")
+        var saw_header = false
+        var saw_seal = false
+        var schema_version = -1
+        var format = ""
+        var bundle_name = ""
+        var source_kind = ""
+        var source_sha256 = ""
+        var strict_mode = false
+        var allowed_axioms List[Text] = []
+        var verified_decl_count = 0
+        var theorems List[TheoremExportEntry] = []
+        var expected_count = -1
+        var stubs_sha256 = ""
+        var manifest_sha256 = ""
+        var li = 0
+        while li < lines.len()
+            invariant li >= 0 && li <= lines.len()
+        {
+            let line = lines[li].trim()
+            li = li + 1
+            if line.len() == 0 {
+                continue
+            }
+            if saw_seal {
+                return Err(PkgError.new(PkgMalformedJson, "trailing NDJSON record after seal line"))
+            }
+            var cur = JsonCursor.from_text(line)
+            if !cur.eat_byte(123) {
+                return Err(PkgError.new(PkgMalformedJson, "expected `{` on NDJSON line"))
+            }
+            let pk0 = cur.scan_key_span()
+            if pk0 < 0 || !cur.eat_byte(58) {
+                return Err(PkgError.new(PkgMalformedJson, "expected `record` key in NDJSON line"))
+            }
+            let k0s = (pk0 >> 32) & THM_MASK_U32
+            let k0e = wrapping { k0s + (pk0 & THM_MASK_U32) }
+            if !cur.span_eq(k0s, k0e, "record") {
+                return Err(PkgError.new(PkgBadSchema, "NDJSON line must start with `record` discriminator"))
+            }
+            let rec_kind = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+            if !cur.eat_byte(44) {
+                return Err(PkgError.new(PkgMalformedJson, "expected `,` after `record` field"))
+            }
+            if rec_kind == "header" {
+                if saw_header {
+                    return Err(PkgError.new(PkgBadSchema, "duplicate `header` record in NDJSON bundle"))
+                }
+                saw_header = true
+                var hmask = 0
+                var hf = 0
+                while true
+                    invariant hf >= 0
+                {
+                    let pk = cur.scan_key_span()
+                    if pk < 0 || !cur.eat_byte(58) {
+                        return Err(PkgError.new(PkgMalformedJson, "bad key in NDJSON header"))
+                    }
+                    let ks = (pk >> 32) & THM_MASK_U32
+                    let ke = wrapping { ks + (pk & THM_MASK_U32) }
+                    var bit = 0
+                    if cur.span_eq(ks, ke, "schema_version") {
+                        bit = 1
+                        schema_version = match cur.read_int() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "format") {
+                        bit = 2
+                        format = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "bundle_name") {
+                        bit = 4
+                        bundle_name = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "source_kind") {
+                        bit = 8
+                        source_kind = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "source_sha256") {
+                        bit = 16
+                        source_sha256 = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "strict_mode") {
+                        bit = 32
+                        strict_mode = match cur.read_bool() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "allowed_axioms") {
+                        bit = 64
+                        allowed_axioms = read_json_str_list(cur)?
+                    } else if cur.span_eq(ks, ke, "verified_decl_count") {
+                        bit = 128
+                        verified_decl_count = match cur.read_int() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else {
+                        return Err(PkgError.new(PkgBadSchema, "unknown field in NDJSON header: `" ++ cur.span_text(ks, ke) ++ "`"))
+                    }
+                    if (hmask & bit) != 0 {
+                        return Err(PkgError.new(PkgBadSchema, "duplicate field in NDJSON header"))
+                    }
+                    hmask = hmask | bit
+                    cur.skip_ws()
+                    let sep = cur.peek_i()
+                    if sep == 44 {
+                        cur.pos = wrapping { cur.pos + 1 }
+                        hf = if hf < 2147483647 { hf + 1 } else { hf }
+                    } else if sep == 125 {
+                        cur.pos = wrapping { cur.pos + 1 }
+                        break
+                    } else {
+                        return Err(PkgError.new(PkgMalformedJson, "expected `,` or `}` in NDJSON header"))
+                    }
+                }
+                if hmask != 255 {
+                    return Err(PkgError.new(PkgBadSchema, "missing field(s) in NDJSON header"))
+                }
+            } else if rec_kind == "theorem" {
+                if !saw_header {
+                    return Err(PkgError.new(PkgBadSchema, "NDJSON `theorem` record before `header`"))
+                }
+                let pk = cur.scan_key_span()
+                if pk < 0 || !cur.eat_byte(58) {
+                    return Err(PkgError.new(PkgMalformedJson, "expected `entry` key in NDJSON theorem record"))
+                }
+                let ks = (pk >> 32) & THM_MASK_U32
+                let ke = wrapping { ks + (pk & THM_MASK_U32) }
+                if !cur.span_eq(ks, ke, "entry") {
+                    return Err(PkgError.new(PkgBadSchema, "expected `entry` field in NDJSON theorem record"))
+                }
+                let entry = parse_theorem_entry_obj(cur)?
+                theorems.push(entry)
+                if !cur.eat_byte(125) {
+                    return Err(PkgError.new(PkgMalformedJson, "expected `}` closing NDJSON theorem record"))
+                }
+            } else if rec_kind == "seal" {
+                if !saw_header {
+                    return Err(PkgError.new(PkgBadSchema, "NDJSON `seal` record before `header`"))
+                }
+                saw_seal = true
+                var smask = 0
+                var sf = 0
+                while true
+                    invariant sf >= 0
+                {
+                    let pk = cur.scan_key_span()
+                    if pk < 0 || !cur.eat_byte(58) {
+                        return Err(PkgError.new(PkgMalformedJson, "bad key in NDJSON seal record"))
+                    }
+                    let ks = (pk >> 32) & THM_MASK_U32
+                    let ke = wrapping { ks + (pk & THM_MASK_U32) }
+                    var bit = 0
+                    if cur.span_eq(ks, ke, "theorem_count") {
+                        bit = 1
+                        expected_count = match cur.read_int() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "stubs_sha256") {
+                        bit = 2
+                        stubs_sha256 = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else if cur.span_eq(ks, ke, "manifest_sha256") {
+                        bit = 4
+                        manifest_sha256 = match cur.read_string() { Ok(v) => v, Err(e) => return Err(PkgError.new(PkgMalformedJson, e)) }
+                    } else {
+                        return Err(PkgError.new(PkgBadSchema, "unknown field in NDJSON seal record"))
+                    }
+                    if (smask & bit) != 0 {
+                        return Err(PkgError.new(PkgBadSchema, "duplicate field in NDJSON seal record"))
+                    }
+                    smask = smask | bit
+                    cur.skip_ws()
+                    let sep = cur.peek_i()
+                    if sep == 44 {
+                        cur.pos = wrapping { cur.pos + 1 }
+                        sf = if sf < 2147483647 { sf + 1 } else { sf }
+                    } else if sep == 125 {
+                        cur.pos = wrapping { cur.pos + 1 }
+                        break
+                    } else {
+                        return Err(PkgError.new(PkgMalformedJson, "expected `,` or `}` in NDJSON seal record"))
+                    }
+                }
+                if smask != 7 {
+                    return Err(PkgError.new(PkgBadSchema, "missing field(s) in NDJSON seal record"))
+                }
+            } else {
+                return Err(PkgError.new(PkgBadSchema, "unknown NDJSON record type: `" ++ rec_kind ++ "`"))
+            }
+            cur.skip_ws()
+            if !cur.eof() {
+                return Err(PkgError.new(PkgMalformedJson, "trailing garbage on NDJSON record line"))
+            }
+        }
+        if !saw_header || !saw_seal {
+            return Err(PkgError.new(PkgMalformedJson, "truncated NDJSON bundle (missing header or seal record)"))
+        }
+        if expected_count != theorems.len() {
+            return Err(PkgError.new(
+                    PkgTamperedHash,
+                    "NDJSON theorem_count mismatch: seal=" ++ text.from_int(expected_count)
+                    ++ " actual=" ++ text.from_int(theorems.len()),
+            ))
+        }
+        let b = TheoremExportBundle {
+            schema_version,
+            format,
+            bundle_name,
+            source_kind,
+            source_sha256,
+            strict_mode,
+            allowed_axioms,
+            verified_decl_count,
+            theorems,
+            stubs_sha256,
+            manifest_sha256,
+        }
+        discard b.validate_structure()?
+        Ok(b)
+    }
+
+    /// Parses either canonical `.tautlean.json` or canonical `.tautlean.ndjson` fail-closed.
+    pub pure fn parse_auto(raw Text) Result[TheoremExportBundle, PkgError]
+        ensures match result {
+        Ok(_) => raw.len() > 0
+        Err(_) => true
+    }
+    {
+        if raw.len() == 0 {
+            return Err(PkgError.new(PkgMalformedJson, "empty theorem bundle"))
+        }
+        let trimmed = raw.trim()
+        let parsed = if trimmed.starts_with("{\"record\":") {
+            TheoremExportBundle.parse_ndjson(raw)?
+        } else {
+            TheoremExportBundle.parse_json(raw)?
+        }
+        if raw.len() == 0 {
+            return Err(PkgError.new(PkgMalformedJson, "empty theorem bundle"))
+        }
+        Ok(parsed)
+    }
+}
+
+// =========================================================================
+// 2. Offline Receipt Verifier (`taut-lean verify-bundle`)
+// =========================================================================
+
+pub record VerifyBundleReport {
+    pub status              Text
+    pub error_kind          Text
+    pub error               Text
+    pub bundle_name         Text
+    pub source_kind         Text
+    pub source_sha256       Text
+    pub stubs_sha256        Text
+    pub manifest_sha256     Text
+    pub strict_mode         Bool
+    pub verified_decl_count Int
+    pub theorem_count       Int
+    pub transitive_axioms   List[Text]
+}
+
+impl VerifyBundleReport {
+    pub pure fn is_verified(self) Bool {
+        self.status == "VERIFIED"
+    }
+
+    pub pure fn rejected(err PkgError) VerifyBundleReport
+        ensures result.verified_decl_count == 0 && result.theorem_count == 0
+    {
+        VerifyBundleReport {
+            status = "REJECTED",
+            error_kind = err.kind_name(),
+            error = err.format(),
+            bundle_name = "",
+            source_kind = "",
+            source_sha256 = "",
+            stubs_sha256 = "",
+            manifest_sha256 = "",
+            strict_mode = true,
+            verified_decl_count = 0,
+            theorem_count = 0,
+            transitive_axioms = [],
+        }
+    }
+
+    pure fn rejected_with_bundle_inner(err PkgError, b TheoremExportBundle) VerifyBundleReport
+        ensures result.verified_decl_count >= 0 && result.theorem_count >= 0
+    {
+        let vdc = if b.verified_decl_count >= 0 { b.verified_decl_count } else { 0 }
+        VerifyBundleReport {
+            status = "REJECTED",
+            error_kind = err.kind_name(),
+            error = err.format(),
+            bundle_name = b.bundle_name,
+            source_kind = b.source_kind,
+            source_sha256 = b.source_sha256,
+            stubs_sha256 = b.stubs_sha256,
+            manifest_sha256 = b.manifest_sha256,
+            strict_mode = b.strict_mode,
+            verified_decl_count = vdc,
+            theorem_count = b.theorems.len(),
+            transitive_axioms = b.union_axioms(),
+        }
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"status\": ")
+        tb.push(pkg_json_escape(self.status))
+        tb.push(", \"error_kind\": ")
+        tb.push(pkg_json_escape(self.error_kind))
+        tb.push(", \"error\": ")
+        tb.push(pkg_json_escape(self.error))
+        tb.push(", \"bundle_name\": ")
+        tb.push(pkg_json_escape(self.bundle_name))
+        tb.push(", \"source_kind\": ")
+        tb.push(pkg_json_escape(self.source_kind))
+        tb.push(", \"source_sha256\": ")
+        tb.push(pkg_json_escape(self.source_sha256))
+        tb.push(", \"stubs_sha256\": ")
+        tb.push(pkg_json_escape(self.stubs_sha256))
+        tb.push(", \"manifest_sha256\": ")
+        tb.push(pkg_json_escape(self.manifest_sha256))
+        tb.push(", \"strict_mode\": ")
+        tb.push(if self.strict_mode { "true" } else { "false" })
+        tb.push(", \"verified_decl_count\": ")
+        tb.push_int(self.verified_decl_count)
+        tb.push(", \"theorem_count\": ")
+        tb.push_int(self.theorem_count)
+        tb.push(", \"transitive_axioms\": ")
+        tb.push(pkg_json_str_list(self.transitive_axioms))
+        tb.push("}")
+        tb.finish()
+    }
+
+    pub pure fn format_summary(self) Text {
+        if self.status != "VERIFIED" {
+            return "REJECTED " ++ self.error
+        }
+        "VERIFIED [tautlean-bundle " ++ self.bundle_name ++ ", source=" ++ self.source_kind ++ ", mode=strict] "
+            ++ "decls=" ++ text.from_int(self.verified_decl_count)
+            ++ " theorems=" ++ text.from_int(self.theorem_count)
+            ++ " transitive_axioms=" ++ pkg_json_str_list(self.transitive_axioms)
+            ++ " manifest_sha256=" ++ self.manifest_sha256
+    }
+}
+
+pub record TheoremBundleVerifier {}
+
+impl TheoremBundleVerifier {
+    pub pure fn new() TheoremBundleVerifier {
+        TheoremBundleVerifier {}
+    }
+
+    /// 100% pure offline verification of `.tautlean.json` / `.tautlean.ndjson` text and optional stubs text.
+    pub pure fn verify_text(
+        self,
+        bundle_raw Text,
+        disk_stubs Option[Text],
+    ) VerifyBundleReport
+        ensures result.verified_decl_count >= 0 && result.theorem_count >= 0
+    {
+        let b = match TheoremExportBundle.parse_auto(bundle_raw) {
+            Ok(parsed) => parsed
+            Err(e) => return VerifyBundleReport.rejected(e)
+        }
+        match b.verify_offline() {
+            Ok(_) => {}
+            Err(e) => return VerifyBundleReport.rejected_with_bundle_inner(e, b)
+        }
+        match disk_stubs {
+            Some(st) => {
+                let expected = b.render_taut_stubs_file_inner()
+                if st != expected {
+                    let err = PkgError.new(
+                        PkgStubMismatch,
+                        "on-disk Taut stubs file does not match sealed `.tautlean.json` bundle",
+                    )
+                    return VerifyBundleReport.rejected_with_bundle_inner(err, b)
+                }
+            }
+            None => {}
+        }
+        let vdc = if b.verified_decl_count >= 0 { b.verified_decl_count } else { 0 }
+        VerifyBundleReport {
+            status = "VERIFIED",
+            error_kind = "",
+            error = "",
+            bundle_name = b.bundle_name,
+            source_kind = b.source_kind,
+            source_sha256 = b.source_sha256,
+            stubs_sha256 = b.stubs_sha256,
+            manifest_sha256 = b.manifest_sha256,
+            strict_mode = b.strict_mode,
+            verified_decl_count = vdc,
+            theorem_count = b.theorems.len(),
+            transitive_axioms = b.union_axioms(),
+        }
+    }
+
+    /// 100% offline disk verifier (`taut-lean verify-bundle <bundle.tautlean.json> [--stubs <stubs.taut>]`).
+    pub fn verify_file(self, bundle_path Text, stubs_path Text) VerifyBundleReport
+        ensures result.verified_decl_count >= 0 && result.theorem_count >= 0
+    {
+        if bundle_path.len() == 0 {
+            return VerifyBundleReport.rejected(PkgError.new(PkgIoError, "missing bundle path"))
+        }
+        match reject_if_symlink(bundle_path) {
+            Ok(_) => {}
+            Err(e) => return VerifyBundleReport.rejected(e)
+        }
+        let raw = match fs.read(bundle_path) {
+            Ok(s) => s
+            Err(e) => return VerifyBundleReport.rejected(
+                PkgError.new(PkgIoError, "failed to read `" ++ bundle_path ++ "`: " ++ e.message()),
+            )
+        }
+        let stubs_opt = if stubs_path.len() > 0 {
+            match reject_if_symlink(stubs_path) {
+                Ok(_) => {}
+                Err(e) => return VerifyBundleReport.rejected(e)
+            }
+            match fs.read(stubs_path) {
+                Ok(s) => Some(s)
+                Err(e) => return VerifyBundleReport.rejected(
+                    PkgError.new(PkgIoError, "failed to read stubs `" ++ stubs_path ++ "`: " ++ e.message()),
+                )
+            }
+        } else {
+            None
+        }
+        self.verify_text(raw, stubs_opt)
+    }
+}

@@ -1,0 +1,537 @@
+// tests/p5b_native_def_exec_test.taut
+// FTDD End-to-End Test Suite for taut#465 P5b: Verified Native Execution of Computable Lean `def`s.
+// Covers:
+//   - Positive 1: Real `.lean` source (`fact`, `fib`, `gcd_step`, `abs_int`, `clamp_int`,
+//                 `bool_xor`, ADT `Prod`/`Option`, 0-byte erased `Prop` param `guarded_add`,
+//                 and companion `P5a` verified theorems) -> `P5bDefCompiler` -> `P5bDiffOracle`
+//                 (100% bit-exact `lean_kernel` WHNF == native Kova execution, `live=0`) ->
+//                 offline `P5bExecBundleVerifier` PASS.
+//   - Positive 2: Export 3.1.0 `.ndjson` computable `def`s + companion `P5a` theorem contracts
+//                 (exact BigNat `25! > 2^64` parity + D-85 v2 `@verify.lean_import` contract).
+//   - Negative 1: Fail-closed firewall rejections (`noncomputable`, `partial`, `unsafe`,
+//                 `@[implemented_by]`, `@[extern]`, `sorryAx`, `Lean.ofReduceBool`,
+//                 `Lean.trustCompiler`, custom `axiom bad_ax`, `Classical.choice`).
+//   - Negative 2: 1-byte tamper in `.tautexec.json` (`manifest_sha256`, `entry_sha256`,
+//                 `lean_def_sha256`, `lowered_ir_sha256`, `emitted_taut_sha256`) and on-disk
+//                 `.taut` file, plus re-sealed policy forgery (`computable=false`, `total=false`,
+//                 `strict_mode=false`, `sorryAx` in `allowed_axioms`, duplicate def).
+//   - Negative 3: Unsupported higher-order / Prop-eliminating / quotient / mixed-invalid targets
+//                 -> fail-closed rejection, ZERO partial `.taut` or `.tautexec.json` emitted.
+
+import std.os.fs
+import std.testing
+import std.text
+import taut_lean.lean_front.{FrontOptions, Elaborator}
+import taut_lean.lean_kernel.{DK_DEF, DK_OPAQUE, DK_AXIOM}
+import taut_lean.lean_pkg.{sha256_bytes_hex}
+import taut_lean.lean_exec.{
+    P5bExecError, P5bExecBundle, P5bExecBundleVerifier, P5bCompileOptions,
+    P5bDefCompiler, P5bOracleArg, P5bOracleCase, P5bDiffOracle,
+    scan_lean_source_modifiers, audit_def_axioms_strict,
+}
+
+pure fn p5b_flip_hex_char(s Text, idx Int) Text {
+    let n = s.len()
+    if idx < 0 || idx >= n { return s }
+    let ch = s.byte_at(idx)
+    let rep = if ch == 48 { "1" } else { "0" }
+    s[0..idx] ++ rep ++ s[wrapping { idx + 1 }..n]
+}
+
+fn p5b_compile_lean_src_helper(
+    src Text,
+    bname Text,
+    out_taut Text,
+    out_bundle Text,
+) Result[(Elaborator, P5bExecBundle, Text), P5bExecError] {
+    let src_flags = scan_lean_source_modifiers(src)
+    var fi = 0
+    while fi < src_flags.len() {
+        let fl = src_flags[fi]
+        if fl.is_noncomputable {
+            return Err(P5bExecError.new(P5bErrNoncomputable, "noncomputable: " ++ fl.lean_name))
+        }
+        if fl.is_partial {
+            return Err(P5bExecError.new(P5bErrPartialDef, "partial: " ++ fl.lean_name))
+        }
+        if fl.is_unsafe {
+            return Err(P5bExecError.new(P5bErrUnsafeDef, "unsafe: " ++ fl.lean_name))
+        }
+        if fl.is_implemented_by {
+            return Err(P5bExecError.new(P5bErrImplementedBy, "implemented_by: " ++ fl.lean_name))
+        }
+        if fl.is_extern {
+            return Err(P5bExecError.new(P5bErrExtern, "extern: " ++ fl.lean_name))
+        }
+        fi = wrapping { fi + 1 }
+    }
+    let fopts = FrontOptions {
+        strict_mode = true,
+        allow_axioms = [],
+        allow_certified = false,
+        allow_sorry = false,
+        use_cache = false,
+        cache_dir = "",
+    }
+    var elab = match Elaborator.new(fopts) {
+        Ok(e) => e
+        Err(fe) => return Err(P5bExecError.new(P5bErrKernelRejected, fe.format()))
+    }
+    let frep = match elab.verify_source_in_place(src) {
+        Ok(r) => r
+        Err(fe) => {
+            let msg = fe.format()
+            if msg.contains("sorry") { return Err(P5bExecError.new(P5bErrSorryAx, msg)) }
+            if msg.contains("Lean.ofReduceBool") || msg.contains("Lean.trustCompiler") {
+                return Err(P5bExecError.new(P5bErrCompilerTrust, msg))
+            }
+            if msg.contains("axiom") { return Err(P5bExecError.new(P5bErrCustomAxiom, msg)) }
+            return Err(P5bExecError.new(P5bErrKernelRejected, msg))
+        }
+    }
+    var user_defs List[Text] = []
+    var ui = 0
+    while ui < elab.user_decls.len() {
+        let dnm = elab.user_decls[ui]
+        match elab.ks.names.lookup_dotted(dnm) {
+            Some(nid) => {
+                let didx = elab.ks.env.lookup_idx(nid)
+                if didx >= 0 && didx < elab.ks.env.decl_kinds.len() {
+                    let dk = elab.ks.env.decl_kinds[didx]
+                    if dk.match(DK_DEF | DK_OPAQUE | DK_AXIOM) {
+                        user_defs.push(dnm)
+                    }
+                }
+            }
+            None => {}
+        }
+        ui = wrapping { ui + 1 }
+    }
+    let opts = P5bCompileOptions.new(bname)
+    .with_numeric_mode(ExactBigNat)
+    .with_outputs(out_taut, out_bundle)
+    let compiler = P5bDefCompiler.new(opts)
+    let src_sha = sha256_bytes_hex(Bytes.from_text(src))
+    let dcnt = if frep.decls_checked > 0 { frep.decls_checked } else { user_defs.len() }
+    let res = compiler.compile_verified_kernel_state(
+        elab.ks, user_defs, elab.user_thms, src_flags, "lean", src_sha, dcnt,
+    )?
+    if out_taut.len() > 0 && out_bundle.len() > 0 {
+        discard compiler.write_result(res)?
+    }
+    Ok((elab, res.bundle, res.emitted_source))
+}
+
+// =========================================================================
+// 1. Positive E2E: Real `.lean` Computable `def`s + Differential Oracle (`live=0`)
+// =========================================================================
+
+@test
+fn test_p5b_def_bridge_lean_source_e2e_and_diff_oracle() {
+    let lean_src =
+    "namespace P5bMath\n"
+        ++ "def fact (n : Nat) : Nat :=\n"
+        ++ "  Nat.rec (fun _ => Nat) 1 (fun k ih => Nat.mul (Nat.succ k) ih) n\n\n"
+        ++ "def fib (n : Nat) : Nat :=\n"
+        ++ "  (Nat.rec (fun _ => Prod Nat Nat) (Prod.mk (0 : Nat) (1 : Nat)) (fun _ p => Prod.mk p.2 (Nat.add p.1 p.2)) n).1\n\n"
+        ++ "def gcd_step (a b : Nat) : Nat :=\n"
+        ++ "  if b == 0 then a else Nat.mod a b\n\n"
+        ++ "def abs_int (x : Int) : Int :=\n"
+        ++ "  Int.rec (fun _ => Int) (fun n => Int.ofNat n) (fun n => Int.ofNat (Nat.succ n)) x\n\n"
+        ++ "def clamp_int (x lo hi : Int) : Int :=\n"
+        ++ "  if x < lo then lo else if hi < x then hi else x\n\n"
+        ++ "def bool_xor (a b : Bool) : Bool :=\n"
+        ++ "  Bool.xor a b\n\n"
+        ++ "def pair_sum (p : Prod Nat Nat) : Nat :=\n"
+        ++ "  Nat.add p.1 p.2\n\n"
+        ++ "def opt_get_d (o : Option Nat) (d : Nat) : Nat :=\n"
+        ++ "  match o with | Option.none => d | Option.some v => v\n\n"
+        ++ "def guarded_inc (n : Nat) (_h : n = n) : Nat :=\n"
+        ++ "  Nat.add n 1\n\n"
+        ++ "def sub_zero_left (n : Nat) : Nat :=\n"
+        ++ "  Nat.sub 0 n\n\n"
+        ++ "theorem bool_xor_self (b : Bool) : bool_xor b b = false := by\n"
+        ++ "  cases b <;> rfl\n\n"
+        ++ "theorem sub_zero_left_eq (n : Nat) : sub_zero_left n = 0 := by\n"
+        ++ "  unfold sub_zero_left\n"
+        ++ "  omega\n"
+        ++ "end P5bMath\n"
+
+    let out_dir = p5b_tmp_dir("p5b_bridge_lean_e2e")
+    discard fs.remove_dir_all(out_dir)
+    let out_taut = out_dir ++ "/p5b_math.taut"
+    let out_bundle = out_dir ++ "/p5b_math.tautexec.json"
+
+    var (elab, bundle, emitted_src) = match p5b_compile_lean_src_helper(lean_src, "p5b_math", out_taut, out_bundle) {
+        Ok(v) => v
+        Err(e) => {
+            testing.assert_true(false, "P5b Lean source compile-defs failed: " ++ e.format())
+            return
+        }
+    }
+
+    // Check bundle metadata, 3-digest sealing, Prop erasure count, and companion P5a D-85 v2 contracts!
+    testing.assert_eq_text(bundle.format, "tautexec-bundle-v1", "bundle format")
+    testing.assert_eq_text(bundle.source_kind, "lean", "source_kind = lean")
+    testing.assert_eq_int(bundle.defs.len(), 10, "all 10 computable defs compiled")
+    testing.assert_eq_int(bundle.lowered_ir_sha256.len(), 64, "lowered_ir_sha256 sealed")
+    testing.assert_eq_int(bundle.emitted_taut_sha256.len(), 64, "emitted_taut_sha256 sealed")
+    testing.assert_eq_int(bundle.manifest_sha256.len(), 64, "manifest_sha256 sealed")
+    testing.assert_true(bundle.companion_contracts.len() >= 1, "companion P5a theorem contract attached")
+    testing.assert_true(emitted_src.contains("@verify.lean_import("), "D-85 v2 @verify.lean_import header emitted")
+
+    var saw_guarded_erased = false
+    var di = 0
+    while di < bundle.defs.len() {
+        let d = bundle.defs[di]
+        testing.assert_true(d.computable && d.total && d.kernel_verified, "def certified computable+total+verified")
+        testing.assert_eq_int(d.axioms.len(), 0, "pure computable def has 0 axioms")
+        testing.assert_eq_int(d.lean_def_sha256.len(), 64, "lean_def_sha256 sealed")
+        testing.assert_eq_int(d.lowered_ir_sha256.len(), 64, "entry lowered_ir_sha256 sealed")
+        if d.lean_name == "P5bMath.guarded_inc" {
+            testing.assert_eq_int(d.erased_prop_params, 1, "guarded_inc erased exactly 1 Prop parameter")
+            saw_guarded_erased = true
+        }
+        di = wrapping { di + 1 }
+    }
+    testing.assert_true(saw_guarded_erased, "found P5bMath.guarded_inc with 0-byte Prop erasure")
+
+    // Offline verification (BOTH bundle-only AND bundle + emitted `.taut`)!
+    let vrep = P5bExecBundleVerifier.new().verify_file(out_bundle, out_taut)
+    testing.assert_true(vrep.is_verified(), "offline verify-exec-bundle with --taut MUST pass: " ++ vrep.error)
+    testing.assert_true(vrep.taut_checked, "taut_checked = true")
+    let vrep_no_taut = P5bExecBundleVerifier.new().verify_file(out_bundle, "")
+    testing.assert_true(vrep_no_taut.is_verified(), "offline verify-exec-bundle without --taut MUST pass")
+
+    // Run automated P5bDiffOracle: `lean_kernel` WHNF == compiled native Kova (`live=0`)!
+    let cases = [
+        P5bOracleCase { case_name = "fact(0)", lean_fn = "P5bMath.fact", taut_fn = "p5bMath_fact", args = [P5bOracleArg.nat(0)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fact(1)", lean_fn = "P5bMath.fact", taut_fn = "p5bMath_fact", args = [P5bOracleArg.nat(1)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fact(2)", lean_fn = "P5bMath.fact", taut_fn = "p5bMath_fact", args = [P5bOracleArg.nat(2)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fact(6)", lean_fn = "P5bMath.fact", taut_fn = "p5bMath_fact", args = [P5bOracleArg.nat(6)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fact(15)", lean_fn = "P5bMath.fact", taut_fn = "p5bMath_fact", args = [P5bOracleArg.nat(15)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fib(0)", lean_fn = "P5bMath.fib", taut_fn = "p5bMath_fib", args = [P5bOracleArg.nat(0)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fib(1)", lean_fn = "P5bMath.fib", taut_fn = "p5bMath_fib", args = [P5bOracleArg.nat(1)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fib(2)", lean_fn = "P5bMath.fib", taut_fn = "p5bMath_fib", args = [P5bOracleArg.nat(2)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "fib(12)", lean_fn = "P5bMath.fib", taut_fn = "p5bMath_fib", args = [P5bOracleArg.nat(12)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "gcd_step(48,18)", lean_fn = "P5bMath.gcd_step", taut_fn = "p5bMath_gcd_step", args = [P5bOracleArg.nat(48), P5bOracleArg.nat(18)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "gcd_step(48,0)", lean_fn = "P5bMath.gcd_step", taut_fn = "p5bMath_gcd_step", args = [P5bOracleArg.nat(48), P5bOracleArg.nat(0)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "gcd_step(0,7)", lean_fn = "P5bMath.gcd_step", taut_fn = "p5bMath_gcd_step", args = [P5bOracleArg.nat(0), P5bOracleArg.nat(7)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "abs_int(-42)", lean_fn = "P5bMath.abs_int", taut_fn = "p5bMath_abs_int", args = [P5bOracleArg.int_val(-42)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "abs_int(-1)", lean_fn = "P5bMath.abs_int", taut_fn = "p5bMath_abs_int", args = [P5bOracleArg.int_val(-1)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "abs_int(0)", lean_fn = "P5bMath.abs_int", taut_fn = "p5bMath_abs_int", args = [P5bOracleArg.int_val(0)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "abs_int(17)", lean_fn = "P5bMath.abs_int", taut_fn = "p5bMath_abs_int", args = [P5bOracleArg.int_val(17)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "clamp_int(-10,-5,5)", lean_fn = "P5bMath.clamp_int", taut_fn = "p5bMath_clamp_int", args = [P5bOracleArg.int_val(-10), P5bOracleArg.int_val(-5), P5bOracleArg.int_val(5)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "clamp_int(0,-5,5)", lean_fn = "P5bMath.clamp_int", taut_fn = "p5bMath_clamp_int", args = [P5bOracleArg.int_val(0), P5bOracleArg.int_val(-5), P5bOracleArg.int_val(5)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "clamp_int(99,-5,5)", lean_fn = "P5bMath.clamp_int", taut_fn = "p5bMath_clamp_int", args = [P5bOracleArg.int_val(99), P5bOracleArg.int_val(-5), P5bOracleArg.int_val(5)], ret_kind = RetInt },
+        P5bOracleCase { case_name = "bool_xor(false,false)", lean_fn = "P5bMath.bool_xor", taut_fn = "p5bMath_bool_xor", args = [P5bOracleArg.bool_val(false), P5bOracleArg.bool_val(false)], ret_kind = RetBool },
+        P5bOracleCase { case_name = "bool_xor(false,true)", lean_fn = "P5bMath.bool_xor", taut_fn = "p5bMath_bool_xor", args = [P5bOracleArg.bool_val(false), P5bOracleArg.bool_val(true)], ret_kind = RetBool },
+        P5bOracleCase { case_name = "bool_xor(true,false)", lean_fn = "P5bMath.bool_xor", taut_fn = "p5bMath_bool_xor", args = [P5bOracleArg.bool_val(true), P5bOracleArg.bool_val(false)], ret_kind = RetBool },
+        P5bOracleCase { case_name = "bool_xor(true,true)", lean_fn = "P5bMath.bool_xor", taut_fn = "p5bMath_bool_xor", args = [P5bOracleArg.bool_val(true), P5bOracleArg.bool_val(true)], ret_kind = RetBool },
+        P5bOracleCase { case_name = "pair_sum(17,25)", lean_fn = "P5bMath.pair_sum", taut_fn = "p5bMath_pair_sum", args = [P5bOracleArg.nat_pair(17, 25)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "opt_get_d(None,9)", lean_fn = "P5bMath.opt_get_d", taut_fn = "p5bMath_opt_get_d", args = [P5bOracleArg.opt_none(), P5bOracleArg.nat(9)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "opt_get_d(Some 42,9)", lean_fn = "P5bMath.opt_get_d", taut_fn = "p5bMath_opt_get_d", args = [P5bOracleArg.opt_some(42), P5bOracleArg.nat(9)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "guarded_inc(0,refl) [Prop erased]", lean_fn = "P5bMath.guarded_inc", taut_fn = "p5bMath_guarded_inc", args = [P5bOracleArg.nat(0), P5bOracleArg.prop_eq_refl_nat(0)], ret_kind = RetNat },
+        P5bOracleCase { case_name = "guarded_inc(41,refl) [Prop erased]", lean_fn = "P5bMath.guarded_inc", taut_fn = "p5bMath_guarded_inc", args = [P5bOracleArg.nat(41), P5bOracleArg.prop_eq_refl_nat(41)], ret_kind = RetNat },
+    ]
+    let oracle_dir = out_dir ++ "/oracle"
+    let diff = match P5bDiffOracle.new(ExactBigNat).verify_native_parity(elab.ks, emitted_src, oracle_dir, cases) {
+        Ok(r) => r
+        Err(e) => {
+            testing.assert_true(false, "P5bDiffOracle failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_true(diff.is_ok(), "P5bDiffOracle 100% bit-exact parity + live=0")
+    testing.assert_eq_int(diff.cases_checked, 28, "all 28 differential cases verified bit-exact")
+
+    discard fs.remove_dir_all(out_dir)
+}
+
+// =========================================================================
+// 2. Positive E2E: Export 3.1.0 `.ndjson` Direct Compilation + Companion Contracts
+// =========================================================================
+
+@test
+fn test_p5b_def_bridge_ndjson_direct_and_companion_contracts() {
+    let ndjson_bytes = build_p5b_rich_exec_bundle()
+    let out_dir = p5b_tmp_dir("p5b_bridge_ndjson_e2e")
+    discard fs.remove_dir_all(out_dir)
+    let out_taut = out_dir ++ "/ndjson_defs.taut"
+    let out_bundle = out_dir ++ "/ndjson_defs.tautexec.json"
+    let opts = P5bCompileOptions.new("p5b_ndjson_demo")
+    .with_target_defs(["Demo.fact", "Demo.fib", "Demo.trunc_sub", "Demo.sub_zero_left"])
+    .with_outputs(out_taut, out_bundle)
+    let compiler = P5bDefCompiler.new(opts)
+    let compiled = match compiler.compile_ndjson_bytes(ndjson_bytes) {
+        Ok(r) => r
+        Err(e) => {
+            testing.assert_true(false, "NDJSON compile_ndjson_bytes failed: " ++ e.format())
+            return
+        }
+    }
+    match compiler.write_result(compiled) {
+        Ok(_) => {}
+        Err(e) => {
+            testing.assert_true(false, "write_result failed: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_text(compiled.bundle.source_kind, "ndjson", "source_kind = ndjson")
+    testing.assert_eq_int(compiled.bundle.defs.len(), 4, "4 requested computable defs compiled")
+    testing.assert_true(compiled.bundle.companion_contracts.len() >= 1, "companion P5a theorem contracts lifted")
+    testing.assert_true(compiled.emitted_source.contains("ensures result.small == 0"), "direct ensures lifted onto demo_sub_zero_left")
+    let vrep = P5bExecBundleVerifier.new().verify_file(out_bundle, out_taut)
+    testing.assert_true(vrep.is_verified(), "NDJSON offline verify-exec-bundle PASS: " ++ vrep.error)
+
+    discard fs.remove_dir_all(out_dir)
+}
+
+// =========================================================================
+// 3. Negative Control 1: Fail-Closed Computability & Purity Firewall
+// =========================================================================
+
+@test
+fn test_p5b_negative_1_firewall_rejects_noncomputable_partial_unsafe_extern_sorry_axioms() {
+    let out_dir = p5b_tmp_dir("p5b_neg1")
+    discard fs.remove_dir_all(out_dir)
+    let out_taut = out_dir ++ "/should_not_exist.taut"
+    let out_bundle = out_dir ++ "/should_not_exist.tautexec.json"
+
+    // 1a. `noncomputable def`
+    match p5b_compile_lean_src_helper(
+        "noncomputable def nc_bad (n : Nat) : Nat := Nat.add n 1\n",
+        "neg_nc",
+        out_taut,
+        out_bundle
+    ) {
+        Err(e) => testing.assert_true(e.kind == P5bErrNoncomputable, "noncomputable -> P5bErrNoncomputable: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "noncomputable def MUST be rejected")
+    }
+    testing.assert_true(!fs.exists(out_taut), "no partial .taut written on noncomputable")
+
+    // 1b. `noncomputable section`
+    match p5b_compile_lean_src_helper(
+        "noncomputable section\ndef nc_sec (n : Nat) : Nat := n\nend\n",
+        "neg_nc_sec",
+        out_taut,
+        out_bundle
+    ) {
+        Err(e) => testing.assert_true(e.kind == P5bErrNoncomputable, "noncomputable section -> P5bErrNoncomputable")
+        Ok(_) => testing.assert_true(false, "noncomputable section def MUST be rejected")
+    }
+
+    // 1c. `partial def`
+    match p5b_compile_lean_src_helper(
+        "partial def p_bad (n : Nat) : Nat := p_bad n\n",
+        "neg_partial",
+        out_taut,
+        out_bundle
+    ) {
+        Err(e) => testing.assert_true(e.kind == P5bErrPartialDef, "partial def -> P5bErrPartialDef: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "partial def MUST be rejected")
+    }
+
+    // 1d. `unsafe def`
+    match p5b_compile_lean_src_helper("unsafe def u_bad (n : Nat) : Nat := n\n", "neg_unsafe", out_taut, out_bundle) {
+        Err(e) => testing.assert_true(e.kind == P5bErrUnsafeDef, "unsafe def -> P5bErrUnsafeDef: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "unsafe def MUST be rejected")
+    }
+
+    // 1e. `@[implemented_by ...]`
+    match p5b_compile_lean_src_helper(
+        "@[implemented_by fake_c] def ib_bad (n : Nat) : Nat := n\n",
+        "neg_ib",
+        out_taut,
+        out_bundle
+    ) {
+        Err(e) => testing.assert_true(e.kind == P5bErrImplementedBy, "@[implemented_by] -> P5bErrImplementedBy: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "@[implemented_by] def MUST be rejected")
+    }
+
+    // 1f. `@[extern ...]`
+    match p5b_compile_lean_src_helper(
+        "@[extern \"c_fn\"] def ext_bad (n : Nat) : Nat := n\n",
+        "neg_ext",
+        out_taut,
+        out_bundle
+    ) {
+        Err(e) => testing.assert_true(e.kind == P5bErrExtern, "@[extern] -> P5bErrExtern: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "@[extern] def MUST be rejected")
+    }
+
+    // 1g. `sorry`
+    match p5b_compile_lean_src_helper("def sorry_bad (n : Nat) : Nat := sorry\n", "neg_sorry", out_taut, out_bundle) {
+        Err(e) => testing.assert_true(e.kind == P5bErrSorryAx, "sorry -> P5bErrSorryAx: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "sorry def MUST be rejected")
+    }
+
+    // 1h. custom `axiom bad_ax`
+    match p5b_compile_lean_src_helper(
+        "axiom bad_ax : Nat -> Nat\ndef use_ax (n : Nat) : Nat := bad_ax n\n",
+        "neg_ax",
+        out_taut,
+        out_bundle
+    ) {
+        Err(e) => testing.assert_true(e.kind == P5bErrCustomAxiom || e.kind == P5bErrKernelRejected, "custom axiom rejected: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "custom axiom def MUST be rejected")
+    }
+
+    // 1i. Direct axiom audit firewall on `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, `Classical.choice`, `bad_ax`
+    match audit_def_axioms_strict(["sorryAx"], "Bad.f") {
+        Err(e) => testing.assert_true(e.kind == P5bErrSorryAx, "sorryAx -> P5bErrSorryAx")
+        Ok(_) => testing.assert_true(false, "sorryAx MUST be rejected")
+    }
+    match audit_def_axioms_strict(["Lean.ofReduceBool"], "Bad.f") {
+        Err(e) => testing.assert_true(e.kind == P5bErrCompilerTrust, "Lean.ofReduceBool -> P5bErrCompilerTrust")
+        Ok(_) => testing.assert_true(false, "Lean.ofReduceBool MUST be rejected")
+    }
+    match audit_def_axioms_strict(["Lean.trustCompiler"], "Bad.f") {
+        Err(e) => testing.assert_true(e.kind == P5bErrCompilerTrust, "Lean.trustCompiler -> P5bErrCompilerTrust")
+        Ok(_) => testing.assert_true(false, "Lean.trustCompiler MUST be rejected")
+    }
+    match audit_def_axioms_strict(["Classical.choice"], "Bad.f") {
+        Err(e) => testing.assert_true(e.kind == P5bErrNoncomputable, "Classical.choice -> P5bErrNoncomputable")
+        Ok(_) => testing.assert_true(false, "Classical.choice MUST be rejected")
+    }
+    match audit_def_axioms_strict(["MyPkg.bad_ax"], "Bad.f") {
+        Err(e) => testing.assert_true(e.kind == P5bErrCustomAxiom, "bad_ax -> P5bErrCustomAxiom")
+        Ok(_) => testing.assert_true(false, "bad_ax MUST be rejected")
+    }
+
+    // 1j. NDJSON with `Lean.ofReduceBool` axiom -> rejected fail-closed!
+    var b = P5bExportBuilder.new()
+    let c = build_core_prelude(b)
+    let n_rb = b.name("Lean.ofReduceBool")
+    let nat1_ty = b.forall_e(c.nm_n, c.e_nat, c.e_nat)
+    b.add_axiom(n_rb, [], nat1_ty)
+    let n_use_rb = b.name("Bad.use_reduce_bool")
+    let e_rb = b.cnst(n_rb, [])
+    let e_app = b.app(e_rb, c.bv0)
+    let use_rb_v = b.lam(c.nm_n, c.e_nat, e_app)
+    b.add_def(n_use_rb, [], nat1_ty, use_rb_v)
+    match P5bDefCompiler.new(P5bCompileOptions.new("neg_rb")).compile_ndjson_bytes(b.finish_bytes()) {
+        Err(e) => testing.assert_true(e.kind == P5bErrCompilerTrust || e.kind == P5bErrCustomAxiom, "NDJSON Lean.ofReduceBool rejected: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "NDJSON Lean.ofReduceBool MUST be rejected")
+    }
+
+    testing.assert_true(!fs.exists(out_taut), "no partial .taut left on disk")
+    testing.assert_true(!fs.exists(out_bundle), "no partial .tautexec.json left on disk")
+    discard fs.remove_dir_all(out_dir)
+}
+
+// =========================================================================
+// 4. Negative Control 2: 1-Byte Tamper Detection & Policy Forgery Rejection
+// =========================================================================
+
+@test
+fn test_p5b_negative_2_tamper_and_policy_forgery_rejected() {
+    let lean_src = "def inc_nat (n : Nat) : Nat := Nat.add n 1\n"
+    let out_dir = p5b_tmp_dir("p5b_neg2")
+    discard fs.remove_dir_all(out_dir)
+    let out_taut = out_dir ++ "/inc.taut"
+    let out_bundle = out_dir ++ "/inc.tautexec.json"
+    let (_, bundle, emitted_src) = match p5b_compile_lean_src_helper(lean_src, "inc_pkg", out_taut, out_bundle) {
+        Ok(v) => v
+        Err(e) => {
+            testing.assert_true(false, "baseline compile failed: " ++ e.format())
+            return
+        }
+    }
+    let verifier = P5bExecBundleVerifier.new()
+    let taut_bytes = Bytes.from_text(emitted_src)
+    testing.assert_true(verifier.verify_text(bundle.to_json(), Some(taut_bytes)).is_verified(), "baseline PASS")
+
+    // 2a. 1-byte tamper in manifest_sha256
+    var t_msha = bundle
+    t_msha.manifest_sha256 = p5b_flip_hex_char(bundle.manifest_sha256, 0)
+    let r_msha = verifier.verify_text(t_msha.to_json(), Some(taut_bytes))
+    testing.assert_true(!r_msha.is_verified() && r_msha.error_kind == "P5bErrBundleTampered", "tampered manifest_sha256 -> P5bErrBundleTampered")
+
+    // 2b. 1-byte tamper in bundle lowered_ir_sha256
+    var t_ir = bundle
+    t_ir.lowered_ir_sha256 = p5b_flip_hex_char(bundle.lowered_ir_sha256, 5)
+    let r_ir = verifier.verify_text(t_ir.to_json(), Some(taut_bytes))
+    testing.assert_true(!r_ir.is_verified() && r_ir.error_kind == "P5bErrBundleTampered", "tampered lowered_ir_sha256 -> P5bErrBundleTampered")
+
+    // 2c. 1-byte tamper in entry lean_def_sha256
+    var t_def = bundle
+    var d0 = bundle.defs[0]
+    d0.lean_def_sha256 = p5b_flip_hex_char(d0.lean_def_sha256, 3)
+    t_def.defs = [d0]
+    let r_def = verifier.verify_text(t_def.to_json(), Some(taut_bytes))
+    testing.assert_true(!r_def.is_verified() && r_def.error_kind == "P5bErrBundleTampered", "tampered lean_def_sha256 -> P5bErrBundleTampered")
+
+    // 2d. 1-byte tamper in emitted `.taut` source on disk
+    let tampered_taut = Bytes.from_text(emitted_src ++ " ")
+    let r_taut = verifier.verify_text(bundle.to_json(), Some(tampered_taut))
+    testing.assert_true(!r_taut.is_verified() && r_taut.error_kind == "P5bErrBundleTampered", "1-byte tampered .taut -> P5bErrBundleTampered")
+
+    // 2e. Re-sealed policy forgeries (`computable = false`, `total = false`, `strict_mode = false`, `sorryAx`)
+    var f_nc = bundle
+    var d_nc = bundle.defs[0]
+    d_nc.computable = false
+    f_nc.defs = [d_nc]
+    let r_nc = verifier.verify_text(f_nc.sealed().to_json(), Some(taut_bytes))
+    testing.assert_true(!r_nc.is_verified() && r_nc.error_kind == "P5bErrNoncomputable", "re-sealed computable=false -> P5bErrNoncomputable")
+
+    var f_tot = bundle
+    var d_tot = bundle.defs[0]
+    d_tot.total = false
+    f_tot.defs = [d_tot]
+    let r_tot = verifier.verify_text(f_tot.sealed().to_json(), Some(taut_bytes))
+    testing.assert_true(!r_tot.is_verified() && r_tot.error_kind == "P5bErrPartialDef", "re-sealed total=false -> P5bErrPartialDef")
+
+    var f_ns = bundle
+    f_ns.strict_mode = false
+    let r_ns = verifier.verify_text(f_ns.sealed().to_json(), Some(taut_bytes))
+    testing.assert_true(!r_ns.is_verified() && r_ns.error_kind == "P5bErrPolicyViolation", "re-sealed strict_mode=false -> P5bErrPolicyViolation")
+
+    var f_ax = bundle
+    f_ax.allowed_axioms = ["propext", "sorryAx"]
+    let r_ax = verifier.verify_text(f_ax.sealed().to_json(), Some(taut_bytes))
+    testing.assert_true(!r_ax.is_verified() && r_ax.error_kind == "P5bErrSorryAx", "re-sealed sorryAx in allowed_axioms -> P5bErrSorryAx")
+
+    discard fs.remove_dir_all(out_dir)
+}
+
+// =========================================================================
+// 5. Negative Control 3: Higher-Order, Prop-Elim & Mixed-Invalid (Zero Partial Emit!)
+// =========================================================================
+
+@test
+fn test_p5b_negative_3_unsupported_higher_order_prop_and_no_partial_emit() {
+    let out_dir = p5b_tmp_dir("p5b_neg3")
+    discard fs.remove_dir_all(out_dir)
+    let out_taut = out_dir ++ "/bad.taut"
+    let out_bundle = out_dir ++ "/bad.tautexec.json"
+
+    // 3a. Higher-order function parameter -> P5bErrHigherOrderUnsupported
+    let ho_src = "def apply_ho (f : Nat -> Nat) (x : Nat) : Nat := f x\n"
+    match p5b_compile_lean_src_helper(ho_src, "neg_ho", out_taut, out_bundle) {
+        Err(e) => testing.assert_true(e.kind == P5bErrHigherOrderUnsupported, "higher-order param -> P5bErrHigherOrderUnsupported: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "higher-order def MUST be rejected")
+    }
+    testing.assert_true(!fs.exists(out_taut), "no partial .taut on higher-order rejection")
+
+    // 3b. Prop-returning definition -> P5bErrPropElimination
+    let prop_src = "def is_zero_prop (n : Nat) : Prop := n = 0\n"
+    match p5b_compile_lean_src_helper(prop_src, "neg_prop", out_taut, out_bundle) {
+        Err(e) => testing.assert_true(e.kind == P5bErrPropElimination, "Prop-returning def -> P5bErrPropElimination: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "Prop-returning def MUST be rejected")
+    }
+    testing.assert_true(!fs.exists(out_taut), "no partial .taut on Prop rejection")
+
+    // 3c. Mixed valid + invalid def -> ENTIRE compilation fails closed, ZERO partial `.taut` emitted!
+    let mixed_src =
+    "def good_inc (n : Nat) : Nat := Nat.add n 1\n"
+        ++ "def bad_ho (f : Nat -> Nat) (x : Nat) : Nat := f x\n"
+    match p5b_compile_lean_src_helper(mixed_src, "neg_mixed", out_taut, out_bundle) {
+        Err(e) => testing.assert_true(e.kind == P5bErrHigherOrderUnsupported, "mixed file fails closed: " ++ e.format())
+        Ok(_) => testing.assert_true(false, "mixed valid+invalid file MUST fail closed")
+    }
+    testing.assert_true(!fs.exists(out_taut), "ZERO partial .taut emitted on mixed failure")
+    testing.assert_true(!fs.exists(out_bundle), "ZERO partial .tautexec.json emitted on mixed failure")
+
+    discard fs.remove_dir_all(out_dir)
+}

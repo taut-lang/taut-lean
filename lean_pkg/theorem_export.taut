@@ -1,0 +1,963 @@
+// lean_pkg/theorem_export.taut
+// P5a Offline Lean 4 Theorem Exporter (`taut-lean export-theorems`):
+//   - Verifies Lean 4 exports (NDJSON via `KernelState.check_bundle_parallel` or pre-verified
+//     `.lean` `KernelState`) under strict fail-closed soundness & axiom auditing.
+//   - Rejects ANY theorem depending on `sorryAx`, `Lean.trustCompiler`, `Lean.ofReduceBool`,
+//     custom `axiom`, or failing independent kernel verification (ONLY `[propext, Classical.choice,
+//     Quot.sound]` permitted!).
+//   - Translates verified Lean 4 theorem signatures (universal quantifiers over `Nat`/`Int`/`Bool`,
+//     arithmetic equalities/inequalities, propositional implications `==>` & conjunctions `&&`)
+//     into canonical Taut `D-85 v2` stubs (`@verify.lean_import("<mod>#<thm>", sha256 = "<hex>")
+//     pub proof fn ...`) and deterministic SHA-256-sealed `.tautlean.json` / `.tautlean.ndjson`.
+
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, DeclEntry, DK_THM,
+    TAG_BVAR, TAG_SORT, TAG_CONST, TAG_FORALL, TAG_NAT_VAL,
+}
+
+// =========================================================================
+// 1. Export Options & Result Types
+// =========================================================================
+
+pub record ExportTheoremsOptions {
+    pub bundle_name    Text
+    pub module_name    Text
+    pub out_path       Text
+    pub stubs_out_path Text
+    pub roots          List[Text]
+    pub threads        Int
+    pub ndjson_out     Bool
+}
+
+impl ExportTheoremsOptions {
+    pub pure fn new(bundle_name Text) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name,
+            module_name = "",
+            out_path = "",
+            stubs_out_path = "",
+            roots = [],
+            threads = 1,
+            ndjson_out = false,
+        }
+    }
+
+    pub pure fn with_module_name(self, module_name Text) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name = self.bundle_name,
+            module_name,
+            out_path = self.out_path,
+            stubs_out_path = self.stubs_out_path,
+            roots = self.roots,
+            threads = self.threads,
+            ndjson_out = self.ndjson_out,
+        }
+    }
+
+    pub pure fn with_out_path(self, out_path Text) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            out_path,
+            stubs_out_path = self.stubs_out_path,
+            roots = self.roots,
+            threads = self.threads,
+            ndjson_out = self.ndjson_out,
+        }
+    }
+
+    pub pure fn with_stubs_out_path(self, stubs_out_path Text) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            out_path = self.out_path,
+            stubs_out_path,
+            roots = self.roots,
+            threads = self.threads,
+            ndjson_out = self.ndjson_out,
+        }
+    }
+
+    pub pure fn with_roots(self, roots List[Text]) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            out_path = self.out_path,
+            stubs_out_path = self.stubs_out_path,
+            roots,
+            threads = self.threads,
+            ndjson_out = self.ndjson_out,
+        }
+    }
+
+    pub pure fn with_threads(self, threads Int) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            out_path = self.out_path,
+            stubs_out_path = self.stubs_out_path,
+            roots = self.roots,
+            threads,
+            ndjson_out = self.ndjson_out,
+        }
+    }
+
+    pub pure fn with_ndjson_out(self, ndjson_out Bool) ExportTheoremsOptions {
+        ExportTheoremsOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            out_path = self.out_path,
+            stubs_out_path = self.stubs_out_path,
+            roots = self.roots,
+            threads = self.threads,
+            ndjson_out,
+        }
+    }
+
+    pub pure fn validate(self) Result[Bool, PkgError]
+        ensures match result {
+        Ok(_) => self.bundle_name.len() >= 1 && self.threads >= 1 && self.threads <= 64
+        Err(_) => true
+    }
+    {
+        if self.bundle_name.len() == 0 {
+            return Err(PkgError.new(PkgInvalidName, "empty bundle_name for export-theorems"))
+        }
+        discard validate_pkg_name(self.bundle_name)?
+        discard validate_module_prefix(self.module_name)?
+        if self.threads < 1 || self.threads > 64 {
+            return Err(PkgError.new(PkgBadSchema, "threads must be between 1 and 64"))
+        }
+        var i = 0
+        while i < self.roots.len()
+            invariant i >= 0 && i <= self.roots.len()
+        {
+            discard validate_lean_name(self.roots[i])?
+            i = i + 1
+        }
+        Ok(true)
+    }
+}
+
+pub record ExportTheoremsResult {
+    pub bundle            TheoremExportBundle
+    pub stubs_text        Text
+    pub out_path          Text
+    pub stubs_out_path    Text
+    pub ndjson_out        Bool
+    pub transitive_axioms List[Text]
+}
+
+impl ExportTheoremsResult {
+    pub pure fn bundle_text(self) Text {
+        if self.ndjson_out { self.bundle.to_ndjson() } else { self.bundle.to_json() }
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{")
+        tb.push("\"status\": \"EXPORTED\"")
+        tb.push(", \"bundle_name\": ")
+        tb.push(pkg_json_escape(self.bundle.bundle_name))
+        tb.push(", \"source_kind\": ")
+        tb.push(pkg_json_escape(self.bundle.source_kind))
+        tb.push(", \"strict_mode\": ")
+        tb.push(if self.bundle.strict_mode { "true" } else { "false" })
+        tb.push(", \"verified_decl_count\": ")
+        tb.push_int(self.bundle.verified_decl_count)
+        tb.push(", \"theorem_count\": ")
+        tb.push_int(self.bundle.theorems.len())
+        tb.push(", \"source_sha256\": ")
+        tb.push(pkg_json_escape(self.bundle.source_sha256))
+        tb.push(", \"stubs_sha256\": ")
+        tb.push(pkg_json_escape(self.bundle.stubs_sha256))
+        tb.push(", \"manifest_sha256\": ")
+        tb.push(pkg_json_escape(self.bundle.manifest_sha256))
+        tb.push(", \"transitive_axioms\": ")
+        tb.push(pkg_json_str_list(self.transitive_axioms))
+        tb.push(", \"out_path\": ")
+        tb.push(pkg_json_escape(self.out_path))
+        tb.push(", \"stubs_out_path\": ")
+        tb.push(pkg_json_escape(self.stubs_out_path))
+        tb.push("}")
+        tb.finish()
+    }
+
+    pub pure fn format_summary(self) Text {
+        "EXPORTED " ++ self.bundle.bundle_name
+            ++ " [source=" ++ self.bundle.source_kind ++ ", mode=strict] "
+            ++ "decls=" ++ text.from_int(self.bundle.verified_decl_count)
+            ++ " theorems=" ++ text.from_int(self.bundle.theorems.len())
+            ++ " axioms=" ++ pkg_json_str_list(self.transitive_axioms)
+            ++ " manifest_sha256=" ++ self.bundle.manifest_sha256
+    }
+}
+
+// =========================================================================
+// 2. Canonical D-85 v2 Arithmetic & Propositional Signature Translator
+// =========================================================================
+
+pure fn is_nat_type_expr(ks KernelState, e ExprId) Bool {
+    if ks.exprs.tag_code(e) != TAG_CONST { return false }
+    ks.names.format(NameId.from(ks.exprs.field_a(e))) == "Nat"
+}
+
+pure fn translate_d85_fo_term_rec(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) FoTermRes
+    ensures result.ok >= 0 && result.ok <= 1
+{
+    if depth > 64 {
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_BVAR {
+        match lookup_bvar_slot(binders, ks.exprs.field_a(e)) {
+            Some(sl) => {
+                if sl.kind == SlotNatVal || sl.kind == SlotIntVal {
+                    return FoTermRes { ok = 1, text = sl.taut_name, kind = 1 }
+                }
+                if sl.kind == SlotBoolVal {
+                    return FoTermRes { ok = 1, text = sl.taut_name, kind = 2 }
+                }
+                if sl.kind == SlotListVal {
+                    return FoTermRes { ok = 1, text = sl.taut_name, kind = 3 }
+                }
+                return FoTermRes { ok = 0, text = "", kind = 0 }
+            }
+            None => return FoTermRes { ok = 0, text = "", kind = 0 }
+        }
+    }
+    if tag == TAG_NAT_VAL {
+        let dec = ks.exprs.nat_val(e).to_decimal()
+        if dec.len() <= 18 {
+            return FoTermRes { ok = 1, text = dec, kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    let (head, args) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) != TAG_CONST {
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+    if nm == "Nat.zero" && args.len() == 0 {
+        return FoTermRes { ok = 1, text = "0", kind = 1 }
+    }
+    if nm == "OfNat.ofNat" && args.len() == 3 && is_concrete_smt_eq_type(ks, args[0]) {
+        let nr = translate_d85_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if nr.ok == 1 {
+            return FoTermRes { ok = 1, text = nr.text, kind = nr.kind }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Nat.succ" && args.len() == 1 {
+        let xr = translate_d85_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if xr.ok == 1 && xr.kind == 1 {
+            return FoTermRes { ok = 1, text = "(" ++ xr.text ++ " + 1)", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm.match("Nat.add" | "Int.add") && args.len() == 2)
+        || (nm == "Add.add" && args.len() == 4 && is_concrete_smt_eq_type(ks, args[0]))
+        || (nm == "HAdd.hAdd" && args.len() == 6 && is_concrete_smt_eq_type(ks, args[0]))
+    {
+        if args.len() >= 2 {
+            let a_idx = args.len() - 2
+            let b_idx = args.len() - 1
+            let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+            let br = translate_d85_fo_term_rec(ks, args[b_idx], binders, wrapping { depth + 1 })
+            if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+                return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " + " ++ br.text ++ ")", kind = 1 }
+            }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm.match("Nat.mul" | "Int.mul") && args.len() == 2)
+        || (nm == "Mul.mul" && args.len() == 4 && is_concrete_smt_eq_type(ks, args[0]))
+        || (nm == "HMul.hMul" && args.len() == 6 && is_concrete_smt_eq_type(ks, args[0]))
+    {
+        if args.len() >= 2 {
+            let a_idx = args.len() - 2
+            let b_idx = args.len() - 1
+            let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+            let br = translate_d85_fo_term_rec(ks, args[b_idx], binders, wrapping { depth + 1 })
+            if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+                return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " * " ++ br.text ++ ")", kind = 1 }
+            }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm == "Nat.sub" && args.len() == 2)
+        || (nm == "Sub.sub" && args.len() == 4 && is_nat_type_expr(ks, args[0]))
+        || (nm == "HSub.hSub" && args.len() == 6 && is_nat_type_expr(ks, args[0]))
+    {
+        if args.len() >= 2 {
+            let a_idx = args.len() - 2
+            let b_idx = args.len() - 1
+            let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+            let br = translate_d85_fo_term_rec(ks, args[b_idx], binders, wrapping { depth + 1 })
+            if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+                return FoTermRes {
+                    ok = 1,
+                    text = "(if " ++ ar.text ++ " >= " ++ br.text ++ " { " ++ ar.text ++ " - " ++ br.text ++ " } else { 0 })",
+                    kind = 1,
+                }
+            }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm == "Int.sub" && args.len() == 2)
+        || (nm == "Sub.sub" && args.len() == 4 && !is_nat_type_expr(ks, args[0]) && is_concrete_smt_eq_type(ks, args[0]))
+        || (nm == "HSub.hSub" && args.len() == 6 && !is_nat_type_expr(ks, args[0]) && is_concrete_smt_eq_type(ks, args[0]))
+    {
+        if args.len() >= 2 {
+            let a_idx = args.len() - 2
+            let b_idx = args.len() - 1
+            let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+            let br = translate_d85_fo_term_rec(ks, args[b_idx], binders, wrapping { depth + 1 })
+            if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+                return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " - " ++ br.text ++ ")", kind = 1 }
+            }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if (nm == "Int.neg" && args.len() == 1)
+        || (nm == "Neg.neg" && args.len() == 3 && is_concrete_smt_eq_type(ks, args[0]))
+    {
+        if args.len() >= 1 {
+            let a_idx = args.len() - 1
+            let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+            if ar.ok == 1 && ar.kind == 1 {
+                return FoTermRes { ok = 1, text = "(-" ++ ar.text ++ ")", kind = 1 }
+            }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Int.ofNat" && args.len() == 1 {
+        let ar = translate_d85_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && ar.kind == 1 {
+            return FoTermRes { ok = 1, text = ar.text, kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Int.negSucc" && args.len() == 1 {
+        let ar = translate_d85_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && ar.kind == 1 {
+            return FoTermRes { ok = 1, text = "(-(" ++ ar.text ++ " + 1))", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Bool.true" && args.len() == 0 {
+        return FoTermRes { ok = 1, text = "true", kind = 2 }
+    }
+    if nm == "Bool.false" && args.len() == 0 {
+        return FoTermRes { ok = 1, text = "false", kind = 2 }
+    }
+    if nm == "Bool.and" && args.len() == 2 {
+        let ar = translate_d85_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 2 && br.kind == 2 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " && " ++ br.text ++ ")", kind = 2 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Bool.or" && args.len() == 2 {
+        let ar = translate_d85_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 2 && br.kind == 2 {
+            return FoTermRes { ok = 1, text = "(" ++ ar.text ++ " || " ++ br.text ++ ")", kind = 2 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "Bool.not" && args.len() == 1 {
+        let ar = translate_d85_fo_term_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && ar.kind == 2 {
+            return FoTermRes { ok = 1, text = "!(" ++ ar.text ++ ")", kind = 2 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    if nm == "List.length" && args.len() == 2 {
+        let xr = translate_d85_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if xr.ok == 1 && xr.kind == 3 {
+            return FoTermRes { ok = 1, text = xr.text ++ ".len()", kind = 1 }
+        }
+        return FoTermRes { ok = 0, text = "", kind = 0 }
+    }
+    FoTermRes { ok = 0, text = "", kind = 0 }
+}
+
+pure fn translate_d85_fo_prop_rec(ks KernelState, e ExprId, binders List[BinderSlot], depth Int) FoPropRes
+    ensures result.ok >= 0 && result.ok <= 1
+{
+    if depth > 64 {
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if ks.exprs.tag_code(e) == TAG_FORALL {
+        let dom = ExprId.from(ks.exprs.field_a(e))
+        let body = ExprId.from(ks.exprs.field_b(e))
+        if !uses_bvar_at(ks, body, 0, 0) {
+            let pr = translate_d85_fo_prop_rec(ks, dom, binders, wrapping { depth + 1 })
+            if pr.ok == 1 {
+                var next_b = binders
+                next_b.push(BinderSlot { kind = SlotPropHyp, taut_name = "_", taut_ty = "Bool" })
+                let qr = translate_d85_fo_prop_rec(ks, body, next_b, wrapping { depth + 1 })
+                if qr.ok == 1 {
+                    return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " ==> " ++ qr.text ++ ")" }
+                }
+            }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    let (head, args) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) != TAG_CONST {
+        return FoPropRes { ok = 0, text = "" }
+    }
+    let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+    let argc = args.len()
+    if nm == "True" && argc == 0 {
+        return FoPropRes { ok = 1, text = "true" }
+    }
+    if nm == "False" && argc == 0 {
+        return FoPropRes { ok = 1, text = "false" }
+    }
+    if nm == "Eq" && argc == 3 {
+        if !is_concrete_smt_eq_type(ks, args[0]) {
+            return FoPropRes { ok = 0, text = "" }
+        }
+        let ar = translate_d85_fo_term_rec(ks, args[1], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[2], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == br.kind && (ar.kind == 1 || ar.kind == 2) {
+            return FoPropRes { ok = 1, text = ar.text ++ " == " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "And" && argc == 2 {
+        let pr = translate_d85_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let qr = translate_d85_fo_prop_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if pr.ok == 1 && qr.ok == 1 {
+            return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " && " ++ qr.text ++ ")" }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Or" && argc == 2 {
+        let pr = translate_d85_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let qr = translate_d85_fo_prop_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if pr.ok == 1 && qr.ok == 1 {
+            return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " || " ++ qr.text ++ ")" }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Not" && argc == 1 {
+        let pr = translate_d85_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        if pr.ok == 1 {
+            return FoPropRes { ok = 1, text = "!(" ++ pr.text ++ ")" }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "Iff" && argc == 2 {
+        let pr = translate_d85_fo_prop_rec(ks, args[0], binders, wrapping { depth + 1 })
+        let qr = translate_d85_fo_prop_rec(ks, args[1], binders, wrapping { depth + 1 })
+        if pr.ok == 1 && qr.ok == 1 {
+            return FoPropRes { ok = 1, text = "(" ++ pr.text ++ " == " ++ qr.text ++ ")" }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if (nm.match("Nat.le" | "Int.le") && argc == 2)
+        || (nm == "LE.le" && argc == 4 && is_concrete_smt_eq_type(ks, args[0]))
+    {
+        let a_idx = argc - 2
+        let b_idx = argc - 1
+        let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[b_idx], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " <= " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if (nm.match("Nat.lt" | "Int.lt") && argc == 2)
+        || (nm == "LT.lt" && argc == 4 && is_concrete_smt_eq_type(ks, args[0]))
+    {
+        let a_idx = argc - 2
+        let b_idx = argc - 1
+        let ar = translate_d85_fo_term_rec(ks, args[a_idx], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[b_idx], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " < " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "GE.ge" && argc == 4 && is_concrete_smt_eq_type(ks, args[0]) {
+        let ar = translate_d85_fo_term_rec(ks, args[2], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[3], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " >= " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    if nm == "GT.gt" && argc == 4 && is_concrete_smt_eq_type(ks, args[0]) {
+        let ar = translate_d85_fo_term_rec(ks, args[2], binders, wrapping { depth + 1 })
+        let br = translate_d85_fo_term_rec(ks, args[3], binders, wrapping { depth + 1 })
+        if ar.ok == 1 && br.ok == 1 && ar.kind == 1 && br.kind == 1 {
+            return FoPropRes { ok = 1, text = ar.text ++ " > " ++ br.text }
+        }
+        return FoPropRes { ok = 0, text = "" }
+    }
+    FoPropRes { ok = 0, text = "" }
+}
+
+pure fn translate_d85_fo_prop(ks KernelState, e ExprId, binders List[BinderSlot]) Option[Text] {
+    let r = translate_d85_fo_prop_rec(ks, e, binders, 0)
+    if r.ok == 1 { Some(r.text) } else { None }
+}
+
+pure fn is_d85_prop_expr(ks KernelState, e ExprId, binders List[BinderSlot]) Bool {
+    if is_prop_expr(ks, e, binders, 0) {
+        return true
+    }
+    let (head, _) = unfold_app_spine(ks, e)
+    if ks.exprs.tag_code(head) == TAG_CONST {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(head)))
+        if nm.match("Int.le" | "Int.lt" | "GE.ge" | "GT.gt") {
+            return true
+        }
+    }
+    false
+}
+
+/// Translates a verified Lean 4 `DK_THM` into a sealed `TheoremExportEntry` carrying a canonical
+/// Taut `D-85 v2` stub (`@verify.lean_import("<mod>#<thm>", sha256 = "<hex>")\npub proof fn ...`).
+pure fn translate_d85_theorem_entry(
+    ks KernelState,
+    decl DeclEntry,
+    lean_name Text,
+    module_name Text,
+    taut_name Text,
+    axioms List[Text],
+) TheoremExportEntry {
+    let type_sexp = decl_type_to_sexp(ks, decl)
+    let empty_inds List[UserIndMapEntry] = []
+    var binders List[BinderSlot] = []
+    var tparams List[Text] = []
+    var val_param_names List[Text] = []
+    var val_param_tys List[Text] = []
+    var req_clauses List[Text] = []
+    var used_tp List[Text] = []
+    var used_vp List[Text] = []
+    var has_opaque = false
+    var has_prop_val_param = false
+    var cur = decl.ty
+    var bidx = 0
+
+    while ks.exprs.tag_code(cur) == TAG_FORALL && bidx < 64
+        invariant bidx >= 0 && bidx <= 64 && val_param_tys.len() == val_param_names.len()
+    {
+        let dom = ExprId.from(ks.exprs.field_a(cur))
+        let body = ExprId.from(ks.exprs.field_b(cur))
+        let raw_bnm = ks.names.format(NameId.from(ks.exprs.field_c(cur)))
+        let dom_tag = ks.exprs.tag_code(dom)
+
+        if dom_tag == TAG_SORT {
+            let lvl = LevelId.from(ks.exprs.field_a(dom))
+            let is_prop_sort = ks.levels.is_zero(lvl)
+            let fb = if is_prop_sort { "P" ++ text.from_int(bidx) } else { "T" ++ text.from_int(bidx) }
+            let tp = alloc_unique_name(sanitize_type_ident(raw_bnm, fb), used_tp)
+            tparams.push(tp)
+            let sk = if is_prop_sort { SlotPropParam } else { SlotTypeParam }
+            binders.push(BinderSlot { kind = sk, taut_name = tp, taut_ty = tp })
+        } else if is_d85_prop_expr(ks, dom, binders) {
+            let body_uses = uses_bvar_at(ks, body, 0, 0)
+            let fo_opt = if !body_uses { translate_d85_fo_prop(ks, dom, binders) } else { None }
+            match fo_opt {
+                Some(pred) => {
+                    req_clauses.push(pred)
+                    binders.push(BinderSlot { kind = SlotPropHyp, taut_name = "_", taut_ty = "Bool" })
+                }
+                None => {
+                    let (pty, _, pop) = translate_prop_witness(ks, dom, binders, empty_inds, module_name, 0)
+                    if pop { has_opaque = true }
+                    let pn = alloc_unique_name(sanitize_param_ident(raw_bnm, "h" ++ text.from_int(bidx)), used_vp)
+                    val_param_names.push(pn)
+                    val_param_tys.push(pty)
+                    has_prop_val_param = true
+                    binders.push(BinderSlot { kind = SlotPropHyp, taut_name = pn, taut_ty = pty })
+                }
+            }
+        } else {
+            let (dty, dk, dop) = translate_data_type(ks, dom, binders, empty_inds, module_name, 0)
+            if dop { has_opaque = true }
+            let pn = alloc_unique_name(sanitize_param_ident(raw_bnm, "x" ++ text.from_int(bidx)), used_vp)
+            val_param_names.push(pn)
+            val_param_tys.push(dty)
+            if dk == SlotNatVal {
+                req_clauses.push(pn ++ " >= 0")
+            }
+            binders.push(BinderSlot { kind = dk, taut_name = pn, taut_ty = dty })
+        }
+        cur = body
+        bidx = bidx + 1
+    }
+
+    let fo_concl = if !has_opaque && !has_prop_val_param {
+        translate_d85_fo_prop(ks, cur, binders)
+    } else {
+        None
+    }
+
+    let tp_str = if tparams.len() == 0 {
+        ""
+    } else {
+        let tpb = text.TextBuilder.new()
+        tpb.push("[")
+        var ti = 0
+        while ti < tparams.len()
+            invariant ti >= 0 && ti <= tparams.len()
+        {
+            if ti > 0 { tpb.push(", ") }
+            tpb.push(tparams[ti])
+            ti = ti + 1
+        }
+        tpb.push("]")
+        tpb.finish()
+    }
+
+    let ps_tb = text.TextBuilder.new()
+    ps_tb.push("(")
+    var pi = 0
+    while pi < val_param_names.len() && pi < val_param_tys.len()
+        invariant pi >= 0 && pi <= val_param_names.len() && pi <= val_param_tys.len()
+    {
+        if pi > 0 { ps_tb.push(", ") }
+        ps_tb.push(val_param_names[pi])
+        ps_tb.push(" ")
+        ps_tb.push(val_param_tys[pi])
+        pi = pi + 1
+    }
+    ps_tb.push(")")
+    let params_str = ps_tb.finish()
+
+    let taut_sig = match fo_concl {
+        Some(concl_expr) => {
+            let stb = text.TextBuilder.new()
+            stb.push("pub proof fn ")
+            stb.push(taut_name)
+            stb.push(tp_str)
+            stb.push(params_str)
+            var ri = 0
+            while ri < req_clauses.len()
+                invariant ri >= 0 && ri <= req_clauses.len()
+            {
+                stb.push("\n    requires ")
+                stb.push(req_clauses[ri])
+                ri = ri + 1
+            }
+            stb.push("\n    ensures ")
+            stb.push(concl_expr)
+            stb.finish()
+        }
+        None => {
+            let (ret_ty, ctor_hd, rop) = translate_prop_witness(ks, cur, binders, empty_inds, module_name, 0)
+            let final_ret = if ctor_hd.len() > 0 { ret_ty } else { "LeanProp" }
+            let any_op = has_opaque || rop || ctor_hd.len() == 0
+            let stb = text.TextBuilder.new()
+            stb.push("pub proof fn ")
+            stb.push(taut_name)
+            stb.push(tp_str)
+            stb.push(params_str)
+            stb.push(" ")
+            stb.push(final_ret)
+            var ri = 0
+            while ri < req_clauses.len()
+                invariant ri >= 0 && ri <= req_clauses.len()
+            {
+                stb.push("\n    requires ")
+                stb.push(req_clauses[ri])
+                ri = ri + 1
+            }
+            if any_op {
+                stb.push(" /* opaque */")
+            }
+            stb.finish()
+        }
+    }
+
+    TheoremExportEntry {
+        lean_name,
+        module_name,
+        taut_name,
+        type_sexp,
+        taut_sig,
+        taut_stub = "",
+        axioms,
+        kernel_verified = true,
+        entry_sha256 = "",
+    }.sealed()
+}
+
+// =========================================================================
+// 3. `TheoremExporter`: Kernel-Verified Theorem Export Pipeline
+// =========================================================================
+
+pub record TheoremExporter {
+    pub opts ExportTheoremsOptions
+}
+
+impl TheoremExporter {
+    pub pure fn new(opts ExportTheoremsOptions) TheoremExporter {
+        TheoremExporter { opts }
+    }
+
+    /// Exports kernel-verified theorems directly from an already-verified `KernelState`
+    /// (shared single source of truth for BOTH `.ndjson` exports AND `.lean` native modules!).
+    pub pure fn export_verified_kernel_state(
+        self,
+        inout ks KernelState,
+        target_thms List[Text],
+        source_kind Text,
+        source_sha256 Text,
+        verified_decl_count Int,
+    ) Result[ExportTheoremsResult, PkgError]
+        ensures match result {
+        Ok(_) => verified_decl_count > 0 && source_sha256.len() == 64
+        Err(_) => true
+    }
+    {
+        if verified_decl_count <= 0 || source_sha256.len() != 64 {
+            return Err(PkgError.new(PkgBadSchema, "verified_decl_count must be > 0 and source_sha256 must be 64 hex chars"))
+        }
+        discard self.opts.validate()?
+        discard validate_source_kind(source_kind)?
+        discard validate_sha256_hex(source_sha256, "source_sha256")?
+        if ks.has_err {
+            return Err(PkgError.new(PkgKernelRejected, "refusing to export from failed KernelState"))
+        }
+
+        // Resolve requested theorem list (or all DK_THM in ks.env if none specified).
+        let raw_roots = if self.opts.roots.len() > 0 { self.opts.roots } else { target_thms }
+        var root_names List[Text] = []
+        if raw_roots.len() > 0 {
+            var ri = 0
+            while ri < raw_roots.len()
+                invariant ri >= 0 && ri <= raw_roots.len()
+            {
+                let rnm = raw_roots[ri]
+                if list_contains_text(root_names, rnm) {
+                    return Err(PkgError.new(
+                            PkgDuplicateSymbol,
+                            "duplicate root theorem requested: `" ++ rnm ++ "`",
+                    ))
+                }
+                root_names.push(rnm)
+                ri = ri + 1
+            }
+        } else {
+            var di = 0
+            while di < ks.env.decls.len() && di < ks.env.decl_kinds.len()
+                invariant di >= 0 && di <= ks.env.decls.len() && di <= ks.env.decl_kinds.len()
+            {
+                if ks.env.decl_kinds[di] == DK_THM {
+                    let d = ks.env.get_decl(di)
+                    root_names.push(ks.names.format(d.name))
+                }
+                di = di + 1
+            }
+        }
+        if root_names.len() == 0 {
+            return Err(PkgError.new(PkgEmptyExport, "zero verified theorems found to export"))
+        }
+
+        // Canonical lexicographic order ensures bit-exact determinism across runs & parallel workers!
+        let sorted_roots = sort_dedup_pkg_texts(root_names)
+        if sorted_roots.len() != root_names.len() {
+            return Err(PkgError.new(PkgDuplicateSymbol, "duplicate theorem symbol detected in export roots"))
+        }
+
+        // Verify every requested root exists as a kernel-checked `DK_THM` in `ks.env`.
+        var decl_indices List[Int] = []
+        var si = 0
+        while si < sorted_roots.len()
+            invariant si >= 0 && si <= sorted_roots.len() && decl_indices.len() == si
+        {
+            let rnm = sorted_roots[si]
+            discard validate_lean_name(rnm)?
+            let nid = ks.names.intern_dotted(rnm)
+            let didx = ks.env.lookup_idx(nid)
+            if didx < 0 || didx >= ks.env.decl_kinds.len() {
+                return Err(PkgError.new(PkgKernelRejected, "theorem `" ++ rnm ++ "` not found in verified kernel env"))
+            }
+            if ks.env.decl_kinds[didx] != DK_THM {
+                return Err(PkgError.new(PkgKernelRejected, "declaration `" ++ rnm ++ "` is not a kernel-verified theorem"))
+            }
+            decl_indices.push(didx)
+            si = si + 1
+        }
+
+        // Force strict axiom budget inside `ks` and audit exact transitive axioms per theorem!
+        ks.strict_mode = true
+        ks.allow_all_axioms = false
+        let ax_report = match ks.audit_axioms(sorted_roots) {
+            Ok(r) => r
+            Err(ke) => return Err(map_kernel_err(ke))
+        }
+        if ax_report.per_root.len() != sorted_roots.len() {
+            return Err(PkgError.new(PkgKernelRejected, "internal per-theorem axiom audit mismatch"))
+        }
+
+        // Translate every verified theorem into a sealed D-85 v2 `TheoremExportEntry`.
+        var entries List[TheoremExportEntry] = []
+        var used_mod_keys List[Text] = []
+        var ei = 0
+        while ei < sorted_roots.len() && ei < decl_indices.len() && ei < ax_report.per_root.len()
+            invariant ei >= 0 && ei <= sorted_roots.len() && ei <= decl_indices.len()
+            && ei <= ax_report.per_root.len() && entries.len() == ei
+        {
+            let lnm = sorted_roots[ei]
+            let axs = sort_dedup_pkg_texts(ax_report.per_root[ei].axioms)
+            discard validate_strict_axioms(axs, lnm)?
+            let mod_p = if self.opts.module_name.len() > 0 {
+                self.opts.module_name
+            } else {
+                derive_module_path(lnm, self.opts.bundle_name, "")
+            }
+            discard validate_module_path(mod_p)?
+            let raw_taut = sanitize_fn_ident(lean_base_name(lnm))
+            var cand = raw_taut
+            var suffix = 1
+            while suffix < 2147483647 && list_contains_text(used_mod_keys, mod_p ++ "#" ++ cand)
+                invariant suffix >= 1
+            {
+                cand = raw_taut ++ "_" ++ text.from_int(suffix)
+                suffix = suffix + 1
+            }
+            used_mod_keys.push(mod_p ++ "#" ++ cand)
+            let decl = ks.env.get_decl(decl_indices[ei])
+            let entry = translate_d85_theorem_entry(ks, decl, lnm, mod_p, cand, axs)
+            entries.push(entry)
+            ei = ei + 1
+        }
+
+        let bundle = TheoremExportBundle {
+            schema_version = TAUTLEAN_BUNDLE_SCHEMA_VERSION,
+            format = TAUTLEAN_BUNDLE_FORMAT,
+            bundle_name = self.opts.bundle_name,
+            source_kind,
+            source_sha256,
+            strict_mode = true,
+            allowed_axioms = std_lean_axioms(),
+            verified_decl_count,
+            theorems = entries,
+            stubs_sha256 = "",
+            manifest_sha256 = "",
+        }.sealed()
+
+        // Final fail-closed self-audit through offline receipt verifier!
+        discard bundle.verify_offline()?
+        let stubs_text = bundle.render_taut_stubs_file()
+        let union_axs = bundle.union_axioms()
+        Ok(ExportTheoremsResult {
+                bundle,
+                stubs_text,
+                out_path = self.opts.out_path,
+                stubs_out_path = self.opts.stubs_out_path,
+                ndjson_out = self.opts.ndjson_out,
+                transitive_axioms = union_axs,
+        })
+    }
+
+    /// Independently verifies a Lean 4 Export 3.1.0/3.2.0 NDJSON byte payload with `lean_kernel`
+    /// (`--strict`, `threads = 1..=64`) and produces a deterministic sealed `TheoremExportBundle`.
+    pub fn export_ndjson_bytes(self, export_bytes Bytes) Result[ExportTheoremsResult, PkgError]
+        ensures match result {
+        Ok(_) => export_bytes.len() > 0
+        Err(_) => true
+    }
+    {
+        if export_bytes.len() == 0 {
+            return Err(PkgError.new(PkgEmptyExport, "empty NDJSON export payload"))
+        }
+        discard self.opts.validate()?
+        let src_sha = sha256_bytes_hex(export_bytes)
+        let empty_ax List[Text] = []
+        let empty_roots List[Text] = []
+        let check_opts = CheckOptions {
+            strict_mode = true,
+            explicit_strict = true,
+            allow_axioms = empty_ax,
+            roots = empty_roots,
+        }
+        var ks = KernelState.new()
+        let summary = match ks.check_bundle_parallel(export_bytes, check_opts, self.opts.threads) {
+            Ok(s) => s
+            Err(ke) => return Err(map_kernel_err(ke))
+        }
+        let auto_thms List[Text] = []
+        let res = self.export_verified_kernel_state(ks, auto_thms, "ndjson", src_sha, summary.decls_checked)?
+        if export_bytes.len() == 0 {
+            return Err(PkgError.new(PkgEmptyExport, "empty NDJSON export payload"))
+        }
+        Ok(res)
+    }
+
+    /// Persists an `ExportTheoremsResult` to `self.opts.out_path` (and optional `stubs_out_path`).
+    pub fn write_result(self, res ExportTheoremsResult) Result[ExportTheoremsResult, PkgError]
+        ensures match result {
+        Ok(_) => self.opts.out_path.len() > 0
+        Err(_) => true
+    }
+    {
+        if self.opts.out_path.len() == 0 {
+            return Err(PkgError.new(PkgIoError, "export-theorems requires --out <bundle.tautlean.json>"))
+        }
+        let out_parent = parent_dir_rel(self.opts.out_path)
+        if out_parent.len() > 0 && !fs.is_dir(out_parent) {
+            if !fs.mkdir_all(out_parent) {
+                return Err(PkgError.new(PkgIoError, "failed to create output directory `" ++ out_parent ++ "`"))
+            }
+        }
+        match fs.write(self.opts.out_path, res.bundle_text()) {
+            Ok(_) => {}
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to write `" ++ self.opts.out_path ++ "`: " ++ e.message()))
+        }
+        if self.opts.stubs_out_path.len() > 0 {
+            let st_parent = parent_dir_rel(self.opts.stubs_out_path)
+            if st_parent.len() > 0 && !fs.is_dir(st_parent) {
+                if !fs.mkdir_all(st_parent) {
+                    return Err(PkgError.new(PkgIoError, "failed to create stubs directory `" ++ st_parent ++ "`"))
+                }
+            }
+            match fs.write(self.opts.stubs_out_path, res.stubs_text) {
+                Ok(_) => {}
+                Err(e) => return Err(PkgError.new(
+                        PkgIoError,
+                        "failed to write stubs `" ++ self.opts.stubs_out_path ++ "`: " ++ e.message(),
+                ))
+            }
+        }
+        Ok(res)
+    }
+
+    /// Reads an NDJSON file, verifies with `lean_kernel`, and writes `.tautlean.json` + optional stubs.
+    pub fn export_ndjson_file(self, ndjson_path Text) Result[ExportTheoremsResult, PkgError]
+        ensures match result {
+        Ok(_) => ndjson_path.len() > 0 && self.opts.out_path.len() > 0
+        Err(_) => true
+    }
+    {
+        if ndjson_path.len() == 0 {
+            return Err(PkgError.new(PkgIoError, "empty input NDJSON path"))
+        }
+        if self.opts.out_path.len() == 0 {
+            return Err(PkgError.new(PkgIoError, "export-theorems requires --out <bundle.tautlean.json>"))
+        }
+        let data = match fs.read_bytes(ndjson_path) {
+            Ok(b) => b
+            Err(e) => return Err(PkgError.new(PkgIoError, "failed to read `" ++ ndjson_path ++ "`: " ++ e.message()))
+        }
+        let res = self.export_ndjson_bytes(data)?
+        let written = self.write_result(res)?
+        if ndjson_path.len() == 0 || self.opts.out_path.len() == 0 {
+            return Err(PkgError.new(PkgIoError, "empty input or output path"))
+        }
+        Ok(written)
+    }
+}

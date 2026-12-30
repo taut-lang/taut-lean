@@ -1,0 +1,246 @@
+// cli/def_exec_cmd.taut
+// P5b CLI Command Handlers for `taut-lean compile-defs` & `taut-lean verify-exec-bundle`.
+
+import std.os.fs
+import std.os.io
+import std.text
+import taut_lean.lean_front.{FrontOptions, Elaborator}
+import taut_lean.lean_kernel.{DK_DEF, DK_OPAQUE, DK_AXIOM}
+import taut_lean.lean_pkg.{pkg_json_escape, sha256_bytes_hex}
+import taut_lean.lean_exec.{
+    NumericMode, P5bCompileOptions, P5bDefCompiler, P5bExecBundleVerifier,
+    P5bExecError, scan_lean_source_modifiers, parse_decls_csv,
+}
+
+pure fn map_front_err_to_p5b(msg Text) P5bExecError {
+    if msg.contains("sorryAx") || msg.contains("sorry") {
+        return P5bExecError.new(P5bErrSorryAx, msg)
+    }
+    if msg.contains("Lean.ofReduceBool") || msg.contains("Lean.trustCompiler") {
+        return P5bExecError.new(P5bErrCompilerTrust, msg)
+    }
+    if msg.contains("UnpermittedAxiom") || msg.contains("axiom") {
+        return P5bExecError.new(P5bErrCustomAxiom, msg)
+    }
+    if msg.contains("partial") {
+        return P5bExecError.new(P5bErrPartialDef, msg)
+    }
+    P5bExecError.new(P5bErrKernelRejected, msg)
+}
+
+fn p5b_emit_rejected(json_out Bool, err P5bExecError) {
+    if json_out {
+        io.println(
+            "{\"status\": \"REJECTED\", \"error_code\": " ++ pkg_json_escape(err.code())
+            ++ ", \"error_kind\": " ++ pkg_json_escape(err.kind_name())
+            ++ ", \"error\": " ++ pkg_json_escape(err.format()) ++ "}",
+        )
+    } else {
+        io.eprintln("REJECTED " ++ err.format())
+    }
+}
+
+pure fn p5b_list_contains(xs List[Text], target Text) Bool {
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len()
+    {
+        if xs[i] == target { return true }
+        i = i + 1
+    }
+    false
+}
+
+impl CliConfig {
+    fn run_compile_defs(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        let mode = match NumericMode.from_cli_flag(self.nat_mode) {
+            Ok(m) => m
+            Err(e) => {
+                io.eprintln("error: " ++ e.format())
+                return 2
+            }
+        }
+        let bname = if self.pkg_name.len() > 0 {
+            self.pkg_name
+        } else {
+            derive_bundle_name_from_path(self.bundle_path)
+        }
+        let mod_name = if self.module_filter.len() > 0 {
+            self.module_filter
+        } else {
+            self.module_prefix
+        }
+        let target_defs = parse_decls_csv(self.decls_csv)
+        let opts = P5bCompileOptions.new(bname)
+        .with_module_name(mod_name)
+        .with_numeric_mode(mode)
+        .with_target_defs(target_defs)
+        .with_outputs(self.out_taut, self.out_bundle)
+        .with_threads(self.threads)
+        let compiler = P5bDefCompiler.new(opts)
+
+        if self.bundle_path.ends_with(".lean") {
+            let raw_bytes = match fs.read_bytes(self.bundle_path) {
+                Ok(b) => b
+                Err(e) => {
+                    io.eprintln("error: failed to read `" ++ self.bundle_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let src = match fs.read(self.bundle_path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read `" ++ self.bundle_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let src_sha = sha256_bytes_hex(raw_bytes)
+            let src_flags = scan_lean_source_modifiers(src)
+
+            // Early fail-closed check on source-level forbidden modifiers for requested/present defs.
+            var fi = 0
+            while fi < src_flags.len()
+                invariant fi >= 0 && fi <= src_flags.len()
+            {
+                let fl = src_flags[fi]
+                let applies = target_defs.len() == 0 || p5b_list_contains(target_defs, fl.lean_name)
+                if applies {
+                    if fl.is_noncomputable {
+                        p5b_emit_rejected(self.json_out, P5bExecError.new(
+                                P5bErrNoncomputable,
+                                "declaration `" ++ fl.lean_name ++ "` is marked `noncomputable`",
+                        ))
+                        return 1
+                    }
+                    if fl.is_partial {
+                        p5b_emit_rejected(self.json_out, P5bExecError.new(
+                                P5bErrPartialDef,
+                                "declaration `" ++ fl.lean_name ++ "` is marked `partial`",
+                        ))
+                        return 1
+                    }
+                    if fl.is_unsafe {
+                        p5b_emit_rejected(self.json_out, P5bExecError.new(
+                                P5bErrUnsafeDef,
+                                "declaration `" ++ fl.lean_name ++ "` is marked `unsafe`",
+                        ))
+                        return 1
+                    }
+                    if fl.is_implemented_by {
+                        p5b_emit_rejected(self.json_out, P5bExecError.new(
+                                P5bErrImplementedBy,
+                                "declaration `" ++ fl.lean_name ++ "` uses `@[implemented_by]`",
+                        ))
+                        return 1
+                    }
+                    if fl.is_extern {
+                        p5b_emit_rejected(self.json_out, P5bExecError.new(
+                                P5bErrExtern,
+                                "declaration `" ++ fl.lean_name ++ "` uses `@[extern]`",
+                        ))
+                        return 1
+                    }
+                }
+                fi = fi + 1
+            }
+
+            let fopts = FrontOptions {
+                strict_mode = true,
+                allow_axioms = [],
+                allow_certified = false,
+                allow_sorry = false,
+                use_cache = self.use_cache,
+                cache_dir = self.cache_dir,
+            }
+            var elab = match Elaborator.new(fopts) {
+                Ok(e) => e
+                Err(fe) => {
+                    p5b_emit_rejected(self.json_out, map_front_err_to_p5b(fe.format()))
+                    return 1
+                }
+            }
+            let frep = match elab.verify_path_in_place(self.bundle_path, src) {
+                Ok(r) => r
+                Err(fe) => {
+                    p5b_emit_rejected(self.json_out, map_front_err_to_p5b(fe.format()))
+                    return 1
+                }
+            }
+            // Collect all user-defined def/opaque/axiom declarations from elaborated module.
+            var user_def_names List[Text] = []
+            var ui = 0
+            while ui < elab.user_decls.len()
+                invariant ui >= 0 && ui <= elab.user_decls.len()
+            {
+                let dnm = elab.user_decls[ui]
+                match elab.ks.names.lookup_dotted(dnm) {
+                    Some(nid) => {
+                        let didx = elab.ks.env.lookup_idx(nid)
+                        if didx >= 0 && didx < elab.ks.env.decl_kinds.len() {
+                            let dk = elab.ks.env.decl_kinds[didx]
+                            if dk.match(DK_DEF | DK_OPAQUE | DK_AXIOM) {
+                                user_def_names.push(dnm)
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                ui = ui + 1
+            }
+            let decl_cnt = if frep.decls_checked > 0 { frep.decls_checked } else { user_def_names.len() }
+            let compiled = match compiler.compile_verified_kernel_state(
+                elab.ks,
+                user_def_names,
+                elab.user_thms,
+                src_flags,
+                "lean",
+                src_sha,
+                decl_cnt,
+            ) {
+                Ok(r) => r
+                Err(e) => {
+                    p5b_emit_rejected(self.json_out, e)
+                    return 1
+                }
+            }
+            match compiler.write_result(compiled) {
+                Ok(res) => {
+                    if self.json_out { io.println(res.to_json()) } else { io.println(res.format_summary()) }
+                    return 0
+                }
+                Err(e) => {
+                    p5b_emit_rejected(self.json_out, e)
+                    return 1
+                }
+            }
+        }
+
+        match compiler.compile_ndjson_file(self.bundle_path) {
+            Ok(res) => {
+                if self.json_out { io.println(res.to_json()) } else { io.println(res.format_summary()) }
+                0
+            }
+            Err(e) => {
+                p5b_emit_rejected(self.json_out, e)
+                1
+            }
+        }
+    }
+
+    fn run_verify_exec_bundle(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        let rep = P5bExecBundleVerifier.new().verify_file(self.bundle_path, self.taut_check)
+        if self.json_out {
+            io.println(rep.to_json())
+        } else if rep.is_verified() {
+            io.println(rep.format_summary())
+        } else {
+            io.eprintln(rep.format_summary())
+        }
+        if rep.is_verified() { return 0 }
+        1
+    }
+}

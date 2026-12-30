@@ -1,0 +1,1172 @@
+// lean_exec/p5b_def_bridge.taut
+// P5b Computable Lean `def` Bridge:
+//   1. Fail-Closed Computability & Purity Firewall (`P5bDefFirewall`)
+//   2. End-to-End `P5bDefCompiler` (`.lean` verified `KernelState` & Export 3.1.0/3.2.0 `.ndjson`)
+//      emitting self-contained Pure-Taut (`.taut`) + sealed `.tautexec.json` bundle with
+//      companion P5a D-85 v2 theorem contracts.
+
+import std.os.fs
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, DeclEntry,
+    DK_AXIOM, DK_DEF, DK_THM, DK_OPAQUE, DK_QUOT, DK_IND, DK_CTOR, DK_REC,
+    TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL,
+    TAG_LET, TAG_PROJ,
+}
+import taut_lean.lean_pkg.{
+    sha256_bytes_hex, sort_dedup_pkg_texts, std_lean_axioms, pkg_json_escape,
+    validate_pkg_name, validate_module_prefix, validate_lean_name, validate_sha256_hex,
+}
+
+// =========================================================================
+// 1. Fail-Closed Computability & Purity Firewall (`P5bDefFirewall`)
+// =========================================================================
+
+pub record P5bAuditedDef {
+    pub decl_idx           Int
+    pub lean_name          Text
+    pub taut_name          Text
+    pub support            ExecSupportKind
+    pub lean_body_sha256   Text
+    pub norm_val           ExprId
+    pub erased_prop_params Int
+    pub primitives_used    List[Text]
+    pub uses_nat           Bool
+    pub uses_machine_int   Bool
+}
+
+impl P5bAuditedDef {
+    pub pure fn to_classified(self) ClassifiedDecl {
+        ClassifiedDecl {
+            decl_idx = self.decl_idx,
+            lean_name = self.lean_name,
+            taut_name = self.taut_name,
+            support = self.support,
+            reason = ReasonNone,
+            detail = "",
+            lean_body_sha256 = self.lean_body_sha256,
+            primitives_used = self.primitives_used,
+            axioms_used = [],
+            uses_nat = self.uses_nat,
+            uses_machine_int = self.uses_machine_int,
+        }
+    }
+}
+
+/// Pure audit of a `def`'s transitive axioms for computational purity (zero axioms permitted
+/// in executable computational bodies; distinct error codes for sorry/compiler-trust/classical/custom).
+pub pure fn audit_def_axioms_strict(axs List[Text], lnm Text) Result[Bool, P5bExecError]
+    ensures match result {
+    Ok(_) => axs.len() == 0
+    Err(_) => true
+}
+{
+    var i = 0
+    while i < axs.len()
+        invariant i >= 0 && i <= axs.len()
+    {
+        let ax = axs[i]
+        if ax == "sorryAx" {
+            return Err(P5bExecError.new(P5bErrSorryAx, "def `" ++ lnm ++ "` transitively depends on `sorryAx`"))
+        }
+        if ax == "Lean.ofReduceBool" || ax == "Lean.trustCompiler" {
+            return Err(P5bExecError.new(
+                    P5bErrCompilerTrust,
+                    "def `" ++ lnm ++ "` transitively depends on compiler-trust axiom `" ++ ax ++ "`",
+            ))
+        }
+        if ax == "Classical.choice" || ax == "propext" {
+            return Err(P5bExecError.new(
+                    P5bErrNoncomputable,
+                    "def `" ++ lnm ++ "` transitively depends on non-computational axiom `" ++ ax ++ "`",
+            ))
+        }
+        if ax == "Quot.sound" {
+            return Err(P5bExecError.new(
+                    P5bErrHigherOrderUnsupported,
+                    "def `" ++ lnm ++ "` transitively depends on quotient axiom `Quot.sound`",
+            ))
+        }
+        i = i + 1
+    }
+    if axs.len() > 0 {
+        return Err(P5bExecError.new(
+                P5bErrCustomAxiom,
+                "def `" ++ lnm ++ "` transitively depends on custom axiom `" ++ axs[0] ++ "`",
+        ))
+    }
+    Ok(true)
+}
+
+impl P5bExecError {
+    pub pure fn from_reason(reason ExecUnsupportedReason, detail Text) P5bExecError {
+        match reason {
+            ReasonNone => P5bExecError.new(P5bErrHigherOrderUnsupported, detail)
+            ReasonNonComputableProp => P5bExecError.new(P5bErrPropElimination, detail)
+            ReasonClassicalAxiom => P5bExecError.new(P5bErrNoncomputable, detail)
+            ReasonCustomAxiom => {
+                if detail.contains("sorryAx") {
+                    P5bExecError.new(P5bErrSorryAx, detail)
+                } else if detail.contains("Lean.ofReduceBool") || detail.contains("Lean.trustCompiler") {
+                    P5bExecError.new(P5bErrCompilerTrust, detail)
+                } else {
+                    P5bExecError.new(P5bErrCustomAxiom, detail)
+                }
+            }
+            ReasonQuotient => P5bExecError.new(P5bErrHigherOrderUnsupported, detail)
+            ReasonOpaqueOrExtern => {
+                if detail.contains("implemented_by") {
+                    P5bExecError.new(P5bErrImplementedBy, detail)
+                } else {
+                    P5bExecError.new(P5bErrExtern, detail)
+                }
+            }
+            ReasonUnsafeOrPartial => {
+                if detail.contains("unsafe") {
+                    P5bExecError.new(P5bErrUnsafeDef, detail)
+                } else {
+                    P5bExecError.new(P5bErrPartialDef, detail)
+                }
+            }
+            ReasonFloatExactness | ReasonUnsupportedType | ReasonUnsupportedTerm
+                | ReasonUnverifiedPrimitive | ReasonNumericModeMismatch => {
+                P5bExecError.new(P5bErrHigherOrderUnsupported, detail)
+            }
+        }
+    }
+}
+
+record P5bSigAudit {
+    erased_props     Int
+    uses_nat         Bool
+    uses_machine_int Bool
+}
+
+pure fn p5b_audit_signature(
+    ks KernelState,
+    ty ExprId,
+    lnm Text,
+    opts ExecOptions,
+) Result[P5bSigAudit, P5bExecError]
+    ensures match result {
+    Ok(r) => r.erased_props >= 0
+    Err(_) => true
+}
+{
+    var type_bvars List[Bool] = []
+    var prop_bvars List[Bool] = []
+    var cur = ty
+    var erased_props = 0
+    var u_nat = false
+    var u_mi = false
+    var steps = 0
+    while ks.exprs.tag_code(cur) == TAG_FORALL && steps < 64
+        invariant steps >= 0 && steps <= 64 && erased_props >= 0
+    {
+        let dom = ExprId.from(ks.exprs.field_a(cur))
+        let body = ExprId.from(ks.exprs.field_b(cur))
+        let dtag = ks.exprs.tag_code(dom)
+        if dtag == TAG_SORT {
+            let is_p = ks.levels.is_zero(LevelId.from(ks.exprs.field_a(dom)))
+            if is_p {
+                erased_props = erased_props + 1
+            }
+            type_bvars.push(!is_p)
+            prop_bvars.push(is_p)
+        } else if exec_expr_is_prop_type(ks, dom, prop_bvars, 0) {
+            erased_props = erased_props + 1
+            type_bvars.push(false)
+            prop_bvars.push(false)
+        } else if dtag == TAG_FORALL {
+            return Err(P5bExecError.new(
+                    P5bErrHigherOrderUnsupported,
+                    "def `" ++ lnm ++ "` takes unsupported higher-order function parameter",
+            ))
+        } else {
+            let dr = check_exec_value_type(ks, dom, type_bvars, opts, 0)
+            if !dr.ok {
+                return Err(P5bExecError.from_reason(dr.reason, "def `" ++ lnm ++ "`: " ++ dr.detail))
+            }
+            if dr.uses_nat { u_nat = true }
+            if dr.uses_machine_int { u_mi = true }
+            type_bvars.push(false)
+            prop_bvars.push(false)
+        }
+        cur = body
+        steps = steps + 1
+    }
+    if ks.exprs.tag_code(cur) == TAG_FORALL {
+        return Err(P5bExecError.new(
+                P5bErrHigherOrderUnsupported,
+                "def `" ++ lnm ++ "` exceeds 64 parameters or returns higher-order function",
+        ))
+    }
+    let rr = check_exec_value_type(ks, cur, type_bvars, opts, 0)
+    if !rr.ok {
+        return Err(P5bExecError.from_reason(rr.reason, "def `" ++ lnm ++ "`: " ++ rr.detail))
+    }
+    if erased_props < 0 {
+        return Err(P5bExecError.new(P5bErrKernelRejected, "negative erased_props"))
+    }
+    Ok(P5bSigAudit { erased_props, uses_nat = u_nat || rr.uses_nat, uses_machine_int = u_mi || rr.uses_machine_int })
+}
+
+pure fn p5b_param_prop_mask(ks KernelState, ty ExprId) List[Bool] {
+    var mask List[Bool] = []
+    var prop_bvars List[Bool] = []
+    var cur = ty
+    var steps = 0
+    while ks.exprs.tag_code(cur) == TAG_FORALL && steps < 64
+        invariant steps >= 0 && steps <= 64
+    {
+        let dom = ExprId.from(ks.exprs.field_a(cur))
+        if ks.exprs.tag_code(dom) == TAG_SORT {
+            let is_p = ks.levels.is_zero(LevelId.from(ks.exprs.field_a(dom)))
+            mask.push(is_p)
+            prop_bvars.push(is_p)
+        } else if exec_expr_is_prop_type(ks, dom, prop_bvars, 0) {
+            mask.push(true)
+            prop_bvars.push(false)
+        } else {
+            mask.push(false)
+            prop_bvars.push(false)
+        }
+        cur = ExprId.from(ks.exprs.field_b(cur))
+        steps = steps + 1
+    }
+    mask
+}
+
+pure fn p5b_scan_expr_erasing_props(
+    inout ks KernelState,
+    e ExprId,
+    opts ExecOptions,
+    depth Int,
+    inout st BodyScanState,
+) Int
+    ensures result >= 0 && result <= 1
+{
+    if !st.ok || depth > 256 {
+        if depth > 256 {
+            st.fail(ReasonUnsupportedTerm, "expression recursion depth limit exceeded")
+        }
+        return 0
+    }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_APP {
+        let (hd, args) = exec_unfold_app(ks, e)
+        if ks.exprs.tag_code(hd) == TAG_CONST {
+            let nid = NameId.from(ks.exprs.field_a(hd))
+            let nm = ks.names.format(nid)
+            if nm == "Decidable.isTrue" || nm == "Decidable.isFalse" {
+                return 1
+            }
+            discard scan_const_ref(ks, nid, opts, depth, st)
+            if !st.ok { return 1 }
+            let didx = ks.env.lookup_idx(nid)
+            var pmask List[Bool] = []
+            if didx >= 0 && didx < ks.env.decl_kinds.len() && ks.env.decl_kinds[didx] == DK_DEF {
+                pmask = p5b_param_prop_mask(ks, ks.env.get_decl(didx).ty)
+            }
+            var ai = 0
+            while ai < args.len()
+                invariant ai >= 0 && ai <= args.len()
+            {
+                let is_erased = ai < pmask.len() && pmask[ai]
+                if !is_erased {
+                    discard p5b_scan_expr_erasing_props(ks, args[ai], opts, wrapping { depth + 1 }, st)
+                }
+                ai = ai + 1
+            }
+            return 1
+        }
+        discard p5b_scan_expr_erasing_props(ks, ExprId.from(ks.exprs.field_a(e)), opts, wrapping { depth + 1 }, st)
+        discard p5b_scan_expr_erasing_props(ks, ExprId.from(ks.exprs.field_b(e)), opts, wrapping { depth + 1 }, st)
+        return 1
+    }
+    if tag == TAG_LAM {
+        discard p5b_scan_expr_erasing_props(ks, ExprId.from(ks.exprs.field_b(e)), opts, wrapping { depth + 1 }, st)
+        return 1
+    }
+    if tag == TAG_LET {
+        let ldom = ExprId.from(ks.exprs.field_a(e))
+        if !exec_expr_is_prop_type(ks, ldom, [], 0) && ks.exprs.tag_code(ldom) != TAG_SORT {
+            discard p5b_scan_expr_erasing_props(ks, ExprId.from(ks.exprs.field_b(e)), opts, wrapping { depth + 1 }, st)
+        }
+        discard p5b_scan_expr_erasing_props(ks, ExprId.from(ks.exprs.field_c(e)), opts, wrapping { depth + 1 }, st)
+        return 1
+    }
+    if tag == TAG_PROJ {
+        discard p5b_scan_expr_erasing_props(ks, ExprId.from(ks.exprs.field_a(e)), opts, wrapping { depth + 1 }, st)
+        return 1
+    }
+    discard scan_expr_body(ks, e, opts, depth, st)
+    1
+}
+
+pub record P5bDefFirewall {
+    pub opts ExecOptions
+}
+
+impl P5bDefFirewall {
+    pub pure fn new(opts ExecOptions) P5bDefFirewall {
+        P5bDefFirewall { opts }
+    }
+
+    /// Fail-closed computability & purity firewall for a single Lean declaration.
+    /// Rejects noncomputable, partial, unsafe, implemented_by, extern, sorryAx,
+    /// Lean.ofReduceBool, Lean.trustCompiler, custom axioms, Prop-eliminating targets,
+    /// and unsupported higher-order/non-fragment constructs with distinct error codes.
+    pub pure fn audit_decl(
+        self,
+        inout ks KernelState,
+        didx Int,
+        src_flags Option[DeclModifierFlags],
+    ) Result[P5bAuditedDef, P5bExecError]
+        ensures match result {
+        Ok(_) => didx >= 0 && !ks.has_err
+        Err(_) => true
+    }
+    {
+        if ks.has_err {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "refusing to compile from failed KernelState"))
+        }
+        if didx < 0 || didx >= ks.env.decls.len() || didx >= ks.env.decl_kinds.len() {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "declaration index out of bounds"))
+        }
+        let dk = ks.env.decl_kinds[didx]
+        let decl = ks.env.get_decl(didx)
+        let lnm = ks.names.format(decl.name)
+
+        // 1. Source-level modifier firewall (`noncomputable`, `partial`, `unsafe`, `implemented_by`, `extern`).
+        match src_flags {
+            Some(fl) => {
+                if fl.is_noncomputable {
+                    return Err(P5bExecError.new(P5bErrNoncomputable, "declaration `" ++ lnm ++ "` is marked `noncomputable`"))
+                }
+                if fl.is_partial {
+                    return Err(P5bExecError.new(P5bErrPartialDef, "declaration `" ++ lnm ++ "` is marked `partial`"))
+                }
+                if fl.is_unsafe {
+                    return Err(P5bExecError.new(P5bErrUnsafeDef, "declaration `" ++ lnm ++ "` is marked `unsafe`"))
+                }
+                if fl.is_implemented_by {
+                    return Err(P5bExecError.new(P5bErrImplementedBy, "declaration `" ++ lnm ++ "` uses `@[implemented_by]`"))
+                }
+                if fl.is_extern {
+                    return Err(P5bExecError.new(P5bErrExtern, "declaration `" ++ lnm ++ "` uses `@[extern]`"))
+                }
+            }
+            None => {}
+        }
+
+        // 2. Kernel declaration kind & safety firewall.
+        if dk == DK_AXIOM {
+            discard audit_def_axioms_strict([lnm], lnm)?
+            return Err(P5bExecError.new(P5bErrCustomAxiom, "axiom `" ++ lnm ++ "` is not executable"))
+        }
+        if dk == DK_OPAQUE {
+            return Err(P5bExecError.new(P5bErrPartialDef, "opaque/partial declaration `" ++ lnm ++ "` is not executable"))
+        }
+        if dk == DK_QUOT {
+            return Err(P5bExecError.new(P5bErrHigherOrderUnsupported, "quotient `" ++ lnm ++ "` is not executable"))
+        }
+        if dk == DK_THM {
+            return Err(P5bExecError.new(P5bErrPropElimination, "Prop theorem `" ++ lnm ++ "` cannot be executed as a runtime def"))
+        }
+        if dk != DK_DEF {
+            return Err(P5bExecError.new(P5bErrHigherOrderUnsupported, "declaration `" ++ lnm ++ "` is not a computable def"))
+        }
+        if decl.is_unsafe || decl.safety == SafetyUnsafe {
+            return Err(P5bExecError.new(P5bErrUnsafeDef, "def `" ++ lnm ++ "` has unsafe safety level"))
+        }
+        if decl.safety == SafetyPartial {
+            return Err(P5bExecError.new(P5bErrPartialDef, "def `" ++ lnm ++ "` has partial safety level"))
+        }
+        if lnm.contains("implemented_by") {
+            return Err(P5bExecError.new(P5bErrImplementedBy, "def `" ++ lnm ++ "` uses implemented_by hook"))
+        }
+        if decl.hint_kind == HintOpaque || exec_is_forbidden_extern_name(lnm) {
+            if lnm == "sorryAx" {
+                return Err(P5bExecError.new(P5bErrSorryAx, "def `" ++ lnm ++ "` is sorryAx"))
+            }
+            return Err(P5bExecError.new(P5bErrExtern, "def `" ++ lnm ++ "` is opaque or extern"))
+        }
+
+        // 3. Transitive kernel axiom audit (rejects sorryAx, Lean.ofReduceBool, Lean.trustCompiler,
+        //    Classical.choice, custom axioms — even inside erased proof subterms!).
+        let axs = match ks.audit_axioms([lnm]) {
+            Ok(rep) => if rep.per_root.len() > 0 { rep.per_root[0].axioms } else { [] }
+            Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+        }
+        discard audit_def_axioms_strict(axs, lnm)?
+
+        // 4. Signature computability & 0-byte Prop erasure audit.
+        let sig_res = p5b_audit_signature(ks, decl.ty, lnm, self.opts)?
+        let erased_props = sig_res.erased_props
+        let sig_nat = sig_res.uses_nat
+        let sig_mi = sig_res.uses_machine_int
+
+        // 5. Normalize concrete typeclass/Decidable projections and scan normalized body.
+        let norm_val = p5b_normalize_exec_expr(ks, decl.val, 0)
+        var st = BodyScanState.new(ks.env.decls.len())
+        if didx >= 0 && didx < st.visited_decls.len() {
+            st.visited_decls[didx] = 1u8
+        }
+        discard p5b_scan_expr_erasing_props(ks, norm_val, self.opts, 0, st)
+        if !st.ok {
+            return Err(P5bExecError.from_reason(st.reason, "def `" ++ lnm ++ "`: " ++ st.detail))
+        }
+        let bsha = compute_decl_body_sha256(ks, decl)
+        let sup = if st.is_struct_rec { ExecStructRec } else { ExecPureTotal }
+        let ad = P5bAuditedDef {
+            decl_idx = didx,
+            lean_name = lnm,
+            taut_name = exec_sanitize_fn_name(lnm),
+            support = sup,
+            lean_body_sha256 = bsha,
+            norm_val,
+            erased_prop_params = erased_props,
+            primitives_used = sort_dedup_pkg_texts(st.prims_used),
+            uses_nat = sig_nat || st.uses_nat,
+            uses_machine_int = sig_mi || st.uses_machine_int,
+        }
+        if ks.has_err || didx < 0 || ad.erased_prop_params < 0 || ad.lean_body_sha256.len() != 64 {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "internal audit invariant failed"))
+        }
+        Ok(ad)
+    }
+}
+
+// =========================================================================
+// 3. `P5bDefCompiler`: End-to-End Sealed Native Def Compiler Pipeline
+// =========================================================================
+
+pub record P5bCompileOptions {
+    pub bundle_name     Text
+    pub module_name     Text
+    pub numeric_mode    NumericMode
+    pub target_defs     List[Text]
+    pub out_taut_path   Text
+    pub out_bundle_path Text
+    pub threads         Int
+}
+
+impl P5bCompileOptions {
+    pub pure fn new(bundle_name Text) P5bCompileOptions {
+        P5bCompileOptions {
+            bundle_name,
+            module_name = "",
+            numeric_mode = ExactBigNat,
+            target_defs = [],
+            out_taut_path = "",
+            out_bundle_path = "",
+            threads = 1,
+        }
+    }
+
+    pub pure fn with_module_name(self, module_name Text) P5bCompileOptions {
+        P5bCompileOptions {
+            bundle_name = self.bundle_name,
+            module_name,
+            numeric_mode = self.numeric_mode,
+            target_defs = self.target_defs,
+            out_taut_path = self.out_taut_path,
+            out_bundle_path = self.out_bundle_path,
+            threads = self.threads,
+        }
+    }
+
+    pub pure fn with_numeric_mode(self, numeric_mode NumericMode) P5bCompileOptions {
+        P5bCompileOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            numeric_mode,
+            target_defs = self.target_defs,
+            out_taut_path = self.out_taut_path,
+            out_bundle_path = self.out_bundle_path,
+            threads = self.threads,
+        }
+    }
+
+    pub pure fn with_target_defs(self, target_defs List[Text]) P5bCompileOptions {
+        P5bCompileOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            numeric_mode = self.numeric_mode,
+            target_defs,
+            out_taut_path = self.out_taut_path,
+            out_bundle_path = self.out_bundle_path,
+            threads = self.threads,
+        }
+    }
+
+    pub pure fn with_outputs(self, out_taut_path Text, out_bundle_path Text) P5bCompileOptions {
+        P5bCompileOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            numeric_mode = self.numeric_mode,
+            target_defs = self.target_defs,
+            out_taut_path,
+            out_bundle_path,
+            threads = self.threads,
+        }
+    }
+
+    pub pure fn with_threads(self, threads Int) P5bCompileOptions {
+        P5bCompileOptions {
+            bundle_name = self.bundle_name,
+            module_name = self.module_name,
+            numeric_mode = self.numeric_mode,
+            target_defs = self.target_defs,
+            out_taut_path = self.out_taut_path,
+            out_bundle_path = self.out_bundle_path,
+            threads,
+        }
+    }
+
+    pub pure fn validate(self) Result[Bool, P5bExecError]
+        ensures match result {
+        Ok(_) => self.bundle_name.len() >= 1 && self.threads >= 1 && self.threads <= 64
+        Err(_) => true
+    }
+    {
+        if self.bundle_name.len() == 0 {
+            return Err(P5bExecError.new(P5bErrBundleMalformed, "empty bundle_name"))
+        }
+        match validate_pkg_name(self.bundle_name) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(P5bErrBundleMalformed, e.format()))
+        }
+        match validate_module_prefix(self.module_name) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(P5bErrBundleMalformed, e.format()))
+        }
+        if self.threads < 1 || self.threads > 64 {
+            return Err(P5bExecError.new(P5bErrBundleMalformed, "threads must be in 1..=64"))
+        }
+        Ok(true)
+    }
+}
+
+pub record P5bCompileResult {
+    pub emitted_source  Text
+    pub bundle          P5bExecBundle
+    pub out_taut_path   Text
+    pub out_bundle_path Text
+}
+
+impl P5bCompileResult {
+    pub pure fn format_summary(self) Text {
+        "COMPILED [tautexec-bundle-v1, source=" ++ self.bundle.source_kind
+            ++ ", mode=" ++ self.bundle.numeric_semantics ++ "] "
+            ++ self.bundle.bundle_name
+            ++ " defs=" ++ text.from_int(self.bundle.defs.len())
+            ++ " contracts=" ++ text.from_int(self.bundle.companion_contracts.len())
+            ++ " ir_sha256=" ++ self.bundle.lowered_ir_sha256
+            ++ " taut_sha256=" ++ self.bundle.emitted_taut_sha256
+            ++ " manifest_sha256=" ++ self.bundle.manifest_sha256
+    }
+
+    pure fn to_json_inner(self) Text {
+        "{\"status\": \"COMPILED\", \"out_taut\": " ++ pkg_json_escape(self.out_taut_path)
+            ++ ", \"out_bundle\": " ++ pkg_json_escape(self.out_bundle_path)
+            ++ ", \"bundle\": " ++ self.bundle.to_json() ++ "}"
+    }
+
+    pub pure fn to_json(self) Text {
+        self.to_json_inner()
+    }
+}
+
+pub record P5bDefCompiler {
+    pub opts P5bCompileOptions
+}
+
+pure fn p5b_find_audited_by_name(xs List[P5bAuditedDef], nm Text) Option[P5bAuditedDef] {
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len()
+    {
+        if xs[i].lean_name == nm { return Some(xs[i]) }
+        i = i + 1
+    }
+    None
+}
+
+pure fn p5b_int_list_contains(xs List[Int], v Int) Bool {
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len()
+    {
+        if xs[i] == v { return true }
+        i = i + 1
+    }
+    false
+}
+
+pure fn p5b_scan_expr_custom_adts(
+    ks KernelState,
+    e ExprId,
+    depth Int,
+    inout out List[Int],
+) Int
+    ensures result >= 0 && result <= 1
+{
+    if depth > 128 { return 0 }
+    let tag = ks.exprs.tag_code(e)
+    if tag == TAG_CONST {
+        let didx = ks.env.lookup_idx(NameId.from(ks.exprs.field_a(e)))
+        if didx >= 0 && didx < ks.env.decl_kinds.len() {
+            let dk = ks.env.decl_kinds[didx]
+            if dk == DK_IND && is_exec_custom_inductive(ks, didx) && !p5b_int_list_contains(out, didx) {
+                out.push(didx)
+            } else if dk == DK_CTOR {
+                let d = ks.env.get_decl(didx)
+                if d.aux_idx >= 0 && d.aux_idx < ks.env.ctor_infos.len() {
+                    let ind_idx = ks.env.lookup_idx(ks.env.ctor_infos[d.aux_idx].induct)
+                    if ind_idx >= 0 && is_exec_custom_inductive(ks, ind_idx) && !p5b_int_list_contains(out, ind_idx) {
+                        out.push(ind_idx)
+                    }
+                }
+            } else if dk == DK_REC {
+                let d = ks.env.get_decl(didx)
+                if d.aux_idx >= 0 && d.aux_idx < ks.env.rec_infos.len() {
+                    let rinfo = ks.env.rec_infos[d.aux_idx]
+                    if rinfo.all.len() > 0 {
+                        let ind_idx = ks.env.lookup_idx(rinfo.all[0])
+                        if ind_idx >= 0 && is_exec_custom_inductive(ks, ind_idx)
+                            && !p5b_int_list_contains(out, ind_idx) {
+                            out.push(ind_idx)
+                        }
+                    }
+                }
+            }
+        }
+        return 1
+    }
+    if tag == TAG_APP {
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, out)
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { depth + 1 }, out)
+        return 1
+    }
+    if tag == TAG_LAM || tag == TAG_FORALL {
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, out)
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { depth + 1 }, out)
+        return 1
+    }
+    if tag == TAG_LET {
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, out)
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_b(e)), wrapping { depth + 1 }, out)
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_c(e)), wrapping { depth + 1 }, out)
+        return 1
+    }
+    if tag == TAG_PROJ {
+        discard p5b_scan_expr_custom_adts(ks, ExprId.from(ks.exprs.field_a(e)), wrapping { depth + 1 }, out)
+        return 1
+    }
+    1
+}
+
+pure fn p5b_collect_referenced_custom_adts(ks KernelState, audited List[P5bAuditedDef]) List[Int] {
+    var out List[Int] = []
+    var i = 0
+    while i < audited.len()
+        invariant i >= 0 && i <= audited.len()
+    {
+        let ad = audited[i]
+        if ad.decl_idx >= 0 && ad.decl_idx < ks.env.decls.len() {
+            let decl = ks.env.get_decl(ad.decl_idx)
+            discard p5b_scan_expr_custom_adts(ks, decl.ty, 0, out)
+            discard p5b_scan_expr_custom_adts(ks, ad.norm_val, 0, out)
+        }
+        i = i + 1
+    }
+    var scan_idx = 0
+    while scan_idx < out.len() && scan_idx < 64
+        invariant scan_idx >= 0
+    {
+        let ind_didx = out[scan_idx]
+        if ind_didx >= 0 && ind_didx < ks.env.decls.len() {
+            let ind_d = ks.env.get_decl(ind_didx)
+            if ind_d.aux_idx >= 0 && ind_d.aux_idx < ks.env.ind_infos.len() {
+                let cnames = ks.env.ind_infos[ind_d.aux_idx].ctors
+                var ci = 0
+                while ci < cnames.len()
+                    invariant ci >= 0 && ci <= cnames.len()
+                {
+                    let c_didx = ks.env.lookup_idx(cnames[ci])
+                    if c_didx >= 0 && c_didx < ks.env.decls.len() {
+                        discard p5b_scan_expr_custom_adts(ks, ks.env.get_decl(c_didx).ty, 0, out)
+                    }
+                    ci = ci + 1
+                }
+            }
+        }
+        scan_idx = scan_idx + 1
+    }
+    out
+}
+
+pure fn p5b_derive_module_path(lean_name Text, bundle_name Text) Text {
+    var last_dot = -1
+    var i = 0
+    while i < lean_name.len()
+        invariant i >= 0 && i <= lean_name.len()
+    {
+        if lean_name.byte_at(i) == 46 { last_dot = i }
+        i = i + 1
+    }
+    if last_dot > 0 {
+        return exec_sanitize_fn_name(lean_name[0..last_dot])
+    }
+    exec_sanitize_fn_name(bundle_name)
+}
+
+pure fn p5b_render_d85_header_block(contracts List[P5bCompanionContractEntry]) Text {
+    if contracts.len() == 0 {
+        return ""
+    }
+    let tb = text.TextBuilder.new()
+    tb.push_line("// --- Sealed P5a Companion D-85 v2 Theorem Contracts ---")
+    var i = 0
+    while i < contracts.len()
+        invariant i >= 0 && i <= contracts.len()
+    {
+        let c = contracts[i]
+        tb.push("// @verify.lean_import(")
+        tb.push(pkg_json_escape(c.module_name ++ "#" ++ c.lean_name))
+        tb.push(", sha256 = ")
+        tb.push(pkg_json_escape(c.decl_sha256))
+        tb.push_line(")")
+        tb.push("// target: ")
+        tb.push(c.target_def)
+        tb.push(" | ensures: ")
+        tb.push_line(c.taut_ensures)
+        i = i + 1
+    }
+    tb.push_byte(10)
+    tb.finish()
+}
+
+impl LeanLowerer {
+    pure fn p5b_attach_companion_theorems(
+        inout self,
+        inout ks KernelState,
+        cls ClassificationReport,
+        admitted_names List[Text],
+        companion_thms List[Text],
+        bundle_name Text,
+        module_override Text,
+    ) Result[List[P5bCompanionContractEntry], P5bExecError] {
+        var out List[P5bCompanionContractEntry] = []
+        var ti = 0
+        while ti < companion_thms.len()
+            invariant ti >= 0 && ti <= companion_thms.len()
+        {
+            let lnm = companion_thms[ti]
+            let nid = ks.names.lookup_dotted(lnm)
+            match nid {
+                Some(id) => {
+                    let didx = ks.env.lookup_idx(id)
+                    if didx >= 0 && didx < ks.env.decl_kinds.len() && ks.env.decl_kinds[didx] == DK_THM {
+                        let decl = ks.env.get_decl(didx)
+                        let axs = match ks.audit_axioms([lnm]) {
+                            Ok(rep) => if rep.per_root.len() > 0 { sort_dedup_pkg_texts(rep.per_root[0].axioms) } else { [] }
+                            Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+                        }
+                        discard p5b_check_strict_axiom_list(axs, "companion theorem `" ++ lnm ++ "`")?
+                        let dsha = compute_decl_body_sha256(ks, decl)
+                        let norm_ty = p5b_normalize_exec_expr(ks, decl.ty, 0)
+                        var scan = ThmScanInfo.empty()
+                        discard thm_scan_expr(ks, norm_ty, cls, admitted_names, 0, scan)
+                        if scan.ok && (scan.referenced_exec_fns.len() > 0 || scan.mentions_nat_any) {
+                            let allow_num = !(self.opts.numeric_mode == MachineInt && scan.mentions_nat_any)
+                                && !(self.opts.numeric_mode == CheckedInt64NonNeg && scan.mentions_nat_grow)
+                            if allow_num {
+                                let norm_decl = DeclEntry {
+                                    kind = decl.kind,
+                                    name = decl.name,
+                                    level_params = decl.level_params,
+                                    ty = norm_ty,
+                                    val = decl.val,
+                                    has_val = decl.has_val,
+                                    hint_kind = decl.hint_kind,
+                                    hint_height = decl.hint_height,
+                                    safety = decl.safety,
+                                    quot_kind = decl.quot_kind,
+                                    is_unsafe = decl.is_unsafe,
+                                    aux_idx = decl.aux_idx,
+                                }
+                                let prev_len = self.mod_ir.eligible_theorems.len()
+                                self.try_lower_eligible_theorem(
+                                    ks, didx, norm_decl, lnm, axs, dsha, scan.referenced_exec_fns,
+                                )
+                                if self.mod_ir.eligible_theorems.len() > prev_len {
+                                    let et = self.mod_ir.eligible_theorems[self.mod_ir.eligible_theorems.len() - 1]
+                                    let mod_p = if module_override.len() > 0 {
+                                        module_override
+                                    } else {
+                                        p5b_derive_module_path(lnm, bundle_name)
+                                    }
+                                    out.push(P5bCompanionContractEntry {
+                                            lean_name = et.lean_name,
+                                            module_name = mod_p,
+                                            taut_name = et.taut_name,
+                                            target_def = et.target_decl,
+                                            axioms = et.axioms,
+                                            decl_sha256 = et.decl_sha256,
+                                            d85_stub = "",
+                                            taut_ensures = et.ensures_expr,
+                                            contract_sha256 = "",
+                                        }.sealed())
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            ti = ti + 1
+        }
+        Ok(out)
+    }
+}
+
+impl P5bDefCompiler {
+    pub pure fn new(opts P5bCompileOptions) P5bDefCompiler {
+        P5bDefCompiler { opts }
+    }
+
+    /// Compiles computable Lean `def`s directly from a kernel-verified `KernelState`
+    /// (shared single source of truth for BOTH `.lean` via `Elaborator` AND `.ndjson` exports!).
+    /// Fails closed on ANY noncomputable/partial/unsafe/implemented_by/extern/sorry/axiom/
+    /// Prop-eliminating/unsupported target (never emits partial Taut code!).
+    pub pure fn compile_verified_kernel_state(
+        self,
+        inout ks KernelState,
+        candidate_defs List[Text],
+        companion_thms List[Text],
+        src_flags List[DeclModifierFlags],
+        source_kind Text,
+        source_sha256 Text,
+        verified_decl_count Int,
+    ) Result[P5bCompileResult, P5bExecError]
+        ensures match result {
+        Ok(_) => verified_decl_count > 0 && source_sha256.len() == 64
+        Err(_) => true
+    }
+    {
+        if verified_decl_count <= 0 || source_sha256.len() != 64 {
+            return Err(P5bExecError.new(P5bErrBundleMalformed, "verified_decl_count must be > 0 and source_sha256 must be 64 hex chars"))
+        }
+        discard self.opts.validate()?
+        if !source_kind.match("lean" | "ndjson") {
+            return Err(P5bExecError.new(P5bErrBundleMalformed, "unsupported source_kind `" ++ source_kind ++ "`"))
+        }
+        match validate_sha256_hex(source_sha256, "source_sha256") {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(P5bErrBundleMalformed, e.format()))
+        }
+        if verified_decl_count <= 0 {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "verified_decl_count must be > 0"))
+        }
+        if ks.has_err {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "refusing to compile from failed KernelState"))
+        }
+
+        // Resolve candidate def names (explicit `--decls` -> caller list -> all non-prim DK_DEF/DK_OPAQUE in env).
+        var raw_targets List[Text] = []
+        if self.opts.target_defs.len() > 0 {
+            raw_targets = self.opts.target_defs
+        } else if candidate_defs.len() > 0 {
+            raw_targets = candidate_defs
+        } else {
+            var di = 0
+            while di < ks.env.decls.len() && di < ks.env.decl_kinds.len()
+                invariant di >= 0 && di <= ks.env.decls.len() && di <= ks.env.decl_kinds.len()
+            {
+                let dk = ks.env.decl_kinds[di]
+                if dk == DK_DEF || dk == DK_OPAQUE {
+                    let lnm = ks.names.format(ks.env.get_decl(di).name)
+                    if PrimOpKind.from_lean_name(lnm).is_none() {
+                        raw_targets.push(lnm)
+                    }
+                }
+                di = di + 1
+            }
+        }
+        if raw_targets.len() == 0 {
+            return Err(P5bExecError.new(P5bErrHigherOrderUnsupported, "zero computable Lean definitions found to compile"))
+        }
+
+        // Enforce strict firewall on EVERY target def BEFORE emitting a single byte!
+        let exec_opts = ExecOptions.exact()
+        .with_numeric_mode(self.opts.numeric_mode)
+        .with_decls(raw_targets)
+        let fw = P5bDefFirewall.new(exec_opts)
+        var audited List[P5bAuditedDef] = []
+        var admitted_cls List[ClassifiedDecl] = []
+        var admitted_names List[Text] = []
+        var ti = 0
+        while ti < raw_targets.len()
+            invariant ti >= 0 && ti <= raw_targets.len()
+        {
+            let lnm = raw_targets[ti]
+            match validate_lean_name(lnm) {
+                Ok(_) => {}
+                Err(e) => return Err(P5bExecError.new(P5bErrBundleMalformed, e.format()))
+            }
+            if lower_find_text(admitted_names, lnm) {
+                return Err(P5bExecError.new(P5bErrPolicyViolation, "duplicate target def `" ++ lnm ++ "`"))
+            }
+            let nid = ks.names.lookup_dotted(lnm)
+                ?? return Err(P5bExecError.new(P5bErrKernelRejected, "def `" ++ lnm ++ "` not found in verified KernelState"))
+            let didx = ks.env.lookup_idx(nid)
+            let fl = lookup_decl_modifier_flags(src_flags, lnm)
+            let ad = fw.audit_decl(ks, didx, fl)?
+            audited.push(ad)
+            admitted_cls.push(ad.to_classified())
+            admitted_names.push(ad.lean_name)
+            ti = ti + 1
+        }
+        if audited.len() == 0 {
+            return Err(P5bExecError.new(P5bErrHigherOrderUnsupported, "zero executable defs admitted"))
+        }
+
+        // Lower ONLY custom ADTs actually referenced by admitted defs + audited defs via `LeanLowerer`.
+        let adt_decls = p5b_collect_referenced_custom_adts(ks, audited)
+        var lowerer = LeanLowerer {
+            opts = exec_opts,
+            mod_ir = ExecModule.new(
+                self.opts.bundle_name,
+                "0.1.0",
+                source_sha256,
+                source_sha256,
+                self.opts.numeric_mode,
+                admitted_names,
+            ),
+            fn_sigs = [],
+            adt_map = [],
+            used_names = [],
+            rec_seq = 0,
+            var_seq = 0,
+        }
+        match lowerer.register_custom_adts(ks, adt_decls) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(P5bErrHigherOrderUnsupported, "custom ADT lowering: " ++ e.format()))
+        }
+        lowerer.register_def_sigs(ks, admitted_cls)
+        var ai = 0
+        while ai < audited.len() && ai < admitted_cls.len()
+            invariant ai >= 0 && ai <= audited.len() && ai <= admitted_cls.len()
+        {
+            let ef = match lowerer.lower_def_with_body(ks, admitted_cls[ai], audited[ai].norm_val) {
+                Ok(f) => f
+                Err(e) => return Err(P5bExecError.new(P5bErrHigherOrderUnsupported, "def `" ++ audited[ai].lean_name ++ "`: " ++ e.format()))
+            }
+            lowerer.mod_ir.exec_fns.push(ef)
+            ai = ai + 1
+        }
+
+        // Lift companion P5a kernel-verified theorems into contracts + D-85 v2 stubs!
+        var eff_thms = companion_thms
+        if eff_thms.len() == 0 && source_kind == "ndjson" {
+            var di = 0
+            while di < ks.env.decls.len() && di < ks.env.decl_kinds.len()
+                invariant di >= 0 && di <= ks.env.decls.len() && di <= ks.env.decl_kinds.len()
+            {
+                if ks.env.decl_kinds[di] == DK_THM {
+                    eff_thms.push(ks.names.format(ks.env.get_decl(di).name))
+                }
+                di = di + 1
+            }
+        }
+        let cls_rep = ClassificationReport { decls = admitted_cls, adt_decls, thm_decls = [] }
+        let companion_contracts = lowerer.p5b_attach_companion_theorems(
+            ks,
+            cls_rep,
+            admitted_names,
+            eff_thms,
+            self.opts.bundle_name,
+            self.opts.module_name,
+        )?
+
+        // Emit self-contained Pure-Taut source + compute all 3 cryptographic digests!
+        let core_src = TautCodeEmitter.new(lowerer.mod_ir).emit_module_source()
+        let d85_hdr = p5b_render_d85_header_block(companion_contracts)
+        let emitted_src = d85_hdr ++ core_src
+        let taut_sha = sha256_bytes_hex(Bytes.from_text(emitted_src))
+        let mod_ir_sha = lowerer.mod_ir.compute_module_ir_sha256()
+
+        var def_entries List[P5bDefExecEntry] = []
+        var fi = 0
+        while fi < lowerer.mod_ir.exec_fns.len()
+            invariant fi >= 0 && fi <= lowerer.mod_ir.exec_fns.len()
+        {
+            let ef = lowerer.mod_ir.exec_fns[fi]
+            let erased_cnt = match p5b_find_audited_by_name(audited, ef.lean_name) {
+                Some(ad) => ad.erased_prop_params
+                None => 0
+            }
+            let fn_ir_sha = lowerer.mod_ir.compute_fn_ir_sha256(ef)
+            def_entries.push(P5bDefExecEntry {
+                    lean_name = ef.lean_name,
+                    taut_name = ef.taut_name,
+                    support_kind = ef.support.label(),
+                    computable = true,
+                    total = true,
+                    kernel_verified = true,
+                    erased_prop_params = erased_cnt,
+                    lean_def_sha256 = ef.lean_body_sha256,
+                    lowered_ir_sha256 = fn_ir_sha,
+                    axioms = [],
+                    primitives_used = ef.primitives_used,
+                    requires_clauses = ef.requires_clauses,
+                    ensures_clauses = ef.ensures_clauses,
+                    companion_theorems = ef.eligible_thms,
+                    entry_sha256 = "",
+            })
+            fi = fi + 1
+        }
+
+        let bundle = P5bExecBundle {
+            schema_version = P5B_EXEC_BUNDLE_SCHEMA_VERSION,
+            format = P5B_EXEC_BUNDLE_FORMAT,
+            bundle_name = self.opts.bundle_name,
+            source_kind,
+            source_sha256,
+            strict_mode = true,
+            numeric_semantics = self.opts.numeric_mode.label(),
+            allowed_axioms = std_lean_axioms(),
+            verified_decl_count,
+            lowered_ir_sha256 = mod_ir_sha,
+            emitted_taut_sha256 = taut_sha,
+            defs = def_entries,
+            companion_contracts,
+            manifest_sha256 = "",
+        }.sealed()
+
+        // Final fail-closed self-audit through the offline bundle verifier!
+        discard bundle.verify_offline(Some(Bytes.from_text(emitted_src)))?
+        if bundle.defs.len() == 0 || bundle.manifest_sha256.len() != 64 {
+            return Err(P5bExecError.new(P5bErrPolicyViolation, "sealed execution bundle failed invariant check"))
+        }
+        Ok(P5bCompileResult {
+                emitted_source = emitted_src,
+                bundle,
+                out_taut_path = self.opts.out_taut_path,
+                out_bundle_path = self.opts.out_bundle_path,
+        })
+    }
+
+    /// Independently kernel-verifies a Lean 4 Export 3.1.0/3.2.0 NDJSON payload (`--strict`)
+    /// and compiles all verified computable `def`s into Pure-Taut + sealed `.tautexec.json`.
+    pub fn compile_ndjson_bytes(self, export_bytes Bytes) Result[P5bCompileResult, P5bExecError]
+        ensures match result {
+        Ok(_) => export_bytes.len() > 0
+        Err(_) => true
+    }
+    {
+        if export_bytes.len() == 0 {
+            return Err(P5bExecError.new(P5bErrBundleMalformed, "empty NDJSON export payload"))
+        }
+        discard self.opts.validate()?
+        let src_sha = sha256_bytes_hex(export_bytes)
+        let empty_ax List[Text] = []
+        let empty_roots List[Text] = []
+        let check_opts = CheckOptions {
+            strict_mode = true,
+            explicit_strict = true,
+            allow_axioms = empty_ax,
+            roots = empty_roots,
+        }
+        var ks = KernelState.new()
+        let summary = match ks.check_bundle_parallel(export_bytes, check_opts, self.opts.threads) {
+            Ok(s) => s
+            Err(ke) => {
+                let msg = ke.format()
+                if msg.contains("sorryAx") {
+                    return Err(P5bExecError.new(P5bErrSorryAx, msg))
+                }
+                if msg.contains("Lean.ofReduceBool") || msg.contains("Lean.trustCompiler") {
+                    return Err(P5bExecError.new(P5bErrCompilerTrust, msg))
+                }
+                if msg.contains("UnpermittedAxiom") {
+                    return Err(P5bExecError.new(P5bErrCustomAxiom, msg))
+                }
+                return Err(P5bExecError.new(P5bErrKernelRejected, msg))
+            }
+        }
+        let res = self.compile_verified_kernel_state(
+            ks, [], [], [], "ndjson", src_sha, summary.decls_checked,
+        )?
+        if export_bytes.len() == 0 {
+            return Err(P5bExecError.new(P5bErrBundleMalformed, "empty NDJSON export payload"))
+        }
+        Ok(res)
+    }
+
+    /// Writes BOTH `--out-taut` and `--out-bundle` ONLY after full verification & sealing.
+    pub fn write_result(self, res P5bCompileResult) Result[P5bCompileResult, P5bExecError]
+        ensures match result {
+        Ok(_) => self.opts.out_taut_path.len() > 0 && self.opts.out_bundle_path.len() > 0
+        Err(_) => true
+    }
+    {
+        if self.opts.out_taut_path.len() == 0 || self.opts.out_bundle_path.len() == 0 {
+            return Err(P5bExecError.new(P5bErrIoError, "compile-defs requires both --out-taut and --out-bundle"))
+        }
+        let tdir = parent_dir_of(self.opts.out_taut_path)
+        if tdir.len() > 0 && !fs.is_dir(tdir) {
+            discard fs.mkdir_all(tdir)
+        }
+        match fs.write(self.opts.out_taut_path, res.emitted_source) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(
+                    P5bErrIoError,
+                    "failed to write `" ++ self.opts.out_taut_path ++ "`: " ++ e.message(),
+            ))
+        }
+        let bdir = parent_dir_of(self.opts.out_bundle_path)
+        if bdir.len() > 0 && !fs.is_dir(bdir) {
+            discard fs.mkdir_all(bdir)
+        }
+        match fs.write(self.opts.out_bundle_path, res.bundle.to_json()) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(
+                    P5bErrIoError,
+                    "failed to write `" ++ self.opts.out_bundle_path ++ "`: " ++ e.message(),
+            ))
+        }
+        Ok(res)
+    }
+
+    pub fn compile_ndjson_file(self, ndjson_path Text) Result[P5bCompileResult, P5bExecError]
+        ensures match result {
+        Ok(_) => ndjson_path.len() > 0 && self.opts.out_taut_path.len() > 0 && self.opts.out_bundle_path.len() > 0
+        Err(_) => true
+    }
+    {
+        if ndjson_path.len() == 0 {
+            return Err(P5bExecError.new(P5bErrIoError, "empty NDJSON path"))
+        }
+        if self.opts.out_taut_path.len() == 0 || self.opts.out_bundle_path.len() == 0 {
+            return Err(P5bExecError.new(P5bErrIoError, "compile-defs requires both --out-taut and --out-bundle"))
+        }
+        let data = match fs.read_bytes(ndjson_path) {
+            Ok(b) => b
+            Err(e) => return Err(P5bExecError.new(
+                    P5bErrIoError,
+                    "failed to read `" ++ ndjson_path ++ "`: " ++ e.message(),
+            ))
+        }
+        let res = self.compile_ndjson_bytes(data)?
+        let written = self.write_result(res)?
+        if ndjson_path.len() == 0 || self.opts.out_taut_path.len() == 0 || self.opts.out_bundle_path.len() == 0 {
+            return Err(P5bExecError.new(P5bErrIoError, "empty path"))
+        }
+        Ok(written)
+    }
+}
