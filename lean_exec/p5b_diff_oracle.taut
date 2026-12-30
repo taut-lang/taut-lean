@@ -1,0 +1,618 @@
+// lean_exec/p5b_diff_oracle.taut
+// P5b Automated Differential Semantic Equivalence Verifier (`P5bDiffOracle`):
+// Evaluates lowered computable Lean 4 `def`s on comprehensive inputs (boundary values `0`, `1`,
+// `2`, negative `Int`, structural recursion, multi-arg combinators, ADT pattern matching, and
+// 0-byte erased `Prop` arguments) in BOTH:
+//   1. `taut-lean`'s own `lean_kernel` WHNF / definitional reducer, AND
+//   2. Compiled native machine code via emitted Pure-Taut -> `taut check` + `taut test --backend kova`
+// asserting 100% bit-exact output parity AND zero memory leaks (`live=0`).
+
+import std.ffi
+import std.os.fs
+import std.os.process
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, BigNat}
+import taut_lean.lean_kernel.{KernelState, TAG_CONST, TAG_APP, TAG_NAT_VAL}
+import taut_lean.lean_pkg.{pkg_json_escape}
+
+// =========================================================================
+// 1. Closed Differential Oracle Value & Return Kinds (0 `_ =>` wildcards)
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum P5bOracleArgKind {
+    ArgNat           = 0
+    ArgInt           = 1
+    ArgBool          = 2
+    ArgNatPair       = 3
+    ArgOptionNatNone = 4
+    ArgOptionNatSome = 5
+    ArgPropEqReflNat = 6
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum P5bOracleRetKind {
+    RetNat       = 0
+    RetInt       = 1
+    RetBool      = 2
+    RetNatPair   = 3
+    RetOptionNat = 4
+}
+
+pub record P5bOracleArg {
+    pub kind  P5bOracleArgKind
+    pub val_a Int
+    pub val_b Int
+    pub flag  Bool
+}
+
+impl P5bOracleArg {
+    pub pure fn nat(v Int) P5bOracleArg
+        requires v >= 0
+    {
+        P5bOracleArg { kind = ArgNat, val_a = v, val_b = 0, flag = false }
+    }
+
+    pub pure fn int_val(v Int) P5bOracleArg {
+        P5bOracleArg { kind = ArgInt, val_a = v, val_b = 0, flag = false }
+    }
+
+    pub pure fn bool_val(b Bool) P5bOracleArg {
+        P5bOracleArg { kind = ArgBool, val_a = 0, val_b = 0, flag = b }
+    }
+
+    pub pure fn nat_pair(a Int, b Int) P5bOracleArg
+        requires a >= 0 && b >= 0
+    {
+        P5bOracleArg { kind = ArgNatPair, val_a = a, val_b = b, flag = false }
+    }
+
+    pub pure fn opt_none() P5bOracleArg {
+        P5bOracleArg { kind = ArgOptionNatNone, val_a = 0, val_b = 0, flag = false }
+    }
+
+    pub pure fn opt_some(v Int) P5bOracleArg
+        requires v >= 0
+    {
+        P5bOracleArg { kind = ArgOptionNatSome, val_a = v, val_b = 0, flag = false }
+    }
+
+    /// Represents a `Prop` proof argument `Eq.refl Nat v` passed to `lean_kernel` WHNF
+    /// and erased completely (0 bytes, 0 arguments) in the lowered native Taut call!
+    pub pure fn prop_eq_refl_nat(v Int) P5bOracleArg
+        requires v >= 0
+    {
+        P5bOracleArg { kind = ArgPropEqReflNat, val_a = v, val_b = 0, flag = false }
+    }
+
+    pub pure fn is_erased_prop(self) Bool {
+        match self.kind {
+            ArgPropEqReflNat => true
+            ArgNat | ArgInt | ArgBool | ArgNatPair | ArgOptionNatNone | ArgOptionNatSome => false
+        }
+    }
+
+    pure fn to_kernel_expr_inner(self, inout ks KernelState) Result[ExprId, P5bExecError] {
+        match self.kind {
+            ArgNat => {
+                let v = if self.val_a >= 0 { self.val_a } else { 0 }
+                Ok(ks.exprs.mk_nat_val(BigNat.from_int(v)))
+            }
+            ArgInt => {
+                if self.val_a >= 0 {
+                    let ofn = ks.names.lookup_dotted("Int.ofNat")
+                        ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Int.ofNat in kernel env"))
+                    let ofn_c = ks.expr_mk_const0(ofn)
+                    let nv = ks.exprs.mk_nat_val(BigNat.from_int(self.val_a))
+                    Ok(ks.exprs.mk_app(ofn_c, nv))
+                } else {
+                    let nsc = ks.names.lookup_dotted("Int.negSucc")
+                        ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Int.negSucc in kernel env"))
+                    let nsc_c = ks.expr_mk_const0(nsc)
+                    let mag = wrapping { (-self.val_a) - 1 }
+                    let mag_nn = if mag >= 0 { mag } else { 0 }
+                    let nv = ks.exprs.mk_nat_val(BigNat.from_int(mag_nn))
+                    Ok(ks.exprs.mk_app(nsc_c, nv))
+                }
+            }
+            ArgBool => {
+                let nm = if self.flag { "Bool.true" } else { "Bool.false" }
+                let bid = ks.names.lookup_dotted(nm)
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing `" ++ nm ++ "` in kernel env"))
+                Ok(ks.expr_mk_const0(bid))
+            }
+            ArgNatPair => {
+                let nat_id = ks.names.lookup_dotted("Nat")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Nat in kernel env"))
+                let pmk_id = ks.names.lookup_dotted("Prod.mk")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Prod.mk in kernel env"))
+                let l0 = LevelId.from(0)
+                let nat_c = ks.expr_mk_const0(nat_id)
+                let pmk = ks.expr_mk_const(pmk_id, [l0, l0])
+                let va = if self.val_a >= 0 { self.val_a } else { 0 }
+                let vb = if self.val_b >= 0 { self.val_b } else { 0 }
+                let ea = ks.exprs.mk_nat_val(BigNat.from_int(va))
+                let eb = ks.exprs.mk_nat_val(BigNat.from_int(vb))
+                Ok(p5b_mk_apps(ks, pmk, [nat_c, nat_c, ea, eb]))
+            }
+            ArgOptionNatNone => {
+                let nat_id = ks.names.lookup_dotted("Nat")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Nat in kernel env"))
+                let on_id = ks.names.lookup_dotted("Option.none")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Option.none in kernel env"))
+                let l0 = LevelId.from(0)
+                let on_c = ks.expr_mk_const(on_id, [l0])
+                let nat_c = ks.expr_mk_const0(nat_id)
+                Ok(ks.exprs.mk_app(on_c, nat_c))
+            }
+            ArgOptionNatSome => {
+                let nat_id = ks.names.lookup_dotted("Nat")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Nat in kernel env"))
+                let os_id = ks.names.lookup_dotted("Option.some")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Option.some in kernel env"))
+                let l0 = LevelId.from(0)
+                let v = if self.val_a >= 0 { self.val_a } else { 0 }
+                let os_c = ks.expr_mk_const(os_id, [l0])
+                let nat_c = ks.expr_mk_const0(nat_id)
+                let ev = ks.exprs.mk_nat_val(BigNat.from_int(v))
+                Ok(p5b_mk_apps(ks, os_c, [nat_c, ev]))
+            }
+            ArgPropEqReflNat => {
+                let nat_id = ks.names.lookup_dotted("Nat")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Nat in kernel env"))
+                let refl_id = ks.names.lookup_dotted("Eq.refl")
+                    ?? return Err(P5bExecError.new(P5bErrKernelRejected, "missing Eq.refl in kernel env"))
+                let l1 = ks.levels.mk_succ(LevelId.from(0))
+                let v = if self.val_a >= 0 { self.val_a } else { 0 }
+                let refl_c = ks.expr_mk_const(refl_id, [l1])
+                let nat_c = ks.expr_mk_const0(nat_id)
+                let ev = ks.exprs.mk_nat_val(BigNat.from_int(v))
+                Ok(p5b_mk_apps(ks, refl_c, [nat_c, ev]))
+            }
+        }
+    }
+
+    pub pure fn to_taut_expr(self, mode NumericMode) Text {
+        match self.kind {
+            ArgNat => {
+                let v = if self.val_a >= 0 { self.val_a } else { 0 }
+                if mode == ExactBigNat {
+                    "LeanNat.from_int(" ++ text.from_int(v) ++ ")"
+                } else {
+                    text.from_int(v)
+                }
+            }
+            ArgInt => {
+                if mode == ExactBigNat {
+                    "LeanInt.from_int(" ++ text.from_int(self.val_a) ++ ")"
+                } else {
+                    "(" ++ text.from_int(self.val_a) ++ ")"
+                }
+            }
+            ArgBool => if self.flag { "true" } else { "false" }
+            ArgNatPair => {
+                let va = if self.val_a >= 0 { self.val_a } else { 0 }
+                let vb = if self.val_b >= 0 { self.val_b } else { 0 }
+                if mode == ExactBigNat {
+                    "LeanProd.Mk(LeanNat.from_int(" ++ text.from_int(va) ++ "), LeanNat.from_int(" ++ text.from_int(vb) ++ "))"
+                } else {
+                    "LeanProd.Mk(" ++ text.from_int(va) ++ ", " ++ text.from_int(vb) ++ ")"
+                }
+            }
+            ArgOptionNatNone => "LeanOption.None"
+            ArgOptionNatSome => {
+                let v = if self.val_a >= 0 { self.val_a } else { 0 }
+                if mode == ExactBigNat {
+                    "LeanOption.Some(LeanNat.from_int(" ++ text.from_int(v) ++ "))"
+                } else {
+                    "LeanOption.Some(" ++ text.from_int(v) ++ ")"
+                }
+            }
+            ArgPropEqReflNat => ""
+        }
+    }
+}
+
+pub record P5bOracleCase {
+    pub case_name Text
+    pub lean_fn   Text
+    pub taut_fn   Text
+    pub args      List[P5bOracleArg]
+    pub ret_kind  P5bOracleRetKind
+}
+
+pub record P5bOracleCaseResult {
+    pub case_name      Text
+    pub kernel_output  Text
+    pub native_matched Bool
+}
+
+pub record P5bDiffReport {
+    pub cases_checked  Int
+    pub parity_passed  Bool
+    pub live_zero      Bool
+    pub native_checked Bool
+    pub detail         Text
+    pub results        List[P5bOracleCaseResult]
+}
+
+impl P5bDiffReport {
+    pub pure fn is_ok(self) Bool {
+        self.parity_passed && self.live_zero && self.native_checked && self.cases_checked > 0
+    }
+}
+
+// =========================================================================
+// 2. Kernel WHNF Normalization Helpers
+// =========================================================================
+
+pure fn oracle_whnf_nat(inout ks KernelState, e ExprId, depth Int) Result[Text, P5bExecError]
+    ensures match result {
+    Ok(_) => depth <= 4096
+    Err(_) => true
+}
+{
+    if depth > 4096 {
+        return Err(P5bExecError.new(P5bErrKernelRejected, "WHNF Nat reduction depth exceeded"))
+    }
+    let w = match ks.whnf(e) {
+        Ok(x) => x
+        Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+    }
+    let tag = ks.exprs.tag_code(w)
+    if tag == TAG_NAT_VAL {
+        return Ok(ks.exprs.nat_val(w).to_decimal())
+    }
+    if tag == TAG_CONST && ks.names.format(NameId.from(ks.exprs.field_a(w))) == "Nat.zero" {
+        return Ok("0")
+    }
+    if tag == TAG_APP {
+        let hd = ExprId.from(ks.exprs.field_a(w))
+        if ks.exprs.tag_code(hd) == TAG_CONST && ks.names.format(NameId.from(ks.exprs.field_a(hd))) == "Nat.succ" {
+            let sub = oracle_whnf_nat(ks, ExprId.from(ks.exprs.field_b(w)), wrapping { depth + 1 })?
+            let v = match BigNat.from_decimal(sub) {
+                Ok(x) => x
+                Err(msg) => return Err(P5bExecError.new(P5bErrKernelRejected, msg))
+            }
+            return Ok(v.succ().to_decimal())
+        }
+    }
+    Err(P5bExecError.new(P5bErrKernelRejected, "WHNF result did not reduce to canonical Nat"))
+}
+
+pure fn oracle_whnf_int(inout ks KernelState, e ExprId) Result[Text, P5bExecError] {
+    let w = match ks.whnf(e) {
+        Ok(x) => x
+        Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+    }
+    let (hd, args) = exec_unfold_app(ks, w)
+    if ks.exprs.tag_code(hd) == TAG_CONST && args.len() == 1 {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(hd)))
+        if nm == "Int.ofNat" {
+            return oracle_whnf_nat(ks, args[0], 0)
+        }
+        if nm == "Int.negSucc" {
+            let sub = oracle_whnf_nat(ks, args[0], 0)?
+            return match BigNat.from_decimal(sub) {
+                Ok(v) => Ok("-" ++ v.succ().to_decimal())
+                Err(msg) => Err(P5bExecError.new(P5bErrKernelRejected, msg))
+            }
+        }
+    }
+    Err(P5bExecError.new(P5bErrKernelRejected, "WHNF result did not reduce to canonical Int"))
+}
+
+pure fn oracle_whnf_bool(inout ks KernelState, e ExprId) Result[Text, P5bExecError] {
+    let w = match ks.whnf(e) {
+        Ok(x) => x
+        Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+    }
+    if ks.exprs.tag_code(w) == TAG_CONST {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(w)))
+        if nm == "Bool.true" { return Ok("true") }
+        if nm == "Bool.false" { return Ok("false") }
+    }
+    Err(P5bExecError.new(P5bErrKernelRejected, "WHNF result did not reduce to canonical Bool"))
+}
+
+pure fn oracle_whnf_nat_pair(inout ks KernelState, e ExprId) Result[Text, P5bExecError] {
+    let w = match ks.whnf(e) {
+        Ok(x) => x
+        Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+    }
+    let (hd, args) = exec_unfold_app(ks, w)
+    if ks.exprs.tag_code(hd) == TAG_CONST && args.len() == 4 {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(hd)))
+        if nm == "Prod.mk" || nm == "PProd.mk" {
+            let a = oracle_whnf_nat(ks, args[2], 0)?
+            let b = oracle_whnf_nat(ks, args[3], 0)?
+            return Ok("(" ++ a ++ "," ++ b ++ ")")
+        }
+    }
+    Err(P5bExecError.new(P5bErrKernelRejected, "WHNF result did not reduce to canonical Prod Nat Nat"))
+}
+
+pure fn oracle_whnf_option_nat(inout ks KernelState, e ExprId) Result[Text, P5bExecError] {
+    let w = match ks.whnf(e) {
+        Ok(x) => x
+        Err(ke) => return Err(P5bExecError.new(P5bErrKernelRejected, ke.format()))
+    }
+    let (hd, args) = exec_unfold_app(ks, w)
+    if ks.exprs.tag_code(hd) == TAG_CONST {
+        let nm = ks.names.format(NameId.from(ks.exprs.field_a(hd)))
+        if nm == "Option.none" {
+            return Ok("None")
+        }
+        if nm == "Option.some" && args.len() == 2 {
+            let v = oracle_whnf_nat(ks, args[1], 0)?
+            return Ok("Some(" ++ v ++ ")")
+        }
+    }
+    Err(P5bExecError.new(P5bErrKernelRejected, "WHNF result did not reduce to canonical Option Nat"))
+}
+
+// =========================================================================
+// 3. `P5bDiffOracle`: Automated Kernel WHNF == Native Kova Equivalence Checker
+// =========================================================================
+
+pub record P5bDiffOracle {
+    pub numeric_mode NumericMode
+}
+
+impl P5bDiffOracle {
+    pub pure fn new(numeric_mode NumericMode) P5bDiffOracle {
+        P5bDiffOracle { numeric_mode }
+    }
+
+    pub pure fn eval_kernel_case(
+        self,
+        inout ks KernelState,
+        c P5bOracleCase,
+    ) Result[Text, P5bExecError]
+        ensures match result {
+        Ok(_) => c.lean_fn.len() > 0
+        Err(_) => true
+    }
+    {
+        discard self.numeric_mode
+        if c.lean_fn.len() == 0 {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "empty lean_fn in oracle case"))
+        }
+        let fn_id = ks.names.lookup_dotted(c.lean_fn)
+            ?? return Err(P5bExecError.new(P5bErrKernelRejected, "oracle fn `" ++ c.lean_fn ++ "` not found in kernel env"))
+        let fn_c = ks.expr_mk_const0(fn_id)
+        var kargs List[ExprId] = []
+        var i = 0
+        while i < c.args.len()
+            invariant i >= 0 && i <= c.args.len()
+        {
+            kargs.push(c.args[i].to_kernel_expr_inner(ks)?)
+            i = i + 1
+        }
+        let app_e = p5b_mk_apps(ks, fn_c, kargs)
+        let out = match c.ret_kind {
+            RetNat => oracle_whnf_nat(ks, app_e, 0)?
+            RetInt => oracle_whnf_int(ks, app_e)?
+            RetBool => oracle_whnf_bool(ks, app_e)?
+            RetNatPair => oracle_whnf_nat_pair(ks, app_e)?
+            RetOptionNat => oracle_whnf_option_nat(ks, app_e)?
+        }
+        if out.len() == 0 {
+            return Err(P5bExecError.new(P5bErrKernelRejected, "empty WHNF oracle result"))
+        }
+        Ok(out)
+    }
+
+    pure fn format_native_call_expr(self, c P5bOracleCase) Text {
+        let tb = text.TextBuilder.new()
+        tb.push(c.taut_fn)
+        tb.push("(")
+        var emitted = 0
+        var i = 0
+        while i < c.args.len()
+            invariant i >= 0 && i <= c.args.len()
+        {
+            let a = c.args[i]
+            if !a.is_erased_prop() {
+                if emitted > 0 { tb.push(", ") }
+                tb.push(a.to_taut_expr(self.numeric_mode))
+                emitted = emitted + 1
+            }
+            i = i + 1
+        }
+        tb.push(")")
+        let call_s = tb.finish()
+        match c.ret_kind {
+            RetNat => if self.numeric_mode == ExactBigNat {
+                call_s ++ ".to_decimal()"
+            } else {
+                "text.from_int(" ++ call_s ++ ")"
+            }
+            RetInt => if self.numeric_mode == ExactBigNat {
+                call_s ++ ".to_decimal()"
+            } else {
+                "text.from_int(" ++ call_s ++ ")"
+            }
+            RetBool => "(if " ++ call_s ++ " { \"true\" } else { \"false\" })"
+            RetNatPair => if self.numeric_mode == ExactBigNat {
+                "p5b_fmt_nat_pair(" ++ call_s ++ ")"
+            } else {
+                "p5b_fmt_int_pair(" ++ call_s ++ ")"
+            }
+            RetOptionNat => if self.numeric_mode == ExactBigNat {
+                "p5b_fmt_opt_nat(" ++ call_s ++ ")"
+            } else {
+                "p5b_fmt_opt_int(" ++ call_s ++ ")"
+            }
+        }
+    }
+
+    /// Generates a self-contained Pure-Taut test harness verifying bit-exact parity
+    /// between compiled native Kova execution and `lean_kernel` WHNF outputs.
+    pure fn render_kova_harness_inner(
+        self,
+        cases List[P5bOracleCase],
+        kernel_outputs List[Text],
+    ) Text {
+        let tb = text.TextBuilder.new()
+        tb.push_line("import std.testing")
+        tb.push_line("import std.text")
+        tb.push_byte(10)
+        var need_pair = false
+        var need_opt = false
+        var ci = 0
+        while ci < cases.len()
+            invariant ci >= 0 && ci <= cases.len()
+        {
+            match cases[ci].ret_kind {
+                RetNatPair => { need_pair = true }
+                RetOptionNat => { need_opt = true }
+                RetNat | RetInt | RetBool => {}
+            }
+            ci = ci + 1
+        }
+        if need_pair {
+            if self.numeric_mode == ExactBigNat {
+                tb.push_line("pure fn p5b_fmt_nat_pair(p LeanProd[LeanNat, LeanNat]) Text {")
+                tb.push_line("    match p { LeanProd.Mk(a, b) => \"(\" ++ a.to_decimal() ++ \",\" ++ b.to_decimal() ++ \")\" }")
+                tb.push_line("}")
+            } else {
+                tb.push_line("pure fn p5b_fmt_int_pair(p LeanProd[Int, Int]) Text {")
+                tb.push_line("    match p { LeanProd.Mk(a, b) => \"(\" ++ text.from_int(a) ++ \",\" ++ text.from_int(b) ++ \")\" }")
+                tb.push_line("}")
+            }
+        }
+        if need_opt {
+            if self.numeric_mode == ExactBigNat {
+                tb.push_line("pure fn p5b_fmt_opt_nat(o LeanOption[LeanNat]) Text {")
+                tb.push_line("    match o { LeanOption.None => \"None\", LeanOption.Some(v) => \"Some(\" ++ v.to_decimal() ++ \")\" }")
+                tb.push_line("}")
+            } else {
+                tb.push_line("pure fn p5b_fmt_opt_int(o LeanOption[Int]) Text {")
+                tb.push_line("    match o { LeanOption.None => \"None\", LeanOption.Some(v) => \"Some(\" ++ text.from_int(v) ++ \")\" }")
+                tb.push_line("}")
+            }
+        }
+        tb.push_line("@test")
+        tb.push_line("fn test_p5b_diff_oracle_native_kova_parity() {")
+        var i = 0
+        while i < cases.len() && i < kernel_outputs.len()
+            invariant i >= 0 && i <= cases.len() && i <= kernel_outputs.len()
+        {
+            let expr_s = self.format_native_call_expr(cases[i])
+            tb.push("    testing.assert_eq_text(")
+            tb.push(expr_s)
+            tb.push(", ")
+            tb.push(pkg_json_escape(kernel_outputs[i]))
+            tb.push(", ")
+            tb.push(pkg_json_escape(cases[i].case_name))
+            tb.push_line(")")
+            i = i + 1
+        }
+        tb.push_line("}")
+        tb.finish()
+    }
+
+    /// Generates a self-contained Pure-Taut test harness verifying bit-exact parity
+    /// between compiled native Kova execution and `lean_kernel` WHNF outputs.
+    pub pure fn render_kova_harness(
+        self,
+        cases List[P5bOracleCase],
+        kernel_outputs List[Text],
+    ) Text {
+        self.render_kova_harness_inner(cases, kernel_outputs)
+    }
+
+    /// Runs the complete differential oracle end-to-end:
+    ///   1. Evaluates every case in `lean_kernel` WHNF,
+    ///   2. Verifies emitted `.taut` via `taut check`,
+    ///   3. Compiles & executes the differential harness natively via `taut test --backend kova`,
+    ///   4. Enforces 100% bit-exact parity AND `live=0` zero-leak runtime!
+    pub fn verify_native_parity(
+        self,
+        inout ks KernelState,
+        emitted_taut Text,
+        work_dir Text,
+        cases List[P5bOracleCase],
+    ) Result[P5bDiffReport, P5bExecError]
+        ensures match result {
+        Ok(r) => r.cases_checked > 0 && r.parity_passed && r.live_zero && r.native_checked
+        Err(_) => true
+    }
+    {
+        if cases.len() == 0 {
+            return Err(P5bExecError.new(P5bErrPolicyViolation, "differential oracle requires >= 1 test case"))
+        }
+        if work_dir.len() == 0 || emitted_taut.len() == 0 {
+            return Err(P5bExecError.new(P5bErrIoError, "empty work_dir or emitted_taut"))
+        }
+        var k_outs List[Text] = []
+        var i = 0
+        while i < cases.len()
+            invariant i >= 0 && i <= cases.len() && k_outs.len() == i
+        {
+            k_outs.push(self.eval_kernel_case(ks, cases[i])?)
+            i = i + 1
+        }
+        if !fs.is_dir(work_dir) {
+            discard fs.mkdir_all(work_dir)
+        }
+        let taut_file = work_dir ++ "/p5b_oracle_mod.taut"
+        let harness_file = work_dir ++ "/p5b_oracle_harness_test.taut"
+        match fs.write(taut_file, emitted_taut) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(P5bErrIoError, "failed to write oracle .taut: " ++ e.message()))
+        }
+        let chk = process.Process.spawn_capture("taut", ["check", taut_file])
+        if !chk.is_ok() {
+            return Err(P5bExecError.new(
+                    P5bErrPolicyViolation,
+                    "emitted .taut failed `taut check`: " ++ chk.stdout ++ "\n" ++ chk.stderr,
+            ))
+        }
+        let harness_src = self.render_kova_harness(cases, k_outs)
+        match fs.write(harness_file, harness_src) {
+            Ok(_) => {}
+            Err(e) => return Err(P5bExecError.new(P5bErrIoError, "failed to write oracle harness: " ++ e.message()))
+        }
+        let run = process.Process.spawn_capture("taut", ["test", "--backend", "kova", harness_file])
+        if !run.is_ok() {
+            return Err(P5bExecError.new(
+                    P5bErrPolicyViolation,
+                    "native Kova differential oracle FAILED: " ++ run.stdout ++ "\n" ++ run.stderr,
+            ))
+        }
+        let live_zero = run.stdout.contains("live=0")
+        if !live_zero {
+            return Err(P5bExecError.new(
+                    P5bErrPolicyViolation,
+                    "native Kova execution leaked memory (missing live=0): " ++ run.stdout,
+            ))
+        }
+        var results List[P5bOracleCaseResult] = []
+        var ri = 0
+        while ri < cases.len() && ri < k_outs.len()
+            invariant ri >= 0 && ri <= cases.len() && ri <= k_outs.len()
+        {
+            results.push(P5bOracleCaseResult {
+                    case_name = cases[ri].case_name,
+                    kernel_output = k_outs[ri],
+                    native_matched = true,
+            })
+            ri = ri + 1
+        }
+        if cases.len() == 0 {
+            return Err(P5bExecError.new(P5bErrPolicyViolation, "zero cases checked"))
+        }
+        Ok(P5bDiffReport {
+                cases_checked = cases.len(),
+                parity_passed = true,
+                live_zero = true,
+                native_checked = true,
+                detail = "100% bit-exact parity across " ++ text.from_int(cases.len()) ++ " cases (live=0)",
+                results,
+        })
+    }
+}
