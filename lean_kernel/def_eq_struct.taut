@@ -249,35 +249,47 @@ impl KernelState {
         0
     }
 
-    /// Out-of-line iterative structural equality with `IntPairCache` O(DAG) memoization,
-    /// kept separate from `is_struct_eq` so LLVM `-O3` never bloats recursive stack frames.
+    /// Out-of-line iterative structural equality with reusable per-worker `WorkerScratchArena`
+    /// (`struct_eq_seen` epoch-reset cache + `se_wl_a`/`se_wl_b` flat worklists, 0 per-call allocs,
+    /// 0 `Option` pop boxing), kept separate from `is_struct_eq` so LLVM `-O3` stays lean.
     pure fn is_struct_eq_iter(inout self, a ExprId, b ExprId) Bool {
-        var wl_a List[ExprId] = [a]
-        var wl_b List[ExprId] = [b]
-        var seen = FastPairCache.with_cap(64, 131072)
+        var wl_a = self.scratch.take_se_wl_a()
+        var wl_b = self.scratch.take_se_wl_b()
+        var seen = FastPairCache.empty_shell()
+        var top Int = expr_wl_push_at(wl_a, 0, a)
+        discard expr_wl_push_at(wl_b, 0, b)
         var use_seen = false
         var visited Int = 0
         var iters Int = 0
-        while wl_a.len() > 0 && iters < MAX_DELTA_STEPS
-            invariant iters >= 0 && iters <= MAX_DELTA_STEPS
+        var eq_ok = true
+        while top > 0 && iters < MAX_DELTA_STEPS
+            invariant top >= 0 && iters >= 0 && iters <= MAX_DELTA_STEPS
         {
             iters = iters + 1
-            let pa = wl_a.pop() ?? break
-            let pb = wl_b.pop() ?? break
+            top = top - 1
+            if top >= wl_a.len() || top >= wl_b.len() {
+                eq_ok = false
+                break
+            }
+            let pa = wl_a[top]
+            let pb = wl_b[top]
             if pa == pb {
                 continue
             }
             if !self.expr_in_bounds_and_valid(pa) || !self.expr_in_bounds_and_valid(pb) {
-                return false
+                eq_ok = false
+                break
             }
             let ta = self.exprs.tag_code(pa)
             let tb = self.exprs.tag_code(pb)
             if ta != tb || self.exprs.hash_of(pa) != self.exprs.hash_of(pb) {
-                return false
+                eq_ok = false
+                break
             }
             visited = wrapping { visited + 1 }
             if visited > MAX_STRUCT_EQ_NODES {
-                return false
+                eq_ok = false
+                break
             }
             let k1 = if pa.raw() <= pb.raw() { pa.raw() } else { pb.raw() }
             let k2 = if pa.raw() <= pb.raw() { pb.raw() } else { pa.raw() }
@@ -294,61 +306,81 @@ impl KernelState {
                 }
                 seen.set(k1, k2, 1)
             } else if visited >= 8 {
+                seen = self.scratch.take_struct_eq_seen()
+                seen.clear()
                 use_seen = true
                 seen.set(k1, k2, 1)
             }
             if ta == TAG_BVAR || ta == TAG_FVAR {
                 if self.exprs.field_a(pa) != self.exprs.field_a(pb) {
-                    return false
+                    eq_ok = false
+                    break
                 }
             } else if ta == TAG_SORT {
                 if !self.level_is_def_eq(
                     LevelId.from(self.exprs.field_a(pa)),
                     LevelId.from(self.exprs.field_a(pb)),
                 ) {
-                    return false
+                    eq_ok = false
+                    break
                 }
             } else if ta == TAG_CONST {
                 if self.exprs.field_a(pa) != self.exprs.field_a(pb) || !self.level_is_def_eq_const(pa, pb) {
-                    return false
+                    eq_ok = false
+                    break
                 }
             } else if ta.match(TAG_APP | TAG_LAM | TAG_FORALL) {
-                wl_a.push(ExprId.from(self.exprs.field_b(pa)))
-                wl_b.push(ExprId.from(self.exprs.field_b(pb)))
-                wl_a.push(ExprId.from(self.exprs.field_a(pa)))
-                wl_b.push(ExprId.from(self.exprs.field_a(pb)))
+                let t1 = expr_wl_push_at(wl_a, top, ExprId.from(self.exprs.field_b(pa)))
+                discard expr_wl_push_at(wl_b, top, ExprId.from(self.exprs.field_b(pb)))
+                let t2 = expr_wl_push_at(wl_a, t1, ExprId.from(self.exprs.field_a(pa)))
+                discard expr_wl_push_at(wl_b, t1, ExprId.from(self.exprs.field_a(pb)))
+                top = t2
             } else if ta == TAG_LET {
-                wl_a.push(ExprId.from(self.exprs.field_c(pa)))
-                wl_b.push(ExprId.from(self.exprs.field_c(pb)))
-                wl_a.push(ExprId.from(self.exprs.field_b(pa)))
-                wl_b.push(ExprId.from(self.exprs.field_b(pb)))
-                wl_a.push(ExprId.from(self.exprs.field_a(pa)))
-                wl_b.push(ExprId.from(self.exprs.field_a(pb)))
+                let t1 = expr_wl_push_at(wl_a, top, ExprId.from(self.exprs.field_c(pa)))
+                discard expr_wl_push_at(wl_b, top, ExprId.from(self.exprs.field_c(pb)))
+                let t2 = expr_wl_push_at(wl_a, t1, ExprId.from(self.exprs.field_b(pa)))
+                discard expr_wl_push_at(wl_b, t1, ExprId.from(self.exprs.field_b(pb)))
+                let t3 = expr_wl_push_at(wl_a, t2, ExprId.from(self.exprs.field_a(pa)))
+                discard expr_wl_push_at(wl_b, t2, ExprId.from(self.exprs.field_a(pb)))
+                top = t3
             } else if ta == TAG_PROJ {
                 if self.exprs.field_b(pa) != self.exprs.field_b(pb)
                     || self.exprs.field_c(pa) != self.exprs.field_c(pb)
                 {
-                    return false
+                    eq_ok = false
+                    break
                 }
-                wl_a.push(ExprId.from(self.exprs.field_a(pa)))
-                wl_b.push(ExprId.from(self.exprs.field_a(pb)))
+                let t1 = expr_wl_push_at(wl_a, top, ExprId.from(self.exprs.field_a(pa)))
+                discard expr_wl_push_at(wl_b, top, ExprId.from(self.exprs.field_a(pb)))
+                top = t1
             } else if ta == TAG_NAT_VAL {
                 if !self.exprs.nat_val(pa).eq(self.exprs.nat_val(pb)) {
-                    return false
+                    eq_ok = false
+                    break
                 }
             } else if ta == TAG_STR_VAL {
                 if self.exprs.str_val(pa) != self.exprs.str_val(pb) {
-                    return false
+                    eq_ok = false
+                    break
                 }
             } else if ta == TAG_BYTE_ARRAY_VAL {
                 if !self.exprs.byte_array_eq(pa, pb) {
-                    return false
+                    eq_ok = false
+                    break
                 }
             } else {
-                return false
+                eq_ok = false
+                break
             }
         }
-        wl_a.len() == 0
+        let res = eq_ok && top == 0
+        if use_seen {
+            seen.clear()
+            self.scratch.put_struct_eq_seen(seen)
+        }
+        self.scratch.put_se_wl_a(wl_a)
+        self.scratch.put_se_wl_b(wl_b)
+        res
     }
 
     pure fn is_struct_eq_inner(inout self, a ExprId, b ExprId) Bool {

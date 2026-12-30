@@ -11,31 +11,6 @@ import taut_lean.formal_base.{NameId, LevelId, ExprId, FVarId, ErrKind, KernelEr
 
 const MAX_WHNF_STEPS Int = 200000000
 
-enum WhnfFrameKind {
-    WfDelta
-    WfCacheCore
-    WfAppHead
-    WfProj
-    WfRecMajor
-    WfQuotMajor
-    WfNatArg0
-    WfNatArg1
-    WfBaSizeArg
-    WfBaGetArg0
-    WfBaGetArg1
-}
-
-record WhnfFrame {
-    kind    WhnfFrameKind
-    orig    ExprId
-    head    ExprId
-    head0   ExprId
-    name_id NameId
-    aux_int Int
-    aux2    Int
-    args    List[ExprId]
-}
-
 impl KernelState {
     pure fn apply_tail_args(inout self, head ExprId, args List[ExprId], start Int) ExprId {
         var cur = head
@@ -91,24 +66,10 @@ impl KernelState {
         self.unfold_definition_step_inner(e)
     }
 
-    pure fn mk_wf(self, kind WhnfFrameKind, orig ExprId) WhnfFrame {
-        let empty_args List[ExprId] = []
-        WhnfFrame {
-            kind,
-            orig,
-            head = ExprId.from(0),
-            head0 = ExprId.from(0),
-            name_id = NameId.from(0),
-            aux_int = 0,
-            aux2 = 0,
-            args = empty_args,
-        }
-    }
-
     /// Explicit-stack CEK trampoline implementing `whnf_core_k`, `whnf_core_lazy_proj_k`,
-    /// `whnf_k`, and bounded `whnf_bounded_k` in O(1) C call stack space, with zero-`List`-alloc
-    /// 2-arg `Nat` arithmetic, direct multi-limb `BigNat` operand forwarding (preventing
-    /// `ExprArena.ext_nats` GB blowup on `gf3-matrix-product`), and O(N) beta/let ladders.
+    /// `whnf_k`, and bounded `whnf_bounded_k` in O(1) C call stack space, backed by reusable
+    /// per-worker flat SoA `WorkerScratchArena` buffers (`wf_words`, `wf_args_pool`,
+    /// `wf_nat_vals` — 0 boxed `WhnfFrame`/`Option` allocs per frame, RC==1 re-entrant swap).
     @deny(wildcard_match)
     pure fn whnf_machine_k(
         inout self,
@@ -125,19 +86,25 @@ impl KernelState {
         if step_budget <= 0 {
             return Some(WhnfCode.from(WHNF_BUDGET))
         }
-        let empty_args List[ExprId] = []
-        let zero_nm = NameId.from(0)
-        var frames List[WhnfFrame] = []
-        var nat_vals List[Option[BigNat]] = []
+        var wf_words = self.scratch.take_wf_words()
+        var wf_args = self.scratch.take_wf_args_pool()
+        var nat_vals = self.scratch.take_wf_nat_vals()
+        let empty_args_slot = self.scratch.empty_exprs
         var has_direct_bn = false
         var direct_bn = BigNat.zero()
         var delta_depth = if want_delta { 1 } else { 0 }
-        frames.push(self.mk_wf(if want_delta { WfDelta } else { WfCacheCore }, e0))
+        var ftop Int = wf_push_slot(
+            wf_words, 0,
+            if want_delta { WF_TAG_DELTA } else { WF_TAG_CACHE_CORE },
+            e0.raw(), 0, 0, 0, 0, 0, -1,
+        )
         var cur = e0
         var returning = false
+        var ret_mode Int = 0
+        var ret_expr = e0
         var steps Int = 0
         while steps < step_budget
-            invariant steps >= 0 && steps <= step_budget
+            invariant steps >= 0 && steps <= step_budget && ftop >= 0
         {
             steps = steps + 1
             if !returning {
@@ -160,8 +127,8 @@ impl KernelState {
                         if st != TAG_APP && st != TAG_LET && st != TAG_PROJ {
                             match self.reduce_proj_with_val_k(tn, pidx, s_expr) {
                                 None => {
-                                    self.has_err = true
-                                    return None
+                                    ret_mode = 2
+                                    break
                                 }
                                 Some(rc) => {
                                     let rraw = rc.raw()
@@ -179,8 +146,8 @@ impl KernelState {
                             let s_red = ExprId.from(sc)
                             match self.reduce_proj_with_val_k(tn, pidx, s_red) {
                                 None => {
-                                    self.has_err = true
-                                    return None
+                                    ret_mode = 2
+                                    break
                                 }
                                 Some(rc) => {
                                     let rraw = rc.raw()
@@ -196,11 +163,8 @@ impl KernelState {
                                 }
                             }
                         }
-                        frames.push(WhnfFrame {
-                                kind = WfProj, orig = cur, head = ExprId.from(0), head0 = ExprId.from(0),
-                                name_id = tn, aux_int = pidx, aux2 = 0, args = empty_args,
-                        })
-                        frames.push(self.mk_wf(WfCacheCore, s_expr))
+                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_PROJ, cur.raw(), 0, 0, tn.raw(), pidx, 0, -1)
+                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_CACHE_CORE, s_expr.raw(), 0, 0, 0, 0, 0, -1)
                         cur = s_expr
                         continue
                     }
@@ -209,8 +173,8 @@ impl KernelState {
                             let s_red = from_kexpr(sw)
                             match self.reduce_proj_with_val_k(tn, pidx, s_red) {
                                 None => {
-                                    self.has_err = true
-                                    return None
+                                    ret_mode = 2
+                                    break
                                 }
                                 Some(rc) => {
                                     let rraw = rc.raw()
@@ -227,11 +191,8 @@ impl KernelState {
                             }
                         }
                         None => {
-                            frames.push(WhnfFrame {
-                                    kind = WfProj, orig = cur, head = ExprId.from(0), head0 = ExprId.from(0),
-                                    name_id = tn, aux_int = pidx, aux2 = 0, args = empty_args,
-                            })
-                            frames.push(self.mk_wf(WfDelta, s_expr))
+                            ftop = wf_push_slot(wf_words, ftop, WF_TAG_PROJ, cur.raw(), 0, 0, tn.raw(), pidx, 0, -1)
+                            ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, s_expr.raw(), 0, 0, 0, 0, 0, -1)
                             delta_depth = wrapping { delta_depth + 1 }
                             cur = s_expr
                             continue
@@ -248,18 +209,12 @@ impl KernelState {
                             self.whnf_core_cache.get(head0.raw())
                         }
                         if hc < 0 {
-                            frames.push(WhnfFrame {
-                                    kind = WfAppHead, orig = cur, head = ExprId.from(0), head0,
-                                    name_id = zero_nm, aux_int = 0, aux2 = 0, args = empty_args,
-                            })
-                            frames.push(self.mk_wf(WfCacheCore, head0))
+                            ftop = wf_push_slot(wf_words, ftop, WF_TAG_APP_HEAD, cur.raw(), 0, head0.raw(), 0, 0, 0, -1)
+                            ftop = wf_push_slot(wf_words, ftop, WF_TAG_CACHE_CORE, head0.raw(), 0, 0, 0, 0, 0, -1)
                             cur = head0
                             continue
                         }
-                        frames.push(WhnfFrame {
-                                kind = WfAppHead, orig = cur, head = ExprId.from(0), head0,
-                                name_id = zero_nm, aux_int = 0, aux2 = 0, args = empty_args,
-                        })
+                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_APP_HEAD, cur.raw(), 0, head0.raw(), 0, 0, 0, -1)
                         cur = ExprId.from(hc)
                         returning = true
                         continue
@@ -282,8 +237,8 @@ impl KernelState {
                             let decl = self.env.get_decl(didx)
                             match self.reduce_recursor_fast_k(decl, head0, args) {
                                 None => {
-                                    self.has_err = true
-                                    return None
+                                    ret_mode = 2
+                                    break
                                 }
                                 Some(rc) => {
                                     let rraw = rc.raw()
@@ -312,8 +267,8 @@ impl KernelState {
                                         Some(mw) => {
                                             match self.reduce_recursor_with_major_k(decl, head0, args, from_kexpr(mw)) {
                                                 None => {
-                                                    self.has_err = true
-                                                    return None
+                                                    ret_mode = 2
+                                                    break
                                                 }
                                                 Some(mrc) => {
                                                     let mraw = mrc.raw()
@@ -327,11 +282,32 @@ impl KernelState {
                                             }
                                         }
                                         None => {
-                                            frames.push(WhnfFrame {
-                                                    kind = WfRecMajor, orig = cur, head = head0, head0,
-                                                    name_id = zero_nm, aux_int = didx, aux2 = 0, args,
-                                            })
-                                            frames.push(self.mk_wf(WfDelta, major0))
+                                            let aidx = wf_args.len()
+                                            wf_args.push(args)
+                                            ftop = wf_push_slot(
+                                                wf_words,
+                                                ftop,
+                                                WF_TAG_REC_MAJOR,
+                                                cur.raw(),
+                                                head0.raw(),
+                                                head0.raw(),
+                                                0,
+                                                didx,
+                                                0,
+                                                aidx
+                                            )
+                                            ftop = wf_push_slot(
+                                                wf_words,
+                                                ftop,
+                                                WF_TAG_DELTA,
+                                                major0.raw(),
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                -1
+                                            )
                                             delta_depth = wrapping { delta_depth + 1 }
                                             cur = major0
                                             continue
@@ -356,11 +332,11 @@ impl KernelState {
                                                 fn_idx,
                                                 major_idx,
                                                 args,
-                                                from_kexpr(mw)
+                                                from_kexpr(mw),
                                             ) {
                                                 None => {
-                                                    self.has_err = true
-                                                    return None
+                                                    ret_mode = 2
+                                                    break
                                                 }
                                                 Some(qrc) => {
                                                     let qraw = qrc.raw()
@@ -372,11 +348,32 @@ impl KernelState {
                                             }
                                         }
                                         None => {
-                                            frames.push(WhnfFrame {
-                                                    kind = WfQuotMajor, orig = cur, head = head0, head0,
-                                                    name_id = zero_nm, aux_int = fn_idx, aux2 = major_idx, args,
-                                            })
-                                            frames.push(self.mk_wf(WfDelta, major0))
+                                            let aidx = wf_args.len()
+                                            wf_args.push(args)
+                                            ftop = wf_push_slot(
+                                                wf_words,
+                                                ftop,
+                                                WF_TAG_QUOT_MAJOR,
+                                                cur.raw(),
+                                                head0.raw(),
+                                                head0.raw(),
+                                                0,
+                                                fn_idx,
+                                                major_idx,
+                                                aidx
+                                            )
+                                            ftop = wf_push_slot(
+                                                wf_words,
+                                                ftop,
+                                                WF_TAG_DELTA,
+                                                major0.raw(),
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                -1
+                                            )
                                             delta_depth = wrapping { delta_depth + 1 }
                                             cur = major0
                                             continue
@@ -395,452 +392,406 @@ impl KernelState {
                 continue
             }
 
-            // Unwind top continuation frame with `cur` as reduced value.
-            let fr = match frames.pop() {
-                Some(f) => f
-                None => return Some(to_whnf_expr(cur))
+            // Unwind top continuation frame from flat SoA `wf_words` (zero `Option` pop boxing).
+            if ftop <= 0 {
+                ret_expr = cur
+                ret_mode = 1
+                break
             }
-            match fr.kind {
-                WfCacheCore => {
-                    if lazy_proj {
-                        self.whnf_lazy_cache_set(fr.orig.raw(), cur.raw())
+            ftop = ftop - 1
+            let fb Int = wrapping { ftop << 3 }
+            let fr_kind = wf_word_at(wf_words, fb)
+            let fr_orig_raw = wf_nn_at(wf_words, fb + 1)
+            let fr_orig = ExprId.from(fr_orig_raw)
+            if fr_kind == WF_TAG_CACHE_CORE {
+                if lazy_proj {
+                    self.whnf_lazy_cache_set(fr_orig_raw, cur.raw())
+                } else {
+                    self.whnf_core_cache_set(fr_orig_raw, cur.raw())
+                }
+            } else if fr_kind == WF_TAG_DELTA {
+                if self.exprs.tag_code(cur) == TAG_APP {
+                    let f1 = ExprId.from(self.exprs.field_a(cur))
+                    let head = if self.exprs.tag_code(f1) == TAG_APP
+                        && self.exprs.tag_code(ExprId.from(self.exprs.field_a(f1))) != TAG_APP
+                    {
+                        ExprId.from(self.exprs.field_a(f1))
                     } else {
-                        self.whnf_core_cache_set(fr.orig.raw(), cur.raw())
+                        self.exprs.app_head(cur)
+                    }
+                    if self.exprs.tag_code(head) == TAG_CONST && self.exprs.const_lv_len(head) == 0 {
+                        let nm = NameId.from(self.exprs.field_a(head))
+                        if self.is_nat_prim(nm) && self.is_nat_op_verified_code(nm) == 1 {
+                            if self.exprs.tag_code(f1) == TAG_APP
+                                && ExprId.from(self.exprs.field_a(f1)) == head
+                            {
+                                let a0 = ExprId.from(self.exprs.field_b(f1))
+                                let a1 = ExprId.from(self.exprs.field_b(cur))
+                                ftop = ftop + 1
+                                ftop = wf_push_slot(
+                                    wf_words,
+                                    ftop,
+                                    WF_TAG_NAT_ARG0,
+                                    cur.raw(),
+                                    head.raw(),
+                                    a1.raw(),
+                                    nm.raw(),
+                                    0,
+                                    1,
+                                    -1
+                                )
+                                match self.whnf_fast_lookup(a0) {
+                                    Some(aw) => {
+                                        cur = from_kexpr(aw)
+                                        returning = true
+                                    }
+                                    None => {
+                                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, a0.raw(), 0, 0, 0, 0, 0, -1)
+                                        delta_depth = wrapping { delta_depth + 1 }
+                                        cur = a0
+                                        returning = false
+                                    }
+                                }
+                                continue
+                            }
+                            let args = self.exprs.unwind_app_args(cur)
+                            if args.len() >= 2 {
+                                ftop = ftop + 1
+                                let aidx = wf_args.len()
+                                wf_args.push(args)
+                                ftop = wf_push_slot(
+                                    wf_words,
+                                    ftop,
+                                    WF_TAG_NAT_ARG0,
+                                    cur.raw(),
+                                    head.raw(),
+                                    head.raw(),
+                                    nm.raw(),
+                                    0,
+                                    0,
+                                    aidx
+                                )
+                                let a0 = safe_expr_at(wf_args_at(wf_args, aidx), 0)
+                                match self.whnf_fast_lookup(a0) {
+                                    Some(aw) => {
+                                        cur = from_kexpr(aw)
+                                        returning = true
+                                    }
+                                    None => {
+                                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, a0.raw(), 0, 0, 0, 0, 0, -1)
+                                        delta_depth = wrapping { delta_depth + 1 }
+                                        cur = a0
+                                        returning = false
+                                    }
+                                }
+                                continue
+                            }
+                        } else if self.is_byte_array_prim(nm) && self.is_nat_op_verified_code(nm) == 1 {
+                            let args = self.exprs.unwind_app_args(cur)
+                            if nm == self.wk.byte_array_size && args.len() >= 1 {
+                                ftop = ftop + 1
+                                let aidx = wf_args.len()
+                                wf_args.push(args)
+                                ftop = wf_push_slot(
+                                    wf_words,
+                                    ftop,
+                                    WF_TAG_BA_SIZE_ARG,
+                                    cur.raw(),
+                                    head.raw(),
+                                    head.raw(),
+                                    nm.raw(),
+                                    0,
+                                    0,
+                                    aidx
+                                )
+                                let a0 = safe_expr_at(wf_args_at(wf_args, aidx), 0)
+                                match self.whnf_fast_lookup(a0) {
+                                    Some(aw) => {
+                                        cur = from_kexpr(aw)
+                                        returning = true
+                                    }
+                                    None => {
+                                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, a0.raw(), 0, 0, 0, 0, 0, -1)
+                                        delta_depth = wrapping { delta_depth + 1 }
+                                        cur = a0
+                                        returning = false
+                                    }
+                                }
+                                continue
+                            } else if nm == self.wk.byte_array_get_as_nat && args.len() >= 2 {
+                                ftop = ftop + 1
+                                let aidx = wf_args.len()
+                                wf_args.push(args)
+                                ftop = wf_push_slot(
+                                    wf_words,
+                                    ftop,
+                                    WF_TAG_BA_GET_ARG0,
+                                    cur.raw(),
+                                    head.raw(),
+                                    head.raw(),
+                                    nm.raw(),
+                                    0,
+                                    0,
+                                    aidx
+                                )
+                                let a0 = safe_expr_at(wf_args_at(wf_args, aidx), 0)
+                                match self.whnf_fast_lookup(a0) {
+                                    Some(aw) => {
+                                        cur = from_kexpr(aw)
+                                        returning = true
+                                    }
+                                    None => {
+                                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, a0.raw(), 0, 0, 0, 0, 0, -1)
+                                        delta_depth = wrapping { delta_depth + 1 }
+                                        cur = a0
+                                        returning = false
+                                    }
+                                }
+                                continue
+                            }
+                        }
                     }
                 }
-                WfDelta => {
-                    if self.exprs.tag_code(cur) == TAG_APP {
-                        let f1 = ExprId.from(self.exprs.field_a(cur))
-                        let head = if self.exprs.tag_code(f1) == TAG_APP
-                            && self.exprs.tag_code(ExprId.from(self.exprs.field_a(f1))) != TAG_APP
-                        {
-                            ExprId.from(self.exprs.field_a(f1))
+                match self.unfold_definition_step_k(cur) {
+                    None => {
+                        ret_mode = 2
+                        break
+                    }
+                    Some(rc) => {
+                        let rraw = rc.raw()
+                        if rraw >= 0 {
+                            let next_e = ExprId.from(rraw)
+                            match self.whnf_fast_lookup(next_e) {
+                                Some(cw) => {
+                                    let w_id = from_kexpr(cw)
+                                    self.whnf_cache_set(fr_orig_raw, w_id.raw())
+                                    delta_depth = wrapping { delta_depth - 1 }
+                                    cur = w_id
+                                }
+                                None => {
+                                    ftop = ftop + 1
+                                    cur = next_e
+                                    returning = false
+                                }
+                            }
                         } else {
-                            self.exprs.app_head(cur)
-                        }
-                        if self.exprs.tag_code(head) == TAG_CONST && self.exprs.const_lv_len(head) == 0 {
-                            let nm = NameId.from(self.exprs.field_a(head))
-                            if self.is_nat_prim(nm) && self.is_nat_op_verified_code(nm) == 1 {
-                                if self.exprs.tag_code(f1) == TAG_APP
-                                    && ExprId.from(self.exprs.field_a(f1)) == head
-                                {
-                                    let a0 = ExprId.from(self.exprs.field_b(f1))
-                                    let a1 = ExprId.from(self.exprs.field_b(cur))
-                                    frames.push(fr)
-                                    frames.push(WhnfFrame {
-                                            kind = WfNatArg0, orig = cur, head, head0 = a1,
-                                            name_id = nm, aux_int = 0, aux2 = 1, args = empty_args,
-                                    })
-                                    match self.whnf_fast_lookup(a0) {
-                                        Some(aw) => {
-                                            cur = from_kexpr(aw)
-                                            returning = true
-                                        }
-                                        None => {
-                                            frames.push(self.mk_wf(WfDelta, a0))
-                                            delta_depth = wrapping { delta_depth + 1 }
-                                            cur = a0
-                                            returning = false
-                                        }
-                                    }
-                                    continue
-                                }
-                                let args = self.exprs.unwind_app_args(cur)
-                                if args.len() >= 2 {
-                                    frames.push(fr)
-                                    frames.push(WhnfFrame {
-                                            kind = WfNatArg0, orig = cur, head, head0 = head,
-                                            name_id = nm, aux_int = 0, aux2 = 0, args,
-                                    })
-                                    let a0 = args[0]
-                                    match self.whnf_fast_lookup(a0) {
-                                        Some(aw) => {
-                                            cur = from_kexpr(aw)
-                                            returning = true
-                                        }
-                                        None => {
-                                            frames.push(self.mk_wf(WfDelta, a0))
-                                            delta_depth = wrapping { delta_depth + 1 }
-                                            cur = a0
-                                            returning = false
-                                        }
-                                    }
-                                    continue
-                                }
-                            } else if self.is_byte_array_prim(nm) && self.is_nat_op_verified_code(nm) == 1 {
-                                let args = self.exprs.unwind_app_args(cur)
-                                if nm == self.wk.byte_array_size && args.len() >= 1 {
-                                    frames.push(fr)
-                                    frames.push(WhnfFrame {
-                                            kind = WfBaSizeArg, orig = cur, head, head0 = head,
-                                            name_id = nm, aux_int = 0, aux2 = 0, args,
-                                    })
-                                    let a0 = args[0]
-                                    match self.whnf_fast_lookup(a0) {
-                                        Some(aw) => {
-                                            cur = from_kexpr(aw)
-                                            returning = true
-                                        }
-                                        None => {
-                                            frames.push(self.mk_wf(WfDelta, a0))
-                                            delta_depth = wrapping { delta_depth + 1 }
-                                            cur = a0
-                                            returning = false
-                                        }
-                                    }
-                                    continue
-                                } else if nm == self.wk.byte_array_get_as_nat && args.len() >= 2 {
-                                    frames.push(fr)
-                                    frames.push(WhnfFrame {
-                                            kind = WfBaGetArg0, orig = cur, head, head0 = head,
-                                            name_id = nm, aux_int = 0, aux2 = 0, args,
-                                    })
-                                    let a0 = args[0]
-                                    match self.whnf_fast_lookup(a0) {
-                                        Some(aw) => {
-                                            cur = from_kexpr(aw)
-                                            returning = true
-                                        }
-                                        None => {
-                                            frames.push(self.mk_wf(WfDelta, a0))
-                                            delta_depth = wrapping { delta_depth + 1 }
-                                            cur = a0
-                                            returning = false
-                                        }
-                                    }
-                                    continue
-                                }
-                            }
-                        }
-                    }
-                    match self.unfold_definition_step_k(cur) {
-                        None => {
-                            self.has_err = true
-                            return None
-                        }
-                        Some(rc) => {
-                            let rraw = rc.raw()
-                            if rraw >= 0 {
-                                let next_e = ExprId.from(rraw)
-                                match self.whnf_fast_lookup(next_e) {
-                                    Some(cw) => {
-                                        let w_id = from_kexpr(cw)
-                                        self.whnf_cache_set(fr.orig.raw(), w_id.raw())
-                                        delta_depth = wrapping { delta_depth - 1 }
-                                        cur = w_id
-                                    }
-                                    None => {
-                                        frames.push(fr)
-                                        cur = next_e
-                                        returning = false
-                                    }
-                                }
-                            } else {
-                                self.whnf_cache_set(fr.orig.raw(), cur.raw())
-                                delta_depth = wrapping { delta_depth - 1 }
-                            }
+                            self.whnf_cache_set(fr_orig_raw, cur.raw())
+                            delta_depth = wrapping { delta_depth - 1 }
                         }
                     }
                 }
-                WfNatArg0 => {
-                    var a_opt Option[BigNat] = None
-                    if has_direct_bn {
-                        has_direct_bn = false
-                        var v = direct_bn
-                        let ai Int = fr.aux_int
-                        if ai > 0 {
-                            v = v.add(BigNat.from_int(ai))
-                        }
-                        a_opt = Some(v)
-                    } else {
-                        let wt = self.exprs.tag_code(cur)
-                        if wt == TAG_APP {
-                            let f = ExprId.from(self.exprs.field_a(cur))
-                            if self.exprs.tag_code(f) == TAG_CONST
-                                && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
-                            {
-                                let inner = ExprId.from(self.exprs.field_b(cur))
-                                frames.push(WhnfFrame {
-                                        kind = WfNatArg0, orig = fr.orig, head = fr.head, head0 = fr.head0,
-                                        name_id = fr.name_id, aux_int = wrapping { fr.aux_int + 1 }, aux2 = fr.aux2, args = fr.args,
-                                })
-                                match self.whnf_fast_lookup(inner) {
-                                    Some(iw) => {
-                                        cur = from_kexpr(iw)
-                                        returning = true
-                                    }
-                                    None => {
-                                        frames.push(self.mk_wf(WfDelta, inner))
-                                        delta_depth = wrapping { delta_depth + 1 }
-                                        cur = inner
-                                        returning = false
-                                    }
-                                }
-                                continue
-                            }
-                        }
-                        let ai Int = fr.aux_int
-                        if wt == TAG_NAT_VAL {
-                            var v = self.exprs.nat_val(cur)
-                            if ai > 0 {
-                                v = v.add(BigNat.from_int(ai))
-                            }
-                            a_opt = Some(v)
-                        } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
-                            let ai_nn Int = if ai >= 0 { ai } else { 0 }
-                            a_opt = Some(BigNat.from_int(ai_nn))
-                        }
+            } else if fr_kind == WF_TAG_PROJ {
+                let fr_name = NameId.from(wf_nn_at(wf_words, fb + 4))
+                let pidx Int = wf_word_at(wf_words, fb + 5)
+                match self.reduce_proj_with_val_k(fr_name, pidx, cur) {
+                    None => {
+                        ret_mode = 2
+                        break
                     }
-                    nat_vals.push(a_opt)
-                    frames.push(WhnfFrame {
-                            kind = WfNatArg1, orig = fr.orig, head = fr.head, head0 = fr.head0,
-                            name_id = fr.name_id, aux_int = 0, aux2 = fr.aux2, args = fr.args,
-                    })
-                    let a1 = if fr.aux2 == 1 { fr.head0 } else { safe_expr_at(fr.args, 1) }
-                    match self.whnf_fast_lookup(a1) {
-                        Some(bw) => {
-                            cur = from_kexpr(bw)
-                            returning = true
-                        }
-                        None => {
-                            frames.push(self.mk_wf(WfDelta, a1))
-                            delta_depth = wrapping { delta_depth + 1 }
-                            cur = a1
+                    Some(rc) => {
+                        let rraw = rc.raw()
+                        if rraw >= 0 {
+                            cur = ExprId.from(rraw)
                             returning = false
+                        } else if cur == ExprId.from(self.exprs.field_a(fr_orig)) {
+                            cur = fr_orig
+                        } else if pidx >= 0 {
+                            cur = self.expr_mk_proj(fr_name, pidx, cur)
+                        } else {
+                            cur = fr_orig
                         }
                     }
                 }
-                WfNatArg1 => {
-                    var b_opt Option[BigNat] = None
-                    if has_direct_bn {
-                        has_direct_bn = false
-                        var v = direct_bn
-                        let ai Int = fr.aux_int
-                        if ai > 0 {
-                            v = v.add(BigNat.from_int(ai))
-                        }
-                        b_opt = Some(v)
-                    } else {
-                        let wt = self.exprs.tag_code(cur)
-                        if wt == TAG_APP {
-                            let f = ExprId.from(self.exprs.field_a(cur))
-                            if self.exprs.tag_code(f) == TAG_CONST
-                                && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
-                            {
-                                let inner = ExprId.from(self.exprs.field_b(cur))
-                                frames.push(WhnfFrame {
-                                        kind = WfNatArg1, orig = fr.orig, head = fr.head, head0 = fr.head0,
-                                        name_id = fr.name_id, aux_int = wrapping { fr.aux_int + 1 }, aux2 = fr.aux2, args = fr.args,
-                                })
-                                match self.whnf_fast_lookup(inner) {
-                                    Some(iw) => {
-                                        cur = from_kexpr(iw)
-                                        returning = true
-                                    }
-                                    None => {
-                                        frames.push(self.mk_wf(WfDelta, inner))
-                                        delta_depth = wrapping { delta_depth + 1 }
-                                        cur = inner
-                                        returning = false
-                                    }
-                                }
-                                continue
-                            }
-                        }
-                        let ai Int = fr.aux_int
-                        if wt == TAG_NAT_VAL {
-                            var v = self.exprs.nat_val(cur)
-                            if ai > 0 {
-                                v = v.add(BigNat.from_int(ai))
-                            }
-                            b_opt = Some(v)
-                        } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
-                            let ai_nn Int = if ai >= 0 { ai } else { 0 }
-                            b_opt = Some(BigNat.from_int(ai_nn))
-                        }
-                    }
-                    let a_opt = nat_vals.pop() ?? None
-                    if fr.aux2 == 1 {
-                        match (a_opt, b_opt) {
-                            (Some(av), Some(bv)) => {
-                                if fr.name_id == self.wk.nat_beq {
-                                    cur = self.expr_mk_const0(if av.eq(bv) { self.wk.bool_true } else { self.wk.bool_false })
-                                    returning = false
-                                    continue
-                                }
-                                if fr.name_id == self.wk.nat_ble {
-                                    cur = self.expr_mk_const0(if av.le(bv) { self.wk.bool_true } else { self.wk.bool_false })
-                                    returning = false
-                                    continue
-                                }
-                                match self.eval_nat_prim_direct_bignat(fr.name_id, av, bv) {
-                                    Some(res_bn) => {
-                                        let flen Int = frames.len()
-                                        if res_bn.small < 0 && flen >= 2 {
-                                            let f1_idx Int = flen - 1
-                                            let f2_idx Int = flen - 2
-                                            if frames[f1_idx].kind == WfDelta
-                                                && (frames[f2_idx].kind == WfNatArg0
-                                                || frames[f2_idx].kind == WfNatArg1)
-                                            {
-                                                discard frames.pop()
-                                                delta_depth = wrapping { delta_depth - 1 }
-                                                direct_bn = res_bn
-                                                has_direct_bn = true
-                                                returning = true
-                                                continue
-                                            }
-                                        }
-                                        cur = self.exprs.mk_nat_val(res_bn)
-                                        returning = false
-                                        continue
-                                    }
-                                    None => {
-                                        let outer = frames.pop()
-                                        match outer {
-                                            Some(of) => {
-                                                self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
-                                                delta_depth = wrapping { delta_depth - 1 }
-                                            }
-                                            None => {}
-                                        }
-                                        cur = fr.orig
-                                        continue
-                                    }
-                                }
-                            }
-                            (Some(av0), None) => { discard av0 }
-                            (None, Some(bv0)) => { discard bv0 }
-                            (None, None) => {}
-                        }
-                    }
-                    let nr_args = if fr.aux2 == 1 { self.exprs.unwind_app_args(fr.orig) } else { fr.args }
-                    match self.eval_nat_op_k(fr.name_id, nr_args, a_opt, b_opt) {
-                        None => {
-                            self.has_err = true
-                            return None
-                        }
-                        Some(rc) => {
-                            let rraw = rc.raw()
-                            if rraw >= 0 {
-                                cur = ExprId.from(rraw)
-                                returning = false
-                            } else if rraw == RED_BLOCK_DELTA {
-                                let outer = frames.pop()
-                                match outer {
-                                    Some(of) => {
-                                        self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
-                                        delta_depth = wrapping { delta_depth - 1 }
-                                    }
-                                    None => {}
-                                }
-                                cur = fr.orig
-                            } else {
-                                match self.unfold_const_def_only_k(fr.orig, fr.head) {
-                                    None => {
-                                        self.has_err = true
-                                        return None
-                                    }
-                                    Some(urc) => {
-                                        let uraw = urc.raw()
-                                        if uraw >= 0 {
-                                            cur = ExprId.from(uraw)
-                                            returning = false
-                                        } else {
-                                            let outer = frames.pop()
-                                            match outer {
-                                                Some(of) => {
-                                                    self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
-                                                    delta_depth = wrapping { delta_depth - 1 }
-                                                }
-                                                None => {}
-                                            }
-                                            cur = fr.orig
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                WfBaSizeArg => {
-                    if self.exprs.tag_code(cur) == TAG_BYTE_ARRAY_VAL {
-                        let bs = self.exprs.byte_array_val(cur)
-                        let sz = self.exprs.mk_nat_val(BigNat.from_int(bs.len()))
-                        cur = self.apply_tail_args(sz, fr.args, 1)
+            } else if fr_kind == WF_TAG_APP_HEAD {
+                let fr_head0 = ExprId.from(wf_nn_at(wf_words, fb + 3))
+                let head = cur
+                let htag = self.exprs.tag_code(head)
+                if htag == TAG_LAM {
+                    if ExprId.from(self.exprs.field_a(fr_orig)) == fr_head0 {
+                        let arg0 = ExprId.from(self.exprs.field_b(fr_orig))
+                        cur = self.expr_inst1(ExprId.from(self.exprs.field_b(head)), arg0)
                         returning = false
                     } else {
-                        match self.unfold_const_def_only_k(fr.orig, fr.head) {
+                        let args = self.exprs.unwind_app_args(fr_orig)
+                        cur = self.apply_beta_or_apps(head, args)
+                        returning = false
+                    }
+                } else if htag == TAG_CONST {
+                    let nm = NameId.from(self.exprs.field_a(head))
+                    let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
+                    let dk = self.env_decl_kind(didx)
+                    if dk == DK_REC {
+                        let args = self.exprs.unwind_app_args(fr_orig)
+                        let decl = self.env.get_decl(didx)
+                        match self.reduce_recursor_fast_k(decl, head, args) {
                             None => {
-                                self.has_err = true
-                                return None
+                                ret_mode = 2
+                                break
                             }
-                            Some(urc) => {
-                                let uraw = urc.raw()
-                                if uraw >= 0 {
-                                    cur = ExprId.from(uraw)
+                            Some(rc) => {
+                                let rraw = rc.raw()
+                                if rraw >= 0 {
+                                    cur = ExprId.from(rraw)
                                     returning = false
+                                } else if rraw == RED_IRREDUCIBLE {
+                                    cur = if head == fr_head0 { fr_orig } else { self.expr_mk_apps(head, args) }
                                 } else {
-                                    let outer = frames.pop()
-                                    match outer {
-                                        Some(of) => {
-                                            self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
-                                            delta_depth = wrapping { delta_depth - 1 }
+                                    match self.env_rec_info_opt(decl.aux_idx) {
+                                        Some(rinfo) => {
+                                            let major_idx Int = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
+                                            if major_idx >= 0 && major_idx < args.len() {
+                                                let major0 = args[major_idx]
+                                                let aidx = wf_args.len()
+                                                wf_args.push(args)
+                                                ftop = wf_push_slot(
+                                                    wf_words,
+                                                    ftop,
+                                                    WF_TAG_REC_MAJOR,
+                                                    fr_orig_raw,
+                                                    head.raw(),
+                                                    fr_head0.raw(),
+                                                    0,
+                                                    didx,
+                                                    0,
+                                                    aidx
+                                                )
+                                                ftop = wf_push_slot(
+                                                    wf_words,
+                                                    ftop,
+                                                    WF_TAG_DELTA,
+                                                    major0.raw(),
+                                                    0,
+                                                    0,
+                                                    0,
+                                                    0,
+                                                    0,
+                                                    -1
+                                                )
+                                                delta_depth = wrapping { delta_depth + 1 }
+                                                cur = major0
+                                                returning = false
+                                            } else {
+                                                cur = if head == fr_head0 { fr_orig } else { self.expr_mk_apps(head, args) }
+                                            }
                                         }
-                                        None => {}
+                                        None => {
+                                            cur = if head == fr_head0 { fr_orig } else { self.expr_mk_apps(head, args) }
+                                        }
                                     }
-                                    cur = fr.orig
                                 }
                             }
                         }
-                    }
-                }
-                WfBaGetArg0 => {
-                    if self.exprs.tag_code(cur) == TAG_BYTE_ARRAY_VAL {
-                        frames.push(WhnfFrame {
-                                kind = WfBaGetArg1, orig = fr.orig, head = fr.head, head0 = cur,
-                                name_id = fr.name_id, aux_int = 0, aux2 = 0, args = fr.args,
-                        })
-                        let a1 = safe_expr_at(fr.args, 1)
-                        match self.whnf_fast_lookup(a1) {
-                            Some(iw) => {
-                                cur = from_kexpr(iw)
-                                returning = true
-                            }
-                            None => {
-                                frames.push(self.mk_wf(WfDelta, a1))
-                                delta_depth = wrapping { delta_depth + 1 }
-                                cur = a1
-                                returning = false
-                            }
+                    } else if dk == DK_QUOT {
+                        let args = self.exprs.unwind_app_args(fr_orig)
+                        let decl = self.env.get_decl(didx)
+                        let qt = decl.quot_kind.tag()
+                        let major_idx Int = if qt == 2u8 { 5 } else if qt == 3u8 { 4 } else { -1 }
+                        let fn_idx = if qt == 2u8 || qt == 3u8 { 3 } else { -1 }
+                        if self.env.quot_inited
+                            && self.env.lookup_kind_u8_lim(self.wk.quot_mk, self.env_visible_limit) == DK_QUOT
+                            && major_idx >= 0 && major_idx < args.len()
+                        {
+                            let major0 = args[major_idx]
+                            let aidx = wf_args.len()
+                            wf_args.push(args)
+                            ftop = wf_push_slot(
+                                wf_words,
+                                ftop,
+                                WF_TAG_QUOT_MAJOR,
+                                fr_orig_raw,
+                                head.raw(),
+                                fr_head0.raw(),
+                                0,
+                                fn_idx,
+                                major_idx,
+                                aidx
+                            )
+                            ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, major0.raw(), 0, 0, 0, 0, 0, -1)
+                            delta_depth = wrapping { delta_depth + 1 }
+                            cur = major0
+                            returning = false
+                        } else {
+                            cur = if head == fr_head0 { fr_orig } else { self.expr_mk_apps(head, args) }
                         }
                     } else {
-                        match self.unfold_const_def_only_k(fr.orig, fr.head) {
-                            None => {
-                                self.has_err = true
-                                return None
-                            }
-                            Some(urc) => {
-                                let uraw = urc.raw()
-                                if uraw >= 0 {
-                                    cur = ExprId.from(uraw)
-                                    returning = false
-                                } else {
-                                    let outer = frames.pop()
-                                    match outer {
-                                        Some(of) => {
-                                            self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
-                                            delta_depth = wrapping { delta_depth - 1 }
-                                        }
-                                        None => {}
-                                    }
-                                    cur = fr.orig
-                                }
-                            }
+                        cur = if head == fr_head0 {
+                            fr_orig
+                        } else {
+                            let args = self.exprs.unwind_app_args(fr_orig)
+                            self.expr_mk_apps(head, args)
+                        }
+                    }
+                } else if head == fr_head0 {
+                    cur = fr_orig
+                } else {
+                    let args = self.exprs.unwind_app_args(fr_orig)
+                    cur = self.expr_mk_apps(head, args)
+                    if htag == TAG_APP || htag == TAG_LET || htag == TAG_PROJ {
+                        returning = false
+                    }
+                }
+            } else if fr_kind == WF_TAG_REC_MAJOR {
+                let fr_head = ExprId.from(wf_nn_at(wf_words, fb + 2))
+                let fr_head0 = ExprId.from(wf_nn_at(wf_words, fb + 3))
+                let fr_aux_int = wf_word_at(wf_words, fb + 5)
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                let fr_args = wf_args_at(wf_args, fr_aidx)
+                if fr_aidx >= 0 && fr_aidx < wf_args.len() { wf_args[fr_aidx] = empty_args_slot }
+                let decl = self.env.get_decl(fr_aux_int)
+                match self.reduce_recursor_with_major_k(decl, fr_head, fr_args, cur) {
+                    None => {
+                        ret_mode = 2
+                        break
+                    }
+                    Some(rc) => {
+                        let rraw = rc.raw()
+                        if rraw >= 0 {
+                            cur = ExprId.from(rraw)
+                            returning = false
+                        } else {
+                            cur = if fr_head == fr_head0 { fr_orig } else { self.expr_mk_apps(fr_head, fr_args) }
                         }
                     }
                 }
-                WfBaGetArg1 => {
+            } else if fr_kind == WF_TAG_QUOT_MAJOR {
+                let fr_head = ExprId.from(wf_nn_at(wf_words, fb + 2))
+                let fr_head0 = ExprId.from(wf_nn_at(wf_words, fb + 3))
+                let fr_aux_int = wf_word_at(wf_words, fb + 5)
+                let fr_aux2 = wf_word_at(wf_words, fb + 6)
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                let fr_args = wf_args_at(wf_args, fr_aidx)
+                if fr_aidx >= 0 && fr_aidx < wf_args.len() { wf_args[fr_aidx] = empty_args_slot }
+                match self.reduce_quot_with_major_k(fr_aux_int, fr_aux2, fr_args, cur) {
+                    None => {
+                        ret_mode = 2
+                        break
+                    }
+                    Some(rc) => {
+                        let rraw = rc.raw()
+                        if rraw >= 0 {
+                            cur = ExprId.from(rraw)
+                            returning = false
+                        } else {
+                            cur = if fr_head == fr_head0 { fr_orig } else { self.expr_mk_apps(fr_head, fr_args) }
+                        }
+                    }
+                }
+            } else if fr_kind == WF_TAG_NAT_ARG0 {
+                let fr_head_raw = wf_nn_at(wf_words, fb + 2)
+                let fr_head0_raw = wf_nn_at(wf_words, fb + 3)
+                let fr_name_raw = wf_nn_at(wf_words, fb + 4)
+                let fr_aux_int = wf_word_at(wf_words, fb + 5)
+                let fr_aux2 = wf_word_at(wf_words, fb + 6)
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                var a_opt Option[BigNat] = None
+                if has_direct_bn {
+                    has_direct_bn = false
+                    var v = direct_bn
+                    if fr_aux_int > 0 {
+                        v = v.add(BigNat.from_int(fr_aux_int))
+                    }
+                    a_opt = Some(v)
+                } else {
                     let wt = self.exprs.tag_code(cur)
                     if wt == TAG_APP {
                         let f = ExprId.from(self.exprs.field_a(cur))
@@ -848,17 +799,25 @@ impl KernelState {
                             && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
                         {
                             let inner = ExprId.from(self.exprs.field_b(cur))
-                            frames.push(WhnfFrame {
-                                    kind = WfBaGetArg1, orig = fr.orig, head = fr.head, head0 = fr.head0,
-                                    name_id = fr.name_id, aux_int = wrapping { fr.aux_int + 1 }, aux2 = 0, args = fr.args,
-                            })
+                            ftop = wf_push_slot(
+                                wf_words,
+                                ftop,
+                                WF_TAG_NAT_ARG0,
+                                fr_orig_raw,
+                                fr_head_raw,
+                                fr_head0_raw,
+                                fr_name_raw,
+                                wrapping { fr_aux_int + 1 },
+                                fr_aux2,
+                                fr_aidx
+                            )
                             match self.whnf_fast_lookup(inner) {
                                 Some(iw) => {
                                     cur = from_kexpr(iw)
                                     returning = true
                                 }
                                 None => {
-                                    frames.push(self.mk_wf(WfDelta, inner))
+                                    ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, inner.raw(), 0, 0, 0, 0, 0, -1)
                                     delta_depth = wrapping { delta_depth + 1 }
                                     cur = inner
                                     returning = false
@@ -867,35 +826,181 @@ impl KernelState {
                             continue
                         }
                     }
-                    var idx_opt Option[BigNat] = None
-                    let ai Int = fr.aux_int
                     if wt == TAG_NAT_VAL {
                         var v = self.exprs.nat_val(cur)
-                        if ai > 0 {
-                            v = v.add(BigNat.from_int(ai))
+                        if fr_aux_int > 0 {
+                            v = v.add(BigNat.from_int(fr_aux_int))
                         }
-                        idx_opt = Some(v)
+                        a_opt = Some(v)
                     } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
-                        let ai_nn Int = if ai >= 0 { ai } else { 0 }
-                        idx_opt = Some(BigNat.from_int(ai_nn))
+                        let ai_nn Int = if fr_aux_int >= 0 { fr_aux_int } else { 0 }
+                        a_opt = Some(BigNat.from_int(ai_nn))
                     }
-                    match idx_opt {
-                        Some(idx_bn) => {
-                            let bs = self.exprs.byte_array_val(fr.head0)
-                            let bv = if idx_bn.small >= 0 && idx_bn.small < bs.len() {
-                                bs.get(idx_bn.small).as(Int)
-                            } else {
-                                0
-                            }
-                            let res_e = self.exprs.mk_nat_val(BigNat.from_int(if bv >= 0 { bv } else { 0 }))
-                            cur = self.apply_tail_args(res_e, fr.args, 2)
-                            returning = false
-                        }
-                        None => {
-                            match self.unfold_const_def_only_k(fr.orig, fr.head) {
+                }
+                nat_vals.push(a_opt)
+                ftop = wf_push_slot(
+                    wf_words,
+                    ftop,
+                    WF_TAG_NAT_ARG1,
+                    fr_orig_raw,
+                    fr_head_raw,
+                    fr_head0_raw,
+                    fr_name_raw,
+                    0,
+                    fr_aux2,
+                    fr_aidx
+                )
+                let a1 = if fr_aux2 == 1 { ExprId.from(fr_head0_raw) } else { safe_expr_at(wf_args_at(wf_args, fr_aidx), 1) }
+                match self.whnf_fast_lookup(a1) {
+                    Some(bw) => {
+                        cur = from_kexpr(bw)
+                        returning = true
+                    }
+                    None => {
+                        ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, a1.raw(), 0, 0, 0, 0, 0, -1)
+                        delta_depth = wrapping { delta_depth + 1 }
+                        cur = a1
+                        returning = false
+                    }
+                }
+            } else if fr_kind == WF_TAG_NAT_ARG1 {
+                let fr_head_raw = wf_nn_at(wf_words, fb + 2)
+                let fr_head0_raw = wf_nn_at(wf_words, fb + 3)
+                let fr_name_raw = wf_nn_at(wf_words, fb + 4)
+                let fr_name = NameId.from(fr_name_raw)
+                let fr_aux_int = wf_word_at(wf_words, fb + 5)
+                let fr_aux2 = wf_word_at(wf_words, fb + 6)
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                var b_opt Option[BigNat] = None
+                if has_direct_bn {
+                    has_direct_bn = false
+                    var v = direct_bn
+                    if fr_aux_int > 0 {
+                        v = v.add(BigNat.from_int(fr_aux_int))
+                    }
+                    b_opt = Some(v)
+                } else {
+                    let wt = self.exprs.tag_code(cur)
+                    if wt == TAG_APP {
+                        let f = ExprId.from(self.exprs.field_a(cur))
+                        if self.exprs.tag_code(f) == TAG_CONST
+                            && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
+                        {
+                            let inner = ExprId.from(self.exprs.field_b(cur))
+                            ftop = wf_push_slot(
+                                wf_words,
+                                ftop,
+                                WF_TAG_NAT_ARG1,
+                                fr_orig_raw,
+                                fr_head_raw,
+                                fr_head0_raw,
+                                fr_name_raw,
+                                wrapping { fr_aux_int + 1 },
+                                fr_aux2,
+                                fr_aidx
+                            )
+                            match self.whnf_fast_lookup(inner) {
+                                Some(iw) => {
+                                    cur = from_kexpr(iw)
+                                    returning = true
+                                }
                                 None => {
-                                    self.has_err = true
-                                    return None
+                                    ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, inner.raw(), 0, 0, 0, 0, 0, -1)
+                                    delta_depth = wrapping { delta_depth + 1 }
+                                    cur = inner
+                                    returning = false
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    if wt == TAG_NAT_VAL {
+                        var v = self.exprs.nat_val(cur)
+                        if fr_aux_int > 0 {
+                            v = v.add(BigNat.from_int(fr_aux_int))
+                        }
+                        b_opt = Some(v)
+                    } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
+                        let ai_nn Int = if fr_aux_int >= 0 { fr_aux_int } else { 0 }
+                        b_opt = Some(BigNat.from_int(ai_nn))
+                    }
+                }
+                let a_opt = nat_vals.pop() ?? None
+                if fr_aux2 == 1 {
+                    match (a_opt, b_opt) {
+                        (Some(av), Some(bv)) => {
+                            if fr_name == self.wk.nat_beq {
+                                cur = self.expr_mk_const0(if av.eq(bv) { self.wk.bool_true } else { self.wk.bool_false })
+                                returning = false
+                                continue
+                            }
+                            if fr_name == self.wk.nat_ble {
+                                cur = self.expr_mk_const0(if av.le(bv) { self.wk.bool_true } else { self.wk.bool_false })
+                                returning = false
+                                continue
+                            }
+                            match self.eval_nat_prim_direct_bignat(fr_name, av, bv) {
+                                Some(res_bn) => {
+                                    if res_bn.small < 0 && ftop >= 2 {
+                                        let k1 = wf_word_at(wf_words, wrapping { (ftop - 1) << 3 })
+                                        let k2 = wf_word_at(wf_words, wrapping { (ftop - 2) << 3 })
+                                        if k1 == WF_TAG_DELTA
+                                            && (k2 == WF_TAG_NAT_ARG0 || k2 == WF_TAG_NAT_ARG1)
+                                        {
+                                            ftop = ftop - 1
+                                            delta_depth = wrapping { delta_depth - 1 }
+                                            direct_bn = res_bn
+                                            has_direct_bn = true
+                                            returning = true
+                                            continue
+                                        }
+                                    }
+                                    cur = self.exprs.mk_nat_val(res_bn)
+                                    returning = false
+                                    continue
+                                }
+                                None => {
+                                    if ftop > 0 {
+                                        ftop = ftop - 1
+                                        let ob Int = wrapping { ftop << 3 }
+                                        self.whnf_cache_set(wf_word_at(wf_words, ob + 1), fr_orig_raw)
+                                        delta_depth = wrapping { delta_depth - 1 }
+                                    }
+                                    cur = fr_orig
+                                    continue
+                                }
+                            }
+                        }
+                        (Some(av0), None) => { discard av0 }
+                        (None, Some(bv0)) => { discard bv0 }
+                        (None, None) => {}
+                    }
+                }
+                let nr_args = if fr_aux2 == 1 { self.exprs.unwind_app_args(fr_orig) } else { wf_args_at(wf_args, fr_aidx) }
+                if fr_aidx >= 0 && fr_aidx < wf_args.len() { wf_args[fr_aidx] = empty_args_slot }
+                match self.eval_nat_op_k(fr_name, nr_args, a_opt, b_opt) {
+                    None => {
+                        ret_mode = 2
+                        break
+                    }
+                    Some(rc) => {
+                        let rraw = rc.raw()
+                        if rraw >= 0 {
+                            cur = ExprId.from(rraw)
+                            returning = false
+                        } else if rraw == RED_BLOCK_DELTA {
+                            if ftop > 0 {
+                                ftop = ftop - 1
+                                let ob Int = wrapping { ftop << 3 }
+                                self.whnf_cache_set(wf_word_at(wf_words, ob + 1), fr_orig_raw)
+                                delta_depth = wrapping { delta_depth - 1 }
+                            }
+                            cur = fr_orig
+                        } else {
+                            match self.unfold_const_def_only_k(fr_orig, ExprId.from(fr_head_raw)) {
+                                None => {
+                                    ret_mode = 2
+                                    break
                                 }
                                 Some(urc) => {
                                     let uraw = urc.raw()
@@ -903,176 +1008,206 @@ impl KernelState {
                                         cur = ExprId.from(uraw)
                                         returning = false
                                     } else {
-                                        let outer = frames.pop()
-                                        match outer {
-                                            Some(of) => {
-                                                self.whnf_cache_set(of.orig.raw(), fr.orig.raw())
-                                                delta_depth = wrapping { delta_depth - 1 }
-                                            }
-                                            None => {}
+                                        if ftop > 0 {
+                                            ftop = ftop - 1
+                                            let ob Int = wrapping { ftop << 3 }
+                                            self.whnf_cache_set(wf_word_at(wf_words, ob + 1), fr_orig_raw)
+                                            delta_depth = wrapping { delta_depth - 1 }
                                         }
-                                        cur = fr.orig
+                                        cur = fr_orig
                                     }
                                 }
                             }
                         }
                     }
                 }
-                WfProj => {
-                    let pidx Int = fr.aux_int
-                    match self.reduce_proj_with_val_k(fr.name_id, pidx, cur) {
+            } else if fr_kind == WF_TAG_BA_SIZE_ARG {
+                let fr_head = ExprId.from(wf_nn_at(wf_words, fb + 2))
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                let fr_args = wf_args_at(wf_args, fr_aidx)
+                if fr_aidx >= 0 && fr_aidx < wf_args.len() { wf_args[fr_aidx] = empty_args_slot }
+                if self.exprs.tag_code(cur) == TAG_BYTE_ARRAY_VAL {
+                    let bs = self.exprs.byte_array_val(cur)
+                    let sz = self.exprs.mk_nat_val(BigNat.from_int(bs.len()))
+                    cur = self.apply_tail_args(sz, fr_args, 1)
+                    returning = false
+                } else {
+                    match self.unfold_const_def_only_k(fr_orig, fr_head) {
                         None => {
-                            self.has_err = true
-                            return None
+                            ret_mode = 2
+                            break
                         }
-                        Some(rc) => {
-                            let rraw = rc.raw()
-                            if rraw >= 0 {
-                                cur = ExprId.from(rraw)
+                        Some(urc) => {
+                            let uraw = urc.raw()
+                            if uraw >= 0 {
+                                cur = ExprId.from(uraw)
                                 returning = false
-                            } else if cur == ExprId.from(self.exprs.field_a(fr.orig)) {
-                                cur = fr.orig
-                            } else if pidx >= 0 {
-                                cur = self.expr_mk_proj(fr.name_id, pidx, cur)
                             } else {
-                                cur = fr.orig
+                                if ftop > 0 {
+                                    ftop = ftop - 1
+                                    let ob Int = wrapping { ftop << 3 }
+                                    self.whnf_cache_set(wf_word_at(wf_words, ob + 1), fr_orig_raw)
+                                    delta_depth = wrapping { delta_depth - 1 }
+                                }
+                                cur = fr_orig
                             }
                         }
                     }
                 }
-                WfRecMajor => {
-                    let decl = self.env.get_decl(fr.aux_int)
-                    match self.reduce_recursor_with_major_k(decl, fr.head, fr.args, cur) {
+            } else if fr_kind == WF_TAG_BA_GET_ARG0 {
+                let fr_head_raw = wf_nn_at(wf_words, fb + 2)
+                let fr_name_raw = wf_nn_at(wf_words, fb + 4)
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                if self.exprs.tag_code(cur) == TAG_BYTE_ARRAY_VAL {
+                    ftop = wf_push_slot(
+                        wf_words,
+                        ftop,
+                        WF_TAG_BA_GET_ARG1,
+                        fr_orig_raw,
+                        fr_head_raw,
+                        cur.raw(),
+                        fr_name_raw,
+                        0,
+                        0,
+                        fr_aidx
+                    )
+                    let a1 = safe_expr_at(wf_args_at(wf_args, fr_aidx), 1)
+                    match self.whnf_fast_lookup(a1) {
+                        Some(iw) => {
+                            cur = from_kexpr(iw)
+                            returning = true
+                        }
                         None => {
-                            self.has_err = true
-                            return None
-                        }
-                        Some(rc) => {
-                            let rraw = rc.raw()
-                            if rraw >= 0 {
-                                cur = ExprId.from(rraw)
-                                returning = false
-                            } else {
-                                cur = if fr.head == fr.head0 { fr.orig } else { self.expr_mk_apps(fr.head, fr.args) }
-                            }
-                        }
-                    }
-                }
-                WfQuotMajor => {
-                    match self.reduce_quot_with_major_k(fr.aux_int, fr.aux2, fr.args, cur) {
-                        None => {
-                            self.has_err = true
-                            return None
-                        }
-                        Some(rc) => {
-                            let rraw = rc.raw()
-                            if rraw >= 0 {
-                                cur = ExprId.from(rraw)
-                                returning = false
-                            } else {
-                                cur = if fr.head == fr.head0 { fr.orig } else { self.expr_mk_apps(fr.head, fr.args) }
-                            }
-                        }
-                    }
-                }
-                WfAppHead => {
-                    let head = cur
-                    let htag = self.exprs.tag_code(head)
-                    if htag == TAG_LAM {
-                        if ExprId.from(self.exprs.field_a(fr.orig)) == fr.head0 {
-                            let arg0 = ExprId.from(self.exprs.field_b(fr.orig))
-                            cur = self.expr_inst1(ExprId.from(self.exprs.field_b(head)), arg0)
-                            returning = false
-                        } else {
-                            let args = self.exprs.unwind_app_args(fr.orig)
-                            cur = self.apply_beta_or_apps(head, args)
+                            ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, a1.raw(), 0, 0, 0, 0, 0, -1)
+                            delta_depth = wrapping { delta_depth + 1 }
+                            cur = a1
                             returning = false
                         }
-                    } else if htag == TAG_CONST {
-                        let nm = NameId.from(self.exprs.field_a(head))
-                        let didx = self.env.lookup_idx_lim(nm, self.env_visible_limit)
-                        let dk = self.env_decl_kind(didx)
-                        if dk == DK_REC {
-                            let args = self.exprs.unwind_app_args(fr.orig)
-                            let decl = self.env.get_decl(didx)
-                            match self.reduce_recursor_fast_k(decl, head, args) {
-                                None => {
-                                    self.has_err = true
-                                    return None
+                    }
+                } else {
+                    match self.unfold_const_def_only_k(fr_orig, ExprId.from(fr_head_raw)) {
+                        None => {
+                            ret_mode = 2
+                            break
+                        }
+                        Some(urc) => {
+                            let uraw = urc.raw()
+                            if uraw >= 0 {
+                                cur = ExprId.from(uraw)
+                                returning = false
+                            } else {
+                                if ftop > 0 {
+                                    ftop = ftop - 1
+                                    let ob Int = wrapping { ftop << 3 }
+                                    self.whnf_cache_set(wf_word_at(wf_words, ob + 1), fr_orig_raw)
+                                    delta_depth = wrapping { delta_depth - 1 }
                                 }
-                                Some(rc) => {
-                                    let rraw = rc.raw()
-                                    if rraw >= 0 {
-                                        cur = ExprId.from(rraw)
-                                        returning = false
-                                    } else if rraw == RED_IRREDUCIBLE {
-                                        cur = if head == fr.head0 { fr.orig } else { self.expr_mk_apps(head, args) }
-                                    } else {
-                                        match self.env_rec_info_opt(decl.aux_idx) {
-                                            Some(rinfo) => {
-                                                let major_idx Int = wrapping { rinfo.num_params + rinfo.num_motives + rinfo.num_minors + rinfo.num_indices }
-                                                if major_idx >= 0 && major_idx < args.len() {
-                                                    let major0 = args[major_idx]
-                                                    frames.push(WhnfFrame {
-                                                            kind = WfRecMajor, orig = fr.orig, head, head0 = fr.head0,
-                                                            name_id = zero_nm, aux_int = didx, aux2 = 0, args,
-                                                    })
-                                                    frames.push(self.mk_wf(WfDelta, major0))
-                                                    delta_depth = wrapping { delta_depth + 1 }
-                                                    cur = major0
-                                                    returning = false
-                                                } else {
-                                                    cur = if head == fr.head0 { fr.orig } else { self.expr_mk_apps(head, args) }
-                                                }
-                                            }
-                                            None => {
-                                                cur = if head == fr.head0 { fr.orig } else { self.expr_mk_apps(head, args) }
-                                            }
-                                        }
-                                    }
-                                }
+                                cur = fr_orig
                             }
-                        } else if dk == DK_QUOT {
-                            let args = self.exprs.unwind_app_args(fr.orig)
-                            let decl = self.env.get_decl(didx)
-                            let qt = decl.quot_kind.tag()
-                            let major_idx Int = if qt == 2u8 { 5 } else if qt == 3u8 { 4 } else { -1 }
-                            let fn_idx = if qt == 2u8 || qt == 3u8 { 3 } else { -1 }
-                            if self.env.quot_inited
-                                && self.env.lookup_kind_u8_lim(self.wk.quot_mk, self.env_visible_limit) == DK_QUOT
-                                && major_idx >= 0 && major_idx < args.len()
-                            {
-                                let major0 = args[major_idx]
-                                frames.push(WhnfFrame {
-                                        kind = WfQuotMajor, orig = fr.orig, head, head0 = fr.head0,
-                                        name_id = zero_nm, aux_int = fn_idx, aux2 = major_idx, args,
-                                })
-                                frames.push(self.mk_wf(WfDelta, major0))
+                        }
+                    }
+                }
+            } else if fr_kind == WF_TAG_BA_GET_ARG1 {
+                let fr_head_raw = wf_nn_at(wf_words, fb + 2)
+                let fr_head0 = ExprId.from(wf_nn_at(wf_words, fb + 3))
+                let fr_name_raw = wf_nn_at(wf_words, fb + 4)
+                let fr_aux_int = wf_word_at(wf_words, fb + 5)
+                let fr_aidx = wf_word_at(wf_words, fb + 7)
+                let wt = self.exprs.tag_code(cur)
+                if wt == TAG_APP {
+                    let f = ExprId.from(self.exprs.field_a(cur))
+                    if self.exprs.tag_code(f) == TAG_CONST
+                        && NameId.from(self.exprs.field_a(f)) == self.wk.nat_succ
+                    {
+                        let inner = ExprId.from(self.exprs.field_b(cur))
+                        ftop = wf_push_slot(
+                            wf_words,
+                            ftop,
+                            WF_TAG_BA_GET_ARG1,
+                            fr_orig_raw,
+                            fr_head_raw,
+                            fr_head0.raw(),
+                            fr_name_raw,
+                            wrapping { fr_aux_int + 1 },
+                            0,
+                            fr_aidx
+                        )
+                        match self.whnf_fast_lookup(inner) {
+                            Some(iw) => {
+                                cur = from_kexpr(iw)
+                                returning = true
+                            }
+                            None => {
+                                ftop = wf_push_slot(wf_words, ftop, WF_TAG_DELTA, inner.raw(), 0, 0, 0, 0, 0, -1)
                                 delta_depth = wrapping { delta_depth + 1 }
-                                cur = major0
+                                cur = inner
                                 returning = false
-                            } else {
-                                cur = if head == fr.head0 { fr.orig } else { self.expr_mk_apps(head, args) }
-                            }
-                        } else {
-                            cur = if head == fr.head0 {
-                                fr.orig
-                            } else {
-                                let args = self.exprs.unwind_app_args(fr.orig)
-                                self.expr_mk_apps(head, args)
                             }
                         }
-                    } else if head == fr.head0 {
-                        cur = fr.orig
-                    } else {
-                        let args = self.exprs.unwind_app_args(fr.orig)
-                        cur = self.expr_mk_apps(head, args)
-                        if htag == TAG_APP || htag == TAG_LET || htag == TAG_PROJ {
-                            returning = false
+                        continue
+                    }
+                }
+                var idx_opt Option[BigNat] = None
+                if wt == TAG_NAT_VAL {
+                    var v = self.exprs.nat_val(cur)
+                    if fr_aux_int > 0 {
+                        v = v.add(BigNat.from_int(fr_aux_int))
+                    }
+                    idx_opt = Some(v)
+                } else if wt == TAG_CONST && NameId.from(self.exprs.field_a(cur)) == self.wk.nat_zero {
+                    let ai_nn Int = if fr_aux_int >= 0 { fr_aux_int } else { 0 }
+                    idx_opt = Some(BigNat.from_int(ai_nn))
+                }
+                match idx_opt {
+                    Some(idx_bn) => {
+                        let bs = self.exprs.byte_array_val(fr_head0)
+                        let bv = if idx_bn.small >= 0 && idx_bn.small < bs.len() {
+                            bs.get(idx_bn.small).as(Int)
+                        } else {
+                            0
+                        }
+                        let res_e = self.exprs.mk_nat_val(BigNat.from_int(if bv >= 0 { bv } else { 0 }))
+                        let ba_args = wf_args_at(wf_args, fr_aidx)
+                        if fr_aidx >= 0 && fr_aidx < wf_args.len() { wf_args[fr_aidx] = empty_args_slot }
+                        cur = self.apply_tail_args(res_e, ba_args, 2)
+                        returning = false
+                    }
+                    None => {
+                        if fr_aidx >= 0 && fr_aidx < wf_args.len() { wf_args[fr_aidx] = empty_args_slot }
+                        match self.unfold_const_def_only_k(fr_orig, ExprId.from(fr_head_raw)) {
+                            None => {
+                                ret_mode = 2
+                                break
+                            }
+                            Some(urc) => {
+                                let uraw = urc.raw()
+                                if uraw >= 0 {
+                                    cur = ExprId.from(uraw)
+                                    returning = false
+                                } else {
+                                    if ftop > 0 {
+                                        ftop = ftop - 1
+                                        let ob Int = wrapping { ftop << 3 }
+                                        self.whnf_cache_set(wf_word_at(wf_words, ob + 1), fr_orig_raw)
+                                        delta_depth = wrapping { delta_depth - 1 }
+                                    }
+                                    cur = fr_orig
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+        self.scratch.put_wf_words(wf_words)
+        self.scratch.put_wf_args_pool(wf_args)
+        self.scratch.put_wf_nat_vals(nat_vals)
+        if ret_mode == 1 {
+            return Some(to_whnf_expr(ret_expr))
+        }
+        if ret_mode == 2 {
+            self.has_err = true
+            return None
         }
         if step_budget < MAX_WHNF_STEPS {
             return Some(WhnfCode.from(WHNF_BUDGET))
