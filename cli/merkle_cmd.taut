@@ -1,0 +1,350 @@
+// cli/merkle_cmd.taut
+// CLI Command Handlers for Content-Addressed Declaration Merkle DAG & Incremental `O(diff)`
+// Verification (`taut-lean merkle-check`, `taut-lean check --merkle-cache`,
+// `taut-lean merkle-verify-claim`, `taut-lean merkle-merge`). Layer 4 CLI, 0 unsafe{}.
+
+import std.os.fs
+import std.os.io
+import std.text
+import std.time
+import taut_lean.lean_kernel.KernelState
+import taut_lean.lean_pkg.{
+    MerkleDagSnapshot, MerkleInclusionProof, IncrementalOptions, IncrementalReport,
+    IncrementalVerifier, pkg_json_escape,
+}
+
+impl CliConfig {
+    /// Runs `taut-lean merkle-check` (and `taut-lean check --merkle-cache <path>`):
+    ///   - If `--merkle-cache <path>` exists on disk, loads & authenticates it fail-closed
+    ///     (tampered/corrupted/incompatible snapshot rejects with exit code 1!).
+    ///   - Runs `O(diff)` incremental verification via `IncrementalVerifier.verify_parsed`.
+    ///   - Writes updated sealed snapshot to `--out-snapshot <path>` (or `--merkle-cache <path>`).
+    ///   - Optionally emits an `O(log N)` Merkle inclusion proof (`--emit-proof <decl> --proof-out <file>`).
+    fn run_merkle_check(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        var roots List[Text] = []
+        if self.roots_file.len() > 0 {
+            let raw_roots = match fs.read(self.roots_file) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read roots `" ++ self.roots_file ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            roots = parse_roots_text(raw_roots)
+        }
+        var base_snap Option[MerkleDagSnapshot] = None
+        if self.merkle_cache.len() > 0 {
+            let meta = fs.stat(self.merkle_cache)
+            if meta.exists {
+                let raw_snap = match fs.read(self.merkle_cache) {
+                    Ok(s) => s
+                    Err(e) => {
+                        io.eprintln("error: failed to read merkle cache `" ++ self.merkle_cache ++ "`: " ++ e.message())
+                        return 2
+                    }
+                }
+                match MerkleDagSnapshot.parse_ndjson_text(raw_snap) {
+                    Ok(sn) => { base_snap = Some(sn) }
+                    Err(me) => {
+                        if self.json_out {
+                            io.println(
+                                "{\"verdict\":\"REJECTED\",\"error_kind\":" ++ pkg_json_escape(me.kind_name())
+                                ++ ",\"detail\":" ++ pkg_json_escape(me.format()) ++ "}",
+                            )
+                        } else {
+                            io.eprintln("REJECTED [merkle-dag] " ++ me.format())
+                        }
+                        return 1
+                    }
+                }
+            }
+        }
+
+        let t0 = time.Instant.now()
+        var kernel = KernelState.new()
+        let tp = time.Instant.now()
+        var (fmt_ver, records, raw_decls, raw_inds) = match stream_parse_bundle_file(self.bundle_path, kernel) {
+            Ok(v) => v
+            Err(msg) => {
+                if msg.starts_with("io: ") && msg.len() >= 4 {
+                    io.eprintln("error: " ++ msg[4..])
+                    return 2
+                }
+                let detail = if msg.len() >= 8 { msg[8..] } else { msg }
+                io.eprintln("REJECTED " ++ detail)
+                return 1
+            }
+        }
+        let parse_ms = tp.elapsed_ms()
+
+        let base_opts = IncrementalOptions.strict()
+        .with_threads(self.threads)
+        .with_comparator(self.comparator_enabled)
+        .with_recheck_changed_proofs(self.recheck_changed_proofs)
+        .with_allow_axioms(if self.explicit_strict { [] } else { self.allow_axioms })
+        .with_roots(roots)
+        let opts = IncrementalOptions {
+            strict_mode = self.strict || self.explicit_strict,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = base_opts.allow_axioms,
+            roots = base_opts.roots,
+            threads = base_opts.threads,
+            comparator_enabled = base_opts.comparator_enabled,
+            recheck_changed_proofs = base_opts.recheck_changed_proofs,
+        }
+        let tv = time.Instant.now()
+        let rep = IncrementalVerifier.new(opts).verify_parsed(
+            kernel,
+            fmt_ver,
+            records,
+            raw_decls,
+            raw_inds,
+            base_snap,
+        )
+        let verify_ms = tv.elapsed_ms()
+        raw_decls = []
+        raw_inds = []
+
+        if !rep.is_accepted() {
+            if self.json_out {
+                io.println(rep.to_json())
+            } else {
+                io.eprintln(rep.format_summary())
+            }
+            return 1
+        }
+
+        let snap_dest = if self.out_snapshot.len() > 0 {
+            self.out_snapshot
+        } else if self.merkle_cache.len() > 0 {
+            self.merkle_cache
+        } else {
+            ""
+        }
+        if snap_dest.len() > 0 {
+            match rep.snapshot {
+                Some(sn) => {
+                    match fs.write(snap_dest, sn.to_ndjson_text()) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            io.eprintln("error: failed to write snapshot `" ++ snap_dest ++ "`: " ++ e.message())
+                            return 2
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if self.emit_proof_decl.len() > 0 {
+            let p_dest = if self.proof_out.len() > 0 { self.proof_out } else { self.out_dir }
+            if p_dest.len() == 0 {
+                io.eprintln("error: --emit-proof requires --proof-out <file.json>")
+                return 2
+            }
+            match rep.tree {
+                Some(tr) => {
+                    match tr.build_inclusion_proof(self.emit_proof_decl) {
+                        Ok(prf) => {
+                            match fs.write(p_dest, prf.to_json()) {
+                                Ok(_) => {}
+                                Err(e) => {
+                                    io.eprintln("error: failed to write proof `" ++ p_dest ++ "`: " ++ e.message())
+                                    return 2
+                                }
+                            }
+                        }
+                        Err(me) => {
+                            io.eprintln("REJECTED [merkle-dag] " ++ me.format())
+                            return 1
+                        }
+                    }
+                }
+                None => {
+                    io.eprintln("error: internal missing MerkleTree on verified report")
+                    return 2
+                }
+            }
+        }
+
+        let total_ms = t0.elapsed_ms()
+        if self.json_out {
+            io.println(rep.to_json())
+        } else {
+            io.println(rep.format_summary())
+            if self.verbose {
+                io.println(
+                    "  elapsed=" ++ text.from_int(total_ms) ++ "ms"
+                    ++ " (parse=" ++ text.from_int(parse_ms) ++ "ms"
+                    ++ " verify+merkle=" ++ text.from_int(verify_ms) ++ "ms"
+                    ++ ", snapshot_sha256=" ++ rep.snapshot_sha256 ++ ")",
+                )
+            }
+        }
+        0
+    }
+
+    /// Runs `taut-lean merkle-verify-claim <proof.json> --root <sha256> [--decl <name>] [--expected-addr <sha256>]`:
+    /// sub-millisecond standalone `O(log N)` inclusion + axiom-policy verification without loading environment!
+    fn run_merkle_verify_claim(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        if self.merkle_root_arg.len() == 0 {
+            io.eprintln("error: merkle-verify-claim requires --root <merkle_root_sha256>")
+            return 2
+        }
+        let raw = match fs.read(self.bundle_path) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln("error: failed to read proof `" ++ self.bundle_path ++ "`: " ++ e.message())
+                return 2
+            }
+        }
+        let t0 = time.Instant.now()
+        let prf = match MerkleInclusionProof.parse_json(raw) {
+            Ok(p) => p
+            Err(me) => {
+                if self.json_out {
+                    io.println(
+                        "{\"verdict\":\"REJECTED\",\"error_kind\":" ++ pkg_json_escape(me.kind_name())
+                        ++ ",\"detail\":" ++ pkg_json_escape(me.format()) ++ "}",
+                    )
+                } else {
+                    io.eprintln("REJECTED [merkle-claim] " ++ me.format())
+                }
+                return 1
+            }
+        }
+        let req_strict = self.strict || self.explicit_strict
+        let eff_allow = if self.explicit_strict { [] } else { self.allow_axioms }
+        let res = prf.verify_claim(
+            self.claim_decl,
+            self.expected_addr,
+            self.merkle_root_arg,
+            req_strict,
+            eff_allow,
+        )
+        let elapsed_us = t0.elapsed_ns() / 1000
+        match res {
+            Ok(_) => {
+                if self.json_out {
+                    io.println(
+                        "{\"verdict\":\"VERIFIED\",\"decl\":" ++ pkg_json_escape(prf.leaf.name)
+                        ++ ",\"kind\":" ++ pkg_json_escape(prf.leaf.kind_tag)
+                        ++ ",\"decl_addr\":" ++ pkg_json_escape(prf.leaf.decl_addr)
+                        ++ ",\"axiom_set_digest\":" ++ pkg_json_escape(prf.leaf.axiom_set_digest)
+                        ++ ",\"merkle_root\":" ++ pkg_json_escape(prf.merkle_root)
+                        ++ ",\"steps\":" ++ text.from_int(prf.steps.len())
+                        ++ ",\"elapsed_us\":" ++ text.from_int(elapsed_us) ++ "}",
+                    )
+                } else {
+                    io.println(
+                        "VERIFIED [merkle-claim] decl=" ++ prf.leaf.name
+                        ++ " kind=" ++ prf.leaf.kind_tag
+                        ++ " decl_addr=" ++ prf.leaf.decl_addr
+                        ++ " steps=" ++ text.from_int(prf.steps.len())
+                        ++ " elapsed_us=" ++ text.from_int(elapsed_us),
+                    )
+                }
+                0
+            }
+            Err(me) => {
+                if self.json_out {
+                    io.println(
+                        "{\"verdict\":\"REJECTED\",\"error_kind\":" ++ pkg_json_escape(me.kind_name())
+                        ++ ",\"detail\":" ++ pkg_json_escape(me.format())
+                        ++ ",\"elapsed_us\":" ++ text.from_int(elapsed_us) ++ "}",
+                    )
+                } else {
+                    io.eprintln("REJECTED [merkle-claim] " ++ me.format())
+                }
+                1
+            }
+        }
+    }
+
+    /// Runs `taut-lean merkle-merge <snap_a.ndjson> <snap_b.ndjson> --out <merged.ndjson>`:
+    /// verifies both snapshots fail-closed, deduplicates shared subtrees, and seals merged DAG.
+    fn run_merkle_merge(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        if self.out_dir.len() == 0 {
+            io.eprintln("error: merkle-merge requires --out <merged.ndjson>")
+            return 2
+        }
+        let raw_a = match fs.read(self.bundle_path) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln("error: failed to read `" ++ self.bundle_path ++ "`: " ++ e.message())
+                return 2
+            }
+        }
+        let raw_b = match fs.read(self.compare_proof_path) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln("error: failed to read `" ++ self.compare_proof_path ++ "`: " ++ e.message())
+                return 2
+            }
+        }
+        let snap_a = match MerkleDagSnapshot.parse_ndjson_text(raw_a) {
+            Ok(s) => s
+            Err(me) => {
+                io.eprintln("REJECTED [merkle-merge] snap_a: " ++ me.format())
+                return 1
+            }
+        }
+        let snap_b = match MerkleDagSnapshot.parse_ndjson_text(raw_b) {
+            Ok(s) => s
+            Err(me) => {
+                io.eprintln("REJECTED [merkle-merge] snap_b: " ++ me.format())
+                return 1
+            }
+        }
+        let req_strict = self.strict || self.explicit_strict
+        let eff_allow = if self.explicit_strict { [] } else { self.allow_axioms }
+        let (merged, _, dedup) = match MerkleDagSnapshot.merge_verified_dags(
+            snap_a,
+            snap_b,
+            self.comparator_enabled,
+            req_strict,
+            eff_allow,
+        ) {
+            Ok(v) => v
+            Err(me) => {
+                if self.json_out {
+                    io.println(
+                        "{\"verdict\":\"REJECTED\",\"error_kind\":" ++ pkg_json_escape(me.kind_name())
+                        ++ ",\"detail\":" ++ pkg_json_escape(me.format()) ++ "}",
+                    )
+                } else {
+                    io.eprintln("REJECTED [merkle-merge] " ++ me.format())
+                }
+                return 1
+            }
+        }
+        match fs.write(self.out_dir, merged.to_ndjson_text()) {
+            Ok(_) => {}
+            Err(e) => {
+                io.eprintln("error: failed to write `" ++ self.out_dir ++ "`: " ++ e.message())
+                return 2
+            }
+        }
+        if self.json_out {
+            io.println(
+                "{\"verdict\":\"VERIFIED\",\"leaf_count\":" ++ text.from_int(merged.leaf_count)
+                ++ ",\"dedup_count\":" ++ text.from_int(dedup)
+                ++ ",\"merkle_root\":" ++ pkg_json_escape(merged.merkle_root)
+                ++ ",\"snapshot_sha256\":" ++ pkg_json_escape(merged.snapshot_sha256) ++ "}",
+            )
+        } else {
+            io.println(
+                "VERIFIED [merkle-merge] leaves=" ++ text.from_int(merged.leaf_count)
+                ++ " dedup=" ++ text.from_int(dedup)
+                ++ " merkle_root=" ++ merged.merkle_root,
+            )
+        }
+        0
+    }
+}

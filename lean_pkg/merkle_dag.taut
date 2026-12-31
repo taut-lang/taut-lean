@@ -1,0 +1,1225 @@
+// lean_pkg/merkle_dag.taut
+// Content-Addressed Declaration Merkle DAG, Transitive Axiom-Set Digests,
+// RFC-6962 Binary Merkle Accumulator, O(log N) Inclusion Proofs, `< 1ms` Claim Verification,
+// and Verified DAG Merge / Deduplication (Pure Taut, 0 unsafe{}, 0 `_ =>`, LOCKED_100).
+
+import std.ffi
+import std.text
+import taut_lean.formal_base.{JsonCursor, fast_sha256_hex}
+import taut_lean.lean_kernel.{
+    DeclKind, DeclAxiom, DeclDef, DeclThm, DeclOpaque, DeclQuot, DeclInd, DeclCtor, DeclRec,
+}
+
+const MK_SHA_M32 Int = 4294967295
+const MK_MASK_U32 Int = 4294967295
+pub const MERKLE_PROOF_SCHEMA_VERSION Int = 1
+
+// =========================================================================
+// 1. Fail-Closed Error Diagnostics & Domain-Separated Decl Tags (Zero `_ =>`)
+// =========================================================================
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum MerkleErrKind {
+    MkMalformedJson      = 0
+    MkBadSchema          = 1
+    MkTamperedSnapshot   = 2
+    MkInvalidProof       = 3
+    MkAxiomViolation     = 4
+    MkMergeConflict      = 5
+    MkUnresolvedDep      = 6
+    MkComparatorRejected = 7
+    MkKernelRejected     = 8
+    MkMissingDecl        = 9
+}
+
+pub record MerkleError {
+    pub kind   MerkleErrKind
+    pub detail Text
+}
+
+impl MerkleError {
+    pub pure fn new(kind MerkleErrKind, detail Text) MerkleError {
+        MerkleError { kind, detail }
+    }
+
+    @deny(wildcard_match)
+    pub pure fn kind_name(self) Text {
+        match self.kind {
+            MkMalformedJson => "MkMalformedJson"
+            MkBadSchema => "MkBadSchema"
+            MkTamperedSnapshot => "MkTamperedSnapshot"
+            MkInvalidProof => "MkInvalidProof"
+            MkAxiomViolation => "MkAxiomViolation"
+            MkMergeConflict => "MkMergeConflict"
+            MkUnresolvedDep => "MkUnresolvedDep"
+            MkComparatorRejected => "MkComparatorRejected"
+            MkKernelRejected => "MkKernelRejected"
+            MkMissingDecl => "MkMissingDecl"
+        }
+    }
+
+    pub pure fn format(self) Text {
+        "[" ++ self.kind_name() ++ "] " ++ self.detail
+    }
+}
+
+/// Canonical domain-separated prefix tag for every Lean declaration kind (0 `_ =>` wildcards).
+@deny(wildcard_match)
+pub pure fn decl_kind_addr_tag(kind DeclKind) Text {
+    match kind {
+        DeclAxiom => "AXM"
+        DeclDef => "DEF"
+        DeclThm => "THM"
+        DeclOpaque => "OPQ"
+        DeclQuot => "QUO"
+        DeclInd => "IND"
+        DeclCtor => "CTR"
+        DeclRec => "REC"
+    }
+}
+
+/// Strict inverse parser for `decl_kind_addr_tag`.
+pub pure fn decl_kind_from_addr_tag(tag Text) Result[DeclKind, MerkleError] {
+    if tag == "AXM" { return Ok(DeclAxiom) }
+    if tag == "DEF" { return Ok(DeclDef) }
+    if tag == "THM" { return Ok(DeclThm) }
+    if tag == "OPQ" { return Ok(DeclOpaque) }
+    if tag == "QUO" { return Ok(DeclQuot) }
+    if tag == "IND" { return Ok(DeclInd) }
+    if tag == "CTR" { return Ok(DeclCtor) }
+    if tag == "REC" { return Ok(DeclRec) }
+    Err(MerkleError.new(MkBadSchema, "unknown declaration kind tag `" ++ tag ++ "`"))
+}
+
+/// Validates a 64-character lowercase hexadecimal SHA-256 digest.
+pub pure fn is_valid_merkle_sha256(s Text) Bool
+    ensures result => s.len() == 64
+{
+    if s.len() != 64 { return false }
+    var i = 0
+    while i < 64
+        invariant i >= 0 && i <= 64
+    {
+        let b = s.byte_at(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// =========================================================================
+// 2. Zero-Alloc Reusable FIPS 180-4 SHA-256 Context
+// =========================================================================
+
+pub record Sha256Ctx {
+    k    List[Int]
+    w    List[Int]
+    tail List[Int]
+}
+
+impl Sha256Ctx {
+    pure fn new_inner() Sha256Ctx {
+        let k List[Int] = [
+            1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+            3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+            3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+            2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+            666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+            2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+            430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+            1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+        ]
+        Sha256Ctx {
+            k,
+            w = List.filled(64, 0),
+            tail = List.filled(128, 0),
+        }
+    }
+
+    pub pure fn new() Sha256Ctx {
+        Sha256Ctx.new_inner()
+    }
+
+    /// Computes canonical 64-char lowercase FIPS 180-4 SHA-256 hex digest reusing internal buffers.
+    pure fn hash_text_inner(inout self, msg Text) Text {
+        if self.k.len() != 64 || self.w.len() != 64 || self.tail.len() != 128 {
+            return fast_sha256_hex(msg)
+        }
+        var h0 = 1779033703
+        var h1 = 3144134277
+        var h2 = 1013904242
+        var h3 = 2773480762
+        var h4 = 1359893119
+        var h5 = 2600822924
+        var h6 = 528734635
+        var h7 = 1541459225
+        let orig_len = msg.len()
+        let rem = orig_len % 64
+        let full_end = orig_len - rem
+        var off = 0
+        while off <= orig_len - 64
+            invariant off >= 0 && off <= orig_len && self.w.len() == 64 && self.k.len() == 64
+        {
+            var t = 0
+            while t < 16
+                invariant t >= 0 && t <= 16 && off >= 0 && off <= orig_len - 64 && self.w.len() == 64
+            {
+                let b = off + t * 4
+                let b0 = msg.byte_at(b) & 255
+                let b1 = msg.byte_at(b + 1) & 255
+                let b2 = msg.byte_at(b + 2) & 255
+                let b3 = msg.byte_at(b + 3) & 255
+                self.w[t] = wrapping { (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 }
+                t = t + 1
+            }
+            pkg_sha_compress(self.k, self.w, h0, h1, h2, h3, h4, h5, h6, h7)
+            off = off + 64
+        }
+        var ci = 0
+        while ci < 128
+            invariant ci >= 0 && ci <= 128 && self.tail.len() == 128
+        {
+            self.tail[ci] = 0
+            ci = ci + 1
+        }
+        var j = 0
+        while j < rem && full_end + j < orig_len
+            invariant j >= 0 && j <= rem && rem < 64 && full_end >= 0 && self.tail.len() == 128
+        {
+            self.tail[j] = msg.byte_at(full_end + j) & 255
+            j = j + 1
+        }
+        self.tail[rem] = 128
+        let tail_blocks = if rem < 56 { 1 } else { 2 }
+        let len_off = if tail_blocks == 1 { 56 } else { 120 }
+        let bit_len = wrapping { orig_len * 8 }
+        self.tail[len_off] = (bit_len >> 56) & 255
+        self.tail[len_off + 1] = (bit_len >> 48) & 255
+        self.tail[len_off + 2] = (bit_len >> 40) & 255
+        self.tail[len_off + 3] = (bit_len >> 32) & 255
+        self.tail[len_off + 4] = (bit_len >> 24) & 255
+        self.tail[len_off + 5] = (bit_len >> 16) & 255
+        self.tail[len_off + 6] = (bit_len >> 8) & 255
+        self.tail[len_off + 7] = bit_len & 255
+        var tb_idx = 0
+        while tb_idx < tail_blocks
+            invariant tb_idx >= 0 && tb_idx <= tail_blocks && tail_blocks <= 2
+            invariant self.w.len() == 64 && self.k.len() == 64 && self.tail.len() == 128
+        {
+            let base = tb_idx * 64
+            var t = 0
+            while t < 16
+                invariant t >= 0 && t <= 16 && base >= 0 && base <= 64
+                invariant self.w.len() == 64 && self.tail.len() == 128
+            {
+                let b = base + t * 4
+                self.w[t] = wrapping {
+                    (self.tail[b] << 24) | (self.tail[b + 1] << 16) | (self.tail[b + 2] << 8) | self.tail[b + 3]
+                }
+                t = t + 1
+            }
+            pkg_sha_compress(self.k, self.w, h0, h1, h2, h3, h4, h5, h6, h7)
+            tb_idx = tb_idx + 1
+        }
+        let out = text.TextBuilder.new()
+        pkg_push_u32_hex(out, h0)
+        pkg_push_u32_hex(out, h1)
+        pkg_push_u32_hex(out, h2)
+        pkg_push_u32_hex(out, h3)
+        pkg_push_u32_hex(out, h4)
+        pkg_push_u32_hex(out, h5)
+        pkg_push_u32_hex(out, h6)
+        pkg_push_u32_hex(out, h7)
+        out.finish()
+    }
+
+    pub pure fn hash_text(inout self, msg Text) Text {
+        self.hash_text_inner(msg)
+    }
+
+    pure fn hash_axiom_set_sorted(inout self, sorted_axioms List[Text]) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("TAUT-LEAN-AXSET-V1\n")
+        tb.push_int(sorted_axioms.len())
+        tb.push_byte(10)
+        var i = 0
+        while i < sorted_axioms.len()
+            invariant i >= 0 && i <= sorted_axioms.len()
+        {
+            push_framed(tb, sorted_axioms[i])
+            i = i + 1
+        }
+        self.hash_text_inner(tb.finish())
+    }
+}
+
+// =========================================================================
+// 3. Canonical Transitive Axiom-Set Digest & Policy Validation
+// =========================================================================
+
+pure fn compute_axiom_set_digest_inner(axioms List[Text]) Text {
+    var sha = Sha256Ctx.new()
+    sha.hash_axiom_set_sorted(sort_dedup_pkg_texts(axioms))
+}
+
+/// Computes canonical SHA-256 digest over a sorted, deduplicated axiom list.
+pub pure fn compute_axiom_set_digest(axioms List[Text]) Text {
+    compute_axiom_set_digest_inner(axioms)
+}
+
+pure fn merkle_text_list_contains(xs List[Text], target Text) Bool {
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len()
+    {
+        if xs[i] == target { return true }
+        i = i + 1
+    }
+    false
+}
+
+pure fn validate_merkle_axioms_inner(
+    axioms List[Text],
+    strict_mode Bool,
+    allow_axioms List[Text],
+    decl_name Text,
+) Result[Bool, MerkleError] {
+    var i = 0
+    while i < axioms.len()
+        invariant i >= 0 && i <= axioms.len()
+    {
+        let ax = axioms[i]
+        if !is_std_lean_axiom(ax) {
+            if strict_mode || !merkle_text_list_contains(allow_axioms, ax) {
+                return Err(MerkleError.new(
+                        MkAxiomViolation,
+                        "declaration `" ++ decl_name ++ "` depends on unpermitted axiom `" ++ ax ++ "`",
+                ))
+            }
+        }
+        i = i + 1
+    }
+    Ok(true)
+}
+
+/// Validates every axiom in `axioms` against strict (`{propext, Classical.choice, Quot.sound}`)
+/// or compatible (`std + allow_axioms`) axiom policy.
+pub pure fn validate_merkle_axioms(
+    axioms List[Text],
+    strict_mode Bool,
+    allow_axioms List[Text],
+    decl_name Text,
+) Result[Bool, MerkleError] {
+    validate_merkle_axioms_inner(axioms, strict_mode, allow_axioms, decl_name)
+}
+
+// =========================================================================
+// 4. Merkle Declaration Leaf, Inclusion Proof & `< 1ms` Claim Verification
+// =========================================================================
+
+pub record MerkleDeclLeaf {
+    pub name             Text
+    pub kind_tag         Text
+    pub decl_addr        Text
+    pub axiom_set_digest Text
+    pub axioms           List[Text]
+    pub proof_hash       Text
+}
+
+pure fn mk_read_json_str_list(inout cur JsonCursor) Result[List[Text], MerkleError] {
+    if !cur.eat_byte(91) {
+        return Err(MerkleError.new(MkMalformedJson, "expected `[` in JSON string list"))
+    }
+    var out List[Text] = []
+    cur.skip_ws()
+    if cur.peek_i() == 93 {
+        cur.pos = wrapping { cur.pos + 1 }
+        return Ok(out)
+    }
+    let lim = if cur.len > 0 { cur.len } else { 0 }
+    var steps = 0
+    while steps <= lim
+        invariant steps >= 0 && steps <= lim
+    {
+        let s = match cur.read_string() {
+            Ok(v) => v
+            Err(e) => return Err(MerkleError.new(MkMalformedJson, e))
+        }
+        out.push(s)
+        cur.skip_ws()
+        let b = cur.peek_i()
+        if b == 44 {
+            cur.pos = wrapping { cur.pos + 1 }
+        } else if b == 93 {
+            cur.pos = wrapping { cur.pos + 1 }
+            return Ok(out)
+        } else {
+            return Err(MerkleError.new(MkMalformedJson, "expected `,` or `]` in JSON string list"))
+        }
+        if steps == lim {
+            return Err(MerkleError.new(MkMalformedJson, "JSON string list exceeded length bound"))
+        }
+        steps = steps + 1
+    }
+    Ok(out)
+}
+
+impl MerkleDeclLeaf {
+    pure fn create_inner(
+        name Text,
+        kind_tag Text,
+        decl_addr Text,
+        axioms List[Text],
+        proof_hash Text,
+    ) MerkleDeclLeaf {
+        let canon_ax = sort_dedup_pkg_texts(axioms)
+        let ax_digest = compute_axiom_set_digest(canon_ax)
+        MerkleDeclLeaf {
+            name,
+            kind_tag,
+            decl_addr,
+            axiom_set_digest = ax_digest,
+            axioms = canon_ax,
+            proof_hash,
+        }
+    }
+
+    pub pure fn create(
+        name Text,
+        kind_tag Text,
+        decl_addr Text,
+        axioms List[Text],
+        proof_hash Text,
+    ) MerkleDeclLeaf {
+        MerkleDeclLeaf.create_inner(name, kind_tag, decl_addr, axioms, proof_hash)
+    }
+
+    /// Domain-separated RFC-6962 leaf hash binding `(name, kind_tag, decl_addr, axiom_set_digest)`.
+    pure fn leaf_hash_ctx(self, inout sha Sha256Ctx) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("TAUT-LEAN-MERKLE-LEAF-V1\n")
+        push_framed(tb, self.name)
+        push_framed(tb, self.kind_tag)
+        push_framed(tb, self.decl_addr)
+        push_framed(tb, self.axiom_set_digest)
+        sha.hash_text(tb.finish())
+    }
+
+    pure fn leaf_hash_inner(self) Text {
+        var sha = Sha256Ctx.new()
+        self.leaf_hash_ctx(sha)
+    }
+
+    pub pure fn leaf_hash(self) Text {
+        self.leaf_hash_inner()
+    }
+
+    /// Verifies structural validity of all leaf fields and exact `axiom_set_digest` binding.
+    pub pure fn verify_self(self) Result[Bool, MerkleError]
+        ensures match result {
+        Ok(_) => self.name.len() > 0 && self.decl_addr.len() == 64 && self.axiom_set_digest.len() == 64
+        Err(_) => true
+    }
+    {
+        if self.name.len() == 0 {
+            return Err(MerkleError.new(MkBadSchema, "empty declaration name in Merkle leaf"))
+        }
+        discard decl_kind_from_addr_tag(self.kind_tag)?
+        if self.decl_addr.len() != 64 || !is_valid_merkle_sha256(self.decl_addr) {
+            return Err(MerkleError.new(MkInvalidProof, "invalid decl_addr SHA-256 on `" ++ self.name ++ "`"))
+        }
+        if self.axiom_set_digest.len() != 64 || !is_valid_merkle_sha256(self.axiom_set_digest) {
+            return Err(MerkleError.new(MkInvalidProof, "invalid axiom_set_digest SHA-256 on `" ++ self.name ++ "`"))
+        }
+        if self.proof_hash.len() > 0 && !is_valid_merkle_sha256(self.proof_hash) {
+            return Err(MerkleError.new(MkInvalidProof, "invalid proof_hash SHA-256 on `" ++ self.name ++ "`"))
+        }
+        let sorted = sort_dedup_pkg_texts(self.axioms)
+        if !text_lists_eq(sorted, self.axioms) {
+            return Err(MerkleError.new(MkInvalidProof, "non-canonical axiom list order on `" ++ self.name ++ "`"))
+        }
+        let expected_ax = compute_axiom_set_digest(sorted)
+        if expected_ax != self.axiom_set_digest {
+            return Err(MerkleError.new(
+                    MkInvalidProof,
+                    "axiom_set_digest mismatch on `" ++ self.name ++ "` (forged axiom list)",
+            ))
+        }
+        Ok(true)
+    }
+
+    pub pure fn matches_content(self, other MerkleDeclLeaf) Bool {
+        self.name == other.name
+            && self.kind_tag == other.kind_tag
+            && self.decl_addr == other.decl_addr
+            && self.axiom_set_digest == other.axiom_set_digest
+    }
+
+    pub pure fn to_json(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{\"name\":")
+        tb.push(pkg_json_escape(self.name))
+        tb.push(",\"kind\":")
+        tb.push(pkg_json_escape(self.kind_tag))
+        tb.push(",\"decl_addr\":")
+        tb.push(pkg_json_escape(self.decl_addr))
+        tb.push(",\"axiom_set_digest\":")
+        tb.push(pkg_json_escape(self.axiom_set_digest))
+        tb.push(",\"axioms\":")
+        tb.push(pkg_json_str_list(self.axioms))
+        tb.push(",\"proof_hash\":")
+        tb.push(pkg_json_escape(self.proof_hash))
+        tb.push("}")
+        tb.finish()
+    }
+
+    pure fn parse_json_cursor(inout cur JsonCursor) Result[MerkleDeclLeaf, MerkleError] {
+        if !cur.eat_byte(123) {
+            return Err(MerkleError.new(MkMalformedJson, "expected `{` for MerkleDeclLeaf"))
+        }
+        var name = ""
+        var kind_tag = ""
+        var decl_addr = ""
+        var axiom_set_digest = ""
+        var axioms List[Text] = []
+        var proof_hash = ""
+        var seen_mask = 0
+        cur.skip_ws()
+        if cur.peek_i() == 125 {
+            return Err(MerkleError.new(MkBadSchema, "empty MerkleDeclLeaf object"))
+        }
+        let lim = if cur.len > 0 { cur.len } else { 0 }
+        var steps = 0
+        while steps <= lim
+            invariant steps >= 0 && steps <= lim
+        {
+            let pk = cur.scan_key_span()
+            if pk < 0 || !cur.eat_byte(58) {
+                return Err(MerkleError.new(MkMalformedJson, "bad key in MerkleDeclLeaf"))
+            }
+            let ks = (pk >> 32) & MK_MASK_U32
+            let ke = wrapping { ks + (pk & MK_MASK_U32) }
+            var bit = 0
+            if cur.span_eq(ks, ke, "name") {
+                bit = 1
+                name = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "kind") {
+                bit = 2
+                kind_tag = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "decl_addr") {
+                bit = 4
+                decl_addr = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "axiom_set_digest") {
+                bit = 8
+                axiom_set_digest = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "axioms") {
+                bit = 16
+                axioms = mk_read_json_str_list(cur)?
+            } else if cur.span_eq(ks, ke, "proof_hash") {
+                bit = 32
+                proof_hash = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else {
+                return Err(MerkleError.new(MkBadSchema, "unknown field in MerkleDeclLeaf: `" ++ cur.span_text(ks, ke) ++ "`"))
+            }
+            if (seen_mask & bit) != 0 {
+                return Err(MerkleError.new(MkBadSchema, "duplicate field in MerkleDeclLeaf"))
+            }
+            seen_mask = seen_mask | bit
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125 {
+                cur.pos = wrapping { cur.pos + 1 }
+                break
+            } else {
+                return Err(MerkleError.new(MkMalformedJson, "expected `,` or `}` in MerkleDeclLeaf"))
+            }
+            if steps == lim {
+                return Err(MerkleError.new(MkMalformedJson, "MerkleDeclLeaf exceeded field bound"))
+            }
+            steps = steps + 1
+        }
+        if (seen_mask & 31) != 31 {
+            return Err(MerkleError.new(MkBadSchema, "missing required field(s) in MerkleDeclLeaf"))
+        }
+        Ok(MerkleDeclLeaf {
+                name,
+                kind_tag,
+                decl_addr,
+                axiom_set_digest,
+                axioms,
+                proof_hash,
+        })
+    }
+}
+
+pub record MerkleProofStep {
+    pub sibling_hash Text
+    pub is_right     Bool
+}
+
+impl MerkleProofStep {
+    pub pure fn to_json(self) Text {
+        "{\"sibling\":" ++ pkg_json_escape(self.sibling_hash)
+            ++ ",\"is_right\":" ++ (if self.is_right { "true" } else { "false" }) ++ "}"
+    }
+
+    pure fn parse_json_cursor(inout cur JsonCursor) Result[MerkleProofStep, MerkleError] {
+        if !cur.eat_byte(123) {
+            return Err(MerkleError.new(MkMalformedJson, "expected `{` for MerkleProofStep"))
+        }
+        var sibling_hash = ""
+        var is_right = false
+        var seen_mask = 0
+        let lim = if cur.len > 0 { cur.len } else { 0 }
+        var steps = 0
+        while steps <= lim
+            invariant steps >= 0 && steps <= lim
+        {
+            let pk = cur.scan_key_span()
+            if pk < 0 || !cur.eat_byte(58) {
+                return Err(MerkleError.new(MkMalformedJson, "bad key in MerkleProofStep"))
+            }
+            let ks = (pk >> 32) & MK_MASK_U32
+            let ke = wrapping { ks + (pk & MK_MASK_U32) }
+            var bit = 0
+            if cur.span_eq(ks, ke, "sibling") {
+                bit = 1
+                sibling_hash = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "is_right") {
+                bit = 2
+                is_right = match cur.read_bool() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else {
+                return Err(MerkleError.new(MkBadSchema, "unknown field in MerkleProofStep"))
+            }
+            if (seen_mask & bit) != 0 {
+                return Err(MerkleError.new(MkBadSchema, "duplicate field in MerkleProofStep"))
+            }
+            seen_mask = seen_mask | bit
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125 {
+                cur.pos = wrapping { cur.pos + 1 }
+                break
+            } else {
+                return Err(MerkleError.new(MkMalformedJson, "expected `,` or `}` in MerkleProofStep"))
+            }
+            if steps == lim {
+                return Err(MerkleError.new(MkMalformedJson, "MerkleProofStep exceeded field bound"))
+            }
+            steps = steps + 1
+        }
+        if seen_mask != 3 || !is_valid_merkle_sha256(sibling_hash) {
+            return Err(MerkleError.new(MkInvalidProof, "incomplete or invalid MerkleProofStep"))
+        }
+        Ok(MerkleProofStep { sibling_hash, is_right })
+    }
+}
+
+pub record MerkleInclusionProof {
+    pub schema_version Int
+    pub merkle_root    Text
+    pub leaf_index     Int
+    pub leaf_count     Int
+    pub leaf           MerkleDeclLeaf
+    pub steps          List[MerkleProofStep]
+}
+
+impl MerkleInclusionProof {
+    /// Verifies `O(log N)` RFC-6962 binary Merkle inclusion proof against `expected_root`.
+    /// Rejects tampered root, tampered sibling, wrong direction, truncated/padded steps,
+    /// out-of-bounds index, or forged axiom list fail-closed.
+    pub pure fn verify(self, expected_root Text) Result[Bool, MerkleError]
+        ensures match result {
+        Ok(_) => self.schema_version == MERKLE_PROOF_SCHEMA_VERSION
+            && expected_root.len() == 64 && self.leaf_count > 0
+            && self.leaf_index >= 0 && self.leaf_index < self.leaf_count
+        Err(_) => true
+    }
+    {
+        if self.schema_version != MERKLE_PROOF_SCHEMA_VERSION {
+            return Err(MerkleError.new(MkBadSchema, "unsupported Merkle proof schema_version"))
+        }
+        if expected_root.len() != 64 || !is_valid_merkle_sha256(expected_root)
+            || !is_valid_merkle_sha256(self.merkle_root) {
+            return Err(MerkleError.new(MkInvalidProof, "invalid Merkle root SHA-256"))
+        }
+        if self.merkle_root != expected_root {
+            return Err(MerkleError.new(MkInvalidProof, "Merkle proof root does not match expected root"))
+        }
+        if self.leaf_count <= 0 || self.leaf_index < 0 || self.leaf_index >= self.leaf_count {
+            return Err(MerkleError.new(MkInvalidProof, "Merkle proof leaf_index out of bounds"))
+        }
+        discard self.leaf.verify_self()?
+        var sha = Sha256Ctx.new()
+        var acc = self.leaf.leaf_hash_ctx(sha)
+        var cur_idx = self.leaf_index
+        var width = self.leaf_count
+        var step_i = 0
+        var guard = 0
+        while width > 1 && guard < 64
+            invariant width >= 1 && cur_idx >= 0 && step_i >= 0 && guard >= 0 && guard <= 64
+        {
+            let is_even = (cur_idx & 1) == 0
+            if is_even {
+                if cur_idx + 1 < width {
+                    if step_i >= self.steps.len() {
+                        return Err(MerkleError.new(MkInvalidProof, "truncated Merkle inclusion path"))
+                    }
+                    let st = self.steps[step_i]
+                    if !st.is_right || !is_valid_merkle_sha256(st.sibling_hash) {
+                        return Err(MerkleError.new(MkInvalidProof, "invalid right sibling direction or hash"))
+                    }
+                    acc = MerkleTree.node_hash_ctx(sha, acc, st.sibling_hash)
+                    step_i = step_i + 1
+                }
+            } else {
+                if step_i >= self.steps.len() {
+                    return Err(MerkleError.new(MkInvalidProof, "truncated Merkle inclusion path"))
+                }
+                let st = self.steps[step_i]
+                if st.is_right || !is_valid_merkle_sha256(st.sibling_hash) {
+                    return Err(MerkleError.new(MkInvalidProof, "invalid left sibling direction or hash"))
+                }
+                acc = MerkleTree.node_hash_ctx(sha, st.sibling_hash, acc)
+                step_i = step_i + 1
+            }
+            cur_idx = cur_idx >> 1
+            width = (width + 1) >> 1
+            guard = guard + 1
+        }
+        if width != 1 || step_i != self.steps.len() {
+            return Err(MerkleError.new(MkInvalidProof, "padded or malformed Merkle inclusion step count"))
+        }
+        if acc != expected_root {
+            return Err(MerkleError.new(MkInvalidProof, "reconstructed Merkle root mismatch (forged sibling or leaf)"))
+        }
+        Ok(true)
+    }
+
+    /// Sub-millisecond standalone claim verifier: checks declaration name, optional expected
+    /// `DeclAddr`, `O(log N)` Merkle inclusion against `expected_root`, and axiom budget policy.
+    pub pure fn verify_claim(
+        self,
+        expected_decl Text,
+        expected_addr Text,
+        expected_root Text,
+        strict_mode Bool,
+        allow_axioms List[Text],
+    ) Result[Bool, MerkleError]
+        ensures match result {
+        Ok(_) => self.schema_version == MERKLE_PROOF_SCHEMA_VERSION
+            && expected_root.len() == 64 && self.leaf_count > 0
+        Err(_) => true
+    }
+    {
+        if self.schema_version != MERKLE_PROOF_SCHEMA_VERSION || expected_root.len() != 64 || self.leaf_count <= 0 {
+            return Err(MerkleError.new(MkInvalidProof, "invalid Merkle claim header or root"))
+        }
+        if expected_decl.len() > 0 && self.leaf.name != expected_decl {
+            return Err(MerkleError.new(
+                    MkInvalidProof,
+                    "proof leaf `" ++ self.leaf.name ++ "` does not match claimed decl `" ++ expected_decl ++ "`",
+            ))
+        }
+        if expected_addr.len() > 0 && self.leaf.decl_addr != expected_addr {
+            return Err(MerkleError.new(
+                    MkInvalidProof,
+                    "proof DeclAddr does not match expected DeclAddr for `" ++ self.leaf.name ++ "`",
+            ))
+        }
+        discard self.verify(expected_root)?
+        discard validate_merkle_axioms(self.leaf.axioms, strict_mode, allow_axioms, self.leaf.name)?
+        Ok(true)
+    }
+
+    pure fn to_json_inner(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{\"schema_version\":")
+        tb.push_int(self.schema_version)
+        tb.push(",\"merkle_root\":")
+        tb.push(pkg_json_escape(self.merkle_root))
+        tb.push(",\"leaf_index\":")
+        tb.push_int(self.leaf_index)
+        tb.push(",\"leaf_count\":")
+        tb.push_int(self.leaf_count)
+        tb.push(",\"leaf\":")
+        tb.push(self.leaf.to_json())
+        tb.push(",\"steps\":[")
+        var i = 0
+        while i < self.steps.len()
+            invariant i >= 0 && i <= self.steps.len()
+        {
+            if i > 0 { tb.push(",") }
+            tb.push(self.steps[i].to_json())
+            i = i + 1
+        }
+        tb.push("]}")
+        tb.finish()
+    }
+
+    pub pure fn to_json(self) Text {
+        self.to_json_inner()
+    }
+
+    pub pure fn parse_json(raw Text) Result[MerkleInclusionProof, MerkleError]
+        ensures match result {
+        Ok(_) => raw.len() > 0
+        Err(_) => true
+    }
+    {
+        if raw.len() == 0 {
+            return Err(MerkleError.new(MkMalformedJson, "empty MerkleInclusionProof JSON"))
+        }
+        var cur = JsonCursor.from_text(raw)
+        cur.skip_ws()
+        if !cur.eat_byte(123) {
+            return Err(MerkleError.new(MkMalformedJson, "expected `{` for MerkleInclusionProof"))
+        }
+        var schema_version = 0
+        var merkle_root = ""
+        var leaf_index = -1
+        var leaf_count = -1
+        var leaf = MerkleDeclLeaf {
+            name = "",
+            kind_tag = "",
+            decl_addr = "",
+            axiom_set_digest = "",
+            axioms = [],
+            proof_hash = "",
+        }
+        var steps List[MerkleProofStep] = []
+        var seen_mask = 0
+        let lim = if cur.len > 0 { cur.len } else { 0 }
+        var fsteps = 0
+        while fsteps <= lim
+            invariant fsteps >= 0 && fsteps <= lim
+        {
+            let pk = cur.scan_key_span()
+            if pk < 0 || !cur.eat_byte(58) {
+                return Err(MerkleError.new(MkMalformedJson, "bad key in MerkleInclusionProof"))
+            }
+            let ks = (pk >> 32) & MK_MASK_U32
+            let ke = wrapping { ks + (pk & MK_MASK_U32) }
+            var bit = 0
+            if cur.span_eq(ks, ke, "schema_version") {
+                bit = 1
+                schema_version = cur.scan_nonneg_int()
+                if schema_version < 0 { return Err(MerkleError.new(MkMalformedJson, "bad schema_version")) }
+            } else if cur.span_eq(ks, ke, "merkle_root") {
+                bit = 2
+                merkle_root = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "leaf_index") {
+                bit = 4
+                leaf_index = cur.scan_nonneg_int()
+                if leaf_index < 0 { return Err(MerkleError.new(MkMalformedJson, "bad leaf_index")) }
+            } else if cur.span_eq(ks, ke, "leaf_count") {
+                bit = 8
+                leaf_count = cur.scan_nonneg_int()
+                if leaf_count < 0 { return Err(MerkleError.new(MkMalformedJson, "bad leaf_count")) }
+            } else if cur.span_eq(ks, ke, "leaf") {
+                bit = 16
+                leaf = MerkleDeclLeaf.parse_json_cursor(cur)?
+            } else if cur.span_eq(ks, ke, "steps") {
+                bit = 32
+                if !cur.eat_byte(91) {
+                    return Err(MerkleError.new(MkMalformedJson, "expected `[` for steps"))
+                }
+                cur.skip_ws()
+                if cur.peek_i() == 93 {
+                    cur.pos = wrapping { cur.pos + 1 }
+                } else {
+                    var sl = 0
+                    while sl <= lim
+                        invariant sl >= 0 && sl <= lim
+                    {
+                        let st = MerkleProofStep.parse_json_cursor(cur)?
+                        steps.push(st)
+                        cur.skip_ws()
+                        let sb = cur.peek_i()
+                        if sb == 44 {
+                            cur.pos = wrapping { cur.pos + 1 }
+                        } else if sb == 93 {
+                            cur.pos = wrapping { cur.pos + 1 }
+                            break
+                        } else {
+                            return Err(MerkleError.new(MkMalformedJson, "expected `,` or `]` in steps"))
+                        }
+                        if sl == lim { return Err(MerkleError.new(MkMalformedJson, "steps exceeded bound")) }
+                        sl = sl + 1
+                    }
+                }
+            } else {
+                return Err(MerkleError.new(MkBadSchema, "unknown field in MerkleInclusionProof"))
+            }
+            if (seen_mask & bit) != 0 {
+                return Err(MerkleError.new(MkBadSchema, "duplicate field in MerkleInclusionProof"))
+            }
+            seen_mask = seen_mask | bit
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125 {
+                cur.pos = wrapping { cur.pos + 1 }
+                break
+            } else {
+                return Err(MerkleError.new(MkMalformedJson, "expected `,` or `}` in MerkleInclusionProof"))
+            }
+            if fsteps == lim {
+                return Err(MerkleError.new(MkMalformedJson, "MerkleInclusionProof exceeded field bound"))
+            }
+            fsteps = fsteps + 1
+        }
+        cur.skip_ws()
+        if !cur.eof() {
+            return Err(MerkleError.new(MkMalformedJson, "trailing garbage after MerkleInclusionProof"))
+        }
+        if seen_mask != 63 {
+            return Err(MerkleError.new(MkBadSchema, "missing required field(s) in MerkleInclusionProof"))
+        }
+        Ok(MerkleInclusionProof {
+                schema_version,
+                merkle_root,
+                leaf_index,
+                leaf_count,
+                leaf,
+                steps,
+        })
+    }
+}
+
+// =========================================================================
+// 5. Canonical RFC-6962 Binary Merkle Tree (`O(N log N)` Sort + Merge/Dedup)
+// =========================================================================
+
+pub record MerkleTree {
+    pub root   Text
+    pub leaves List[MerkleDeclLeaf]
+    pub levels List[List[Text]]
+}
+
+impl MerkleTree {
+    pub pure fn empty_root() Text {
+        fast_sha256_hex("TAUT-LEAN-MERKLE-EMPTY-V1")
+    }
+
+    pure fn node_hash_ctx(inout sha Sha256Ctx, left Text, right Text) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("TAUT-LEAN-MERKLE-NODE-V1\n")
+        tb.push(left)
+        tb.push_byte(10)
+        tb.push(right)
+        sha.hash_text(tb.finish())
+    }
+
+    pure fn node_hash_inner(left Text, right Text) Text {
+        var sha = Sha256Ctx.new()
+        MerkleTree.node_hash_ctx(sha, left, right)
+    }
+
+    pub pure fn node_hash(left Text, right Text) Text {
+        MerkleTree.node_hash_inner(left, right)
+    }
+
+    /// `O(N log N)` iterative bottom-up merge sort by canonical declaration `name` (zero `O(N^2)`).
+    pure fn sort_leaves_inner(leaves List[MerkleDeclLeaf]) List[MerkleDeclLeaf] {
+        let n = leaves.len()
+        if n <= 1 { return leaves }
+        var src = leaves
+        var dst = leaves
+        var width = 1
+        while width < n
+            invariant width >= 1
+        {
+            var left = 0
+            while left < n
+                invariant left >= 0
+            {
+                let mid = if width < n - left { left + width } else { n }
+                let right = if width < n - mid { mid + width } else { n }
+                var li = left
+                var ri = mid
+                var oi = left
+                while li < mid && ri < right
+                    invariant li >= 0 && ri >= 0 && oi >= 0
+                {
+                    if oi < dst.len() && li < src.len() && ri < src.len() {
+                        if src[li].name <= src[ri].name {
+                            dst[oi] = src[li]
+                            li = li + 1
+                        } else {
+                            dst[oi] = src[ri]
+                            ri = ri + 1
+                        }
+                        oi = oi + 1
+                    } else {
+                        break
+                    }
+                }
+                while li < mid
+                    invariant li >= 0 && oi >= 0
+                {
+                    if oi < dst.len() && li < src.len() {
+                        dst[oi] = src[li]
+                        oi = oi + 1
+                    }
+                    li = li + 1
+                }
+                while ri < right
+                    invariant ri >= 0 && oi >= 0
+                {
+                    if oi < dst.len() && ri < src.len() {
+                        dst[oi] = src[ri]
+                        oi = oi + 1
+                    }
+                    ri = ri + 1
+                }
+                left = if right > left { right } else { n }
+            }
+            let tmp = src
+            src = dst
+            dst = tmp
+            width = if width < n - width { width + width } else { n }
+        }
+        if src.len() == leaves.len() { src } else { leaves }
+    }
+
+    pub pure fn sort_leaves(leaves List[MerkleDeclLeaf]) List[MerkleDeclLeaf]
+        ensures result.len() == leaves.len()
+    {
+        let out = MerkleTree.sort_leaves_inner(leaves)
+        if out.len() == leaves.len() { out } else { leaves }
+    }
+
+    pure fn from_leaves_inner(leaves List[MerkleDeclLeaf]) Result[MerkleTree, MerkleError] {
+        if leaves.len() == 0 {
+            return Ok(MerkleTree {
+                    root = MerkleTree.empty_root(),
+                    leaves = [],
+                    levels = [],
+            })
+        }
+        let sorted = MerkleTree.sort_leaves(leaves)
+        var unique List[MerkleDeclLeaf] = []
+        var ui = 0
+        while ui < sorted.len()
+            invariant ui >= 0 && ui <= sorted.len()
+        {
+            let cur = sorted[ui]
+            if unique.len() > 0 && unique[unique.len() - 1].name == cur.name {
+                if !unique[unique.len() - 1].matches_content(cur) {
+                    return Err(MerkleError.new(
+                            MkMergeConflict,
+                            "conflicting DeclAddr/AxiomSetDigest for duplicate declaration `" ++ cur.name ++ "`",
+                    ))
+                }
+            } else {
+                unique.push(cur)
+            }
+            ui = ui + 1
+        }
+        var sha = Sha256Ctx.new()
+        var lvl0 List[Text] = []
+        var i = 0
+        while i < unique.len()
+            invariant i >= 0 && i <= unique.len()
+        {
+            lvl0.push(unique[i].leaf_hash_ctx(sha))
+            i = i + 1
+        }
+        var levels List[List[Text]] = [lvl0]
+        var cur_lvl = lvl0
+        var guard = 0
+        while cur_lvl.len() > 1 && guard < 64
+            invariant guard >= 0 && guard <= 64
+        {
+            var next_lvl List[Text] = []
+            let cn = cur_lvl.len()
+            var j = 0
+            while j < cn
+                invariant j >= 0 && j <= cn
+            {
+                if j + 1 < cn {
+                    next_lvl.push(MerkleTree.node_hash_ctx(sha, cur_lvl[j], cur_lvl[j + 1]))
+                    j = j + 2
+                } else {
+                    // RFC-6962: promote odd trailing node unchanged (prevents CVE-2012-2459)
+                    next_lvl.push(cur_lvl[j])
+                    j = j + 1
+                }
+            }
+            levels.push(next_lvl)
+            cur_lvl = next_lvl
+            guard = guard + 1
+        }
+        let root = if cur_lvl.len() > 0 { cur_lvl[0] } else { MerkleTree.empty_root() }
+        Ok(MerkleTree { root, leaves = unique, levels })
+    }
+
+    /// Builds canonical binary Merkle tree from `leaves` (sorts by name, deduplicates identical
+    /// leaves, rejects conflicting duplicate names fail-closed).
+    pub pure fn from_leaves(leaves List[MerkleDeclLeaf]) Result[MerkleTree, MerkleError] {
+        MerkleTree.from_leaves_inner(leaves)
+    }
+
+    pure fn compute_root_from_leaves_inner(leaves List[MerkleDeclLeaf]) Result[Text, MerkleError] {
+        let tree = MerkleTree.from_leaves_inner(leaves)?
+        Ok(tree.root)
+    }
+
+    pub pure fn compute_root_from_leaves(leaves List[MerkleDeclLeaf]) Result[Text, MerkleError] {
+        MerkleTree.compute_root_from_leaves_inner(leaves)
+    }
+
+    pure fn merge_verified_leaves_inner(
+        a List[MerkleDeclLeaf],
+        b List[MerkleDeclLeaf],
+    ) Result[(List[MerkleDeclLeaf], Int), MerkleError] {
+        let sa = MerkleTree.sort_leaves(a)
+        let sb = MerkleTree.sort_leaves(b)
+        var merged List[MerkleDeclLeaf] = []
+        var dedup = 0
+        var ia = 0
+        var ib = 0
+        while ia < sa.len() && ib < sb.len()
+            invariant ia >= 0 && ia <= sa.len() && ib >= 0 && ib <= sb.len() && dedup >= 0
+        {
+            let la = sa[ia]
+            let lb = sb[ib]
+            if la.name < lb.name {
+                merged.push(la)
+                ia = ia + 1
+            } else if lb.name < la.name {
+                merged.push(lb)
+                ib = ib + 1
+            } else {
+                if !la.matches_content(lb) {
+                    return Err(MerkleError.new(
+                            MkMergeConflict,
+                            "DAG merge conflict on `" ++ la.name ++ "`: mismatched DeclAddr or AxiomSetDigest",
+                    ))
+                }
+                // Preserve verified proof_hash if either side carries one.
+                let keep = if la.proof_hash.len() > 0 { la } else { lb }
+                merged.push(keep)
+                dedup = if dedup < 2147483647 { dedup + 1 } else { dedup }
+                ia = ia + 1
+                ib = ib + 1
+            }
+        }
+        while ia < sa.len()
+            invariant ia >= 0 && ia <= sa.len()
+        {
+            merged.push(sa[ia])
+            ia = ia + 1
+        }
+        while ib < sb.len()
+            invariant ib >= 0 && ib <= sb.len()
+        {
+            merged.push(sb[ib])
+            ib = ib + 1
+        }
+        Ok((merged, dedup))
+    }
+
+    /// `O(|A| + |B|)` verified leaf merge & deduplication: shared `(name, kind, decl_addr,
+    /// axiom_set_digest)` leaves are deduplicated cleanly; conflicting definitions fail closed!
+    pub pure fn merge_verified_leaves(
+        a List[MerkleDeclLeaf],
+        b List[MerkleDeclLeaf],
+    ) Result[(List[MerkleDeclLeaf], Int), MerkleError] {
+        MerkleTree.merge_verified_leaves_inner(a, b)
+    }
+
+    pure fn find_leaf_index_inner(self, decl_name Text) Int {
+        let n = self.leaves.len()
+        var lo = 0
+        var hi = n
+        var steps = 0
+        while lo < hi && steps < 64
+            invariant steps >= 0 && steps <= 64
+        {
+            let mid = lo + ((hi - lo) >> 1)
+            if mid < 0 || mid >= n || mid < lo || mid >= hi {
+                return -1
+            }
+            let cur = self.leaves[mid].name
+            if cur == decl_name {
+                return mid
+            } else if cur < decl_name {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+            steps = steps + 1
+        }
+        -1
+    }
+
+    /// `O(log N)` binary search over sorted leaves.
+    pub pure fn find_leaf_index(self, decl_name Text) Int
+        ensures result >= -1 && result < self.leaves.len()
+    {
+        let idx = self.find_leaf_index_inner(decl_name)
+        if idx >= 0 && idx < self.leaves.len() { idx } else { -1 }
+    }
+
+    pure fn find_leaf_inner(self, decl_name Text) Option[MerkleDeclLeaf] {
+        let idx = self.find_leaf_index(decl_name)
+        if idx >= 0 && idx < self.leaves.len() {
+            Some(self.leaves[idx])
+        } else {
+            None
+        }
+    }
+
+    pub pure fn find_leaf(self, decl_name Text) Option[MerkleDeclLeaf] {
+        self.find_leaf_inner(decl_name)
+    }
+
+    pure fn build_inclusion_proof_inner(self, decl_name Text) Result[MerkleInclusionProof, MerkleError] {
+        let idx = self.find_leaf_index(decl_name)
+        if idx < 0 || idx >= self.leaves.len() {
+            return Err(MerkleError.new(MkMissingDecl, "declaration `" ++ decl_name ++ "` not found in Merkle tree"))
+        }
+        let leaf = self.leaves[idx]
+        var steps List[MerkleProofStep] = []
+        var cur_idx = idx
+        var li = 0
+        let n_lvls = self.levels.len()
+        while li + 1 < n_lvls
+            invariant li >= 0 && li <= n_lvls && cur_idx >= 0
+        {
+            let lvl = self.levels[li]
+            let width = lvl.len()
+            if (cur_idx & 1) == 0 {
+                if cur_idx + 1 < width {
+                    steps.push(MerkleProofStep { sibling_hash = lvl[cur_idx + 1], is_right = true })
+                }
+            } else if cur_idx > 0 && cur_idx - 1 < width {
+                steps.push(MerkleProofStep { sibling_hash = lvl[cur_idx - 1], is_right = false })
+            }
+            cur_idx = cur_idx >> 1
+            li = li + 1
+        }
+        Ok(MerkleInclusionProof {
+                schema_version = MERKLE_PROOF_SCHEMA_VERSION,
+                merkle_root = self.root,
+                leaf_index = idx,
+                leaf_count = self.leaves.len(),
+                leaf,
+                steps,
+        })
+    }
+
+    /// Constructs a compact `O(log N)` RFC-6962 inclusion proof for `decl_name`.
+    pub pure fn build_inclusion_proof(self, decl_name Text) Result[MerkleInclusionProof, MerkleError] {
+        self.build_inclusion_proof_inner(decl_name)
+    }
+}

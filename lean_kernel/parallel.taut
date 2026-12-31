@@ -821,4 +821,329 @@ impl KernelState {
                 },
         })
     }
+
+    /// Executes a non-empty batch of `PendingCheck` items sequentially (`num_threads <= 1` or
+    /// `items.len() <= 1`) or across `workers` threads with deterministic lowest-index error fold.
+    fn execute_pending_batch(
+        inout self,
+        pending List[PendingCheck],
+        num_threads Int,
+    ) Result[Bool, KernelError]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => self.has_err
+    }
+    {
+        let n_items = pending.len()
+        if n_items == 0 {
+            return Ok(true)
+        }
+        let workers = if num_threads < n_items { num_threads } else { n_items }
+        if workers <= 1 {
+            var pi = 0
+            while pi < n_items
+                invariant pi >= 0 && pi <= n_items
+            {
+                match self.check_pending_with_limit(pending[pi]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.has_err = true
+                        return Err(e)
+                    }
+                }
+                pi = pi + 1
+            }
+            return Ok(true)
+        }
+        let (sched_order, heavy_end, med_end) = build_radix_lpt_schedule(pending)
+        discard self.is_canonical_nat()
+        discard self.is_canonical_bool()
+        discard self.is_canonical_string()
+        discard self.is_canonical_byte_array()
+        self.pending_ind_flags = []
+        self.reset_per_decl()
+        let frozen_base = sync.Frozen.new(SharedKernelBase {
+                names = self.names,
+                wk = self.wk,
+                levels = self.levels,
+                base_nodes = self.exprs.nodes_raw,
+                base_b1 = self.exprs.nodes_b1,
+                base_b2 = self.exprs.nodes_b2,
+                base_b3 = self.exprs.nodes_b3,
+                base_b4 = self.exprs.nodes_b4,
+                base_b5 = self.exprs.nodes_b5,
+                base_b6 = self.exprs.nodes_b6,
+                base_b7 = self.exprs.nodes_b7,
+                base_overflow = self.exprs.nodes_overflow,
+                base_n = self.exprs.base_nodes,
+                base_lvs = self.exprs.lv_pool,
+                base_lvs_n = self.exprs.base_lvs,
+                base_nats = self.exprs.nat_pool,
+                base_strs = self.exprs.str_pool,
+                base_bytes = self.exprs.bytes_pool,
+                env = self.env,
+                strict_mode = self.strict_mode,
+                allow_all_axioms = self.allow_all_axioms,
+                format_is_320 = self.format_is_320,
+                allowed_axioms = self.allowed_axioms,
+                nat_canon_ok_lim = self.nat_canon_ok_lim,
+                bool_canon_ok_lim = self.bool_canon_ok_lim,
+                ba_canon_ok_lim = self.ba_canon_ok_lim,
+                str_canon_ok_lim = self.str_canon_ok_lim,
+                str_canon_kind = self.str_canon_kind,
+                nat_op_ok_lims = self.nat_op_ok_lims,
+                items = pending,
+                sched_order,
+                heavy_end,
+                med_end,
+                workers,
+        })
+        let next_slot = AtomicInt.new(0)
+        let global_min_fail = AtomicInt.new(n_items)
+        var scope = sync.LinearTaskScope.new()
+        let bg_workers Int = if workers > 1 { workers - 1 } else { 0 }
+        var w Int = 0
+        while w < bg_workers
+            invariant w >= 0 && w <= bg_workers
+        {
+            scope.spawn(|| { run_parallel_worker(frozen_base, next_slot, global_min_fail) })
+            w = w + 1
+        }
+        let main_rv = if self.exprs.sealed {
+            self.levels = self.levels.with_fresh_caches()
+            self.exprs.set_parallel_caps()
+            self.infer_cache.set_max_cap(65536)
+            self.check_cache.set_max_cap(65536)
+            self.whnf_cache.set_max_cap(131072)
+            self.whnf_core_cache.set_max_cap(65536)
+            self.whnf_lazy_cache.set_max_cap(65536)
+            self.unfold_cache.set_max_cap(16384)
+            self.def_eq_cache.set_max_cap(131072)
+            self.rec_rhs_cache.set_max_cap(16384)
+            self.open_check_cache.set_max_cap(32768)
+            self.open_infer_cache.set_max_cap(32768)
+            self.open_inst_cache.set_max_cap(32768)
+            let base_ref SharedKernelBase = frozen_base.get()
+            self.run_parallel_worker_loop(
+                base_ref.items,
+                base_ref.sched_order,
+                base_ref.heavy_end,
+                base_ref.med_end,
+                base_ref.workers,
+                next_slot,
+                global_min_fail,
+            )
+        } else {
+            run_parallel_worker(frozen_base, next_slot, global_min_fail)
+        }
+        let results = scope.join_all()
+        var first_fail = -1
+        var worker_kind_tag = 7
+        var worker_top_code = 0
+        if main_rv >= 0 {
+            first_fail = main_rv & 4294967295
+            worker_kind_tag = (main_rv >> 32) & 255
+            worker_top_code = (main_rv >> 40) & 255
+        }
+        let n_res = results.len()
+        var ri = 0
+        while ri < n_res
+            invariant ri >= 0 && ri <= n_res
+        {
+            let rv = results[ri]
+            if rv >= 0 {
+                let idx = rv & 4294967295
+                if first_fail < 0 || idx < first_fail {
+                    first_fail = idx
+                    worker_kind_tag = (rv >> 32) & 255
+                    worker_top_code = (rv >> 40) & 255
+                }
+            }
+            ri = ri + 1
+        }
+        if first_fail >= 0 {
+            let base_items = frozen_base.get().items
+            let wkind = ErrKind.from_tag(worker_kind_tag.wrapping_as(UInt8)) ?? TypeMismatch
+            let err_out = if first_fail < base_items.len() {
+                let item = base_items[first_fail]
+                if worker_top_code == 1 {
+                    let kt = item.kind.tag()
+                    let msg = if kt == DK_THM {
+                        "theorem proof type mismatch for "
+                    } else if kt == DK_DEF {
+                        "def type mismatch for "
+                    } else {
+                        "opaque value type mismatch for "
+                    }
+                    self.err(TypeMismatch, msg ++ self.names.format(item.name))
+                } else if worker_top_code == 2 {
+                    self.err(NonPropTheorem, "theorem type is not in Prop: " ++ self.names.format(item.name))
+                } else {
+                    match self.check_pending_with_limit(item) {
+                        Ok(_) => self.err(
+                            wkind,
+                            "worker verification failed on " ++ self.names.format(item.name)
+                            ++ " (decl_idx=" ++ text.from_int(item.decl_idx) ++ ")",
+                        )
+                        Err(e) => e
+                    }
+                }
+            } else {
+                self.err(wkind, "worker verification failed with out-of-range index")
+            }
+            self.has_err = true
+            return Err(err_out)
+        }
+        Ok(true)
+    }
+
+    /// Fail-closed incremental `O(diff)` declaration verifier:
+    ///   - `DK_AXIOM`, `DK_QUOT`, and `DK_IND` are ALWAYS verified sequentially by `lean_kernel`.
+    ///   - `DK_DEF`, `DK_THM`, and `DK_OPAQUE` are ALWAYS registered in exact export order via
+    ///     `register_pending_check` (enforcing uniqueness, safety, bounds, and closedness).
+    ///   - Only items with `skip_raw_flags[i] == 0u8` (uncached diff cone) enter full CIC
+    ///     typechecking (`execute_pending_batch`), returning `Ok((checked_pending, skipped_pending))`.
+    pub fn verify_parsed_decls_incremental(
+        inout self,
+        raw_decls List[RawDecl],
+        raw_inds List[RawIndBlock],
+        skip_raw_flags List[UInt8],
+        num_threads Int,
+    ) Result[(Int, Int), KernelError]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => self.has_err
+    }
+    {
+        let txn = self.snapshot_txn()
+        var pending List[PendingCheck] = []
+        var n_thms = 0
+        var n_defs = 0
+        var n_opaques = 0
+        var n_skipped = 0
+        var p2a_err Option[KernelError] = None
+        let n_decls = raw_decls.len()
+        let has_skip = skip_raw_flags.len() == n_decls
+        var i = 0
+        while i < n_decls
+            invariant i >= 0 && i <= n_decls && n_skipped >= 0
+        {
+            let raw = raw_decls[i]
+            let kt = raw.kind.tag()
+            let can_skip_i = has_skip && i < skip_raw_flags.len() && skip_raw_flags[i] != 0u8
+            if kt == DK_THM {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        if can_skip_i {
+                            n_skipped = if n_skipped < 2147483647 { n_skipped + 1 } else { n_skipped }
+                        } else {
+                            pending.push(pc)
+                        }
+                        n_thms = wrapping { n_thms + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_DEF {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        if can_skip_i {
+                            n_skipped = if n_skipped < 2147483647 { n_skipped + 1 } else { n_skipped }
+                        } else {
+                            pending.push(pc)
+                        }
+                        n_defs = wrapping { n_defs + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_OPAQUE {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        if can_skip_i {
+                            n_skipped = if n_skipped < 2147483647 { n_skipped + 1 } else { n_skipped }
+                        } else {
+                            pending.push(pc)
+                        }
+                        n_opaques = wrapping { n_opaques + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_IND {
+                let ind_i Int = raw.ind_idx
+                if ind_i < 0 || ind_i >= raw_inds.len() {
+                    p2a_err = Some(parse_err("inductive block index out of bounds"))
+                    break
+                }
+                let blk = raw_inds[ind_i]
+                let n_pflags = self.pending_ind_flags.len()
+                let ind_res = if ind_i < n_pflags && self.pending_ind_flags[ind_i].len() > 0 {
+                    let fl = self.pending_ind_flags[ind_i]
+                    self.check_inductive_block_with_flags(blk, fl)
+                } else {
+                    self.check_inductive_block(blk)
+                }
+                match ind_res {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_AXIOM {
+                match self.check_axiom(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_QUOT {
+                match self.check_quot(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else {
+                p2a_err = Some(parse_err("unexpected raw decl kind"))
+                break
+            }
+            i = i + 1
+        }
+        self.reset_per_decl()
+        let n_checked_pending = pending.len()
+        if n_checked_pending > 0 {
+            match self.execute_pending_batch(pending, num_threads) {
+                Ok(_) => {}
+                Err(e) => {
+                    self.rollback_txn(txn)
+                    self.has_err = true
+                    return Err(e)
+                }
+            }
+        }
+        match p2a_err {
+            Some(e) => {
+                self.rollback_txn(txn)
+                self.has_err = true
+                return Err(e)
+            }
+            None => {}
+        }
+        self.checked_thms = wrapping { self.checked_thms + n_thms }
+        self.checked_defs = wrapping { self.checked_defs + n_defs }
+        self.checked_opaques = wrapping { self.checked_opaques + n_opaques }
+        self.checked_decls = wrapping { self.checked_decls + n_checked_pending + n_skipped }
+        self.reset_per_decl()
+        Ok((n_checked_pending, n_skipped))
+    }
 }
