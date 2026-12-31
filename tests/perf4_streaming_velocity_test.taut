@@ -1,0 +1,722 @@
+// tests/perf4_streaming_velocity_test.taut
+// FTDD Step-3 Executable Regressions, Red-Formal Negative Controls & Parity Tests for
+// Perf-4 Multi-GB Arena Streaming (`mathlib`/`con-leche`) & Kernel Velocity Leap:
+//   1. Cross-chunk split-line boundary exactness (`validate_utf8_bytes_range`,
+//      `swar_scan_nonneg_int_packed`, `StreamingSha256`, `BundleStreamLoader.feed_validated_bytes_range`)
+//      across 1B / 7B / 13B / 63B / 64B / 65B / 257B chunk sizes + malformed UTF-8 rejection.
+//   2. `CrossWindowBitset` & `SparseIeMap` zero-tombstone probe wraparound & 50%-load grow.
+//   3. Windowed streaming + `DeclThm`-only proof-body reclamation & in-place `ExprArena`
+//      compaction vs full-buffer baseline:
+//      - Positive multi-window compaction (`peak_exprs < total_ies`, `reclaimed_nodes > 0`,
+//        `reclaimed_thms > 0`) with bit-exact verdict, counts, axioms, & `--threads 1 == 4 == 8`.
+//      - Red-Formal Negative Control #1: `sorryAx` hidden ONLY inside a reclaimed `DeclThm.val`
+//        (never in `DeclThm.ty`) MUST still be detected by `audit_axioms` AFTER compaction!
+//      - Red-Formal Negative Control #2: `DeclDef` body is NEVER reclaimed — downstream theorem
+//        in a later window unfolding an earlier-window `DeclDef` succeeds identically!
+//      - Red-Formal Negative Control #3: `DeclInd`/`DeclCtor`/`DeclRec` (`RecRule.rhs`) is NEVER
+//        reclaimed — downstream theorem iota-reducing an earlier-window recursor succeeds!
+//      - Red-Formal Negative Control #4: Unsafe/partial value taint in `DeclThm.val` rejected
+//        strictly BEFORE reclamation when `audit_unsafe_vals = true`!
+//      - Red-Formal Negative Control #5: Non-monotonic `ie` bundle sets `monotonic_ok = false`
+//        and fails closed safely to non-reclaiming mode!
+//   4. Pillar-2 velocity kernels: closed 3-arg/4-arg `infer_app_3_k`/`infer_app_4_k` (positive +
+//      `TypeMismatch` negative controls), `FastIntCache`/`FastPairCache` early-exit hit/miss/clear/grow.
+
+import std.testing
+import std.text
+import taut_lean.formal_base.{
+    fast_sha256_hex, validate_utf8_bytes, validate_utf8_bytes_range,
+    swar_scan_nonneg_int_packed, StreamingSha256,
+    swar_find_nl, swar_rfind_nl,
+}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions,
+    CrossWindowBitset, SparseIeMap, WindowLivenessScanner, WindowedStreamLoader,
+    FastIntCache, FastPairCache,
+}
+
+record P4NdjsonBuilder {
+    tb      text.TextBuilder
+    next_in Int
+    next_il Int
+    next_ie Int
+}
+
+impl P4NdjsonBuilder {
+    pure fn new() P4NdjsonBuilder {
+        let tb = text.TextBuilder.new()
+        tb.push_line("{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}")
+        P4NdjsonBuilder { tb, next_in = 1, next_il = 1, next_ie = 0 }
+    }
+
+    pure fn mk_name(inout self, pre Int, s Text) Int {
+        let id = self.next_in
+        self.next_in = wrapping { id + 1 }
+        self.tb.push_line("{\"in\":" ++ text.from_int(id) ++ ",\"str\":{\"pre\":" ++ text.from_int(pre) ++ ",\"str\":\"" ++ s ++ "\"}}")
+        id
+    }
+
+    pure fn mk_succ(inout self, u Int) Int {
+        let id = self.next_il
+        self.next_il = wrapping { id + 1 }
+        self.tb.push_line("{\"il\":" ++ text.from_int(id) ++ ",\"succ\":" ++ text.from_int(u) ++ "}")
+        id
+    }
+
+    pure fn mk_param(inout self, nm Int) Int {
+        let id = self.next_il
+        self.next_il = wrapping { id + 1 }
+        self.tb.push_line("{\"il\":" ++ text.from_int(id) ++ ",\"param\":" ++ text.from_int(nm) ++ "}")
+        id
+    }
+
+    pure fn mk_const1(inout self, nm Int, u0 Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"const\":{\"name\":" ++ text.from_int(nm) ++ ",\"us\":[" ++ text.from_int(u0) ++ "]},\"ie\":" ++ text.from_int(id) ++ "}")
+        id
+    }
+
+    pure fn mk_sort(inout self, u Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"ie\":" ++ text.from_int(id) ++ ",\"sort\":" ++ text.from_int(u) ++ "}")
+        id
+    }
+
+    pure fn mk_bvar(inout self, idx Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"bvar\":" ++ text.from_int(idx) ++ ",\"ie\":" ++ text.from_int(id) ++ "}")
+        id
+    }
+
+    pure fn mk_const0(inout self, nm Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"const\":{\"name\":" ++ text.from_int(nm) ++ ",\"us\":[]},\"ie\":" ++ text.from_int(id) ++ "}")
+        id
+    }
+
+    pure fn mk_app(inout self, f Int, a Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"app\":{\"arg\":" ++ text.from_int(a) ++ ",\"fn\":" ++ text.from_int(f) ++ "},\"ie\":" ++ text.from_int(id) ++ "}")
+        id
+    }
+
+    pure fn mk_lam(inout self, nm Int, ty Int, body Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line(
+            "{\"ie\":" ++ text.from_int(id) ++ ",\"lam\":{\"binderInfo\":\"default\",\"body\":"
+            ++ text.from_int(body) ++ ",\"name\":" ++ text.from_int(nm) ++ ",\"type\":" ++ text.from_int(ty) ++ "}}",
+        )
+        id
+    }
+
+    pure fn mk_forall(inout self, nm Int, ty Int, body Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line(
+            "{\"forallE\":{\"binderInfo\":\"default\",\"body\":" ++ text.from_int(body)
+            ++ ",\"name\":" ++ text.from_int(nm) ++ ",\"type\":" ++ text.from_int(ty)
+            ++ "},\"ie\":" ++ text.from_int(id) ++ "}",
+        )
+        id
+    }
+
+    pure fn emit_axiom(inout self, nm Int, ty Int) {
+        self.tb.push_line(
+            "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":"
+            ++ text.from_int(nm) ++ ",\"type\":" ++ text.from_int(ty) ++ "}}",
+        )
+    }
+
+    pure fn emit_unsafe_axiom(inout self, nm Int, ty Int) {
+        self.tb.push_line(
+            "{\"axiom\":{\"isUnsafe\":true,\"levelParams\":[],\"name\":"
+            ++ text.from_int(nm) ++ ",\"type\":" ++ text.from_int(ty) ++ "}}",
+        )
+    }
+
+    pure fn emit_def(inout self, nm Int, h Int, ty Int, val Int) {
+        self.tb.push_line(
+            "{\"def\":{\"all\":[" ++ text.from_int(nm) ++ "],\"hints\":{\"regular\":"
+            ++ text.from_int(h) ++ "},\"levelParams\":[],\"name\":" ++ text.from_int(nm)
+            ++ ",\"safety\":\"safe\",\"type\":" ++ text.from_int(ty) ++ ",\"value\":" ++ text.from_int(val) ++ "}}",
+        )
+    }
+
+    pure fn emit_thm(inout self, nm Int, ty Int, val Int) {
+        self.tb.push_line(
+            "{\"thm\":{\"all\":[" ++ text.from_int(nm) ++ "],\"levelParams\":[],\"name\":"
+            ++ text.from_int(nm) ++ ",\"type\":" ++ text.from_int(ty) ++ ",\"value\":" ++ text.from_int(val) ++ "}}",
+        )
+    }
+
+    pure fn build_bytes(self) Bytes {
+        Bytes.from_text(self.tb.finish())
+    }
+}
+
+/// Helper: streams `data` in fixed `chunk_sz`-byte slices through `WindowLivenessScanner` +
+/// `WindowedStreamLoader` (exercising real cross-chunk line carry splits + compaction!).
+fn run_windowed_in_memory(
+    data Bytes,
+    chunk_sz Int,
+    win_max_ies Int,
+    num_threads Int,
+    audit_unsafe_vals Bool,
+    reclaim_final Bool,
+) Result[(KernelState, Int, Int, Int, Int), Text]
+    requires chunk_sz > 0
+{
+    var scanner = WindowLivenessScanner.new(win_max_ies, 256)
+    var carry = Bytes.with_capacity(256)
+    let n = data.len()
+    var pos = 0
+    while pos < n {
+        let take = if pos + chunk_sz <= n { chunk_sz } else { n - pos }
+        var chunk = Bytes.with_capacity(if take > 0 { take } else { 1 })
+        chunk.append_range(data, pos, take)
+        pos = pos + take
+        let clen = chunk.len()
+        let last_nl = swar_rfind_nl(chunk, clen)
+        if last_nl < 0 {
+            carry.append(chunk)
+            continue
+        }
+        var body_start = 0
+        if carry.len() > 0 {
+            let fnl0 = swar_find_nl(chunk, 0, last_nl + 1)
+            let first_nl = if fnl0 > last_nl { last_nl } else { fnl0 }
+            carry.append_range(chunk, 0, first_nl + 1)
+            scanner.feed_bytes_range(carry, 0, carry.len())
+            carry.clear()
+            body_start = first_nl + 1
+        }
+        let body_end = last_nl + 1
+        if body_end > body_start {
+            scanner.feed_bytes_range(chunk, body_start, body_end)
+        }
+        let rem = clen - body_end
+        if rem > 0 {
+            carry.append_range(chunk, body_end, rem)
+        }
+    }
+    if carry.len() > 0 {
+        scanner.feed_bytes_range(carry, 0, carry.len())
+        carry.clear()
+    }
+    let plan = scanner.finish()
+    if !plan.monotonic_ok {
+        return Err("non_monotonic")
+    }
+    var ks = KernelState.new()
+    ks.allow_all_axioms = true
+    var wldr = WindowedStreamLoader.new(plan, num_threads, audit_unsafe_vals, reclaim_final)
+    pos = 0
+    while pos < n {
+        let take = if pos + chunk_sz <= n { chunk_sz } else { n - pos }
+        var chunk = Bytes.with_capacity(if take > 0 { take } else { 1 })
+        chunk.append_range(data, pos, take)
+        pos = pos + take
+        let clen = chunk.len()
+        let last_nl = swar_rfind_nl(chunk, clen)
+        if last_nl < 0 {
+            carry.append(chunk)
+            continue
+        }
+        var body_start = 0
+        if carry.len() > 0 {
+            let fnl0 = swar_find_nl(chunk, 0, last_nl + 1)
+            let first_nl = if fnl0 > last_nl { last_nl } else { fnl0 }
+            carry.append_range(chunk, 0, first_nl + 1)
+            match validate_utf8_bytes(carry) {
+                Ok(_) => {}
+                Err(m) => return Err(m)
+            }
+            match wldr.feed_validated_bytes_range(ks, carry, 0, carry.len(), plan) {
+                Ok(_) => {}
+                Err(ke) => return Err(ke.format())
+            }
+            carry.clear()
+            body_start = first_nl + 1
+        }
+        let body_end = last_nl + 1
+        if body_end > body_start {
+            match validate_utf8_bytes_range(chunk, body_start, body_end) {
+                Ok(_) => {}
+                Err(m) => return Err(m)
+            }
+            match wldr.feed_validated_bytes_range(ks, chunk, body_start, body_end, plan) {
+                Ok(_) => {}
+                Err(ke) => return Err(ke.format())
+            }
+        }
+        let rem = clen - body_end
+        if rem > 0 {
+            carry.append_range(chunk, body_end, rem)
+        }
+    }
+    if carry.len() > 0 {
+        match validate_utf8_bytes(carry) {
+            Ok(_) => {}
+            Err(m) => return Err(m)
+        }
+        match wldr.feed_validated_bytes_range(ks, carry, 0, carry.len(), plan) {
+            Ok(_) => {}
+            Err(ke) => return Err(ke.format())
+        }
+        carry.clear()
+    }
+    match wldr.finish_and_verify(ks, plan) {
+        Ok(sum) => Ok((ks, sum.windows_compacted, sum.total_reclaimed_nodes, sum.total_reclaimed_thms, sum.peak_exprs_count))
+        Err(ke) => Err(ke.format())
+    }
+}
+
+/// Builds a multi-window NDJSON bundle exercising `DeclDef` unfolding + `DeclInd`/`DeclRec` iota
+/// reduction + 24 `DeclThm`s across multiple compaction windows.
+pure fn build_multi_window_bundle(inject_sorry_in_win1 Bool, inject_unsafe_in_win1 Bool) Bytes {
+    var b = P4NdjsonBuilder.new()
+    let u1 = b.mk_succ(0)
+    let nm_ns = b.mk_name(0, "P4")
+    let nm_x = b.mk_name(0, "x")
+    let nm_h = b.mk_name(0, "h")
+    let nm_A = b.mk_name(nm_ns, "A")
+    let nm_a0 = b.mk_name(nm_ns, "a0")
+    let nm_idA = b.mk_name(nm_ns, "idA")
+    let nm_P = b.mk_name(nm_ns, "P")
+    let nm_Pa = b.mk_name(nm_ns, "Pa")
+    let nm_h0 = b.mk_name(nm_ns, "h0")
+    let nm_sorry = b.mk_name(0, "sorryAx")
+    let nm_bad = b.mk_name(nm_ns, "badUnsafe")
+
+    let e_prop = b.mk_sort(0)
+    let e_type0 = b.mk_sort(u1)
+    let e_b0 = b.mk_bvar(0)
+
+    b.emit_axiom(nm_A, e_type0)
+    let e_A = b.mk_const0(nm_A)
+    b.emit_axiom(nm_a0, e_A)
+    let e_a0 = b.mk_const0(nm_a0)
+
+    // Window-0 `DeclDef`: `P4.idA : A -> A := fun x => x` (MUST survive compaction!)
+    let e_A_to_A = b.mk_forall(nm_x, e_A, e_A)
+    let e_idA_val = b.mk_lam(nm_x, e_A, e_b0)
+    b.emit_def(nm_idA, 1, e_A_to_A, e_idA_val)
+    let e_idA = b.mk_const0(nm_idA)
+
+    let e_A_to_Prop = b.mk_forall(nm_x, e_A, e_prop)
+    b.emit_axiom(nm_P, e_A_to_Prop)
+    let e_P = b.mk_const0(nm_P)
+    let e_Pa_val = b.mk_app(e_P, e_a0)
+    b.emit_def(nm_Pa, 2, e_prop, e_Pa_val)
+    let e_Pa = b.mk_const0(nm_Pa)
+    b.emit_axiom(nm_h0, e_Pa_val)
+    let e_h0 = b.mk_const0(nm_h0)
+
+    // Window-0 `DeclInd` / `DeclCtor` / `DeclRec`: `inductive P4.Box | mk (v : A) : Box` (MUST survive compaction!)
+    let nm_box = b.mk_name(nm_ns, "Box")
+    let nm_box_mk = b.mk_name(nm_box, "mk")
+    let nm_box_rec = b.mk_name(nm_box, "rec")
+    let nm_u_elim = b.mk_name(0, "u_1")
+    let il_u_elim = b.mk_param(nm_u_elim)
+    let e_sort_elim = b.mk_sort(il_u_elim)
+    let nm_motive = b.mk_name(0, "motive")
+    let nm_minor = b.mk_name(0, "mk_case")
+    let e_box = b.mk_const0(nm_box)
+    let e_box_mk_ty = b.mk_forall(nm_x, e_A, e_box)
+    let e_motive_ty = b.mk_forall(nm_x, e_box, e_sort_elim)
+    let e_b1 = b.mk_bvar(1)
+    let e_b2 = b.mk_bvar(2)
+    let e_box_mk = b.mk_const0(nm_box_mk)
+    let e_mk_b0 = b.mk_app(e_box_mk, e_b0)
+    let e_motive_mk_b0 = b.mk_app(e_b1, e_mk_b0)
+    let e_minor_ty = b.mk_forall(nm_x, e_A, e_motive_mk_b0)
+    let e_motive_b0 = b.mk_app(e_b2, e_b0)
+    let e_rec_ty0 = b.mk_forall(nm_x, e_box, e_motive_b0)
+    let e_rec_ty1 = b.mk_forall(nm_minor, e_minor_ty, e_rec_ty0)
+    let e_rec_ty = b.mk_forall(nm_motive, e_motive_ty, e_rec_ty1)
+    // rhs: fun motive minor x => minor x
+    let e_rhs_body = b.mk_app(e_b1, e_b0)
+    let e_rhs1 = b.mk_lam(nm_x, e_A, e_rhs_body)
+    let e_rhs2 = b.mk_lam(nm_minor, e_minor_ty, e_rhs1)
+    let e_rhs = b.mk_lam(nm_motive, e_motive_ty, e_rhs2)
+    b.tb.push_line(
+        "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":" ++ text.from_int(nm_box)
+        ++ ",\"isUnsafe\":false,\"levelParams\":[],\"name\":" ++ text.from_int(nm_box_mk)
+        ++ ",\"numFields\":1,\"numParams\":0,\"type\":" ++ text.from_int(e_box_mk_ty)
+        ++ "}],\"recs\":[{\"all\":[" ++ text.from_int(nm_box)
+        ++ "],\"isUnsafe\":false,\"k\":false,\"levelParams\":[" ++ text.from_int(nm_u_elim)
+        ++ "],\"name\":" ++ text.from_int(nm_box_rec)
+        ++ ",\"numIndices\":0,\"numMinors\":1,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":"
+        ++ text.from_int(nm_box_mk) ++ ",\"nfields\":1,\"rhs\":" ++ text.from_int(e_rhs)
+        ++ "}],\"type\":" ++ text.from_int(e_rec_ty)
+        ++ "}],\"types\":[{\"all\":[" ++ text.from_int(nm_box)
+        ++ "],\"ctors\":[" ++ text.from_int(nm_box_mk)
+        ++ "],\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":"
+        ++ text.from_int(nm_box) ++ ",\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":" ++ text.from_int(e_type0) ++ "}]}}",
+    )
+    let e_box_rec = b.mk_const1(nm_box_rec, u1)
+
+    var e_sorry_val = e_h0
+    if inject_sorry_in_win1 {
+        b.emit_axiom(nm_sorry, e_Pa_val)
+        e_sorry_val = b.mk_const0(nm_sorry)
+    }
+    var e_unsafe_val = e_h0
+    if inject_unsafe_in_win1 {
+        b.emit_unsafe_axiom(nm_bad, e_Pa_val)
+        e_unsafe_val = b.mk_const0(nm_bad)
+    }
+
+    // Window 1 theorem `thm_0`: optionally hides `sorryAx` or `badUnsafe` ONLY inside proof body!
+    let nm_t0 = b.mk_name(nm_ns, "thm_0")
+    let t0_val = if inject_sorry_in_win1 {
+        let lam_s = b.mk_lam(nm_h, e_Pa, e_b0)
+        b.mk_app(lam_s, e_sorry_val)
+    } else if inject_unsafe_in_win1 {
+        let lam_u = b.mk_lam(nm_h, e_Pa, e_b0)
+        b.mk_app(lam_u, e_unsafe_val)
+    } else {
+        let lam_0 = b.mk_lam(nm_h, e_Pa, e_b0)
+        b.mk_app(lam_0, e_h0)
+    }
+    b.emit_thm(nm_t0, e_Pa_val, t0_val)
+    let e_t0 = b.mk_const0(nm_t0)
+
+    // 24 downstream theorems across multiple windows:
+    //   - unfold earlier-window `P4.idA` (`P (idA (idA a0))`),
+    //   - iota-reduce earlier-window `P4.Box.rec (fun _ => A) (fun x => x) (P4.Box.mk a0)` -> `a0`!
+    //   - reference `thm_0` (so transitive axiom of `thm_24` MUST include `sorryAx` even after `thm_0.val` is reclaimed!).
+    let e_const_A = b.mk_lam(nm_x, e_box, e_A)
+    let e_id_A = b.mk_lam(nm_x, e_A, e_b0)
+    let e_box_a0 = b.mk_app(e_box_mk, e_a0)
+    var k = 1
+    while k <= 24 {
+        let nm_tk = b.mk_name(nm_ns, "thm_" ++ text.from_int(k))
+        let rec_a1 = b.mk_app(e_box_rec, e_const_A)
+        let rec_a2 = b.mk_app(rec_a1, e_id_A)
+        let rec_a3 = b.mk_app(rec_a2, e_box_a0) // iota-reduces to `a0`!
+        let id_arg = b.mk_app(e_idA, rec_a3)    // delta-reduces to `a0`!
+        let thm_ty = b.mk_app(e_P, id_arg)
+        var cur = if k == 24 { e_t0 } else { e_h0 }
+        var s = 0
+        while s < 6 {
+            let l = b.mk_lam(nm_h, e_Pa, e_b0)
+            cur = b.mk_app(l, cur)
+            s = s + 1
+        }
+        b.emit_thm(nm_tk, thm_ty, cur)
+        k = k + 1
+    }
+    b.build_bytes()
+}
+
+@test
+fn test_streaming_sha256_and_utf8_chunk_boundaries() {
+    let sample = "Hello, Lean 4.36.0! α → ∀ ℕ — streaming UTF-8 & SHA-256 chunk boundary exactness test 0123456789abcdef\n"
+    let full_txt = sample ++ sample ++ sample ++ sample
+    let data = Bytes.from_text(full_txt)
+    let expected_sha = fast_sha256_hex(full_txt)
+    let sizes List[Int] = [1, 7, 13, 63, 64, 65, 127, 257]
+    var si = 0
+    while si < sizes.len() {
+        let step = sizes[si]
+        var h = StreamingSha256.new()
+        var pos = 0
+        while pos < data.len() {
+            let end = if pos + step <= data.len() { pos + step } else { data.len() }
+            h.update_range(data, pos, end)
+            pos = end
+        }
+        testing.assert_eq(h.finish_hex(), expected_sha, "chunked StreamingSha256 must match fast_sha256_hex")
+        si = si + 1
+    }
+    // UTF-8 range validation: valid slice accepts, malformed truncated lead byte rejects fail-closed!
+    match validate_utf8_bytes_range(data, 0, data.len()) {
+        Ok(_) => {}
+        Err(m) => testing.assert_true(false, "valid UTF-8 range rejected: " ++ m)
+    }
+    var bad = Bytes.new(0)
+    bad.push(0x61u8)
+    bad.push(0xE2u8) // truncated 3-byte sequence
+    bad.push(0x86u8)
+    match validate_utf8_bytes_range(bad, 0, bad.len()) {
+        Ok(_) => testing.assert_true(false, "truncated UTF-8 sequence MUST be rejected fail-closed")
+        Err(_) => {}
+    }
+    // SWAR64 packed integer scanner parity across 1..10 digits + delimiter boundary
+    let num_bytes = Bytes.from_text("0,7,42,12345678,987654321}")
+    let p0 = swar_scan_nonneg_int_packed(num_bytes, 0, num_bytes.len())
+    testing.assert_eq(p0 & 4294967295, 0, "scan 0 value")
+    testing.assert_eq(p0 >> 32, 1, "scan 0 end")
+    let p1 = swar_scan_nonneg_int_packed(num_bytes, 7, num_bytes.len())
+    testing.assert_eq(p1 & 4294967295, 12345678, "scan 8-digit value")
+    testing.assert_eq(p1 >> 32, 15, "scan 8-digit end")
+    let p2 = swar_scan_nonneg_int_packed(num_bytes, 16, num_bytes.len())
+    testing.assert_eq(p2 & 4294967295, 987654321, "scan 9-digit value")
+    testing.assert_eq(p2 >> 32, 25, "scan 9-digit end")
+    testing.assert_eq(swar_scan_nonneg_int_packed(num_bytes, 1, num_bytes.len()), -1, "non-digit must return -1")
+}
+
+@test
+fn test_sparse_ie_map_and_cross_window_bitset_wraparound() {
+    var bs = CrossWindowBitset.new()
+    var sm = SparseIeMap.new(4)
+    var k = 0
+    while k < 2000 {
+        let ie = k * 7 + 3
+        let arena_id = k * 3 + 11
+        bs.set(ie)
+        sm.insert(ie, arena_id)
+        k = k + 1
+    }
+    testing.assert_eq(bs.marked_count(), 2000, "bitset marked count")
+    k = 0
+    while k < 2000 {
+        let ie = k * 7 + 3
+        let absent = k * 7 + 4
+        testing.assert_true(bs.get(ie), "marked bit must read true")
+        testing.assert_true(!bs.get(absent), "unmarked bit must read false")
+        testing.assert_eq(sm.get(ie), k * 3 + 11, "sparse ie map lookup hit")
+        testing.assert_eq(sm.get(absent), -1, "sparse ie map lookup miss")
+        k = k + 1
+    }
+}
+
+@test
+fn test_windowed_streaming_reclaim_parity_and_threads() {
+    let data = build_multi_window_bundle(false, false)
+    var ks_base = KernelState.new()
+    ks_base.allow_all_axioms = true
+    let base_sum = match ks_base.check_bundle_parallel(data, CheckOptions.default(), 1) {
+        Ok(s) => s
+        Err(e) => {
+            testing.assert_true(false, "baseline bundle failed: " ++ e.format())
+            return
+        }
+    }
+    // Windowed streaming with tiny 37-byte chunks (forces mid-line splits!) &
+    // tiny 60-ie windows (forces >= 4 compaction windows!) across threads 1, 4, and 8!
+    let thread_counts List[Int] = [1, 4, 8]
+    var ti = 0
+    while ti < thread_counts.len() {
+        let nt = thread_counts[ti]
+        match run_windowed_in_memory(data, 37, 60, nt, false, true) {
+            Ok((ks_w0, wins, reclaimed_n, reclaimed_t, peak_e)) => {
+                var ks_w = ks_w0
+                testing.assert_true(wins >= 3, "expected >= 3 compaction windows")
+                testing.assert_true(reclaimed_t >= 20, "expected >= 20 DeclThm proof bodies reclaimed")
+                testing.assert_true(reclaimed_n > 100, "expected > 100 dead proof nodes reclaimed")
+                testing.assert_true(peak_e < base_sum.stats.exprs_count, "peak exprs must be strictly below full uncompacted count")
+                testing.assert_eq(ks_w.checked_decls, base_sum.decls_checked, "decls parity")
+                testing.assert_eq(ks_w.checked_thms, base_sum.thms_checked, "thms parity")
+                testing.assert_eq(ks_w.checked_defs, base_sum.defs_checked, "defs parity")
+                testing.assert_eq(ks_w.checked_inds, base_sum.inds_checked, "inds parity")
+                testing.assert_eq(ks_w.checked_axioms, base_sum.axioms_checked, "axioms parity")
+                let ax_w = match ks_w.audit_axioms([]) {
+                    Ok(r) => r
+                    Err(e) => {
+                        testing.assert_true(false, "windowed audit_axioms failed: " ++ e.format())
+                        return
+                    }
+                }
+                testing.assert_eq(
+                    ax_w.union_axioms.len(),
+                    base_sum.axiom_report.union_axioms.len(),
+                    "transitive axiom count parity"
+                )
+            }
+            Err(m) => testing.assert_true(false, "windowed streaming failed (T=" ++ text.from_int(nt) ++ "): " ++ m)
+        }
+        ti = ti + 1
+    }
+}
+
+@test
+fn test_red_formal_sorry_in_reclaimed_thm_val_still_caught() {
+    // RED-FORMAL NEGATIVE CONTROL #1:
+    // `P4.thm_0 : P a0` hides `sorryAx` ONLY inside `DeclThm.val` (NOT in `ty`!).
+    // `P4.thm_24` (in a later window, AFTER `P4.thm_0.val` has been reclaimed!) cites `P4.thm_0`.
+    // Both global `audit_axioms([])` and root-targeted `audit_axioms(["P4.thm_24"])` MUST report `sorryAx`!
+    let data = build_multi_window_bundle(true, false)
+    match run_windowed_in_memory(data, 53, 60, 4, false, true) {
+        Ok((ks_w0, wins, _, reclaimed_t, _)) => {
+            var ks_w = ks_w0
+            testing.assert_true(wins >= 3, "expected >= 3 windows")
+            testing.assert_true(reclaimed_t >= 20, "expected thm_0 reclaimed")
+            let t0_nm = ks_w.names.intern_dotted("P4.thm_0")
+            let t0_idx = ks_w.env.lookup_idx(t0_nm)
+            testing.assert_true(t0_idx >= 0, "P4.thm_0 must exist in env")
+            testing.assert_true(!ks_w.env.get_decl(t0_idx).has_val, "P4.thm_0 proof body must be reclaimed")
+            let rep = match ks_w.audit_axioms(["P4.thm_24"]) {
+                Ok(r) => r
+                Err(e) => {
+                    testing.assert_true(false, "audit_axioms failed: " ++ e.format())
+                    return
+                }
+            }
+            var found_sorry = false
+            var i = 0
+            while i < rep.union_axioms.len() {
+                if rep.union_axioms[i] == "sorryAx" {
+                    found_sorry = true
+                }
+                i = i + 1
+            }
+            testing.assert_true(found_sorry, "sorryAx hidden in reclaimed Window-1 DeclThm.val MUST be preserved in transitive axioms!")
+        }
+        Err(m) => testing.assert_true(false, "unexpected failure: " ++ m)
+    }
+}
+
+@test
+fn test_red_formal_unsafe_taint_caught_before_reclaim_and_non_monotonic_fallback() {
+    // RED-FORMAL NEGATIVE CONTROL #4: `audit_unsafe_vals = true` catches unsafe constant in
+    // Window-1 `DeclThm.val` strictly BEFORE reclaiming!
+    let unsafe_data = build_multi_window_bundle(false, true)
+    match run_windowed_in_memory(unsafe_data, 64, 60, 1, true, true) {
+        Ok(_) => testing.assert_true(false, "unsafe constant in DeclThm.val MUST be rejected before reclaim!")
+        Err(m) => testing.assert_true(m.contains("unsafe") || m.contains("Unsafe"), "expected unsafe error, got: " ++ m)
+    }
+    // RED-FORMAL NEGATIVE CONTROL #5: non-monotonic `ie` fails closed to `monotonic_ok == false`!
+    let non_mono = Bytes.from_text(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"ie\":2,\"sort\":0}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n",
+    )
+    var sc = WindowLivenessScanner.new(10, 16)
+    sc.feed_bytes_range(non_mono, 0, non_mono.len())
+    let plan = sc.finish()
+    testing.assert_true(!plan.monotonic_ok, "non-monotonic ie order MUST fail closed (`monotonic_ok == false`)")
+}
+
+@test
+fn test_pillar2_infer_app_34_and_caches() {
+    // 1. `FastIntCache` & `FastPairCache` early-exit hit/miss/clear/grow/evict exactness
+    var ic = FastIntCache.with_cap(64, 1024)
+    var pc = FastPairCache.with_cap(64, 1024)
+    var k = 0
+    while k < 300 {
+        ic.set(k * 5 + 1, k + 100)
+        pc.set(k, k + 1, k + 200)
+        k = k + 1
+    }
+    var ic_hits = 0
+    var pc_hits = 0
+    k = 0
+    while k < 300 {
+        let iv = ic.get(k * 5 + 1)
+        testing.assert_true(iv == -1 || iv == k + 100, "FastIntCache value exact or evicted")
+        if iv == k + 100 { ic_hits = ic_hits + 1 }
+        testing.assert_eq(ic.get(k * 5 + 2), -1, "FastIntCache miss")
+        let pv = pc.get(k, k + 1)
+        testing.assert_true(pv == -1 || pv == k + 200, "FastPairCache value exact or evicted")
+        if pv == k + 200 { pc_hits = pc_hits + 1 }
+        testing.assert_eq(pc.get(k, k + 2), -1, "FastPairCache miss")
+        k = k + 1
+    }
+    testing.assert_true(ic_hits >= 290, "FastIntCache high hit rate after grow")
+    testing.assert_true(pc_hits >= 290, "FastPairCache high hit rate after grow")
+    ic.clear()
+    pc.clear()
+    testing.assert_eq(ic.get(1), -1, "FastIntCache clear")
+    testing.assert_eq(pc.get(0, 1), -1, "FastPairCache clear")
+    k = 0
+    while k < 32 {
+        ic.set(k + 10, k + 500)
+        pc.set(k + 10, k + 20, k + 600)
+        k = k + 1
+    }
+    k = 0
+    while k < 32 {
+        testing.assert_eq(ic.get(k + 10), k + 500, "FastIntCache post-clear exact hit")
+        testing.assert_eq(pc.get(k + 10, k + 20), k + 600, "FastPairCache post-clear exact hit")
+        k = k + 1
+    }
+
+    // 2. Closed 3-arg & 4-arg application typechecking (`infer_app_3_k`, `infer_app_4_k`) positive + negative!
+    var b = P4NdjsonBuilder.new()
+    let bu1 = b.mk_succ(0)
+    let b_type0 = b.mk_sort(bu1)
+    let b_A_nm = b.mk_name(0, "T34_A")
+    let b_B_nm = b.mk_name(0, "T34_B")
+    let b_x_nm = b.mk_name(0, "x")
+    let b_a_nm = b.mk_name(0, "T34_a")
+    let b_b_nm = b.mk_name(0, "T34_b")
+    let b_f3_nm = b.mk_name(0, "T34_f3")
+    let b_f4_nm = b.mk_name(0, "T34_f4")
+    let b_d3_nm = b.mk_name(0, "T34_d3")
+    let b_d4_nm = b.mk_name(0, "T34_d4")
+    b.emit_axiom(b_A_nm, b_type0)
+    b.emit_axiom(b_B_nm, b_type0)
+    let b_A = b.mk_const0(b_A_nm)
+    let b_B = b.mk_const0(b_B_nm)
+    b.emit_axiom(b_a_nm, b_A)
+    b.emit_axiom(b_b_nm, b_B)
+    let b_a = b.mk_const0(b_a_nm)
+    let b_b = b.mk_const0(b_b_nm)
+    let t1 = b.mk_forall(b_x_nm, b_A, b_B)
+    let t2 = b.mk_forall(b_x_nm, b_A, t1)
+    let t3 = b.mk_forall(b_x_nm, b_A, t2)
+    let t4 = b.mk_forall(b_x_nm, b_A, t3)
+    b.emit_axiom(b_f3_nm, t3)
+    b.emit_axiom(b_f4_nm, t4)
+    let b_f3 = b.mk_const0(b_f3_nm)
+    let b_f4 = b.mk_const0(b_f4_nm)
+    let f3_1 = b.mk_app(b_f3, b_a)
+    let f3_2 = b.mk_app(f3_1, b_a)
+    let a3 = b.mk_app(f3_2, b_a)
+    let f4_1 = b.mk_app(b_f4, b_a)
+    let f4_2 = b.mk_app(f4_1, b_a)
+    let f4_3 = b.mk_app(f4_2, b_a)
+    let a4 = b.mk_app(f4_3, b_a)
+    b.emit_def(b_d3_nm, 1, b_B, a3)
+    b.emit_def(b_d4_nm, 1, b_B, a4)
+    var ks34 = KernelState.new()
+    ks34.allow_all_axioms = true
+    match ks34.check_bundle_parallel(b.build_bytes(), CheckOptions.default(), 1) {
+        Ok(s) => testing.assert_eq(s.defs_checked, 2, "3-arg and 4-arg valid defs checked")
+        Err(e) => testing.assert_true(false, "3-arg/4-arg valid defs rejected: " ++ e.format())
+    }
+    // Negative control: wrong 4th arg type (`b : B` instead of `A`) MUST fail with TypeMismatch!
+    var b2 = P4NdjsonBuilder.new()
+    let b2_u1 = b2.mk_succ(0)
+    let b2_type0 = b2.mk_sort(b2_u1)
+    let b2_A_nm = b2.mk_name(0, "T34N_A")
+    let b2_B_nm = b2.mk_name(0, "T34N_B")
+    let b2_x_nm = b2.mk_name(0, "x")
+    let b2_a_nm = b2.mk_name(0, "T34N_a")
+    let b2_b_nm = b2.mk_name(0, "T34N_b")
+    let b2_f4_nm = b2.mk_name(0, "T34N_f4")
+    let b2_bad4_nm = b2.mk_name(0, "T34N_bad4")
+    b2.emit_axiom(b2_A_nm, b2_type0)
+    b2.emit_axiom(b2_B_nm, b2_type0)
+    let b2_A = b2.mk_const0(b2_A_nm)
+    let b2_B = b2.mk_const0(b2_B_nm)
+    b2.emit_axiom(b2_a_nm, b2_A)
+    b2.emit_axiom(b2_b_nm, b2_B)
+    let b2_a = b2.mk_const0(b2_a_nm)
+    let b2_b = b2.mk_const0(b2_b_nm)
+    let n1 = b2.mk_forall(b2_x_nm, b2_A, b2_B)
+    let n2 = b2.mk_forall(b2_x_nm, b2_A, n1)
+    let n3 = b2.mk_forall(b2_x_nm, b2_A, n2)
+    let n4 = b2.mk_forall(b2_x_nm, b2_A, n3)
+    b2.emit_axiom(b2_f4_nm, n4)
+    let b2_f4 = b2.mk_const0(b2_f4_nm)
+    let nf1 = b2.mk_app(b2_f4, b2_a)
+    let nf2 = b2.mk_app(nf1, b2_a)
+    let nf3 = b2.mk_app(nf2, b2_a)
+    let bad4 = b2.mk_app(nf3, b2_b)
+    b2.emit_def(b2_bad4_nm, 1, b2_B, bad4)
+    var ks_bad = KernelState.new()
+    ks_bad.allow_all_axioms = true
+    match ks_bad.check_bundle_parallel(b2.build_bytes(), CheckOptions.default(), 1) {
+        Ok(_) => testing.assert_true(false, "4-arg TypeMismatch MUST be rejected!")
+        Err(e) => testing.assert_true(e.format().contains("TypeMismatch"), "expected TypeMismatch, got: " ++ e.format())
+    }
+}

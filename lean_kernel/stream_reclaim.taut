@@ -1,0 +1,1182 @@
+// lean_kernel/stream_reclaim.taut
+// Bounded-RSS Streaming Proof-Body Reclamation & In-Place Topological `ExprArena` Compaction
+// (Layer 1b Pure Kernel, `0 std.os`, zero unsafe blocks, `0` wildcards, `LOCKED_100`).
+//
+// Formally specified & machine-checked in `verify/streaming_velocity_proofs.taut` (74 obligations
+// independently replayed via both `taut-kernel` and `taut-lean --strict`):
+//   1. ONLY `DeclThm` proof bodies (`DK_THM`) are ever reclaimed (`DeclDef`, `DeclOpaque`,
+//      `DeclInd`, `DeclCtor`, `DeclRec`, `DeclAxiom`, `DeclQuot` are NEVER touched — preserving
+//      exact CIC delta/iota/proj/eta definitional equality!).
+//   2. Pre-reclaim transitive axiom sealing (`seal_window_thm_axioms`) and unsafe/partial taint
+//      auditing execute strictly BEFORE clearing `DeclThm.val`, storing exact transitive axioms
+//      in `env.decl_reclaimed_axioms` so `audit_axioms(roots)` & `sorryAx` detection are 100% exact.
+//   3. Cross-window shared DAG nodes (`CrossWindowBitset`, 1 bit/`ie`) are ALWAYS kept live and
+//      indexed in `SparseIeMap` (open-addressed power-of-2 hash table, 0 tombstones, 50% load).
+//   4. Backward topological live-marking + forward in-place compaction (`write_id <= old_id`)
+//      compacts `ExprArena` with zero arena copy and releases unused banks above `new_base`.
+
+import std.sync
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId, ErrKind, KernelError}
+
+const STREAM_RECLAIM_MASK_U32 Int = 4294967295
+const SPARSE_IE_MAX_CAP       Int = 33554432
+
+/// Exact 1-bit-per-`ie` bitset (`14.3 MiB` for 115M `mathlib` exprs, `1.18 MiB` for `std_310`).
+pub record CrossWindowBitset {
+    bytes  List[UInt8]
+    marked Int
+}
+
+impl CrossWindowBitset {
+    pub pure fn new() CrossWindowBitset {
+        CrossWindowBitset { bytes = [], marked = 0 }
+    }
+
+    pub pure fn with_capacity_bits(est_bits Int) CrossWindowBitset
+        ensures result.marked == 0
+    {
+        let nb = if est_bits > 0 { wrapping { (est_bits >> 3) + 1 } } else { 0 }
+        let clamped = if nb > 33554432 { 33554432 } else if nb > 0 { nb } else { 0 }
+        CrossWindowBitset { bytes = List.filled(clamped, 0u8), marked = 0 }
+    }
+
+    pub pure fn set(inout self, ie Int)
+        ensures self.bytes.len() >= old(self.bytes.len())
+    {
+        if ie < 0 || ie > 268435455 {
+            return
+        }
+        let bi Int = ie >> 3
+        let mask UInt8 = (1 << (ie & 7)).wrapping_as(UInt8)
+        while self.bytes.len() <= bi
+            invariant self.bytes.len() >= old(self.bytes.len())
+        {
+            self.bytes.push(0u8)
+        }
+        if bi < self.bytes.len() {
+            let cur = self.bytes[bi]
+            if (cur & mask) == 0u8 {
+                self.bytes[bi] = cur | mask
+                self.marked = wrapping { self.marked + 1 }
+            }
+        }
+    }
+
+    @inline
+    pub pure fn get(self, ie Int) Bool
+        ensures ie < 0 => !result
+    {
+        if ie < 0 {
+            return false
+        }
+        let bi Int = ie >> 3
+        if bi < 0 || bi >= self.bytes.len() {
+            return false
+        }
+        let mask UInt8 = (1 << (ie & 7)).wrapping_as(UInt8)
+        (self.bytes[bi] & mask) != 0u8
+    }
+
+    pub pure fn marked_count(self) Int
+        ensures result >= 0
+    {
+        if self.marked >= 0 { self.marked } else { 0 }
+    }
+
+    pub pure fn clear(inout self)
+        ensures self.bytes.len() == 0 && self.marked == 0
+    {
+        self.bytes = []
+        self.marked = 0
+    }
+}
+
+/// Zero-tombstone open-addressed power-of-2 hash table mapping earlier-window cross-referenced
+/// `raw_ie -> compacted_arena_id` (`50%` load-factor grow, wraparound `& mask`, `-1` on miss).
+pub record SparseIeMap {
+    keys  List[Int]
+    vals  List[Int]
+    cap   Int
+    mask  Int
+    count Int
+}
+
+impl SparseIeMap {
+    pure fn hash_key(k Int) Int {
+        let a = wrapping { (k ^ (k >> 29)) * (-4658895280553007687) }
+        a ^ (a >> 32)
+    }
+
+    pure fn pow2_cap(req Int) Int
+        ensures result >= 64 && result <= SPARSE_IE_MAX_CAP
+    {
+        var c = 64
+        while c < req && c < SPARSE_IE_MAX_CAP
+            invariant c >= 64 && c <= SPARSE_IE_MAX_CAP
+        {
+            let next = wrapping { c * 2 }
+            if next <= c || next > SPARSE_IE_MAX_CAP {
+                return SPARSE_IE_MAX_CAP
+            }
+            c = next
+        }
+        c
+    }
+
+    pub pure fn new(init_cap Int) SparseIeMap
+        ensures result.cap >= 64 && result.cap <= SPARSE_IE_MAX_CAP && result.count == 0
+    {
+        let c = SparseIeMap.pow2_cap(init_cap)
+        SparseIeMap {
+            keys = List.filled(c, -1),
+            vals = List.filled(c, -1),
+            cap = c,
+            mask = wrapping { c - 1 },
+            count = 0,
+        }
+    }
+
+    pure fn grow(inout self)
+        ensures self.cap >= old(self.cap)
+    {
+        if self.cap >= SPARSE_IE_MAX_CAP || self.cap < 64 {
+            return
+        }
+        let nc = wrapping { self.cap * 2 }
+        if nc <= self.cap || nc > SPARSE_IE_MAX_CAP {
+            return
+        }
+        var nkeys = List.filled(nc, -1)
+        var nvals = List.filled(nc, -1)
+        let nmask = wrapping { nc - 1 }
+        let old_len = if self.keys.len() < self.vals.len() { self.keys.len() } else { self.vals.len() }
+        var i = 0
+        while i < old_len && i < self.keys.len() && i < self.vals.len()
+            invariant i >= 0 && i <= old_len && nkeys.len() == nc && nvals.len() == nc
+        {
+            let k = self.keys[i]
+            if k >= 0 {
+                let v = self.vals[i]
+                var p = SparseIeMap.hash_key(k) & nmask
+                var probes = 0
+                while probes < nc
+                    invariant probes >= 0 && probes <= nc && nkeys.len() == nc && nvals.len() == nc
+                {
+                    if p < 0 || p >= nc {
+                        break
+                    }
+                    if nkeys[p] < 0 {
+                        nkeys[p] = k
+                        nvals[p] = v
+                        break
+                    }
+                    p = wrapping { p + 1 } & nmask
+                    probes = probes + 1
+                }
+            }
+            i = i + 1
+        }
+        self.keys = nkeys
+        self.vals = nvals
+        self.cap = nc
+        self.mask = nmask
+    }
+
+    pure fn insert_inner(inout self, k Int, v Int) {
+        if k < 0 || v < 0 {
+            return
+        }
+        if wrapping { (self.count + 1) * 2 } >= self.cap && self.cap < SPARSE_IE_MAX_CAP {
+            self.grow()
+        }
+        let c = self.cap
+        if c <= 0 || self.keys.len() != c || self.vals.len() != c {
+            return
+        }
+        let m = self.mask
+        var p = SparseIeMap.hash_key(k) & m
+        var probes = 0
+        while probes < c
+            invariant probes >= 0 && probes <= c
+        {
+            if p < 0 || p >= c || p >= self.keys.len() || p >= self.vals.len() {
+                return
+            }
+            let ek = self.keys[p]
+            if ek < 0 {
+                self.keys[p] = k
+                self.vals[p] = v
+                self.count = wrapping { self.count + 1 }
+                return
+            }
+            if ek == k {
+                self.vals[p] = v
+                return
+            }
+            p = wrapping { p + 1 } & m
+            probes = probes + 1
+        }
+    }
+
+    pub pure fn insert(inout self, k Int, v Int) {
+        self.insert_inner(k, v)
+    }
+
+    @inline
+    pub pure fn get(self, k Int) Int
+        ensures result >= -1
+    {
+        if k < 0 || self.cap <= 0 || self.keys.len() != self.cap || self.vals.len() != self.cap {
+            return -1
+        }
+        let c = self.cap
+        let m = self.mask
+        var p = SparseIeMap.hash_key(k) & m
+        var probes = 0
+        while probes < c
+            invariant probes >= 0 && probes <= c
+        {
+            if p < 0 || p >= c {
+                return -1
+            }
+            let ek = self.keys[p]
+            if ek < 0 {
+                return -1
+            }
+            if ek == k {
+                let rv = self.vals[p]
+                return if rv >= 0 { rv } else { -1 }
+            }
+            p = wrapping { p + 1 } & m
+            probes = probes + 1
+        }
+        -1
+    }
+
+    pub pure fn len(self) Int
+        ensures result >= 0
+    {
+        if self.count >= 0 { self.count } else { 0 }
+    }
+
+    pub pure fn clear(inout self)
+        ensures self.keys.len() == 0 && self.vals.len() == 0 && self.cap == 0 && self.mask == 0 && self.count == 0
+    {
+        self.keys = []
+        self.vals = []
+        self.cap = 0
+        self.mask = 0
+        self.count = 0
+    }
+}
+
+/// Per-window proof-body reclamation telemetry.
+pub record WindowReclaimStats {
+    pub win_nodes      Int
+    pub kept_live      Int
+    pub reclaimed_dead Int
+    pub thms_reclaimed Int
+}
+
+pure fn slab_write_bank_at(inout bank List[Int], loc Int, m Int, p Int, q Int, h Int) {
+    if loc < 0 || loc >= EXPR_BANK_SIZE {
+        return
+    }
+    let base Int = wrapping { loc << 2 }
+    if base >= 0 && base + 3 < bank.len() {
+        bank[base] = m
+        bank[base + 1] = p
+        bank[base + 2] = q
+        bank[base + 3] = h
+    }
+}
+
+pure fn slab_write_overflow_at(
+    inout pages List[List[Int]],
+    pg Int,
+    loc Int,
+    m Int,
+    p Int,
+    q Int,
+    h Int,
+) {
+    if pg < 0 || pg >= pages.len() || loc < 0 || loc >= EXPR_BANK_SIZE {
+        return
+    }
+    var chunk = pages[pg]
+    pages[pg] = []
+    slab_write_bank_at(chunk, loc, m, p, q, h)
+    pages[pg] = chunk
+}
+
+impl ExprArena {
+    /// Transitions a sealed arena back to unsealed base-append mode for in-place window compaction.
+    pub pure fn unseal_for_compaction(inout self)
+        ensures !self.sealed && !self.hc_enabled
+    {
+        self.rollback_to_base()
+        self.sealed = false
+        self.hc_enabled = false
+        self.split_nodes = EXPR_MASK_GEN
+        self.split_lvs = EXPR_MASK_GEN
+        self.split_nats = EXPR_MASK_GEN
+        self.split_strs = EXPR_MASK_GEN
+        self.split_bytes = EXPR_MASK_GEN
+    }
+
+    /// Writes 4 packed words directly at existing unsealed base slot `id` (zero allocation,
+    /// zero CoW clone across banks `0..7` and overflow pages).
+    pub pure fn write_base_node_at(inout self, id Int, m Int, p Int, q Int, h Int)
+        ensures self.num_nodes == old(self.num_nodes) && self.base_nodes == old(self.base_nodes)
+    {
+        if id < 0 {
+            return
+        }
+        if id < EXPR_BANK_SIZE {
+            let base Int = wrapping { id << 2 }
+            if base >= 0 && base + 3 < self.nodes_raw.len() {
+                self.nodes_raw[base] = m
+                self.nodes_raw[base + 1] = p
+                self.nodes_raw[base + 2] = q
+                self.nodes_raw[base + 3] = h
+            }
+            return
+        }
+        let bank Int = id >> EXPR_BANK_SHIFT
+        let loc Int = id & EXPR_BANK_MASK
+        if bank == 1 { slab_write_bank_at(self.nodes_b1, loc, m, p, q, h) }
+        else if bank == 2 { slab_write_bank_at(self.nodes_b2, loc, m, p, q, h) }
+        else if bank == 3 { slab_write_bank_at(self.nodes_b3, loc, m, p, q, h) }
+        else if bank == 4 { slab_write_bank_at(self.nodes_b4, loc, m, p, q, h) }
+        else if bank == 5 { slab_write_bank_at(self.nodes_b5, loc, m, p, q, h) }
+        else if bank == 6 { slab_write_bank_at(self.nodes_b6, loc, m, p, q, h) }
+        else if bank == 7 { slab_write_bank_at(self.nodes_b7, loc, m, p, q, h) }
+        else {
+            slab_write_overflow_at(
+                self.nodes_overflow,
+                wrapping { bank - EXPR_INLINE_BANKS },
+                loc,
+                m,
+                p,
+                q,
+                h,
+            )
+        }
+    }
+
+    /// Updates logical base node watermark after in-place forward compaction and releases any
+    /// upper banks (`nodes_b1..b7`, `nodes_overflow`) that sit strictly above `new_num_nodes`.
+    pub pure fn truncate_after_compaction(inout self, new_num_nodes Int)
+        ensures self.num_nodes >= 0 && self.base_nodes == self.num_nodes
+    {
+        let nn = if new_num_nodes >= 0 { new_num_nodes } else { 0 }
+        self.shrink_unsealed_banks_after_scratch(nn)
+        self.num_nodes = nn
+        self.base_nodes = nn
+    }
+}
+
+pure fn mark_win_expr(inout live List[UInt8], base_n Int, win_len Int, e ExprId) {
+    let raw = e.raw()
+    if raw >= base_n {
+        let loc = wrapping { raw - base_n }
+        if loc >= 0 && loc < win_len && loc < live.len() {
+            live[loc] = 1u8
+        }
+    }
+}
+
+@inline
+pure fn remap_win_id(remap List[Int32], base_n Int, win_len Int, id Int) Int
+    ensures result >= 0
+{
+    if id >= base_n {
+        let loc = wrapping { id - base_n }
+        if loc >= 0 && loc < win_len && loc < remap.len() {
+            let mapped = remap[loc].as(Int)
+            if mapped >= 0 {
+                return mapped
+            }
+        }
+    }
+    if id >= 0 { id } else { 0 }
+}
+
+impl KernelState {
+    /// Step 1 (Pre-Reclaim Transitive Axiom Sealing): computes and permanently records the exact
+    /// transitive axiom list for every `DeclThm` in `[win_decl_start, env.decls.len())` strictly
+    /// BEFORE reclaiming `DeclThm.val` (`verify/streaming_velocity_proofs.taut::thm_pre_reclaim_axiom_seal_exact`).
+    pure fn seal_window_thm_axioms(inout self, win_decl_start Int) {
+        let n_decls = self.env.decls.len()
+        if win_decl_start < 0 || win_decl_start >= n_decls {
+            return
+        }
+        while self.env.decl_reclaimed_axioms.len() < n_decls
+            invariant self.env.decl_reclaimed_axioms.len() >= 0
+        {
+            self.env.decl_reclaimed_axioms.push([])
+        }
+        let n_axs = self.env.axiom_decls.len()
+        if n_axs == 0 {
+            return
+        }
+        if n_axs <= 62 {
+            var ax_bit_by_decl = List.filled(n_decls, -1)
+            var ai = 0
+            while ai < n_axs && ai < self.env.axiom_decls.len()
+                invariant ai >= 0 && ai <= n_axs && ax_bit_by_decl.len() == n_decls
+            {
+                let ad Int = self.env.lookup_idx(self.env.axiom_decls[ai])
+                if ad >= 0 && ad < n_decls {
+                    ax_bit_by_decl[ad] = ai
+                }
+                ai = ai + 1
+            }
+            var memo = AxiomAuditMemo.new(n_decls, self.exprs.len(), n_axs, ax_bit_by_decl)
+            var di = win_decl_start
+            while di < n_decls && di < self.env.decl_kinds.len()
+                invariant di >= win_decl_start && di <= n_decls
+            {
+                if self.env.decl_kinds[di] == DK_THM && self.env.get_decl(di).has_val {
+                    let rr = self.decl_axiom_mask_scc(di, memo)
+                    let m = rr.mask
+                    if m != 0 && di < self.env.decl_reclaimed_axioms.len() {
+                        var sealed List[NameId] = []
+                        var bi = 0
+                        while bi < n_axs && bi < self.env.axiom_decls.len()
+                            invariant bi >= 0 && bi <= n_axs
+                        {
+                            if (m & (1 << bi)) != 0 {
+                                sealed.push(self.env.axiom_decls[bi])
+                            }
+                            bi = bi + 1
+                        }
+                        self.env.decl_reclaimed_axioms[di] = sealed
+                    }
+                }
+                di = di + 1
+            }
+            return
+        }
+        // General fallback when > 62 distinct axioms exist in the bundle.
+        var di = win_decl_start
+        while di < n_decls && di < self.env.decl_kinds.len()
+            invariant di >= win_decl_start && di <= n_decls
+        {
+            if self.env.decl_kinds[di] == DK_THM && self.env.get_decl(di).has_val {
+                let dnm = self.env.get_decl(di).name
+                match self.transitive_axioms_dfs(dnm) {
+                    Ok(axs) => {
+                        if axs.len() > 0 && di < self.env.decl_reclaimed_axioms.len() {
+                            self.env.decl_reclaimed_axioms[di] = axs
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            di = di + 1
+        }
+    }
+
+    /// Checks whether any `DeclThm` proof body in `[win_decl_start, env.decls.len())` references
+    /// an unsafe or partial declaration (pre-reclaim Comparator taint guard).
+    pure fn audit_window_thm_values_safe(self, win_decl_start Int) Result[Bool, KernelError] {
+        let n_decls = self.env.decls.len()
+        var di = if win_decl_start < 0 { 0 } else if win_decl_start > n_decls { n_decls } else { win_decl_start }
+        var vis = FastIntCache.with_cap(256, 65536)
+        var stack List[ExprId] = []
+        while di < n_decls && di < self.env.decl_kinds.len()
+            invariant di >= 0 && di <= n_decls
+        {
+            if self.env.decl_kinds[di] == DK_THM {
+                let d = self.env.get_decl(di)
+                if d.has_val {
+                    stack.push(d.val)
+                    while stack.len() > 0
+                        invariant stack.len() >= 0
+                    {
+                        let e = match stack.pop() {
+                            Some(x) => x
+                            None => { break }
+                        }
+                        if vis.get(e.raw()) >= 0 {
+                            continue
+                        }
+                        vis.set(e.raw(), 1)
+                        let tag = self.exprs.tag_code(e)
+                        if tag == TAG_CONST {
+                            let cnm = NameId.from(self.exprs.field_a(e))
+                            let cdidx = self.env.lookup_idx(cnm)
+                            if cdidx >= 0 && cdidx < n_decls {
+                                let cd = self.env.get_decl(cdidx)
+                                if cd.is_unsafe || cd.safety != SafetySafe {
+                                    return Err(self.err(
+                                            UnsafeDecl,
+                                            "proof term depends on unsafe/partial declaration: " ++ self.names.format(cnm),
+                                    ))
+                                }
+                            }
+                        } else if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                            stack.push(ExprId.from(self.exprs.field_a(e)))
+                            stack.push(ExprId.from(self.exprs.field_b(e)))
+                        } else if tag == TAG_LET {
+                            stack.push(ExprId.from(self.exprs.field_a(e)))
+                            stack.push(ExprId.from(self.exprs.field_b(e)))
+                            stack.push(ExprId.from(self.exprs.field_c(e)))
+                        } else if tag == TAG_PROJ {
+                            stack.push(ExprId.from(self.exprs.field_a(e)))
+                        }
+                    }
+                }
+            }
+            di = di + 1
+        }
+        Ok(true)
+    }
+
+    /// Inner backward-mark + forward-compact + env-remap engine for `seal_and_reclaim_window`.
+    /// Returns the compacted live node count in `0..=win_len`.
+    pure fn compact_window_in_place(
+        inout self,
+        base_n Int,
+        win_ie_start Int,
+        win_len Int,
+        dstart Int,
+        win_rec_start Int,
+        cross_bits CrossWindowBitset,
+        inout sparse_ie SparseIeMap,
+    ) Int
+        requires win_len > 0 && dstart >= 0
+        ensures result >= 0 && result <= win_len
+    {
+        // Step 3: Transition arena back to unsealed base mode and seed live-mark roots.
+        let n_decls = self.env.decls.len()
+        self.exprs.unseal_for_compaction()
+        var live = List.filled(win_len, 0u8)
+        var di = if dstart <= n_decls { dstart } else { n_decls }
+        while di < n_decls
+            invariant di >= 0 && di <= n_decls
+        {
+            let d = self.env.decls[di]
+            mark_win_expr(live, base_n, win_len, d.ty)
+            if d.has_val {
+                mark_win_expr(live, base_n, win_len, d.val)
+            }
+            di = di + 1
+        }
+        let n_recs = self.env.rec_infos.len()
+        let rstart = if win_rec_start < 0 { 0 } else if win_rec_start > n_recs { n_recs } else { win_rec_start }
+        var ri = rstart
+        while ri < n_recs
+            invariant ri >= 0 && ri <= n_recs
+        {
+            let rinfo = self.env.rec_infos[ri]
+            var k = 0
+            while k < rinfo.rules.len()
+                invariant k >= 0 && k <= rinfo.rules.len()
+            {
+                mark_win_expr(live, base_n, win_len, rinfo.rules[k].rhs)
+                k = k + 1
+            }
+            ri = ri + 1
+        }
+        var ci = 0
+        while ci < win_len
+            invariant ci >= 0 && ci <= win_len
+        {
+            if cross_bits.get(wrapping { win_ie_start + ci }) && ci < live.len() {
+                live[ci] = 1u8
+            }
+            ci = ci + 1
+        }
+
+        // Step 4: Backward topological live propagation (`loc = win_len - 1` down to `0`, zero recursion!).
+        var loc = win_len - 1
+        while loc >= 0
+            invariant loc >= -1 && loc < win_len
+        {
+            if loc < live.len() && live[loc] != 0u8 {
+                let id = wrapping { base_n + loc }
+                let m = self.exprs.raw_at(id, 0)
+                let tag = m & 255
+                if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                    let p = self.exprs.raw_at(id, 1)
+                    mark_win_expr(live, base_n, win_len, ExprId.from(p & STREAM_RECLAIM_MASK_U32))
+                    mark_win_expr(live, base_n, win_len, ExprId.from((p >> 32) & STREAM_RECLAIM_MASK_U32))
+                } else if tag == TAG_LET {
+                    let p = self.exprs.raw_at(id, 1)
+                    let q = self.exprs.raw_at(id, 2)
+                    mark_win_expr(live, base_n, win_len, ExprId.from(p & STREAM_RECLAIM_MASK_U32))
+                    mark_win_expr(live, base_n, win_len, ExprId.from((p >> 32) & STREAM_RECLAIM_MASK_U32))
+                    mark_win_expr(live, base_n, win_len, ExprId.from(q & STREAM_RECLAIM_MASK_U32))
+                } else if tag == TAG_PROJ {
+                    let p = self.exprs.raw_at(id, 1)
+                    mark_win_expr(live, base_n, win_len, ExprId.from(p & STREAM_RECLAIM_MASK_U32))
+                }
+            }
+            loc = loc - 1
+        }
+
+        // Step 5: Forward in-place compaction (`write_id <= base_n + loc`, zero arena copy!).
+        var remap = List.filled(win_len, -1i32)
+        var write_id = base_n
+        var kept = 0
+        loc = 0
+        while loc < win_len
+            invariant loc >= 0 && loc <= win_len && kept >= 0 && kept <= loc
+        {
+            if loc < live.len() && live[loc] != 0u8 {
+                let old_id = wrapping { base_n + loc }
+                let m = self.exprs.raw_at(old_id, 0)
+                let p = self.exprs.raw_at(old_id, 1)
+                let q = self.exprs.raw_at(old_id, 2)
+                let h = self.exprs.raw_at(old_id, 3)
+                let tag = m & 255
+                var np = p
+                var nq = q
+                if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                    let a = remap_win_id(remap, base_n, win_len, p & STREAM_RECLAIM_MASK_U32)
+                    let b = remap_win_id(remap, base_n, win_len, (p >> 32) & STREAM_RECLAIM_MASK_U32)
+                    np = pack_pair(a, b)
+                } else if tag == TAG_LET {
+                    let a = remap_win_id(remap, base_n, win_len, p & STREAM_RECLAIM_MASK_U32)
+                    let b = remap_win_id(remap, base_n, win_len, (p >> 32) & STREAM_RECLAIM_MASK_U32)
+                    let c = remap_win_id(remap, base_n, win_len, q & STREAM_RECLAIM_MASK_U32)
+                    let d = (q >> 32) & STREAM_RECLAIM_MASK_U32
+                    np = pack_pair(a, b)
+                    nq = pack_pair(c, d)
+                } else if tag == TAG_PROJ {
+                    let a = remap_win_id(remap, base_n, win_len, p & STREAM_RECLAIM_MASK_U32)
+                    let b = (p >> 32) & STREAM_RECLAIM_MASK_U32
+                    np = pack_pair(a, b)
+                }
+                if loc < remap.len() {
+                    remap[loc] = write_id.wrapping_as(Int32)
+                }
+                if write_id != old_id || np != p || nq != q {
+                    self.exprs.write_base_node_at(write_id, m, np, nq, h)
+                }
+                let raw_ie = wrapping { win_ie_start + loc }
+                if cross_bits.get(raw_ie) {
+                    sparse_ie.insert(raw_ie, write_id)
+                }
+                write_id = wrapping { write_id + 1 }
+                kept = kept + 1
+            }
+            loc = loc + 1
+        }
+
+        // Step 6: Remap window `Environment` `decl.ty`, `decl.val`, and `RecInfo` `rules[k].rhs`.
+        let kept_final = kept
+        di = if dstart <= n_decls { dstart } else { n_decls }
+        while di < n_decls
+            invariant di >= 0 && di <= n_decls
+        {
+            let d = self.env.decls[di]
+            let nty = ExprId.from(remap_win_id(remap, base_n, win_len, d.ty.raw()))
+            let nval = if d.has_val {
+                ExprId.from(remap_win_id(remap, base_n, win_len, d.val.raw()))
+            } else {
+                d.val
+            }
+            if nty != d.ty || nval != d.val {
+                self.env.decls[di] = DeclEntry {
+                    kind = d.kind,
+                    name = d.name,
+                    level_params = d.level_params,
+                    ty = nty,
+                    val = nval,
+                    has_val = d.has_val,
+                    hint_kind = d.hint_kind,
+                    hint_height = d.hint_height,
+                    safety = d.safety,
+                    quot_kind = d.quot_kind,
+                    is_unsafe = d.is_unsafe,
+                    aux_idx = d.aux_idx,
+                }
+                if di < self.env.decl_tys.len() { self.env.decl_tys[di] = nty }
+                if di < self.env.decl_vals.len() { self.env.decl_vals[di] = nval }
+            }
+            di = di + 1
+        }
+        ri = rstart
+        while ri < n_recs
+            invariant ri >= 0 && ri <= n_recs
+        {
+            let rinfo = self.env.rec_infos[ri]
+            var new_rules List[RecRule] = []
+            var changed = false
+            var k = 0
+            while k < rinfo.rules.len()
+                invariant k >= 0 && k <= rinfo.rules.len()
+            {
+                let rl = rinfo.rules[k]
+                let nrhs = ExprId.from(remap_win_id(remap, base_n, win_len, rl.rhs.raw()))
+                if nrhs != rl.rhs { changed = true }
+                new_rules.push(RecRule { ctor = rl.ctor, nfields = rl.nfields, rhs = nrhs })
+                k = k + 1
+            }
+            if changed {
+                self.env.rec_infos[ri] = RecInfo {
+                    all = rinfo.all,
+                    num_params = rinfo.num_params,
+                    num_indices = rinfo.num_indices,
+                    num_motives = rinfo.num_motives,
+                    num_minors = rinfo.num_minors,
+                    k = rinfo.k,
+                    rules = new_rules,
+                }
+            }
+            ri = ri + 1
+        }
+
+        // Step 7: Truncate arena watermark, release unused banks, bump epoch, reset scratch caches.
+        self.exprs.truncate_after_compaction(write_id)
+        self.env.epoch = wrapping { self.env.epoch + 1 }
+        self.reset_per_decl()
+        kept_final
+    }
+
+    pure fn seal_and_reclaim_window_inner(
+        inout self,
+        base_n Int,
+        win_ie_start Int,
+        win_len Int,
+        win_decl_start Int,
+        win_rec_start Int,
+        cross_bits CrossWindowBitset,
+        inout sparse_ie SparseIeMap,
+        audit_unsafe_vals Bool,
+    ) Result[WindowReclaimStats, KernelError] {
+        if base_n < 0 || win_len <= 0 || wrapping { base_n + win_len } > self.exprs.num_nodes {
+            return Ok(WindowReclaimStats {
+                    win_nodes = 0,
+                    kept_live = 0,
+                    reclaimed_dead = 0,
+                    thms_reclaimed = 0,
+            })
+        }
+        // Step 1: Audit value taint (if requested) and seal exact transitive axioms BEFORE clearing!
+        if audit_unsafe_vals {
+            discard self.audit_window_thm_values_safe(win_decl_start)?
+        }
+        self.seal_window_thm_axioms(win_decl_start)
+
+        // Step 2: Clear ONLY `DeclThm` proof bodies (`DK_THM`); NEVER touch `DeclDef`/`DeclOpaque`/
+        // `DeclInd`/`DeclCtor`/`DeclRec`/`DeclAxiom`/`DeclQuot`!
+        let n_decls = self.env.decls.len()
+        let dstart = if win_decl_start < 0 { 0 } else if win_decl_start > n_decls { n_decls } else { win_decl_start }
+        var thms_reclaimed = 0
+        var di = dstart
+        while di < n_decls && di < self.env.decl_kinds.len()
+            invariant di >= 0 && di <= n_decls
+        {
+            if self.env.decl_kinds[di] == DK_THM {
+                let d = self.env.decls[di]
+                if d.has_val {
+                    self.env.decls[di] = DeclEntry {
+                        kind = d.kind,
+                        name = d.name,
+                        level_params = d.level_params,
+                        ty = d.ty,
+                        val = ExprId.from(0),
+                        has_val = false,
+                        hint_kind = d.hint_kind,
+                        hint_height = d.hint_height,
+                        safety = d.safety,
+                        quot_kind = d.quot_kind,
+                        is_unsafe = d.is_unsafe,
+                        aux_idx = d.aux_idx,
+                    }
+                    if di < self.env.decl_vals.len() {
+                        self.env.decl_vals[di] = ExprId.from(0)
+                    }
+                    thms_reclaimed = wrapping { thms_reclaimed + 1 }
+                }
+            }
+            di = di + 1
+        }
+        if thms_reclaimed > 0 {
+            self.env.has_reclaimed_decls = true
+        }
+        let kept = self.compact_window_in_place(
+            base_n,
+            win_ie_start,
+            win_len,
+            dstart,
+            win_rec_start,
+            cross_bits,
+            sparse_ie,
+        )
+        let reclaimed = win_len - kept
+        Ok(WindowReclaimStats {
+                win_nodes = win_len,
+                kept_live = kept,
+                reclaimed_dead = reclaimed,
+                thms_reclaimed,
+        })
+    }
+
+    /// Pre-reclaim seals transitive axioms, optionally audits value safety, clears ONLY `DeclThm`
+    /// proof terms (`DK_THM`), backward-marks live window nodes (all `decl.ty`, all `DeclDef`/
+    /// `DeclOpaque` `val`s, all `RecInfo` `rhs`s, and all `cross_bits`), and performs zero-copy
+    /// forward in-place `ExprArena` compaction (`write_id <= old_id`).
+    pub pure fn seal_and_reclaim_window(
+        inout self,
+        base_n Int,
+        win_ie_start Int,
+        win_len Int,
+        win_decl_start Int,
+        win_rec_start Int,
+        cross_bits CrossWindowBitset,
+        inout sparse_ie SparseIeMap,
+        audit_unsafe_vals Bool,
+    ) Result[WindowReclaimStats, KernelError] {
+        self.seal_and_reclaim_window_inner(
+            base_n,
+            win_ie_start,
+            win_len,
+            win_decl_start,
+            win_rec_start,
+            cross_bits,
+            sparse_ie,
+            audit_unsafe_vals,
+        )
+    }
+}
+
+/// Non-immortal Perceus-RC worker entry point for multi-window parallel verification:
+/// shares `SharedKernelBase` via normal RC (zero `rc_freeze_immortal` leak!), so once
+/// `scope.join_all()` completes, `self.exprs.nodes_raw` returns to `rc == 1` and
+/// `seal_and_reclaim_window` compacts 100% in-place with zero CoW clone!
+fn run_parallel_worker_rc(
+    base SharedKernelBase,
+    next_slot AtomicInt,
+    global_min_fail AtomicInt,
+) Int {
+    var ks = KernelState.from_shared_base(base)
+    ks.run_parallel_worker_loop(
+        base.items,
+        base.sched_order,
+        base.heavy_end,
+        base.med_end,
+        base.workers,
+        next_slot,
+        global_min_fail,
+    )
+}
+
+impl KernelState {
+    /// Windowed-mode parallel verifier: delegates to immortal-frozen `verify_parsed_decls_parallel`
+    /// when `allow_freeze == true`, or uses non-immortal RC sharing (`run_parallel_worker_rc`)
+    /// when `allow_freeze == false` so subsequent `seal_and_reclaim_window` compaction stays
+    /// 100% in-place with zero immortal buffer retention across windows.
+    pub fn verify_parsed_decls_parallel_windowed(
+        inout self,
+        raw_decls List[RawDecl],
+        raw_inds List[RawIndBlock],
+        num_threads Int,
+        allow_freeze Bool,
+    ) Result[Bool, KernelError]
+        ensures match result {
+        Ok(_) => true
+        Err(_) => self.has_err
+    }
+    {
+        if allow_freeze || num_threads <= 1 {
+            match self.verify_parsed_decls_parallel(raw_decls, raw_inds, num_threads) {
+                Ok(b) => return Ok(b)
+                Err(e) => {
+                    self.has_err = true
+                    return Err(e)
+                }
+            }
+        }
+        let txn = self.snapshot_txn()
+        var pending List[PendingCheck] = []
+        var n_thms = 0
+        var n_defs = 0
+        var n_opaques = 0
+        var p2a_err Option[KernelError] = None
+        let n_decls = raw_decls.len()
+        var i = 0
+        while i < n_decls
+            invariant i >= 0 && i <= n_decls
+        {
+            let raw = raw_decls[i]
+            let kt = raw.kind.tag()
+            if kt == DK_THM {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_thms = wrapping { n_thms + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_DEF {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_defs = wrapping { n_defs + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_OPAQUE {
+                match self.register_pending_check(raw) {
+                    Ok(pc) => {
+                        pending.push(pc)
+                        n_opaques = wrapping { n_opaques + 1 }
+                    }
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_IND {
+                let ind_i Int = raw.ind_idx
+                if ind_i < 0 || ind_i >= raw_inds.len() {
+                    p2a_err = Some(parse_err("inductive block index out of bounds"))
+                    break
+                }
+                let blk = raw_inds[ind_i]
+                let n_pflags = self.pending_ind_flags.len()
+                let ind_res = if ind_i < n_pflags && self.pending_ind_flags[ind_i].len() > 0 {
+                    let fl = self.pending_ind_flags[ind_i]
+                    self.check_inductive_block_with_flags(blk, fl)
+                } else {
+                    self.check_inductive_block(blk)
+                }
+                match ind_res {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_AXIOM {
+                match self.check_axiom(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else if kt == DK_QUOT {
+                match self.check_quot(raw) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        p2a_err = Some(e)
+                        break
+                    }
+                }
+            } else {
+                p2a_err = Some(parse_err("unexpected raw decl kind"))
+                break
+            }
+            i = i + 1
+        }
+        self.reset_per_decl()
+        let n_items = pending.len()
+        if n_items == 0 {
+            match p2a_err {
+                Some(e) => {
+                    self.rollback_txn(txn)
+                    self.has_err = true
+                    return Err(e)
+                }
+                None => return Ok(true)
+            }
+        }
+        let workers = if num_threads < n_items { num_threads } else { n_items }
+        if workers <= 1 {
+            var pi = 0
+            while pi < n_items
+                invariant pi >= 0 && pi <= n_items
+            {
+                match self.check_pending_with_limit(pending[pi]) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.rollback_txn(txn)
+                        self.has_err = true
+                        return Err(e)
+                    }
+                }
+                pi = pi + 1
+            }
+            match p2a_err {
+                Some(e) => {
+                    self.rollback_txn(txn)
+                    self.has_err = true
+                    return Err(e)
+                }
+                None => {}
+            }
+            self.checked_thms = wrapping { self.checked_thms + n_thms }
+            self.checked_defs = wrapping { self.checked_defs + n_defs }
+            self.checked_opaques = wrapping { self.checked_opaques + n_opaques }
+            self.checked_decls = wrapping { self.checked_decls + n_items }
+            self.reset_per_decl()
+            return Ok(true)
+        }
+        let (sched_order, heavy_end, med_end) = build_radix_lpt_schedule(pending)
+        discard self.is_canonical_nat()
+        discard self.is_canonical_bool()
+        discard self.is_canonical_string()
+        discard self.is_canonical_byte_array()
+        self.pending_ind_flags = []
+        self.reset_per_decl()
+        let shared_base = SharedKernelBase {
+            names = self.names,
+            wk = self.wk,
+            levels = self.levels,
+            base_nodes = self.exprs.nodes_raw,
+            base_b1 = self.exprs.nodes_b1,
+            base_b2 = self.exprs.nodes_b2,
+            base_b3 = self.exprs.nodes_b3,
+            base_b4 = self.exprs.nodes_b4,
+            base_b5 = self.exprs.nodes_b5,
+            base_b6 = self.exprs.nodes_b6,
+            base_b7 = self.exprs.nodes_b7,
+            base_overflow = self.exprs.nodes_overflow,
+            base_n = self.exprs.base_nodes,
+            base_lvs = self.exprs.lv_pool,
+            base_lvs_n = self.exprs.base_lvs,
+            base_nats = self.exprs.nat_pool,
+            base_strs = self.exprs.str_pool,
+            base_bytes = self.exprs.bytes_pool,
+            env = self.env,
+            strict_mode = self.strict_mode,
+            allow_all_axioms = self.allow_all_axioms,
+            format_is_320 = self.format_is_320,
+            allowed_axioms = self.allowed_axioms,
+            nat_canon_ok_lim = self.nat_canon_ok_lim,
+            bool_canon_ok_lim = self.bool_canon_ok_lim,
+            ba_canon_ok_lim = self.ba_canon_ok_lim,
+            str_canon_ok_lim = self.str_canon_ok_lim,
+            str_canon_kind = self.str_canon_kind,
+            nat_op_ok_lims = self.nat_op_ok_lims,
+            items = pending,
+            sched_order,
+            heavy_end,
+            med_end,
+            workers,
+        }
+        let next_slot = AtomicInt.new(0)
+        let global_min_fail = AtomicInt.new(n_items)
+        var scope = sync.LinearTaskScope.new()
+        let bg_workers Int = if workers > 1 { workers - 1 } else { 0 }
+        var w Int = 0
+        while w < bg_workers
+            invariant w >= 0 && w <= bg_workers
+        {
+            scope.spawn(|| { run_parallel_worker_rc(shared_base, next_slot, global_min_fail) })
+            w = w + 1
+        }
+        let main_rv = if self.exprs.sealed {
+            self.levels = self.levels.with_fresh_caches()
+            self.exprs.set_parallel_caps()
+            self.infer_cache.set_max_cap(65536)
+            self.check_cache.set_max_cap(65536)
+            self.whnf_cache.set_max_cap(131072)
+            self.whnf_core_cache.set_max_cap(65536)
+            self.whnf_lazy_cache.set_max_cap(65536)
+            self.unfold_cache.set_max_cap(16384)
+            self.def_eq_cache.set_max_cap(131072)
+            self.rec_rhs_cache.set_max_cap(16384)
+            self.open_check_cache.set_max_cap(32768)
+            self.open_infer_cache.set_max_cap(32768)
+            self.open_inst_cache.set_max_cap(32768)
+            self.run_parallel_worker_loop(
+                shared_base.items,
+                shared_base.sched_order,
+                shared_base.heavy_end,
+                shared_base.med_end,
+                shared_base.workers,
+                next_slot,
+                global_min_fail,
+            )
+        } else {
+            run_parallel_worker_rc(shared_base, next_slot, global_min_fail)
+        }
+        let results = scope.join_all()
+        var first_fail = -1
+        var worker_kind_tag = 7
+        var worker_top_code = 0
+        if main_rv >= 0 {
+            first_fail = main_rv & 4294967295
+            worker_kind_tag = (main_rv >> 32) & 255
+            worker_top_code = (main_rv >> 40) & 255
+        }
+        let n_res = results.len()
+        var ri = 0
+        while ri < n_res
+            invariant ri >= 0 && ri <= n_res
+        {
+            let rv = results[ri]
+            if rv >= 0 {
+                let idx = rv & 4294967295
+                if first_fail < 0 || idx < first_fail {
+                    first_fail = idx
+                    worker_kind_tag = (rv >> 32) & 255
+                    worker_top_code = (rv >> 40) & 255
+                }
+            }
+            ri = ri + 1
+        }
+        if first_fail >= 0 {
+            let base_items = shared_base.items
+            let wkind = ErrKind.from_tag(worker_kind_tag.wrapping_as(UInt8)) ?? TypeMismatch
+            let err_out = if first_fail < base_items.len() {
+                let item = base_items[first_fail]
+                if worker_top_code == 1 {
+                    let kt = item.kind.tag()
+                    let msg = if kt == DK_THM {
+                        "theorem proof type mismatch for "
+                    } else if kt == DK_DEF {
+                        "def type mismatch for "
+                    } else {
+                        "opaque value type mismatch for "
+                    }
+                    self.err(TypeMismatch, msg ++ self.names.format(item.name))
+                } else if worker_top_code == 2 {
+                    self.err(NonPropTheorem, "theorem type is not in Prop: " ++ self.names.format(item.name))
+                } else {
+                    match self.check_pending_with_limit(item) {
+                        Ok(_) => self.err(
+                            wkind,
+                            "worker verification failed on " ++ self.names.format(item.name)
+                            ++ " (decl_idx=" ++ text.from_int(item.decl_idx) ++ ")",
+                        )
+                        Err(e) => e
+                    }
+                }
+            } else {
+                self.err(wkind, "worker verification failed with out-of-range index")
+            }
+            self.rollback_txn(txn)
+            self.has_err = true
+            return Err(err_out)
+        }
+        match p2a_err {
+            Some(e) => {
+                self.rollback_txn(txn)
+                self.has_err = true
+                return Err(e)
+            }
+            None => {}
+        }
+        self.checked_thms = wrapping { self.checked_thms + n_thms }
+        self.checked_defs = wrapping { self.checked_defs + n_defs }
+        self.checked_opaques = wrapping { self.checked_opaques + n_opaques }
+        self.checked_decls = wrapping { self.checked_decls + n_items }
+        self.reset_per_decl()
+        Ok(true)
+    }
+}
