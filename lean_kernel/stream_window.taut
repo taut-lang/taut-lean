@@ -1,0 +1,1007 @@
+// lean_kernel/stream_window.taut
+// Pass-1 Monotonic Cross-Window Liveness Pre-Scanner (`WindowLivenessScanner`) and
+// Pass-2 Windowed Streaming Loader & Verifier (`WindowedStreamLoader`).
+// Layer 1b Pure Kernel (`0 std.os`, zero unsafe blocks, `0` wildcards, `LOCKED_100`).
+//
+// Guarantees O(live_persistent + window_cap) bounded Peak RSS on multi-GB Lean exports
+// (`mathlib` 6.3 GB, `con-leche`, 200+ MB synthetic stress streams) with bit-exact
+// verdict, transitive axiom, Merkle root, and `--threads 1 == 4 == 8` parity!
+
+import std.text
+import taut_lean.formal_base.{
+    NameId, ExprId, ErrKind, KernelError, JsonCursor,
+    swar_scan_nonneg_int_packed, swar_find_nl,
+}
+
+pub const DEFAULT_STREAM_WINDOW_IES Int = 4000000
+/// Maximum intermediate compacted windows allowed to spawn background threads before switching
+/// intermediate windows to zero-CoW-amplification in-place 1T verification so deep multi-GB
+/// streams (`mathlib` 6.3 GB / `con-leche` / 500+ MB stress bundles) guarantee strict O(live+win)
+/// bounded Peak RSS even under `--threads 8`.
+const MAX_PAR_RECLAIM_WINDOWS Int = 4
+
+/// Pass-1 liveness & window-cut plan produced by `WindowLivenessScanner.finish()`.
+pub record WindowScanPlan {
+    pub monotonic_ok   Bool
+    pub total_ies      Int
+    pub total_decls    Int
+    pub window_max_ies Int
+    pub win_cut_decls  List[Int]
+    pub cross_bits     CrossWindowBitset
+}
+
+/// Aggregate telemetry produced by `WindowedStreamLoader.finish_and_verify()`.
+pub record WindowedStreamSummary {
+    pub format_version        Text
+    pub records_parsed        Int
+    pub windows_compacted     Int
+    pub total_reclaimed_nodes Int
+    pub total_reclaimed_thms  Int
+    pub peak_exprs_count      Int
+}
+
+/// Walks a JSON value inside an `inductive` record, marking any integer value under key
+/// `"type"` or `"rhs"` (`ExprId`) that falls before `win_start` in `cross_bits`.
+pure fn scan_inductive_expr_refs(
+    inout cur JsonCursor,
+    next_ie Int,
+    win_start Int,
+    inout cross_bits CrossWindowBitset,
+    depth Int,
+) Int
+    ensures result >= 0 && result <= 1
+{
+    if depth > 16 {
+        return 0
+    }
+    cur.skip_ws()
+    let b = cur.peek_i()
+    if b == 123 {
+        cur.pos = wrapping { cur.pos + 1 }
+        cur.skip_ws()
+        if cur.peek_i() == 125 {
+            cur.pos = wrapping { cur.pos + 1 }
+            return 1
+        }
+        let max_s = if cur.len > 0 { cur.len } else { 0 }
+        var steps = 0
+        while steps <= max_s
+            invariant steps >= 0 && steps <= max_s
+        {
+            let pk = cur.scan_key_span()
+            if pk < 0 || !cur.eat_byte(58) {
+                return 0
+            }
+            let ks = (pk >> 32) & LOADER_MASK_U32
+            let klen = pk & LOADER_MASK_U32
+            let ke = wrapping { ks + klen }
+            if (klen == 4 && cur.span_eq(ks, ke, "type"))
+                || (klen == 3 && cur.span_eq(ks, ke, "rhs"))
+            {
+                let cid = cur.scan_nonneg_int()
+                if cid < 0 || cid >= next_ie {
+                    return 0
+                }
+                if cid < win_start {
+                    cross_bits.set(cid)
+                }
+            } else {
+                if scan_inductive_expr_refs(cur, next_ie, win_start, cross_bits, wrapping { depth + 1 }) == 0 {
+                    return 0
+                }
+            }
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125 {
+                cur.pos = wrapping { cur.pos + 1 }
+                return 1
+            } else {
+                return 0
+            }
+            if steps == max_s { return 0 }
+            steps = steps + 1
+        }
+        return 0
+    }
+    if b == 91 {
+        cur.pos = wrapping { cur.pos + 1 }
+        cur.skip_ws()
+        if cur.peek_i() == 93 {
+            cur.pos = wrapping { cur.pos + 1 }
+            return 1
+        }
+        let max_s = if cur.len > 0 { cur.len } else { 0 }
+        var steps = 0
+        while steps <= max_s
+            invariant steps >= 0 && steps <= max_s
+        {
+            if scan_inductive_expr_refs(cur, next_ie, win_start, cross_bits, wrapping { depth + 1 }) == 0 {
+                return 0
+            }
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 93 {
+                cur.pos = wrapping { cur.pos + 1 }
+                return 1
+            } else {
+                return 0
+            }
+            if steps == max_s { return 0 }
+            steps = steps + 1
+        }
+        return 0
+    }
+    match cur.skip_value() {
+        Ok(_) => 1
+        // @allow(silent_err_swallow: Pass-1 pre-scanner returns 0 so caller sets monotonic_ok=false and fails closed to exact Pass-2 parser)
+        Err(_) => 0
+    }
+}
+
+/// Pass-1 fast SWAR chunk scanner: verifies strict `ie` monotonicity (`0, 1, 2, ...` with
+/// `child < parent`), chooses deterministic declaration-aligned window cuts, and populates
+/// the 1-bit/`ie` `CrossWindowBitset` without allocating any arena nodes or `Text` strings.
+pub record WindowLivenessScanner {
+    window_max_ies   Int
+    pub monotonic_ok Bool
+    next_ie          Int
+    decl_count       Int
+    cur_win_ie_start Int
+    win_cut_decls    List[Int]
+    cross_bits       CrossWindowBitset
+}
+
+impl WindowLivenessScanner {
+    pub pure fn new(window_max_ies Int, est_total_ies Int) WindowLivenessScanner
+        ensures result.window_max_ies >= 16 && result.monotonic_ok
+        && result.next_ie == 0 && result.decl_count == 0 && result.cur_win_ie_start == 0
+    {
+        let wmax = if window_max_ies >= 16 { window_max_ies } else { 16 }
+        WindowLivenessScanner {
+            window_max_ies = wmax,
+            monotonic_ok = true,
+            next_ie = 0,
+            decl_count = 0,
+            cur_win_ie_start = 0,
+            win_cut_decls = [],
+            cross_bits = CrossWindowBitset.with_capacity_bits(est_total_ies),
+        }
+    }
+
+    pure fn record_decl_and_maybe_cut(inout self)
+        ensures self.window_max_ies == old(self.window_max_ies)
+    {
+        self.decl_count = wrapping { self.decl_count + 1 }
+        if wrapping { self.next_ie - self.cur_win_ie_start } >= self.window_max_ies {
+            self.win_cut_decls.push(self.decl_count)
+            self.cur_win_ie_start = self.next_ie
+        }
+    }
+
+    pure fn scan_fallback_line(inout self, line_buf Bytes)
+        ensures self.window_max_ies == old(self.window_max_ies)
+    {
+        var cur = JsonCursor.from_bytes_at_line(line_buf, 1)
+        let max_s = if cur.len > 0 { cur.len } else { 1 }
+        var lsteps = 0
+        while lsteps <= max_s
+            invariant lsteps >= 0 && lsteps <= max_s && self.window_max_ies == old(self.window_max_ies)
+        {
+            cur.skip_ws()
+            if cur.eof() {
+                return
+            }
+            if lsteps > 0 {
+                self.monotonic_ok = false
+                return
+            }
+            if !cur.eat_byte(123) {
+                self.monotonic_ok = false
+                return
+            }
+            var has_ie = false
+            var raw_ie = -1
+            var is_decl = false
+            var c0 = -1
+            var c1 = -1
+            var c2 = -1
+            cur.skip_ws()
+            if cur.peek_i() != 125 {
+                var fsteps = 0
+                while fsteps <= max_s
+                    invariant fsteps >= 0 && fsteps <= max_s && self.window_max_ies == old(self.window_max_ies)
+                {
+                    let pk = cur.scan_key_span()
+                    if pk < 0 || !cur.eat_byte(58) {
+                        self.monotonic_ok = false
+                        return
+                    }
+                    let ks = (pk >> 32) & LOADER_MASK_U32
+                    let klen = pk & LOADER_MASK_U32
+                    let ke = wrapping { ks + klen }
+                    if klen == 2 && cur.span_eq(ks, ke, "ie") {
+                        raw_ie = cur.scan_nonneg_int()
+                        if raw_ie < 0 {
+                            self.monotonic_ok = false
+                            return
+                        }
+                        has_ie = true
+                    } else if klen == 2 && (cur.span_eq(ks, ke, "in") || cur.span_eq(ks, ke, "il")) {
+                        if cur.scan_nonneg_int() < 0 {
+                            self.monotonic_ok = false
+                            return
+                        }
+                    } else if klen == 3 && cur.span_eq(ks, ke, "app") {
+                        if !cur.eat_byte(123) {
+                            self.monotonic_ok = false
+                            return
+                        }
+                        var s2 = 0
+                        while s2 <= max_s
+                            invariant s2 >= 0 && s2 <= max_s && self.window_max_ies == old(self.window_max_ies)
+                        {
+                            let fk = cur.scan_key_span()
+                            if fk < 0 || !cur.eat_byte(58) {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            let fs = (fk >> 32) & LOADER_MASK_U32
+                            let fe = wrapping { fs + (fk & LOADER_MASK_U32) }
+                            if cur.span_eq(fs, fe, "fn") { c0 = cur.scan_nonneg_int() }
+                            else if cur.span_eq(fs, fe, "arg") { c1 = cur.scan_nonneg_int() }
+                            else {
+                                match cur.skip_value() { Ok(_) => {}, Err(_) => { self.monotonic_ok = false; return } }
+                            }
+                            cur.skip_ws()
+                            let sep2 = cur.peek_i()
+                            if sep2 == 44 { cur.pos = wrapping { cur.pos + 1 } }
+                            else if sep2 == 125 {
+                                cur.pos = wrapping { cur.pos + 1 }
+                                break
+                            }
+                            else {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            if s2 == max_s {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            s2 = s2 + 1
+                        }
+                    } else if (klen == 3 && cur.span_eq(ks, ke, "lam"))
+                        || (klen == 7 && cur.span_eq(ks, ke, "forallE"))
+                    {
+                        if !cur.eat_byte(123) {
+                            self.monotonic_ok = false
+                            return
+                        }
+                        var s2 = 0
+                        while s2 <= max_s
+                            invariant s2 >= 0 && s2 <= max_s && self.window_max_ies == old(self.window_max_ies)
+                        {
+                            let fk = cur.scan_key_span()
+                            if fk < 0 || !cur.eat_byte(58) {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            let fs = (fk >> 32) & LOADER_MASK_U32
+                            let fe = wrapping { fs + (fk & LOADER_MASK_U32) }
+                            if cur.span_eq(fs, fe, "type") { c0 = cur.scan_nonneg_int() }
+                            else if cur.span_eq(fs, fe, "body") { c1 = cur.scan_nonneg_int() }
+                            else {
+                                match cur.skip_value() { Ok(_) => {}, Err(_) => { self.monotonic_ok = false; return } }
+                            }
+                            cur.skip_ws()
+                            let sep2 = cur.peek_i()
+                            if sep2 == 44 { cur.pos = wrapping { cur.pos + 1 } }
+                            else if sep2 == 125 {
+                                cur.pos = wrapping { cur.pos + 1 }
+                                break
+                            }
+                            else {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            if s2 == max_s {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            s2 = s2 + 1
+                        }
+                    } else if klen == 4 && cur.span_eq(ks, ke, "letE") {
+                        if !cur.eat_byte(123) {
+                            self.monotonic_ok = false
+                            return
+                        }
+                        var s2 = 0
+                        while s2 <= max_s
+                            invariant s2 >= 0 && s2 <= max_s && self.window_max_ies == old(self.window_max_ies)
+                        {
+                            let fk = cur.scan_key_span()
+                            if fk < 0 || !cur.eat_byte(58) {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            let fs = (fk >> 32) & LOADER_MASK_U32
+                            let fe = wrapping { fs + (fk & LOADER_MASK_U32) }
+                            if cur.span_eq(fs, fe, "type") { c0 = cur.scan_nonneg_int() }
+                            else if cur.span_eq(fs, fe, "value") { c1 = cur.scan_nonneg_int() }
+                            else if cur.span_eq(fs, fe, "body") { c2 = cur.scan_nonneg_int() }
+                            else {
+                                match cur.skip_value() { Ok(_) => {}, Err(_) => { self.monotonic_ok = false; return } }
+                            }
+                            cur.skip_ws()
+                            let sep2 = cur.peek_i()
+                            if sep2 == 44 { cur.pos = wrapping { cur.pos + 1 } }
+                            else if sep2 == 125 {
+                                cur.pos = wrapping { cur.pos + 1 }
+                                break
+                            }
+                            else {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            if s2 == max_s {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            s2 = s2 + 1
+                        }
+                    } else if klen == 4 && cur.span_eq(ks, ke, "proj") {
+                        if !cur.eat_byte(123) {
+                            self.monotonic_ok = false
+                            return
+                        }
+                        var s2 = 0
+                        while s2 <= max_s
+                            invariant s2 >= 0 && s2 <= max_s && self.window_max_ies == old(self.window_max_ies)
+                        {
+                            let fk = cur.scan_key_span()
+                            if fk < 0 || !cur.eat_byte(58) {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            let fs = (fk >> 32) & LOADER_MASK_U32
+                            let fe = wrapping { fs + (fk & LOADER_MASK_U32) }
+                            if cur.span_eq(fs, fe, "struct") { c0 = cur.scan_nonneg_int() }
+                            else {
+                                match cur.skip_value() { Ok(_) => {}, Err(_) => { self.monotonic_ok = false; return } }
+                            }
+                            cur.skip_ws()
+                            let sep2 = cur.peek_i()
+                            if sep2 == 44 { cur.pos = wrapping { cur.pos + 1 } }
+                            else if sep2 == 125 {
+                                cur.pos = wrapping { cur.pos + 1 }
+                                break
+                            }
+                            else {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            if s2 == max_s {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            s2 = s2 + 1
+                        }
+                    } else if (klen == 3 && (cur.span_eq(ks, ke, "def") || cur.span_eq(ks, ke, "thm")))
+                        || (klen == 5 && cur.span_eq(ks, ke, "axiom"))
+                        || (klen == 6 && cur.span_eq(ks, ke, "opaque"))
+                        || (klen == 4 && cur.span_eq(ks, ke, "quot"))
+                    {
+                        is_decl = true
+                        if !cur.eat_byte(123) {
+                            self.monotonic_ok = false
+                            return
+                        }
+                        var s2 = 0
+                        while s2 <= max_s
+                            invariant s2 >= 0 && s2 <= max_s && self.window_max_ies == old(self.window_max_ies)
+                        {
+                            let fk = cur.scan_key_span()
+                            if fk < 0 || !cur.eat_byte(58) {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            let fs = (fk >> 32) & LOADER_MASK_U32
+                            let fe = wrapping { fs + (fk & LOADER_MASK_U32) }
+                            if cur.span_eq(fs, fe, "type") {
+                                let cid = cur.scan_nonneg_int()
+                                if cid < 0 || cid >= self.next_ie {
+                                    self.monotonic_ok = false
+                                    return
+                                }
+                                if cid < self.cur_win_ie_start { self.cross_bits.set(cid) }
+                            } else if cur.span_eq(fs, fe, "value") {
+                                let cid = cur.scan_nonneg_int()
+                                if cid < 0 || cid >= self.next_ie {
+                                    self.monotonic_ok = false
+                                    return
+                                }
+                                if cid < self.cur_win_ie_start { self.cross_bits.set(cid) }
+                            } else {
+                                match cur.skip_value() { Ok(_) => {}, Err(_) => { self.monotonic_ok = false; return } }
+                            }
+                            cur.skip_ws()
+                            let sep2 = cur.peek_i()
+                            if sep2 == 44 { cur.pos = wrapping { cur.pos + 1 } }
+                            else if sep2 == 125 {
+                                cur.pos = wrapping { cur.pos + 1 }
+                                break
+                            }
+                            else {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            if s2 == max_s {
+                                self.monotonic_ok = false
+                                return
+                            }
+                            s2 = s2 + 1
+                        }
+                    } else if klen == 9 && cur.span_eq(ks, ke, "inductive") {
+                        is_decl = true
+                        if scan_inductive_expr_refs(cur, self.next_ie, self.cur_win_ie_start, self.cross_bits, 0) == 0 {
+                            self.monotonic_ok = false
+                            return
+                        }
+                    } else {
+                        match cur.skip_value() { Ok(_) => {}, Err(_) => { self.monotonic_ok = false; return } }
+                    }
+                    cur.skip_ws()
+                    let sep = cur.peek_i()
+                    if sep == 44 { cur.pos = wrapping { cur.pos + 1 } }
+                    else if sep == 125 {
+                        cur.pos = wrapping { cur.pos + 1 }
+                        break
+                    }
+                    else {
+                        self.monotonic_ok = false
+                        return
+                    }
+                    if fsteps == max_s {
+                        self.monotonic_ok = false
+                        return
+                    }
+                    fsteps = fsteps + 1
+                }
+            } else {
+                cur.pos = wrapping { cur.pos + 1 }
+            }
+            if has_ie {
+                if raw_ie != self.next_ie {
+                    self.monotonic_ok = false
+                    return
+                }
+                if c0 >= 0 {
+                    if c0 >= raw_ie {
+                        self.monotonic_ok = false
+                        return
+                    }
+                    if c0 < self.cur_win_ie_start { self.cross_bits.set(c0) }
+                }
+                if c1 >= 0 {
+                    if c1 >= raw_ie {
+                        self.monotonic_ok = false
+                        return
+                    }
+                    if c1 < self.cur_win_ie_start { self.cross_bits.set(c1) }
+                }
+                if c2 >= 0 {
+                    if c2 >= raw_ie {
+                        self.monotonic_ok = false
+                        return
+                    }
+                    if c2 < self.cur_win_ie_start { self.cross_bits.set(c2) }
+                }
+                self.next_ie = wrapping { raw_ie + 1 }
+            }
+            if is_decl {
+                self.record_decl_and_maybe_cut()
+            }
+            if lsteps == max_s { return }
+            lsteps = lsteps + 1
+        }
+    }
+
+    /// Streams a line-aligned byte range `raw[start .. end)` through the Pass-1 SWAR scanner.
+    pub pure fn feed_bytes_range(inout self, raw Bytes, start Int, end Int)
+        ensures self.window_max_ies == old(self.window_max_ies)
+    {
+        if !self.monotonic_ok {
+            return
+        }
+        let rlen = raw.len()
+        let s = if start >= 0 { start } else { 0 }
+        let lim = if end <= rlen { end } else { rlen }
+        if s >= lim {
+            return
+        }
+        var p = s
+        var line_buf = Bytes.with_capacity(256)
+        let max_lines = lim - s
+        var lsteps = 0
+        while p < lim && lsteps < max_lines && self.monotonic_ok
+            invariant lsteps >= 0 && lsteps <= max_lines
+            && self.window_max_ies == old(self.window_max_ies)
+        {
+            let b0 = raw.get(p).as(Int)
+            if b0.match(10 | 32 | 9 | 13) {
+                p = p + 1
+                continue
+            }
+            if p + 24 <= lim {
+                let w0 = raw.read_u64_le(p).wrapping_as(Int)
+                // Fast Shape 1 (~69%): `{"app":{"arg":<int>,"fn":<int>},"ie":<int>}`
+                if w0 == SWAR_PFX_APP
+                    && raw.read_u64_le(wrapping { p + 6 }).wrapping_as(Int) == SWAR_PFX_APP_ARG
+                {
+                    let pa = swar_scan_nonneg_int_packed(raw, wrapping { p + 14 }, lim)
+                    if pa >= 0 {
+                        let p1 = pa >> 32
+                        let arg_id = pa & LOADER_MASK_U32
+                        if p1 + 14 <= lim
+                            && (raw.read_u64_le(p1).wrapping_as(Int) & SWAR_MASK_U48) == SWAR_U48_CFN
+                        {
+                            let pf = swar_scan_nonneg_int_packed(raw, wrapping { p1 + 6 }, lim)
+                            if pf >= 0 {
+                                let p2 = pf >> 32
+                                let fn_id = pf & LOADER_MASK_U32
+                                if p2 + 9 <= lim
+                                    && (raw.read_u64_le(p2).wrapping_as(Int) & SWAR_MASK_U56) == SWAR_U56_CIE
+                                {
+                                    let pi = swar_scan_nonneg_int_packed(raw, wrapping { p2 + 7 }, lim)
+                                    if pi >= 0 {
+                                        let p3 = pi >> 32
+                                        let ie_id = pi & LOADER_MASK_U32
+                                        if p3 < lim && raw.get(p3) == 125u8 {
+                                            let p4 = wrapping { p3 + 1 }
+                                            if p4 == lim || raw.get(p4) == 10u8 {
+                                                if ie_id != self.next_ie || arg_id >= ie_id || fn_id >= ie_id {
+                                                    self.monotonic_ok = false
+                                                    return
+                                                }
+                                                if arg_id < self.cur_win_ie_start { self.cross_bits.set(arg_id) }
+                                                if fn_id < self.cur_win_ie_start { self.cross_bits.set(fn_id) }
+                                                self.next_ie = wrapping { ie_id + 1 }
+                                                p = if p4 < lim { wrapping { p4 + 1 } } else { p4 }
+                                                lsteps = lsteps + 1
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (w0 & SWAR_MASK_U48) == SWAR_U48_OIE {
+                    // Fast Shape 2 (~11%): `{"ie":<int>,"lam":{"binderInfo":"...","body":<int>,"name":<int>,"type":<int>}}`
+                    let pi = swar_scan_nonneg_int_packed(raw, wrapping { p + 6 }, lim)
+                    if pi >= 0 {
+                        let p1 = pi >> 32
+                        let ie_id = pi & LOADER_MASK_U32
+                        if p1 + 48 <= lim
+                            && raw.read_u64_le(p1).wrapping_as(Int) == SWAR_PFX_LAM
+                            && raw.read_u64_le(wrapping { p1 + 8 }).wrapping_as(Int) == SWAR_PFX_BINDERI
+                            && raw.read_u32_le(wrapping { p1 + 16 }).as(Int) == SWAR_U32_NFO
+                            && raw.get(wrapping { p1 + 20 }) == 58u8
+                        {
+                            let pbi = swar_scan_bi_raw(raw, wrapping { p1 + 21 }, lim)
+                            if pbi >= 0 {
+                                let p2 = pbi >> 4
+                                if p2 + 24 <= lim && raw.read_u64_le(p2).wrapping_as(Int) == SWAR_PFX_BODY {
+                                    let pb = swar_scan_nonneg_int_packed(raw, wrapping { p2 + 8 }, lim)
+                                    if pb >= 0 {
+                                        let p3 = pb >> 32
+                                        let body_id = pb & LOADER_MASK_U32
+                                        if p3 + 16 <= lim && raw.read_u64_le(p3).wrapping_as(Int) == SWAR_PFX_NAME {
+                                            let pn = swar_scan_nonneg_int_packed(raw, wrapping { p3 + 8 }, lim)
+                                            if pn >= 0 {
+                                                let p4 = pn >> 32
+                                                if p4 + 12 <= lim
+                                                    && raw.read_u64_le(p4).wrapping_as(Int) == SWAR_PFX_TYPE {
+                                                    let pt = swar_scan_nonneg_int_packed(raw, wrapping { p4 + 8 }, lim)
+                                                    if pt >= 0 {
+                                                        let p5 = pt >> 32
+                                                        let ty_id = pt & LOADER_MASK_U32
+                                                        if p5 + 2 <= lim && raw.get(p5) == 125u8
+                                                            && raw.get(wrapping { p5 + 1 }) == 125u8 {
+                                                            let p6 = wrapping { p5 + 2 }
+                                                            if p6 == lim || raw.get(p6) == 10u8 {
+                                                                if ie_id != self.next_ie || body_id >= ie_id
+                                                                    || ty_id >= ie_id {
+                                                                    self.monotonic_ok = false
+                                                                    return
+                                                                }
+                                                                if body_id < self.cur_win_ie_start {
+                                                                    self.cross_bits.set(body_id)
+                                                                }
+                                                                if ty_id < self.cur_win_ie_start {
+                                                                    self.cross_bits.set(ty_id)
+                                                                }
+                                                                self.next_ie = wrapping { ie_id + 1 }
+                                                                p = if p6 < lim { wrapping { p6 + 1 } } else { p6 }
+                                                                lsteps = lsteps + 1
+                                                                continue
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if w0 == SWAR_PFX_FORALL {
+                    // Fast Shape 3 (~7.5%): `{"forallE":...,"ie":<int>}`
+                    if p + 56 <= lim
+                        && raw.read_u64_le(wrapping { p + 8 }).wrapping_as(Int) == SWAR_PFX_FORALL2
+                        && raw.read_u64_le(wrapping { p + 16 }).wrapping_as(Int) == SWAR_PFX_BI_TAIL
+                        && raw.get(wrapping { p + 24 }) == 58u8
+                    {
+                        let pbi = swar_scan_bi_raw(raw, wrapping { p + 25 }, lim)
+                        if pbi >= 0 {
+                            let p1 = pbi >> 4
+                            if p1 + 32 <= lim && raw.read_u64_le(p1).wrapping_as(Int) == SWAR_PFX_BODY {
+                                let pb = swar_scan_nonneg_int_packed(raw, wrapping { p1 + 8 }, lim)
+                                if pb >= 0 {
+                                    let p2 = pb >> 32
+                                    let body_id = pb & LOADER_MASK_U32
+                                    if p2 + 24 <= lim && raw.read_u64_le(p2).wrapping_as(Int) == SWAR_PFX_NAME {
+                                        let pn = swar_scan_nonneg_int_packed(raw, wrapping { p2 + 8 }, lim)
+                                        if pn >= 0 {
+                                            let p3 = pn >> 32
+                                            if p3 + 18 <= lim && raw.read_u64_le(p3).wrapping_as(Int) == SWAR_PFX_TYPE {
+                                                let pt = swar_scan_nonneg_int_packed(raw, wrapping { p3 + 8 }, lim)
+                                                if pt >= 0 {
+                                                    let p4 = pt >> 32
+                                                    let ty_id = pt & LOADER_MASK_U32
+                                                    if p4 + 9 <= lim
+                                                        && (raw.read_u64_le(p4).wrapping_as(Int) & SWAR_MASK_U56) == SWAR_U56_CIE
+                                                    {
+                                                        let pi = swar_scan_nonneg_int_packed(
+                                                            raw,
+                                                            wrapping { p4 + 7 },
+                                                            lim
+                                                        )
+                                                        if pi >= 0 {
+                                                            let p5 = pi >> 32
+                                                            let ie_id = pi & LOADER_MASK_U32
+                                                            if p5 < lim && raw.get(p5) == 125u8 {
+                                                                let p6 = wrapping { p5 + 1 }
+                                                                if p6 == lim || raw.get(p6) == 10u8 {
+                                                                    if ie_id != self.next_ie || body_id >= ie_id
+                                                                        || ty_id >= ie_id {
+                                                                        self.monotonic_ok = false
+                                                                        return
+                                                                    }
+                                                                    if body_id < self.cur_win_ie_start {
+                                                                        self.cross_bits.set(body_id)
+                                                                    }
+                                                                    if ty_id < self.cur_win_ie_start {
+                                                                        self.cross_bits.set(ty_id)
+                                                                    }
+                                                                    self.next_ie = wrapping { ie_id + 1 }
+                                                                    p = if p6 < lim { wrapping { p6 + 1 } } else { p6 }
+                                                                    lsteps = lsteps + 1
+                                                                    continue
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (w0 & SWAR_MASK_U48) == LSW_U48_OIN {
+                    // Fast Shape 4 (~8.9%): `{"in":...}` contains zero `ie` references; skip to `\n`!
+                    let nl = swar_find_nl(raw, p, lim)
+                    p = if nl < lim { wrapping { nl + 1 } } else { lim }
+                    lsteps = lsteps + 1
+                    continue
+                } else if w0 == SWAR_PFX_CONST {
+                    // Fast Shape 5 (~2%): `{"const":{"name":<int>,"us":[]},"ie":<int>}` (0 child `ie`s!)
+                    if p + 32 <= lim
+                        && raw.read_u64_le(wrapping { p + 8 }).wrapping_as(Int) == SWAR_PFX_CNAME
+                        && raw.get(wrapping { p + 16 }) == 58u8
+                    {
+                        let pn = swar_scan_nonneg_int_packed(raw, wrapping { p + 17 }, lim)
+                        if pn >= 0 {
+                            let p1 = pn >> 32
+                            if p1 + 17 <= lim
+                                && raw.read_u64_le(p1).wrapping_as(Int) == SWAR_PFX_US_EMP
+                                && (raw.read_u64_le(wrapping { p1 + 8 }).wrapping_as(Int) & SWAR_MASK_U56) == SWAR_U56_CIE
+                            {
+                                let pi = swar_scan_nonneg_int_packed(raw, wrapping { p1 + 15 }, lim)
+                                if pi >= 0 {
+                                    let p2 = pi >> 32
+                                    let ie_id = pi & LOADER_MASK_U32
+                                    if p2 < lim && raw.get(p2) == 125u8 {
+                                        let p3 = wrapping { p2 + 1 }
+                                        if p3 == lim || raw.get(p3) == 10u8 {
+                                            if ie_id != self.next_ie {
+                                                self.monotonic_ok = false
+                                                return
+                                            }
+                                            self.next_ie = wrapping { ie_id + 1 }
+                                            p = if p3 < lim { wrapping { p3 + 1 } } else { p3 }
+                                            lsteps = lsteps + 1
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let nl = swar_find_nl(raw, p, lim)
+            let lend = if nl >= 0 && nl < lim { nl + 1 } else { lim }
+            let llen = if lend > p { lend - p } else { 0 }
+            line_buf.clear()
+            if llen > 0 {
+                line_buf.append_range(raw, p, llen)
+            }
+            self.scan_fallback_line(line_buf)
+            p = lend
+            lsteps = lsteps + 1
+        }
+    }
+
+    pub pure fn finish(inout self) WindowScanPlan
+        ensures result.window_max_ies == self.window_max_ies
+        && result.total_ies == self.next_ie
+        && result.total_decls == self.decl_count
+        && self.win_cut_decls.len() == 0
+    {
+        let cb = self.cross_bits
+        let cuts = self.win_cut_decls
+        self.cross_bits = CrossWindowBitset.new()
+        self.win_cut_decls = []
+        WindowScanPlan {
+            monotonic_ok = self.monotonic_ok,
+            total_ies = self.next_ie,
+            total_decls = self.decl_count,
+            window_max_ies = self.window_max_ies,
+            win_cut_decls = cuts,
+            cross_bits = cb,
+        }
+    }
+}
+
+/// Pass-2 windowed streaming loader + parallel verifier + bounded-RSS proof-body reclaimer.
+/// Reuses `BundleStreamLoader`'s SWAR64 parser and `ExportMaps` windowed sparse lookup so
+/// 100% of Lean Export 3.1.0/3.2.0 syntax works identically with zero dense `ie_map` allocation.
+pub record WindowedStreamLoader {
+    loader                BundleStreamLoader
+    total_decls_seen      Int
+    cut_idx               Int
+    planned_cuts          Int
+    windows_compacted     Int
+    total_reclaimed_nodes Int
+    total_reclaimed_thms  Int
+    peak_exprs_count      Int
+    num_threads           Int
+    audit_unsafe_vals     Bool
+    reclaim_final_window  Bool
+}
+
+impl WindowedStreamLoader {
+    pub pure fn new(
+        plan WindowScanPlan,
+        num_threads Int,
+        audit_unsafe_vals Bool,
+        reclaim_final_window Bool,
+    ) WindowedStreamLoader
+        ensures result.num_threads >= 1 && result.total_decls_seen == 0 && result.cut_idx == 0
+        && result.windows_compacted == 0 && result.total_reclaimed_nodes == 0
+        && result.total_reclaimed_thms == 0
+    {
+        var ldr = BundleStreamLoader.new()
+        ldr.maps.enable_window_mode(plan.cross_bits.marked_count())
+        WindowedStreamLoader {
+            loader = ldr,
+            total_decls_seen = 0,
+            cut_idx = 0,
+            planned_cuts = plan.win_cut_decls.len(),
+            windows_compacted = 0,
+            total_reclaimed_nodes = 0,
+            total_reclaimed_thms = 0,
+            peak_exprs_count = 0,
+            num_threads = if num_threads >= 1 { num_threads } else { 1 },
+            audit_unsafe_vals,
+            reclaim_final_window,
+        }
+    }
+
+    fn flush_window_and_reclaim(
+        inout self,
+        inout ks KernelState,
+        cross_bits CrossWindowBitset,
+        do_reclaim Bool,
+    ) Result[Bool, KernelError]
+        ensures self.num_threads == old(self.num_threads)
+        && self.planned_cuts == old(self.planned_cuts)
+    {
+        if self.loader.fmt_ver.len() > 0 && !self.loader.fmt_ver.starts_with("3.") {
+            return Err(parse_err("unsupported Lean export format version: " ++ self.loader.fmt_ver))
+        }
+        let win_decl_start = ks.env.decls.len()
+        let win_rec_start = ks.env.rec_infos.len()
+        let win_base_n = self.loader.maps.win_base_n
+        let win_ie_start = self.loader.maps.win_ie_start
+        let win_len = wrapping { self.loader.maps.win_next_ie - win_ie_start }
+        if ks.exprs.num_nodes > self.peak_exprs_count {
+            self.peak_exprs_count = ks.exprs.num_nodes
+        }
+        ks.format_is_320 = self.loader.fmt_ver.starts_with("3.2.")
+        ks.pending_ind_flags = self.loader.raw_ind_flags
+        ks.exprs.seal_base()
+        ks.levels.seal_base()
+        let decls = self.loader.raw_decls
+        let inds = self.loader.raw_inds
+        self.loader.raw_decls = []
+        self.loader.raw_inds = []
+        self.loader.raw_ind_flags = []
+        let eff_threads = if do_reclaim && self.planned_cuts > MAX_PAR_RECLAIM_WINDOWS {
+            1
+        } else {
+            self.num_threads
+        }
+        discard ks.verify_parsed_decls_parallel_windowed(decls, inds, eff_threads, !do_reclaim)?
+        if do_reclaim && win_len > 0 {
+            let st = ks.seal_and_reclaim_window(
+                win_base_n,
+                win_ie_start,
+                win_len,
+                win_decl_start,
+                win_rec_start,
+                cross_bits,
+                self.loader.maps.sparse_ie,
+                self.audit_unsafe_vals,
+            )?
+            ks.levels.rollback_to_base()
+            self.windows_compacted = wrapping { self.windows_compacted + 1 }
+            self.total_reclaimed_nodes = wrapping { self.total_reclaimed_nodes + st.reclaimed_dead }
+            self.total_reclaimed_thms = wrapping { self.total_reclaimed_thms + st.thms_reclaimed }
+            self.loader.maps.win_ie_start = self.loader.maps.win_next_ie
+            self.loader.maps.win_base_n = ks.exprs.num_nodes
+        }
+        Ok(true)
+    }
+
+    /// Streams UTF-8-validated `raw[start .. end)`, automatically flushing, verifying, sealing,
+    /// and reclaiming at every Pass-1 `win_cut_decls` declaration boundary!
+    pub fn feed_validated_bytes_range(
+        inout self,
+        inout ks KernelState,
+        raw Bytes,
+        start Int,
+        end Int,
+        plan WindowScanPlan,
+    ) Result[Bool, KernelError]
+        ensures self.num_threads == old(self.num_threads)
+        && self.planned_cuts == old(self.planned_cuts)
+    {
+        let rlen = raw.len()
+        let s = if start >= 0 { start } else { 0 }
+        let lim = if end <= rlen { end } else { rlen }
+        if s >= lim {
+            return Ok(true)
+        }
+        // If no more window cuts fall inside or ahead of remaining declarations, fast-stream whole range!
+        if self.cut_idx >= plan.win_cut_decls.len() {
+            let prev_d = self.loader.raw_decls.len()
+            discard self.loader.feed_validated_bytes_range(ks, raw, s, lim)?
+            let added = wrapping { self.loader.raw_decls.len() - prev_d }
+            self.total_decls_seen = wrapping { self.total_decls_seen + added }
+            return Ok(true)
+        }
+        // Stream line-by-line slices up to each declaration line when a window cut is pending,
+        // batching all consecutive expr/name/level lines into zero-copy SWAR range calls!
+        var p = s
+        var batch_start = s
+        let max_lines = lim - s
+        var lsteps = 0
+        while p < lim && lsteps < max_lines
+            invariant lsteps >= 0 && lsteps <= max_lines
+            && self.num_threads == old(self.num_threads)
+            && self.planned_cuts == old(self.planned_cuts)
+        {
+            let nl = swar_find_nl(raw, p, lim)
+            let lend = if nl >= 0 && nl < lim { nl + 1 } else { lim }
+            // Check whether this line could be a declaration (starts with `{"t`, `{"d`, `{"a`, `{"o`, `{"q`, `{"i` where 3rd char is `n`+`d` = `inductive`, or non-compact whitespace).
+            let may_be_decl = if p + 3 < lend {
+                let b0 = raw.get(p).as(Int)
+                let b1 = raw.get(wrapping { p + 1 }).as(Int)
+                let b2 = raw.get(wrapping { p + 2 }).as(Int)
+                let b3 = raw.get(wrapping { p + 3 }).as(Int)
+                if b0 == 123 && b1 == 34 {
+                    if b2 == 97 && b3 == 112 { false } // "app"
+                    else if b2 == 105 && (b3 == 101 || b3 == 108) { false } // "ie", "il"
+                    else if b2 == 102 && b3 == 111 { false } // "forallE"
+                    else if b2 == 99 && b3 == 111 { false } // "const"
+                    else if b2 == 105 && b3 == 110 && p + 4 < lend && raw.get(wrapping { p + 4 }) == 34u8 { // "in"
+                        false
+                    }
+                    else { true }
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+            if may_be_decl && self.cut_idx < plan.win_cut_decls.len() {
+                if p > batch_start {
+                    let prev_d = self.loader.raw_decls.len()
+                    discard self.loader.feed_validated_bytes_range(ks, raw, batch_start, p)?
+                    self.total_decls_seen = wrapping { self.total_decls_seen + (self.loader.raw_decls.len() - prev_d) }
+                }
+                let prev_d2 = self.loader.raw_decls.len()
+                discard self.loader.feed_validated_bytes_range(ks, raw, p, lend)?
+                let added2 = wrapping { self.loader.raw_decls.len() - prev_d2 }
+                if added2 > 0 {
+                    self.total_decls_seen = wrapping { self.total_decls_seen + added2 }
+                    if self.cut_idx >= 0 && self.cut_idx < plan.win_cut_decls.len()
+                        && self.total_decls_seen >= plan.win_cut_decls[self.cut_idx]
+                    {
+                        discard self.flush_window_and_reclaim(ks, plan.cross_bits, true)?
+                        self.cut_idx = wrapping { self.cut_idx + 1 }
+                    }
+                }
+                batch_start = lend
+            }
+            p = lend
+            lsteps = lsteps + 1
+        }
+        if lim > batch_start {
+            let prev_d = self.loader.raw_decls.len()
+            discard self.loader.feed_validated_bytes_range(ks, raw, batch_start, lim)?
+            self.total_decls_seen = wrapping { self.total_decls_seen + (self.loader.raw_decls.len() - prev_d) }
+        }
+        Ok(true)
+    }
+
+    /// Verifies the trailing final window, optionally reclaims its `DeclThm` proof bodies,
+    /// releases temporary parser maps, and seals the final kernel environment.
+    pub fn finish_and_verify(
+        inout self,
+        inout ks KernelState,
+        plan WindowScanPlan,
+    ) Result[WindowedStreamSummary, KernelError]
+        ensures self.num_threads == old(self.num_threads)
+        && self.planned_cuts == old(self.planned_cuts)
+    {
+        if self.loader.records == 0 {
+            self.loader.maps.clear()
+            return Err(parse_err("empty NDJSON bundle"))
+        }
+        discard self.flush_window_and_reclaim(ks, plan.cross_bits, self.reclaim_final_window)?
+        if ks.exprs.num_nodes > self.peak_exprs_count {
+            self.peak_exprs_count = ks.exprs.num_nodes
+        }
+        ks.exprs.seal_base()
+        ks.levels.seal_base()
+        self.loader.maps.clear()
+        let ver = if self.loader.fmt_ver.len() > 0 { self.loader.fmt_ver } else { "3.1.0" }
+        Ok(WindowedStreamSummary {
+                format_version = ver,
+                records_parsed = self.loader.records,
+                windows_compacted = self.windows_compacted,
+                total_reclaimed_nodes = self.total_reclaimed_nodes,
+                total_reclaimed_thms = self.total_reclaimed_thms,
+                peak_exprs_count = self.peak_exprs_count,
+        })
+    }
+}

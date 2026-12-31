@@ -1,0 +1,543 @@
+// tests/tier3c_worksteal_arena_test.taut
+// FTDD Step-3 Executable Regressions, Differential Parity & Adversarial Negative Controls
+// for Tier-3C Multi-Core Work-Stealing Scheduler & Reusable Per-Worker Scratch Arena
+// (pinned to `proofs/lean4/TautLeanTier3cSchedulerArenaSoundness.lean`, `0 sorry`):
+//   1. `FastIntCache` & `FastPairCache` epoch wraparound (`gen = 2147483647 -> clear() -> 1`)
+//      fail-closed full clear (zero entry resurrection across double wraparound) + `empty_shell()`.
+//   2. Context-keyed `DefEq`/`WHNF` cache isolation across `lctx` / `env` / `vis_limit` boundaries
+//      (negative control: stale cache NEVER forges `a = b` across distinct local contexts) +
+//      bounded steady-state `reset_per_decl()` cache shrinking.
+//   3. `WorkerScratchArena` reuse across deep-DAG `is_struct_eq_iter` (both equal & differing-leaf
+//      negative control), chained lazy-env beta/zeta/proj reductions, and bounded shrink on spike.
+//   4. 12-tier `radix_lpt_bucket` exact boundaries / anti-monotonicity & `guided_chunk_size` bounds
+//      and tail taper across `workers = 1, 2, 4, 8, 16, 64`.
+//   5. Multi-thread determinism (`--threads 1 == 2 == 4 == 8`): bit-identical valid verification +
+//      `Comparator` SHA-256 receipts AND adversarial skewed dual-failure bundle where a heavy late
+//      failure is scheduled before a light early failure (`min_fail_index` reports `BadEarly` for all `T`).
+//   6. Flat SoA `whnf_machine_k` deep continuation stack + re-entrant `is_def_eq`/`whnf` parity.
+
+import std.testing
+import std.text
+import taut_lean.formal_base.{NameId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, RawDecl, IndInfo, CtorInfo, DeclEntry,
+    FastIntCache, FastPairCache,
+    radix_lpt_bucket, guided_chunk_size,
+}
+import taut_lean.lean_pkg.{Comparator, ComparatorOptions}
+
+pure fn t3c_arrow(inout ks KernelState, a ExprId, b ExprId) ExprId {
+    let anon = ks.names.anon()
+    ks.exprs.mk_forall(anon, a, b, Default)
+}
+
+pure fn t3c_app2(inout ks KernelState, f ExprId, a ExprId, b ExprId) ExprId {
+    let fa = ks.exprs.mk_app(f, a)
+    ks.exprs.mk_app(fa, b)
+}
+
+pure fn t3c_add_axiom(inout ks KernelState, nm Text, ty ExprId) (NameId, ExprId) {
+    ks.allow_all_axioms = true
+    let nid = ks.names.intern_dotted(nm)
+    let raw = RawDecl {
+        kind = DeclAxiom,
+        name = nid,
+        level_params = [],
+        ty,
+        val = ExprId.from(0),
+        hint_kind = HintOpaque,
+        hint_height = 0,
+        safety = SafetySafe,
+        quot_kind = QuotType,
+        is_unsafe = false,
+        ind_idx = -1,
+    }
+    discard ks.check_axiom(raw)
+    (nid, ks.exprs.mk_const0(nid))
+}
+
+@test
+fn test_epoch_cache_wraparound_fail_closed_no_resurrection() {
+    // 1. `FastIntCache` wraparound: entries written at `gen = 1` AND `gen = 2147483647`
+    //    MUST ALL miss (`-1`) after `clear()` wraps `gen` back to `1`.
+    var ic = FastIntCache.with_cap(64, 1024)
+    ic.set(42, 99)
+    ic.set(7, 11)
+    testing.assert_eq_int(ic.get(42), 99, "FastIntCache initial hit at gen=1")
+    testing.assert_eq_int(ic.get(7), 11, "FastIntCache second hit at gen=1")
+
+    // Advance epoch normally: old entries become invisible immediately
+    ic.clear()
+    testing.assert_eq_int(ic.gen, 2, "FastIntCache normal clear bumps gen to 2")
+    testing.assert_eq_int(ic.get(42), -1, "FastIntCache cleared gen=1 entry misses at gen=2")
+    testing.assert_eq_int(ic.get(7), -1, "FastIntCache cleared gen=1 second entry misses at gen=2")
+
+    // Force epoch to exact MAX_U31 boundary (`2147483647`), write fresh entries, then wrap via `clear()`.
+    // Note: key `42` still had stale `gen = 1` bytes in its bucket if not overwritten; wraparound
+    // MUST wipe the backing table so NEITHER stale `gen=1` NOR `gen=2147483647` resurrects!
+    ic.gen = 2147483647
+    ic.set(100, 555)
+    testing.assert_eq_int(ic.get(100), 555, "FastIntCache hit at gen=MAX_U31")
+    ic.clear()
+    testing.assert_eq_int(ic.gen, 1, "FastIntCache wraparound resets gen to 1")
+    testing.assert_eq_int(ic.count, 0, "FastIntCache wraparound resets count to 0")
+    testing.assert_eq_int(ic.get(42), -1, "FastIntCache wraparound MUST NOT resurrect stale gen=1 key 42")
+    testing.assert_eq_int(ic.get(7), -1, "FastIntCache wraparound MUST NOT resurrect stale gen=1 key 7")
+    testing.assert_eq_int(ic.get(100), -1, "FastIntCache wraparound MUST clear gen=MAX_U31 key 100")
+
+    // Double-wraparound cycle: fresh write at gen=1 works, then second wraparound wipes again
+    ic.set(42, 123)
+    testing.assert_eq_int(ic.get(42), 123, "FastIntCache fresh write after wraparound succeeds")
+    ic.gen = 2147483647
+    ic.clear()
+    testing.assert_eq_int(ic.gen, 1, "FastIntCache second wraparound resets gen to 1")
+    testing.assert_eq_int(ic.get(42), -1, "FastIntCache second wraparound wipes fresh gen=1 entry")
+
+    // 2. `FastPairCache` wraparound: identical zero-resurrection invariant for `(a, b) -> val`
+    var pc = FastPairCache.with_cap(64, 1024)
+    pc.set(10, 20, 1)
+    pc.set(30, 40, 1)
+    testing.assert_eq_int(pc.get(10, 20), 1, "FastPairCache initial hit at gen=1")
+    pc.clear()
+    testing.assert_eq_int(pc.gen, 2, "FastPairCache clear bumps gen to 2")
+    testing.assert_eq_int(pc.get(10, 20), -1, "FastPairCache gen=1 entry misses at gen=2")
+
+    pc.gen = 2147483647
+    pc.set(50, 60, 1)
+    testing.assert_eq_int(pc.get(50, 60), 1, "FastPairCache hit at gen=MAX_U31")
+    pc.clear()
+    testing.assert_eq_int(pc.gen, 1, "FastPairCache wraparound resets gen to 1")
+    testing.assert_eq_int(pc.count, 0, "FastPairCache wraparound resets count to 0")
+    testing.assert_eq_int(pc.get(10, 20), -1, "FastPairCache wraparound MUST NOT resurrect stale gen=1 pair (10,20)")
+    testing.assert_eq_int(pc.get(30, 40), -1, "FastPairCache wraparound MUST NOT resurrect stale gen=1 pair (30,40)")
+    testing.assert_eq_int(pc.get(50, 60), -1, "FastPairCache wraparound MUST clear gen=MAX_U31 pair (50,60)")
+
+    // 3. `FastPairCache.empty_shell()` zero-alloc placeholder fails closed safely
+    var shell = FastPairCache.empty_shell()
+    testing.assert_eq_int(shell.capacity(), 0, "empty_shell has capacity 0")
+    shell.set(1, 2, 1)
+    testing.assert_eq_int(shell.get(1, 2), -1, "empty_shell always misses fail-closed")
+    shell.clear()
+    testing.assert_eq_int(shell.get(1, 2), -1, "empty_shell stays miss after clear")
+}
+
+@test
+fn test_context_keyed_defeq_cache_isolation_blocks_0_eq_1() {
+    var ks = KernelState.new()
+    ks.exprs.enable_hashcons()
+    let u0 = ks.levels.zero()
+    let u1 = ks.levels.mk_succ(u0)
+    let type0 = ks.exprs.mk_sort(u1, ks.levels)
+    let (_, t_e) = t3c_add_axiom(ks, "IsoT", type0)
+    let (_, zero_e) = t3c_add_axiom(ks, "IsoZero", t_e)
+    let (_, one_e) = t3c_add_axiom(ks, "IsoOne", t_e)
+
+    // Context 1: `let x : IsoT := IsoZero` -> `x == IsoZero` populates `def_eq_cache` & `whnf_cache`
+    let fv1 = ks.lctx.push_let(t_e, zero_e)
+    let fv1_e = ks.exprs.mk_fvar(fv1)
+    match ks.is_def_eq(fv1_e, zero_e) {
+        Ok(eq) => testing.assert_true(eq, "under lctx1, let x := 0 satisfies x == 0")
+        Err(e) => testing.assert_true(false, "lctx1 def_eq failed: " ++ e.format())
+    }
+    match ks.is_def_eq(fv1_e, one_e) {
+        Ok(eq) => testing.assert_true(!eq, "under lctx1, let x := 0 rejects x == 1")
+        Err(e) => testing.assert_true(false, "lctx1 neg def_eq failed: " ++ e.format())
+    }
+
+    // Reset `lctx` (mutates `lctx.epoch` and reuses FVar slot `0`!) and push Context 2:
+    // `let x : IsoT := IsoOne`. Even though `fv2 == fv1` (same FVarId slot!),
+    // `sync_cache_epoch` MUST invalidate `def_eq_cache`/`whnf_cache` so `x == IsoZero`
+    // is NEVER forged from Context 1's cached hit!
+    ks.lctx.reset()
+    let fv2 = ks.lctx.push_let(t_e, one_e)
+    testing.assert_eq_int(fv2.raw(), fv1.raw(), "lctx.reset reuses exact FVarId slot (strongest alias test!)")
+    let fv2_e = ks.exprs.mk_fvar(fv2)
+    match ks.is_def_eq(fv2_e, zero_e) {
+        Ok(eq) => testing.assert_true(!eq, "lctx2 MUST NOT forge x == 0 from stale lctx1 cache hit")
+        Err(e) => testing.assert_true(false, "lctx2 neg def_eq failed: " ++ e.format())
+    }
+    match ks.is_def_eq(fv2_e, one_e) {
+        Ok(eq) => testing.assert_true(eq, "lctx2 let x := 1 satisfies x == 1")
+        Err(e) => testing.assert_true(false, "lctx2 pos def_eq failed: " ++ e.format())
+    }
+    ks.lctx.reset()
+
+    // Bounded steady-state cache shrink on `reset_per_decl()`: grow caches past Tier-3C retain caps,
+    // call `reset_per_decl()`, and verify they shrink back below steady-state RSS ceilings.
+    ks.def_eq_cache = FastPairCache.with_cap(262144, 1048576)
+    ks.whnf_cache = FastIntCache.with_cap(262144, 1048576)
+    ks.infer_cache = FastIntCache.with_cap(262144, 1048576)
+    ks.open_infer_cache = FastPairCache.with_cap(131072, 262144)
+    ks.unfold_cache = FastIntCache.with_cap(65536, 131072)
+    ks.reset_per_decl()
+    testing.assert_true(ks.def_eq_cache.capacity() <= 131072, "def_eq_cache shrunk to <= 131072")
+    testing.assert_true(ks.whnf_cache.capacity() <= 131072, "whnf_cache shrunk to <= 131072")
+    testing.assert_true(ks.infer_cache.capacity() <= 131072, "infer_cache shrunk to <= 131072")
+    testing.assert_true(ks.open_infer_cache.capacity() <= 65536, "open_infer_cache shrunk to <= 65536")
+    testing.assert_true(ks.unfold_cache.capacity() <= 32768, "unfold_cache shrunk to <= 32768")
+}
+
+@test
+fn test_worker_scratch_arena_reuse_deep_dag_and_bounded_shrink() {
+    var ks = KernelState.new()
+    // Disable hash-consing while building two structurally equal DAGs with DISTINCT `ExprId`s
+    // so `is_struct_eq` cannot short-circuit on `a == b` and MUST traverse depth > 8 into
+    // `is_struct_eq_iter` + `scratch.struct_eq_seen` (`visited >= 8`).
+    let u0 = ks.levels.zero()
+    let u1 = ks.levels.mk_succ(u0)
+    let type0 = ks.exprs.mk_sort(u1, ks.levels)
+    let (_, t_e) = t3c_add_axiom(ks, "DagT", type0)
+    let (_, a_e) = t3c_add_axiom(ks, "DagA", t_e)
+    let (_, b_e) = t3c_add_axiom(ks, "DagB", t_e)
+    let t_to_t = t3c_arrow(ks, t_e, t_e)
+    let bin_ty = t3c_arrow(ks, t_e, t_to_t)
+    let (_, f_e) = t3c_add_axiom(ks, "DagF", bin_ty)
+
+    var dag1 = a_e
+    var dag2 = a_e
+    var dag_diff = b_e
+    var d = 0
+    while d < 14 {
+        dag1 = t3c_app2(ks, f_e, dag1, dag1)
+        dag2 = t3c_app2(ks, f_e, dag2, dag2)
+        dag_diff = t3c_app2(ks, f_e, dag_diff, dag_diff)
+        d = wrapping { d + 1 }
+    }
+    testing.assert_true(dag1.raw() != dag2.raw(), "distinct ExprIds force deep is_struct_eq_iter")
+
+    // First call warms `scratch.se_wl_a/b` and `scratch.struct_eq_seen`
+    testing.assert_true(ks.is_struct_eq(dag1, dag2), "deep equal DAGs pass is_struct_eq_iter (1st)")
+    let cap1 = ks.scratch.struct_eq_seen.capacity()
+    testing.assert_true(cap1 >= 64, "struct_eq_seen warmed and returned to WorkerScratchArena")
+    testing.assert_true(ks.scratch.se_wl_a.len() > 0, "se_wl_a retained in WorkerScratchArena")
+    testing.assert_true(ks.scratch.se_wl_b.len() > 0, "se_wl_b retained in WorkerScratchArena")
+
+    // Second call reuses warm scratch arena; negative control MUST NOT be fooled by cached pairs!
+    testing.assert_true(ks.is_struct_eq(dag1, dag2), "deep equal DAGs pass is_struct_eq_iter (2nd reuse)")
+    testing.assert_true(!ks.is_struct_eq(dag1, dag_diff), "differing-leaf deep DAG rejected (negative control)")
+    testing.assert_true(!ks.is_struct_eq(dag2, dag_diff), "differing-leaf deep DAG rejected (2nd negative control)")
+
+    // Exercise chained beta/zeta/proj reductions to warm `wf_words` & `beta_*` scratch buffers
+    let x_nm = ks.names.intern_dotted("x")
+    let y_nm = ks.names.intern_dotted("y")
+    let bv0 = ks.exprs.mk_bvar(0)
+    let bv1 = ks.exprs.mk_bvar(1)
+    let body_f = t3c_app2(ks, f_e, bv1, bv0)
+    let inner_let = ks.exprs.mk_let(y_nm, t_e, bv0, body_f, false)
+    let lam_let = ks.exprs.mk_lam(x_nm, t_e, inner_let, Default)
+    let redex = ks.exprs.mk_app(lam_let, a_e)
+    let exp = t3c_app2(ks, f_e, a_e, a_e)
+    match ks.whnf(redex) {
+        Ok(w) => testing.assert_true(ks.is_struct_eq(w, exp), "chained lam+let whnf reduces cleanly with reusable scratch")
+        Err(e) => testing.assert_true(false, "chained lam+let whnf errored: " ++ e.format())
+    }
+    testing.assert_true(ks.scratch.wf_words.len() >= 8, "wf_words warmed and returned to WorkerScratchArena")
+    testing.assert_true(ks.scratch.beta_env_hdr.len() > 0, "beta_env_hdr warmed and returned to WorkerScratchArena")
+
+    // Oversized spike bounding: simulate a mega-declaration spiking scratch buffers past 4096 words,
+    // verify `reset_per_decl()` releases them so worker RSS stays bounded.
+    var big_w List[Int] = List.filled(5000, 0)
+    ks.scratch.wf_words = big_w
+    ks.scratch.beta_env_hdr = List.filled(5000, 0)
+    ks.scratch.beta_bind_data = List.filled(5000, 0)
+    ks.scratch.beta_sp = List.filled(5000, 0)
+    ks.scratch.struct_eq_seen = FastPairCache.with_cap(16384, 131072)
+    ks.scratch.reset_per_decl()
+    testing.assert_eq_int(ks.scratch.wf_words.len(), 0, "oversized wf_words released on reset_per_decl")
+    testing.assert_eq_int(ks.scratch.beta_env_hdr.len(), 0, "oversized beta_env_hdr released on reset_per_decl")
+    testing.assert_eq_int(ks.scratch.beta_bind_data.len(), 0, "oversized beta_bind_data released on reset_per_decl")
+    testing.assert_eq_int(ks.scratch.beta_sp.len(), 0, "oversized beta_sp released on reset_per_decl")
+    testing.assert_true(ks.scratch.struct_eq_seen.capacity() <= 4096, "oversized struct_eq_seen shrunk to <= 4096")
+}
+
+@test
+fn test_radix_lpt_12_tier_and_guided_chunk_invariants() {
+    // 1. Exact 12-tier boundaries + mega-theorem separation (66890 -> tier 0 vs 512 -> tier 6)
+    testing.assert_eq_int(radix_lpt_bucket(66890), 0, "66890 mega-theorem in tier 0")
+    testing.assert_eq_int(radix_lpt_bucket(32768), 0, "32768 exact boundary -> tier 0")
+    testing.assert_eq_int(radix_lpt_bucket(32767), 1, "32767 -> tier 1")
+    testing.assert_eq_int(radix_lpt_bucket(16384), 1, "16384 -> tier 1")
+    testing.assert_eq_int(radix_lpt_bucket(8192), 2, "8192 -> tier 2")
+    testing.assert_eq_int(radix_lpt_bucket(4096), 3, "4096 -> tier 3")
+    testing.assert_eq_int(radix_lpt_bucket(2048), 4, "2048 -> tier 4")
+    testing.assert_eq_int(radix_lpt_bucket(1024), 5, "1024 -> tier 5")
+    testing.assert_eq_int(radix_lpt_bucket(512), 6, "512 -> tier 6")
+    testing.assert_eq_int(radix_lpt_bucket(256), 7, "256 -> tier 7")
+    testing.assert_eq_int(radix_lpt_bucket(128), 8, "128 -> tier 8")
+    testing.assert_eq_int(radix_lpt_bucket(64), 9, "64 -> tier 9")
+    testing.assert_eq_int(radix_lpt_bucket(32), 10, "32 -> tier 10")
+    testing.assert_eq_int(radix_lpt_bucket(31), 11, "31 -> tier 11")
+    testing.assert_eq_int(radix_lpt_bucket(0), 11, "0 -> tier 11")
+
+    // Anti-monotonicity sweep across key points
+    let pts = [0, 1, 31, 32, 63, 64, 127, 128, 255, 256, 511, 512, 1023, 1024, 2048, 4096, 8192, 16384, 32768, 66890]
+    var i = 1
+    while i < pts.len() {
+        let prev_b = radix_lpt_bucket(pts[i - 1])
+        let cur_b = radix_lpt_bucket(pts[i])
+        testing.assert_true(cur_b <= prev_b, "radix_lpt_bucket is anti-monotone")
+        i = wrapping { i + 1 }
+    }
+
+    // 2. Guided work-stealing chunk sizing invariants across worker counts
+    let ws = [1, 2, 4, 8, 16, 64]
+    let total = 1000
+    let heavy_end = 100
+    let med_end = 300
+    for _, w in ws {
+        // Heavy slots always claim 1 (zero head-of-line blocking)
+        testing.assert_eq_int(guided_chunk_size(0, total, heavy_end, med_end, w), 1, "heavy slot 0 -> chunk 1")
+        testing.assert_eq_int(guided_chunk_size(99, total, heavy_end, med_end, w), 1, "heavy slot 99 -> chunk 1")
+        // Medium slots claim 2 when rem >= 8*w else 1
+        let m_mid = guided_chunk_size(150, total, heavy_end, med_end, w)
+        testing.assert_true(m_mid == 1 || m_mid == 2, "medium slot chunk in {1,2}")
+        // Light slots clamp to 1..=16 and taper to 1 near tail
+        let l_start = guided_chunk_size(300, total, heavy_end, med_end, w)
+        testing.assert_true(l_start >= 1 && l_start <= 16, "light slot chunk in 1..=16")
+        let l_tail = guided_chunk_size(999, total, heavy_end, med_end, w)
+        testing.assert_eq_int(l_tail, 1, "light tail tapers to 1")
+        let l_oob = guided_chunk_size(1000, total, heavy_end, med_end, w)
+        testing.assert_eq_int(l_oob, 1, "slot >= total safe floor 1")
+    }
+    // Concrete mid-run & tail check at workers=8: rem=700 -> 700/32=21 -> clamped to 16; rem=20 -> 20/32=0 -> 1
+    testing.assert_eq_int(guided_chunk_size(300, 1000, 100, 300, 8), 16, "8T light mid-run clamps to 16")
+    testing.assert_eq_int(guided_chunk_size(980, 1000, 100, 300, 8), 1, "8T light tail rem=20 tapers to 1")
+}
+
+pure fn build_multidecl_ndjson(n_decls Int, inject_dual_fail Bool) Text {
+    var out = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n"
+        ++ "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n"
+        ++ "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n"
+        ++ "{\"ie\":0,\"sort\":0}\n"
+        ++ "{\"ie\":1,\"bvar\":0}\n"
+        ++ "{\"ie\":2,\"bvar\":1}\n"
+        ++ "{\"ie\":3,\"forallE\":{\"name\":2,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":4,\"forallE\":{\"name\":1,\"type\":0,\"body\":3,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":5,\"lam\":{\"name\":2,\"type\":1,\"body\":1,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":6,\"lam\":{\"name\":1,\"type\":0,\"body\":5,\"binderInfo\":\"default\"}}\n"
+        ++ "{\"ie\":7,\"forallE\":{\"name\":1,\"type\":0,\"body\":1,\"binderInfo\":\"default\"}}\n"
+    var next_in = 10
+    var next_ie = 20
+    var i = 0
+    while i < n_decls {
+        let nm_id = next_in
+        next_in = wrapping { next_in + 1 }
+        let nm_str = if inject_dual_fail && i == 2 {
+            "BadEarly"
+        } else if inject_dual_fail && i == n_decls - 2 {
+            "BadLateHeavy"
+        } else {
+            "Thm_" ++ text.from_int(i)
+        }
+        out = out ++ "{\"in\":" ++ text.from_int(nm_id) ++ ",\"str\":{\"pre\":0,\"str\":\"" ++ nm_str ++ "\"}}\n"
+        // Build a beta-redex proof of varying size so radix-LPT reorders heavy late decls before early ones
+        let chain_len = if i == n_decls - 2 { 80 } else if (i % 5) == 0 { 16 } else { 1 }
+        var cur_val = 6
+        var c = 0
+        while c < chain_len {
+            let id_lam = next_ie
+            let id_app = wrapping { next_ie + 1 }
+            next_ie = wrapping { next_ie + 2 }
+            // `(fun _ : (forall P : Prop, P -> P) => cur_val) id_proof` -> reduces back to `cur_val`
+            out = out ++ "{\"ie\":" ++ text.from_int(id_lam) ++ ",\"lam\":{\"name\":2,\"type\":4,\"body\":" ++ text.from_int(cur_val) ++ ",\"binderInfo\":\"default\"}}\n"
+            out = out ++ "{\"ie\":" ++ text.from_int(id_app) ++ ",\"app\":{\"fn\":" ++ text.from_int(id_lam) ++ ",\"arg\":6}}\n"
+            cur_val = id_app
+            c = wrapping { c + 1 }
+        }
+        // In dual-fail mode, give BOTH `BadEarly` (tiny, idx=2) and `BadLateHeavy` (huge, idx=n-2,
+        // scheduled FIRST by radix-LPT!) wrong target type `ie:7` (`forall P : Prop, P`) so BOTH fail
+        // with `TypeMismatch`; deterministic min-index fold MUST always report `BadEarly` across 1T/2T/4T/8T!
+        let target_ty = if inject_dual_fail && (i == 2 || i == n_decls - 2) { 7 } else { 4 }
+        out = out ++ "{\"thm\":{\"name\":" ++ text.from_int(nm_id) ++ ",\"levelParams\":[],\"type\":" ++ text.from_int(target_ty) ++ ",\"value\":" ++ text.from_int(cur_val) ++ "}}\n"
+        i = wrapping { i + 1 }
+    }
+    out
+}
+
+@test
+fn test_multithread_determinism_1t_2t_4t_8t_receipt_and_min_fail() {
+    // 1. Valid 28-theorem skewed bundle: 1T == 2T == 4T == 8T bit-identical summary & Comparator receipt
+    let valid_bytes = Bytes.from_text(build_multidecl_ndjson(28, false))
+    let roots = ["Thm_0", "Thm_15", "Thm_27"]
+    let opts = CheckOptions.default().with_roots(roots)
+    let cmp_engine = Comparator.new(ComparatorOptions.strict().with_roots(roots))
+    var ks_ref = KernelState.new()
+    let s_ref = match ks_ref.check_bundle_parallel(valid_bytes, opts, 1) {
+        Ok(v) => v
+        Err(e) => {
+            testing.assert_true(false, "valid bundle failed at T=1: " ++ e.format())
+            return
+        }
+    }
+    testing.assert_eq_int(s_ref.decls_checked, 28, "all 28 theorems verified at T=1")
+    testing.assert_eq_int(s_ref.axiom_report.union_axioms.len(), 0, "0 axioms at T=1")
+    var ks_ref_copy = KernelState.new()
+    discard ks_ref_copy.check_bundle_parallel(valid_bytes, opts, 1)
+    let ref_cmp = cmp_engine.compare_kernel_states(ks_ref, roots, "spec", ks_ref_copy, "proof")
+    testing.assert_true(ref_cmp.is_verified(), "Comparator 1T self-audit verified")
+    testing.assert_eq_int(ref_cmp.receipt_sha256.len(), 64, "SHA-256 receipt is 64 hex chars")
+
+    let par_threads = [2, 4, 8]
+    for _, t in par_threads {
+        var ks = KernelState.new()
+        let s = match ks.check_bundle_parallel(valid_bytes, opts, t) {
+            Ok(v) => v
+            Err(e) => {
+                testing.assert_true(false, "valid bundle failed at T=" ++ text.from_int(t) ++ ": " ++ e.format())
+                return
+            }
+        }
+        testing.assert_eq_int(s.decls_checked, s_ref.decls_checked, "decls_checked identical across threads")
+        testing.assert_eq_int(s.thms_checked, s_ref.thms_checked, "thms_checked identical across threads")
+        testing.assert_eq_int(s.stats.exprs_count, s_ref.stats.exprs_count, "exprs_count identical across threads")
+        testing.assert_eq_int(s.axiom_report.union_axioms.len(), 0, "0 axioms at T=" ++ text.from_int(t))
+        let cmp = cmp_engine.compare_kernel_states(ks_ref, roots, "spec", ks, "proof")
+        testing.assert_true(cmp.is_verified(), "Comparator 1T vs " ++ text.from_int(t) ++ "T verified")
+        testing.assert_eq_text(
+            cmp.receipt_sha256,
+            ref_cmp.receipt_sha256,
+            "Comparator receipt SHA-256 bit-identical across threads"
+        )
+    }
+
+    // 2. Adversarial skewed dual-failure bundle: `BadLateHeavy` (chain=80, scheduled FIRST by radix-LPT)
+    //    vs `BadEarly` (chain=1, export index 2). ALL thread counts MUST report `BadEarly` deterministically!
+    let bad_bytes = Bytes.from_text(build_multidecl_ndjson(28, true))
+    let all_threads = [1, 2, 4, 8]
+    var ref_err_msg = ""
+    for _, t in all_threads {
+        var ks = KernelState.new()
+        match ks.check_bundle_parallel(bad_bytes, CheckOptions.default(), t) {
+            Ok(_) => {
+                testing.assert_true(false, "dual-fail bundle unexpectedly accepted at T=" ++ text.from_int(t))
+                return
+            }
+            Err(e) => {
+                testing.assert_true(e.kind == TypeMismatch, "dual-fail kind is TypeMismatch at T=" ++ text.from_int(t))
+                let msg = e.format()
+                testing.assert_true(msg.contains("BadEarly"), "min_fail_index reports BadEarly (not BadLateHeavy) at T=" ++ text.from_int(t) ++ ": " ++ msg)
+                if ref_err_msg == "" {
+                    ref_err_msg = msg
+                } else {
+                    testing.assert_eq_text(msg, ref_err_msg, "exact error message bit-identical across 1T/2T/4T/8T")
+                }
+                // Transactional rollback check: failed bundle MUST NOT leave polluted env declarations
+                testing.assert_eq_int(ks.env.decls.len(), 0, "failed parallel bundle rolls back env completely")
+            }
+        }
+    }
+}
+
+@test
+fn test_flat_soa_whnf_trampoline_nested_proj_and_beta() {
+    var ks = KernelState.new()
+    ks.exprs.enable_hashcons()
+    let u0 = ks.levels.zero()
+    let u1 = ks.levels.mk_succ(u0)
+    let type0 = ks.exprs.mk_sort(u1, ks.levels)
+    let (_, t_e) = t3c_add_axiom(ks, "SoaT", type0)
+    let (_, v0) = t3c_add_axiom(ks, "SoaV0", t_e)
+    let (_, v1) = t3c_add_axiom(ks, "SoaV1", t_e)
+
+    // Structure `SoaPair` with 2 fields (`SoaPair.mk : SoaT -> SoaT -> SoaPair`)
+    let pair_nm = ks.names.intern_dotted("SoaPair")
+    let mk_nm = ks.names.intern_dotted("SoaPair.mk")
+    let pair_c = ks.exprs.mk_const0(pair_nm)
+    let t_to_pair = t3c_arrow(ks, t_e, pair_c)
+    let mk_ty = t3c_arrow(ks, t_e, t_to_pair)
+    let ind_aux = ks.env.add_ind_info(IndInfo {
+            num_params = 0,
+            num_indices = 0,
+            num_nested = 0,
+            is_rec = false,
+            is_reflexive = false,
+            is_prop = false,
+            is_structure_like = true,
+            is_unit_like = false,
+            is_impredicative = false,
+            is_k = false,
+            has_projections = true,
+            has_eta = true,
+            has_large_elim = true,
+            from_320 = false,
+            ctors = [mk_nm],
+            all = [pair_nm],
+    })
+    discard ks.env.add_entry(DeclEntry {
+            kind = DeclInd,
+            name = pair_nm,
+            level_params = [],
+            ty = type0,
+            val = ExprId.from(0),
+            has_val = false,
+            hint_kind = HintOpaque,
+            hint_height = 0,
+            safety = SafetySafe,
+            quot_kind = QuotType,
+            is_unsafe = false,
+            aux_idx = ind_aux,
+    })
+    let ctor_aux = ks.env.add_ctor_info(CtorInfo {
+            induct = pair_nm,
+            cidx = 0,
+            num_params = 0,
+            num_fields = 2,
+    })
+    discard ks.env.add_entry(DeclEntry {
+            kind = DeclCtor,
+            name = mk_nm,
+            level_params = [],
+            ty = mk_ty,
+            val = ExprId.from(0),
+            has_val = false,
+            hint_kind = HintOpaque,
+            hint_height = 0,
+            safety = SafetySafe,
+            quot_kind = QuotType,
+            is_unsafe = false,
+            aux_idx = ctor_aux,
+    })
+    // Define `def makePair : SoaPair := SoaPair.mk SoaV0 SoaV1` so `Proj(SoaPair, i, makePair)`
+    // pushes BOTH `WF_TAG_PROJ` and `WF_TAG_DELTA` frames onto the flat SoA `wf_words` stack!
+    let mk_c = ks.exprs.mk_const0(mk_nm)
+    let pair_val = t3c_app2(ks, mk_c, v0, v1)
+    let def_nm = ks.names.intern_dotted("makePair")
+    let r_def = ks.check_def(RawDecl {
+            kind = DeclDef,
+            name = def_nm,
+            level_params = [],
+            ty = pair_c,
+            val = pair_val,
+            hint_kind = HintRegular,
+            hint_height = 1,
+            safety = SafetySafe,
+            quot_kind = QuotType,
+            is_unsafe = false,
+            ind_idx = -1,
+    })
+    testing.assert_true(r_def.is_ok(), "makePair def verifies cleanly")
+    let def_c = ks.exprs.mk_const0(def_nm)
+    let proj0 = ks.exprs.mk_proj(pair_nm, 0, def_c)
+    let proj1 = ks.exprs.mk_proj(pair_nm, 1, def_c)
+
+    // Deep nested app-head `((let p := makePair in (fun x => x)) (proj0))`
+    let x_nm = ks.names.intern_dotted("x")
+    let bv0 = ks.exprs.mk_bvar(0)
+    let id_lam = ks.exprs.mk_lam(x_nm, t_e, bv0, Default)
+    let let_head = ks.exprs.mk_let(x_nm, pair_c, def_c, id_lam, false)
+    let app_p0 = ks.exprs.mk_app(let_head, proj0)
+    let app_p1 = ks.exprs.mk_app(let_head, proj1)
+
+    match ks.whnf(app_p0) {
+        Ok(w) => testing.assert_eq_int(w.raw(), v0.raw(), "flat SoA whnf reduces nested let-head + proj0 -> SoaV0")
+        Err(e) => testing.assert_true(false, "flat SoA whnf proj0 errored: " ++ e.format())
+    }
+    match ks.whnf(app_p1) {
+        Ok(w) => testing.assert_eq_int(w.raw(), v1.raw(), "flat SoA whnf reduces nested let-head + proj1 -> SoaV1")
+        Err(e) => testing.assert_true(false, "flat SoA whnf proj1 errored: " ++ e.format())
+    }
+    match ks.is_def_eq(app_p0, v1) {
+        Ok(eq) => testing.assert_true(!eq, "flat SoA whnf proj0 != SoaV1 (negative control)")
+        Err(e) => testing.assert_true(false, "flat SoA neg def_eq errored: " ++ e.format())
+    }
+}

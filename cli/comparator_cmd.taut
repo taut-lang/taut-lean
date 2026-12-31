@@ -1,0 +1,686 @@
+// cli/comparator_cmd.taut
+// CLI Command Handlers for Default-ON `Comparator` (`taut-lean compare <spec> <proof>` &
+// `taut-lean verify-proofs <input>`) supporting `.ndjson`, `.tautlean.json`, `.tautlean.ndjson`,
+// `.tolean`, and native `.lean` artifacts (Layer 4 CLI, 0 unsafe blocks).
+
+import std.os.fs
+import std.os.io
+import std.text
+import taut_lean.formal_base.ErrKind
+import taut_lean.lean_kernel.{KernelState, CheckOptions}
+import taut_lean.lean_front.{FrontOptions, Elaborator, tolean_parse_header_only}
+import taut_lean.lean_pkg.{
+    Comparator, ComparatorOptions, ComparatorReport, ComparatorError, ComparatorTheoremVerdict,
+    CmpTamperedArtifact, CmpKernelRejected, CmpAxiomViolation, TheoremExportBundle, TheoremBundleVerifier,
+    sha256_bytes_hex, scan_lean_source_anti_hijack,
+}
+
+pure fn is_tautlean_bundle_path(path Text) Bool {
+    path.ends_with(".tautlean.json") || path.ends_with(".tautlean.ndjson")
+}
+
+fn emit_comparator_report(rep ComparatorReport, json_out Bool) Int
+    ensures result >= 0 && result <= 2
+{
+    if json_out {
+        io.println(rep.to_json())
+    } else if rep.is_accepted() {
+        io.println(rep.format_summary())
+    } else {
+        io.eprintln(rep.format_summary())
+    }
+    if rep.is_accepted() { 0 } else { 1 }
+}
+
+impl CliConfig {
+    fn build_comparator_opts(self, roots List[Text]) ComparatorOptions {
+        let base = if self.comparator_enabled {
+            ComparatorOptions.strict()
+        } else {
+            ComparatorOptions.bypassed_audited()
+        }
+        let allow_ax = if self.explicit_strict { [] } else { self.allow_axioms }
+        base.with_allow_axioms(allow_ax).with_roots(roots)
+    }
+
+    fn run_compare(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        var roots List[Text] = []
+        if self.roots_file.len() > 0 {
+            let raw_roots = match fs.read(self.roots_file) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read roots `" ++ self.roots_file ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            roots = parse_roots_text(raw_roots)
+        }
+        let cmp = Comparator.new(self.build_comparator_opts(roots))
+        let spec_path = self.bundle_path
+        let proof_path = self.compare_proof_path
+
+        // Case 1: `.tautlean.json` / `.tautlean.ndjson` spec vs bundle proof
+        if is_tautlean_bundle_path(spec_path) && is_tautlean_bundle_path(proof_path) {
+            let sraw = match fs.read(spec_path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read spec `" ++ spec_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let praw = match fs.read(proof_path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read proof `" ++ proof_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let sb = match TheoremExportBundle.parse_auto(sraw) {
+                Ok(b) => b
+                Err(e) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpTamperedArtifact, "spec parse error: " ++ e.format()),
+                        "",
+                        "",
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let pb = match TheoremExportBundle.parse_auto(praw) {
+                Ok(b) => b
+                Err(e) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpTamperedArtifact, "proof parse error: " ++ e.format()),
+                        sb.manifest_sha256,
+                        "",
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let rep = cmp.audit_bundle(pb, Some(sb))
+            return emit_comparator_report(rep, self.json_out)
+        }
+
+        // Case 2: Native `.lean` spec vs native `.lean` proof
+        if spec_path.ends_with(".lean") && proof_path.ends_with(".lean") {
+            let s_bytes = match fs.read_bytes(spec_path) {
+                Ok(b) => b
+                Err(e) => {
+                    io.eprintln("error: failed to read spec `" ++ spec_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let p_bytes = match fs.read_bytes(proof_path) {
+                Ok(b) => b
+                Err(e) => {
+                    io.eprintln("error: failed to read proof `" ++ proof_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let s_src = match fs.read(spec_path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read spec `" ++ spec_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let p_src = match fs.read(proof_path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read proof `" ++ proof_path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let s_sha = sha256_bytes_hex(s_bytes)
+            let p_sha = sha256_bytes_hex(p_bytes)
+            if self.comparator_enabled {
+                match scan_lean_source_anti_hijack(p_src) {
+                    Ok(_) => {}
+                    Err(ce) => {
+                        let rep = ComparatorReport.rejected(ce, s_sha, p_sha, 0, [], [])
+                        return emit_comparator_report(rep, self.json_out)
+                    }
+                }
+            }
+            // Spec `.lean` may use `sorry` placeholders for target theorem statements.
+            let spec_fopts = FrontOptions {
+                strict_mode = false,
+                allow_axioms = ["sorryAx"],
+                allow_certified = true,
+                allow_sorry = true,
+                use_cache = self.use_cache,
+                cache_dir = self.cache_dir,
+            }
+            var spec_elab = match Elaborator.new(spec_fopts) {
+                Ok(e) => e
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, "spec elab init: " ++ fe.format()),
+                        s_sha,
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            match spec_elab.verify_path_in_place(spec_path, s_src) {
+                Ok(_) => {}
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, "spec elab error: " ++ fe.format()),
+                        s_sha,
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            // Proof `.lean` MUST pass strict kernel + axiom verification (zero sorry)!
+            let proof_fopts = FrontOptions {
+                strict_mode = self.strict || self.explicit_strict,
+                allow_axioms = if self.explicit_strict { [] } else { self.allow_axioms },
+                allow_certified = false,
+                allow_sorry = false,
+                use_cache = self.use_cache,
+                cache_dir = self.cache_dir,
+            }
+            var proof_elab = match Elaborator.new(proof_fopts) {
+                Ok(e) => e
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, "proof elab init: " ++ fe.format()),
+                        s_sha,
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            match proof_elab.verify_path_in_place(proof_path, p_src) {
+                Ok(_) => {}
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, "proof elab error: " ++ fe.format()),
+                        s_sha,
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let rep = cmp.compare_kernel_states(spec_elab.ks, spec_elab.user_thms, s_sha, proof_elab.ks, p_sha)
+            return emit_comparator_report(rep, self.json_out)
+        }
+
+        // Case 3: Default Lean Export 3.1.0/3.2.0 NDJSON spec vs NDJSON proof (zero whole-file read!)
+        var spec_ks = KernelState.new()
+        spec_ks.allow_all_axioms = true
+        let spec_opts = CheckOptions {
+            strict_mode = false,
+            explicit_strict = false,
+            allow_axioms = ["sorryAx"],
+            roots = [],
+        }
+        let spec_out = match stream_verify_bundle_file_windowed(
+            spec_path,
+            spec_ks,
+            spec_opts,
+            self.threads,
+            self.stream_window_ies,
+            false,
+            true,
+            false,
+        ) {
+            Ok(v) => v
+            Err(se) => {
+                if se.is_io {
+                    io.eprintln("error: " ++ se.msg)
+                    return 2
+                }
+                let rep = ComparatorReport.rejected(
+                    ComparatorError.new(CmpKernelRejected, "spec kernel error: " ++ se.msg),
+                    "",
+                    "",
+                    0,
+                    [],
+                    [],
+                )
+                return emit_comparator_report(rep, self.json_out)
+            }
+        }
+        var proof_ks = KernelState.new()
+        let proof_opts = CheckOptions {
+            strict_mode = self.strict || self.explicit_strict,
+            explicit_strict = self.strict || self.explicit_strict,
+            allow_axioms = if self.explicit_strict { [] } else { self.allow_axioms },
+            roots,
+        }
+        proof_ks.configure_options(proof_opts)
+        let proof_out = match stream_verify_bundle_file_windowed(
+            proof_path,
+            proof_ks,
+            proof_opts,
+            self.threads,
+            self.stream_window_ies,
+            self.comparator_enabled,
+            true,
+            false,
+        ) {
+            Ok(v) => v
+            Err(se) => {
+                if se.is_io {
+                    io.eprintln("error: " ++ se.msg)
+                    return 2
+                }
+                let ek = if se.kerr.kind == UnpermittedAxiom { CmpAxiomViolation } else { CmpKernelRejected }
+                let rep = ComparatorReport.rejected(
+                    ComparatorError.new(ek, "proof kernel error: " ++ se.msg),
+                    spec_out.file_sha256,
+                    "",
+                    0,
+                    [],
+                    [],
+                )
+                return emit_comparator_report(rep, self.json_out)
+            }
+        }
+        let rep = cmp.compare_kernel_states(spec_ks, [], spec_out.file_sha256, proof_ks, proof_out.file_sha256)
+        emit_comparator_report(rep, self.json_out)
+    }
+
+    /// Unified Default-ON Comparator proof verifier (`taut-lean verify-proofs <input> [--spec-file <spec>]
+    /// [--stubs <stubs.taut>] [--no-comparator] [--allow-axiom <name>]... [--json]`).
+    fn run_verify_proofs(self) Int
+        ensures result >= 0 && result <= 2
+    {
+        var roots List[Text] = []
+        if self.roots_file.len() > 0 {
+            let raw_roots = match fs.read(self.roots_file) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read roots `" ++ self.roots_file ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            roots = parse_roots_text(raw_roots)
+        }
+        let path = self.bundle_path
+        // 1. `.tautlean.json` / `.tautlean.ndjson` sealed theorem bundle
+        if is_tautlean_bundle_path(path) {
+            let cmp_opts = self.build_comparator_opts(roots)
+            let rep = TheoremBundleVerifier.new()
+            .with_comparator_opts(cmp_opts)
+            .verify_file_with_spec(path, self.stubs_check, self.spec_file)
+            if self.json_out {
+                io.println(rep.to_json())
+            } else if rep.is_verified() {
+                io.println(rep.format_summary())
+            } else {
+                io.eprintln(rep.format_summary())
+            }
+            return if rep.is_verified() { 0 } else { 1 }
+        }
+        // 2. `.tolean` cache artifact (SHA-256 integrity + full kernel replay + Comparator!)
+        if path.ends_with(".tolean") {
+            let blob = match fs.read(path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read `" ++ path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let p_sha = sha256_bytes_hex(Bytes.from_text(blob))
+            let (file_key, _, _) = match tolean_parse_header_only(blob) {
+                Ok(tup) => tup
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpTamperedArtifact, fe.format()),
+                        "self-canonical-prelude",
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let fopts = FrontOptions {
+                strict_mode = self.strict || self.explicit_strict,
+                allow_axioms = if self.explicit_strict { [] } else { self.allow_axioms },
+                allow_certified = false,
+                allow_sorry = false,
+                use_cache = false,
+                cache_dir = "",
+            }
+            var elab = match Elaborator.new(fopts) {
+                Ok(e) => e
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, fe.format()),
+                        "self-canonical-prelude",
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            match elab.tolean_decode_and_check(blob, file_key, false) {
+                Ok(_) => {}
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpTamperedArtifact, fe.format()),
+                        "self-canonical-prelude",
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let cmp_opts = self.build_comparator_opts(roots)
+            if !cmp_opts.enabled {
+                let rep = ComparatorReport.bypassed_audited("self-canonical-prelude", p_sha, elab.user_thms.len(), [])
+                return emit_comparator_report(rep, self.json_out)
+            }
+            let cmp = Comparator.new(cmp_opts)
+            let ax_rep = match elab.ks.audit_axioms(elab.user_thms) {
+                Ok(r) => r
+                Err(ke) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, ke.format()),
+                        "self-canonical-prelude",
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            var verdicts List[ComparatorTheoremVerdict] = []
+            var ti = 0
+            while ti < elab.user_thms.len() && ti < ax_rep.per_root.len()
+                invariant ti >= 0 && ti <= elab.user_thms.len() && ti <= ax_rep.per_root.len()
+            {
+                match cmp.verify_kernel_decl(elab.ks, elab.user_thms[ti], ax_rep.per_root[ti].axioms, None) {
+                    Ok(v) => verdicts.push(v)
+                    Err(ce) => {
+                        let rep = ComparatorReport.rejected(
+                            ce,
+                            "self-canonical-prelude",
+                            p_sha,
+                            verdicts.len(),
+                            ax_rep.union_axioms,
+                            verdicts,
+                        )
+                        return emit_comparator_report(rep, self.json_out)
+                    }
+                }
+                ti = ti + 1
+            }
+            let rep = ComparatorReport.verified(
+                "self-canonical-prelude",
+                p_sha,
+                verdicts.len(),
+                ax_rep.union_axioms,
+                verdicts
+            )
+            return emit_comparator_report(rep, self.json_out)
+        }
+        // 3. Native `.lean` proof file (with optional `--spec-file`)
+        if path.ends_with(".lean") {
+            if self.spec_file.len() > 0 {
+                let cmp_cfg = CliConfig {
+                    subcmd = "compare",
+                    show_help = false,
+                    check_only = false,
+                    verbose = self.verbose,
+                    json_out = self.json_out,
+                    strict = self.strict,
+                    explicit_strict = self.explicit_strict,
+                    arena_mode = false,
+                    use_cache = self.use_cache,
+                    cache_dir = self.cache_dir,
+                    allow_axioms = self.allow_axioms,
+                    roots_file = self.roots_file,
+                    bundle_path = self.spec_file,
+                    fuel = self.fuel,
+                    threads = self.threads,
+                    pkg_name = self.pkg_name,
+                    pkg_version = self.pkg_version,
+                    out_dir = self.out_dir,
+                    module_prefix = self.module_prefix,
+                    module_filter = self.module_filter,
+                    saw_allow_ax = self.saw_allow_ax,
+                    cert_out = self.cert_out,
+                    decls_csv = self.decls_csv,
+                    nat_mode = self.nat_mode,
+                    exec_taut_path = self.exec_taut_path,
+                    exec_cert_path = self.exec_cert_path,
+                    stubs_out = self.stubs_out,
+                    stubs_check = self.stubs_check,
+                    ndjson_out = self.ndjson_out,
+                    out_taut = self.out_taut,
+                    out_bundle = self.out_bundle,
+                    taut_check = self.taut_check,
+                    comparator_enabled = self.comparator_enabled,
+                    spec_file = self.spec_file,
+                    compare_proof_path = path,
+                    merkle_cache = "",
+                    recheck_changed_proofs = false,
+                    out_snapshot = "",
+                    emit_proof_decl = "",
+                    proof_out = "",
+                    merkle_root_arg = "",
+                    claim_decl = "",
+                    expected_addr = "",
+                    stream_window_ies = self.stream_window_ies,
+                }
+                return cmp_cfg.run_compare()
+            }
+            let raw_bytes = match fs.read_bytes(path) {
+                Ok(b) => b
+                Err(e) => {
+                    io.eprintln("error: failed to read `" ++ path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let src = match fs.read(path) {
+                Ok(s) => s
+                Err(e) => {
+                    io.eprintln("error: failed to read `" ++ path ++ "`: " ++ e.message())
+                    return 2
+                }
+            }
+            let p_sha = sha256_bytes_hex(raw_bytes)
+            if self.comparator_enabled {
+                match scan_lean_source_anti_hijack(src) {
+                    Ok(_) => {}
+                    Err(ce) => {
+                        let rep = ComparatorReport.rejected(ce, "self-canonical-prelude", p_sha, 0, [], [])
+                        return emit_comparator_report(rep, self.json_out)
+                    }
+                }
+            }
+            let fopts = FrontOptions {
+                strict_mode = self.strict || self.explicit_strict,
+                allow_axioms = if self.explicit_strict { [] } else { self.allow_axioms },
+                allow_certified = false,
+                allow_sorry = false,
+                use_cache = self.use_cache,
+                cache_dir = self.cache_dir,
+            }
+            var elab = match Elaborator.new(fopts) {
+                Ok(e) => e
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, fe.format()),
+                        "self-canonical-prelude",
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let frep = match elab.verify_path_in_place(path, src) {
+                Ok(r) => r
+                Err(fe) => {
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, fe.format()),
+                        "self-canonical-prelude",
+                        p_sha,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let cmp_opts = self.build_comparator_opts(roots)
+            if !cmp_opts.enabled {
+                let rep = ComparatorReport.bypassed_audited(
+                    "self-canonical-prelude",
+                    p_sha,
+                    elab.user_thms.len(),
+                    frep.axiom_report.union_axioms,
+                )
+                return emit_comparator_report(rep, self.json_out)
+            }
+            let cmp = Comparator.new(cmp_opts)
+            var verdicts List[ComparatorTheoremVerdict] = []
+            var ti = 0
+            while ti < elab.user_thms.len()
+                invariant ti >= 0 && ti <= elab.user_thms.len()
+            {
+                match cmp.verify_kernel_decl(elab.ks, elab.user_thms[ti], frep.axiom_report.union_axioms, None) {
+                    Ok(v) => verdicts.push(v)
+                    Err(ce) => {
+                        let rep = ComparatorReport.rejected(
+                            ce,
+                            "self-canonical-prelude",
+                            p_sha,
+                            verdicts.len(),
+                            frep.axiom_report.union_axioms,
+                            verdicts,
+                        )
+                        return emit_comparator_report(rep, self.json_out)
+                    }
+                }
+                ti = ti + 1
+            }
+            let rep = ComparatorReport.verified(
+                "self-canonical-prelude",
+                p_sha,
+                verdicts.len(),
+                frep.axiom_report.union_axioms,
+                verdicts,
+            )
+            return emit_comparator_report(rep, self.json_out)
+        }
+        // 4. Lean Export 3.1.0/3.2.0 NDJSON export stream (zero whole-file read, optional `--spec-file`)
+        let cmp = Comparator.new(self.build_comparator_opts(roots))
+        var proof_ks = KernelState.new()
+        let proof_opts = CheckOptions {
+            strict_mode = self.strict || self.explicit_strict,
+            explicit_strict = self.strict || self.explicit_strict,
+            allow_axioms = if self.explicit_strict { [] } else { self.allow_axioms },
+            roots,
+        }
+        proof_ks.configure_options(proof_opts)
+        let proof_out = match stream_verify_bundle_file_windowed(
+            path,
+            proof_ks,
+            proof_opts,
+            self.threads,
+            self.stream_window_ies,
+            self.comparator_enabled,
+            true,
+            false,
+        ) {
+            Ok(v) => v
+            Err(se) => {
+                if se.is_io {
+                    io.eprintln("error: " ++ se.msg)
+                    return 2
+                }
+                let ek = if se.kerr.kind == UnpermittedAxiom { CmpAxiomViolation } else { CmpKernelRejected }
+                let rep = ComparatorReport.rejected(
+                    ComparatorError.new(ek, se.msg),
+                    "self-canonical-prelude",
+                    "",
+                    0,
+                    [],
+                    [],
+                )
+                return emit_comparator_report(rep, self.json_out)
+            }
+        }
+        if self.spec_file.len() > 0 {
+            var spec_ks = KernelState.new()
+            spec_ks.allow_all_axioms = true
+            let spec_opts = CheckOptions {
+                strict_mode = false,
+                explicit_strict = false,
+                allow_axioms = ["sorryAx"],
+                roots = [],
+            }
+            let spec_out = match stream_verify_bundle_file_windowed(
+                self.spec_file,
+                spec_ks,
+                spec_opts,
+                self.threads,
+                self.stream_window_ies,
+                false,
+                true,
+                false,
+            ) {
+                Ok(v) => v
+                Err(se) => {
+                    if se.is_io {
+                        io.eprintln("error: " ++ se.msg)
+                        return 2
+                    }
+                    let rep = ComparatorReport.rejected(
+                        ComparatorError.new(CmpKernelRejected, "spec kernel error: " ++ se.msg),
+                        "",
+                        proof_out.file_sha256,
+                        0,
+                        [],
+                        [],
+                    )
+                    return emit_comparator_report(rep, self.json_out)
+                }
+            }
+            let rep = cmp.compare_kernel_states(spec_ks, [], spec_out.file_sha256, proof_ks, proof_out.file_sha256)
+            return emit_comparator_report(rep, self.json_out)
+        }
+        let rep = cmp.audit_verified_kernel_state(
+            proof_ks,
+            proof_out.file_sha256,
+            proof_out.summary.thms_checked,
+            proof_out.summary.axiom_report.union_axioms,
+        )
+        emit_comparator_report(rep, self.json_out)
+    }
+}

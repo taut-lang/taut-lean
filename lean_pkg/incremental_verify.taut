@@ -1,0 +1,1158 @@
+// lean_pkg/incremental_verify.taut
+// Persistent Authenticated Merkle DAG Snapshots, Fail-Closed Incremental `O(diff)`
+// Kernel Verification, Default-ON Comparator Enforcement, and Verified DAG Merge
+// (Pure Taut, zero unsafe blocks, 0 `_ =>` wildcards, LOCKED_100).
+
+import std.text
+import taut_lean.formal_base.{NameId, ExprId, JsonCursor, fast_sha256_hex, validate_utf8_bytes}
+import taut_lean.lean_kernel.{
+    KernelState, CheckOptions, BundleStreamLoader, RawDecl, RawIndBlock,
+    DeclKind, DefSafety, SafetySafe,
+    DeclAxiom, DeclDef, DeclThm, DeclOpaque, DeclQuot, DeclInd, DeclCtor, DeclRec,
+    DK_AXIOM, DK_DEF, DK_THM, DK_OPAQUE, DK_QUOT, DK_IND,
+}
+
+pub const MERKLE_DAG_SCHEMA_VERSION Int = 1
+pub const MERKLE_DAG_FORMAT Text = "taut-lean-merkle-dag-v1"
+pub const MERKLE_KERNEL_ABI_VERSION Text = "taut-lean-kernel-v3.2-comparator-v1"
+
+const INC_MASK_U32 Int = 4294967295
+
+// =========================================================================
+// 1. Fail-Closed Incremental Skip Decision Kernel (ZERO `_ =>` Wildcards)
+// =========================================================================
+
+/// Exact fail-closed admission rule matching `verify/merkle_dag_proofs.taut::can_skip_decl_spec`.
+/// A declaration may skip full CIC typechecking ONLY if ALL 10 guards hold:
+///   1. Base Merkle DAG snapshot passed full root + seal + Comparator authentication;
+///   2. Declaration kind is `DeclDef`, `DeclThm`, or `DeclOpaque` (NEVER `Axiom`/`Quot`/`Ind`/`Ctor`/`Rec`);
+///   3. Declaration is NOT marked `is_unsafe`, has `SafetySafe`, and is NOT `sorryAx`;
+///   4. Exact matching leaf exists in the authenticated base DAG;
+///   5. ALL transitive dependencies matched in the authenticated base DAG (`all_deps_matched`);
+///   6. Computed `DeclAddr` AND `AxiomSetDigest` match the base leaf bit-for-bit;
+///   7. If `DeclThm` and `--recheck-changed-proofs` is active, `proof_hash` also matches.
+@deny(wildcard_match)
+pub pure fn can_skip_decl_check(
+    base_authenticated Bool,
+    kind DeclKind,
+    is_unsafe Bool,
+    safety DefSafety,
+    has_base_match Bool,
+    all_deps_matched Bool,
+    addr_matches Bool,
+    axiom_digest_matches Bool,
+    proof_hash_matches Bool,
+    recheck_changed_proofs Bool,
+    is_sorry_name Bool,
+) Bool
+    ensures !base_authenticated => !result
+    ensures is_unsafe => !result
+    ensures is_sorry_name => !result
+    ensures !has_base_match => !result
+    ensures !all_deps_matched => !result
+    ensures !addr_matches => !result
+    ensures !axiom_digest_matches => !result
+{
+    if !base_authenticated || is_unsafe || is_sorry_name || safety != SafetySafe
+        || !has_base_match || !all_deps_matched || !addr_matches || !axiom_digest_matches
+    {
+        return false
+    }
+    match kind {
+        DeclDef | DeclOpaque => true
+        DeclThm => !recheck_changed_proofs || proof_hash_matches
+        DeclAxiom | DeclQuot | DeclInd | DeclCtor | DeclRec => false
+    }
+}
+
+// =========================================================================
+// 2. Persistent Authenticated Merkle DAG Snapshot (NDJSON + SHA-256 Seal)
+// =========================================================================
+
+pub record MerkleDagSnapshot {
+    pub schema_version      Int
+    pub format_tag          Text
+    pub kernel_abi_version  Text
+    pub strict_mode         Bool
+    pub comparator_verified Bool
+    pub allowed_axioms      List[Text]
+    pub leaf_count          Int
+    pub merkle_root         Text
+    pub snapshot_sha256     Text
+    pub leaves              List[MerkleDeclLeaf]
+}
+
+impl MerkleDagSnapshot {
+    pure fn compute_seal_sha256_inner(
+        schema_version Int,
+        format_tag Text,
+        kernel_abi_version Text,
+        strict_mode Bool,
+        comparator_verified Bool,
+        allowed_axioms List[Text],
+        leaf_count Int,
+        merkle_root Text,
+    ) Text {
+        let sorted_ax = sort_dedup_pkg_texts(allowed_axioms)
+        let tb = text.TextBuilder.new()
+        tb.push("TAUT-LEAN-MERKLE-SNAPSHOT-V1\n")
+        tb.push_int(schema_version)
+        tb.push_byte(10)
+        push_framed(tb, format_tag)
+        push_framed(tb, kernel_abi_version)
+        tb.push(if strict_mode { "strict=1\n" } else { "strict=0\n" })
+        tb.push(if comparator_verified { "cmp=1\n" } else { "cmp=0\n" })
+        tb.push_int(sorted_ax.len())
+        tb.push_byte(10)
+        var i = 0
+        while i < sorted_ax.len()
+            invariant i >= 0 && i <= sorted_ax.len()
+        {
+            push_framed(tb, sorted_ax[i])
+            i = i + 1
+        }
+        tb.push_int(leaf_count)
+        tb.push_byte(10)
+        push_framed(tb, merkle_root)
+        fast_sha256_hex(tb.finish())
+    }
+
+    /// Canonical cryptographic seal binding schema, kernel/comparator ABI, policy, count, and MerkleRoot.
+    pub pure fn compute_seal_sha256(
+        schema_version Int,
+        format_tag Text,
+        kernel_abi_version Text,
+        strict_mode Bool,
+        comparator_verified Bool,
+        allowed_axioms List[Text],
+        leaf_count Int,
+        merkle_root Text,
+    ) Text {
+        MerkleDagSnapshot.compute_seal_sha256_inner(
+            schema_version,
+            format_tag,
+            kernel_abi_version,
+            strict_mode,
+            comparator_verified,
+            allowed_axioms,
+            leaf_count,
+            merkle_root,
+        )
+    }
+
+    pure fn sealed_inner(
+        leaves List[MerkleDeclLeaf],
+        strict_mode Bool,
+        comparator_verified Bool,
+        allowed_axioms List[Text],
+    ) Result[(MerkleDagSnapshot, MerkleTree), MerkleError] {
+        let tree = MerkleTree.from_leaves(leaves)?
+        let canon_ax = sort_dedup_pkg_texts(allowed_axioms)
+        let seal = MerkleDagSnapshot.compute_seal_sha256(
+            MERKLE_DAG_SCHEMA_VERSION,
+            MERKLE_DAG_FORMAT,
+            MERKLE_KERNEL_ABI_VERSION,
+            strict_mode,
+            comparator_verified,
+            canon_ax,
+            tree.leaves.len(),
+            tree.root,
+        )
+        let snap = MerkleDagSnapshot {
+            schema_version = MERKLE_DAG_SCHEMA_VERSION,
+            format_tag = MERKLE_DAG_FORMAT,
+            kernel_abi_version = MERKLE_KERNEL_ABI_VERSION,
+            strict_mode,
+            comparator_verified,
+            allowed_axioms = canon_ax,
+            leaf_count = tree.leaves.len(),
+            merkle_root = tree.root,
+            snapshot_sha256 = seal,
+            leaves = tree.leaves,
+        }
+        Ok((snap, tree))
+    }
+
+    /// Builds and seals a canonical `MerkleDagSnapshot` from verified declaration leaves.
+    pub pure fn sealed(
+        leaves List[MerkleDeclLeaf],
+        strict_mode Bool,
+        comparator_verified Bool,
+        allowed_axioms List[Text],
+    ) Result[(MerkleDagSnapshot, MerkleTree), MerkleError] {
+        MerkleDagSnapshot.sealed_inner(leaves, strict_mode, comparator_verified, allowed_axioms)
+    }
+
+    /// Full fail-closed integrity authentication of a persistent snapshot:
+    /// verifies schema/format/ABI, Comparator & strict-mode policy, every leaf's self-consistency
+    /// and axiom budget, recomputes the canonical `MerkleRoot`, and validates `snapshot_sha256`.
+    pub pure fn verify_integrity(
+        self,
+        require_comparator Bool,
+        require_strict Bool,
+        caller_allow_axioms List[Text],
+    ) Result[MerkleTree, MerkleError]
+        ensures match result {
+        Ok(_) => self.schema_version == MERKLE_DAG_SCHEMA_VERSION && self.leaf_count > 0
+            && self.leaves.len() == self.leaf_count
+            && self.merkle_root.len() == 64 && self.snapshot_sha256.len() == 64
+        Err(_) => true
+    }
+    {
+        if self.schema_version != MERKLE_DAG_SCHEMA_VERSION {
+            return Err(MerkleError.new(MkBadSchema, "unsupported Merkle snapshot schema_version"))
+        }
+        if self.format_tag != MERKLE_DAG_FORMAT {
+            return Err(MerkleError.new(MkBadSchema, "unexpected Merkle snapshot format `" ++ self.format_tag ++ "`"))
+        }
+        if self.kernel_abi_version != MERKLE_KERNEL_ABI_VERSION {
+            return Err(MerkleError.new(
+                    MkBadSchema,
+                    "kernel ABI mismatch in Merkle snapshot: `" ++ self.kernel_abi_version ++ "`",
+            ))
+        }
+        if require_comparator && !self.comparator_verified {
+            return Err(MerkleError.new(
+                    MkComparatorRejected,
+                    "base Merkle snapshot was not Comparator-certified (refusing incremental reuse)",
+            ))
+        }
+        if require_strict && !self.strict_mode {
+            return Err(MerkleError.new(
+                    MkAxiomViolation,
+                    "base Merkle snapshot was not verified in strict axiom mode (refusing strict reuse)",
+            ))
+        }
+        if self.leaf_count <= 0 || self.leaves.len() != self.leaf_count {
+            return Err(MerkleError.new(
+                    MkTamperedSnapshot,
+                    "Merkle snapshot leaf count mismatch or empty snapshot",
+            ))
+        }
+        if self.merkle_root.len() != 64 || self.snapshot_sha256.len() != 64
+            || !is_valid_merkle_sha256(self.merkle_root) || !is_valid_merkle_sha256(self.snapshot_sha256)
+        {
+            return Err(MerkleError.new(MkTamperedSnapshot, "invalid SHA-256 digest in Merkle snapshot header"))
+        }
+        let eff_strict = require_strict || self.strict_mode
+        var i = 0
+        while i < self.leaves.len()
+            invariant i >= 0 && i <= self.leaves.len()
+        {
+            let lf = self.leaves[i]
+            discard lf.verify_self()?
+            discard validate_merkle_axioms(lf.axioms, eff_strict, caller_allow_axioms, lf.name)?
+            i = i + 1
+        }
+        let tree = MerkleTree.from_leaves(self.leaves)?
+        if tree.leaves.len() != self.leaf_count {
+            return Err(MerkleError.new(MkTamperedSnapshot, "duplicate or missing declaration leaves in snapshot"))
+        }
+        if tree.root != self.merkle_root {
+            return Err(MerkleError.new(
+                    MkTamperedSnapshot,
+                    "recomputed MerkleRoot does not match snapshot header (tampered leaf or root)",
+            ))
+        }
+        let expected_seal = MerkleDagSnapshot.compute_seal_sha256(
+            self.schema_version,
+            self.format_tag,
+            self.kernel_abi_version,
+            self.strict_mode,
+            self.comparator_verified,
+            self.allowed_axioms,
+            self.leaf_count,
+            self.merkle_root,
+        )
+        if expected_seal != self.snapshot_sha256 {
+            return Err(MerkleError.new(
+                    MkTamperedSnapshot,
+                    "snapshot_sha256 seal mismatch (tampered snapshot header or metadata)",
+            ))
+        }
+        Ok(tree)
+    }
+
+    pure fn to_ndjson_text_inner(self) Text {
+        let tb = text.TextBuilder.new()
+        tb.push("{\"schema_version\":")
+        tb.push_int(self.schema_version)
+        tb.push(",\"format\":")
+        tb.push(pkg_json_escape(self.format_tag))
+        tb.push(",\"kernel_abi_version\":")
+        tb.push(pkg_json_escape(self.kernel_abi_version))
+        tb.push(",\"strict_mode\":")
+        tb.push(if self.strict_mode { "true" } else { "false" })
+        tb.push(",\"comparator_verified\":")
+        tb.push(if self.comparator_verified { "true" } else { "false" })
+        tb.push(",\"allowed_axioms\":")
+        tb.push(pkg_json_str_list(sort_dedup_pkg_texts(self.allowed_axioms)))
+        tb.push(",\"leaf_count\":")
+        tb.push_int(self.leaf_count)
+        tb.push(",\"merkle_root\":")
+        tb.push(pkg_json_escape(self.merkle_root))
+        tb.push(",\"snapshot_sha256\":")
+        tb.push(pkg_json_escape(self.snapshot_sha256))
+        tb.push("}\n")
+        var i = 0
+        while i < self.leaves.len()
+            invariant i >= 0 && i <= self.leaves.len()
+        {
+            tb.push(self.leaves[i].to_json())
+            tb.push_byte(10)
+            i = i + 1
+        }
+        tb.finish()
+    }
+
+    /// Serializes the snapshot to compact line-oriented NDJSON (Line 1 = sealed header, Lines 2..N+1 = sorted leaves).
+    pub pure fn to_ndjson_text(self) Text {
+        self.to_ndjson_text_inner()
+    }
+
+    /// Parses a line-oriented NDJSON snapshot strictly (rejects malformed JSON, missing/duplicate/unknown fields).
+    pub pure fn parse_ndjson_text(raw Text) Result[MerkleDagSnapshot, MerkleError]
+        ensures match result {
+        Ok(_) => raw.len() > 0
+        Err(_) => true
+    }
+    {
+        if raw.len() == 0 {
+            return Err(MerkleError.new(MkTamperedSnapshot, "empty Merkle DAG snapshot"))
+        }
+        var cur = JsonCursor.from_text(raw)
+        cur.skip_ws()
+        if cur.eof() {
+            return Err(MerkleError.new(MkTamperedSnapshot, "empty Merkle DAG snapshot"))
+        }
+        if !cur.eat_byte(123) {
+            return Err(MerkleError.new(MkMalformedJson, "expected `{` for Merkle DAG snapshot header"))
+        }
+        var schema_version = 0
+        var format_tag = ""
+        var kernel_abi_version = ""
+        var strict_mode = false
+        var comparator_verified = false
+        var allowed_axioms List[Text] = []
+        var leaf_count = -1
+        var merkle_root = ""
+        var snapshot_sha256 = ""
+        var seen_mask = 0
+        let lim = if cur.len > 0 { cur.len } else { 0 }
+        var steps = 0
+        while steps <= lim
+            invariant steps >= 0 && steps <= lim
+        {
+            let pk = cur.scan_key_span()
+            if pk < 0 || !cur.eat_byte(58) {
+                return Err(MerkleError.new(MkMalformedJson, "bad key in Merkle snapshot header"))
+            }
+            let ks = (pk >> 32) & INC_MASK_U32
+            let ke = wrapping { ks + (pk & INC_MASK_U32) }
+            var bit = 0
+            if cur.span_eq(ks, ke, "schema_version") {
+                bit = 1
+                schema_version = cur.scan_nonneg_int()
+                if schema_version < 0 { return Err(MerkleError.new(MkMalformedJson, "bad schema_version")) }
+            } else if cur.span_eq(ks, ke, "format") {
+                bit = 2
+                format_tag = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "kernel_abi_version") {
+                bit = 4
+                kernel_abi_version = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "strict_mode") {
+                bit = 8
+                strict_mode = match cur.read_bool() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "comparator_verified") {
+                bit = 16
+                comparator_verified = match cur.read_bool() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "allowed_axioms") {
+                bit = 32
+                allowed_axioms = mk_read_json_str_list(cur)?
+            } else if cur.span_eq(ks, ke, "leaf_count") {
+                bit = 64
+                leaf_count = cur.scan_nonneg_int()
+                if leaf_count < 0 { return Err(MerkleError.new(MkMalformedJson, "bad leaf_count")) }
+            } else if cur.span_eq(ks, ke, "merkle_root") {
+                bit = 128
+                merkle_root = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else if cur.span_eq(ks, ke, "snapshot_sha256") {
+                bit = 256
+                snapshot_sha256 = match cur.read_string() { Ok(v) => v, Err(e) => return Err(MerkleError.new(MkMalformedJson, e)) }
+            } else {
+                return Err(MerkleError.new(MkBadSchema, "unknown field in Merkle snapshot header"))
+            }
+            if (seen_mask & bit) != 0 {
+                return Err(MerkleError.new(MkBadSchema, "duplicate field in Merkle snapshot header"))
+            }
+            seen_mask = seen_mask | bit
+            cur.skip_ws()
+            let sep = cur.peek_i()
+            if sep == 44 {
+                cur.pos = wrapping { cur.pos + 1 }
+            } else if sep == 125 {
+                cur.pos = wrapping { cur.pos + 1 }
+                break
+            } else {
+                return Err(MerkleError.new(MkMalformedJson, "expected `,` or `}` in Merkle snapshot header"))
+            }
+            if steps == lim {
+                return Err(MerkleError.new(MkMalformedJson, "Merkle snapshot header exceeded field bound"))
+            }
+            steps = steps + 1
+        }
+        if seen_mask != 511 {
+            return Err(MerkleError.new(MkBadSchema, "missing required field(s) in Merkle snapshot header"))
+        }
+        var leaves List[MerkleDeclLeaf] = []
+        var lsteps = 0
+        while lsteps <= lim
+            invariant lsteps >= 0 && lsteps <= lim
+        {
+            cur.skip_ws()
+            if cur.eof() { break }
+            let lf = MerkleDeclLeaf.parse_json_cursor(cur)?
+            leaves.push(lf)
+            if lsteps == lim {
+                return Err(MerkleError.new(MkMalformedJson, "Merkle snapshot exceeded leaf bound"))
+            }
+            lsteps = lsteps + 1
+        }
+        Ok(MerkleDagSnapshot {
+                schema_version,
+                format_tag,
+                kernel_abi_version,
+                strict_mode,
+                comparator_verified,
+                allowed_axioms,
+                leaf_count,
+                merkle_root,
+                snapshot_sha256,
+                leaves,
+        })
+    }
+
+    /// Merges two independently certified Merkle DAG snapshots, deduplicating shared subtrees
+    /// `(name, kind, decl_addr, axiom_set_digest)` without re-checking and failing closed on
+    /// any unauthenticated input or conflicting definition!
+    pub pure fn merge_verified_dags(
+        a MerkleDagSnapshot,
+        b MerkleDagSnapshot,
+        require_comparator Bool,
+        require_strict Bool,
+        allow_axioms List[Text],
+    ) Result[(MerkleDagSnapshot, MerkleTree, Int), MerkleError]
+        ensures match result {
+        Ok(_) => a.leaf_count > 0 && b.leaf_count > 0
+        Err(_) => true
+    }
+    {
+        if a.leaf_count <= 0 || b.leaf_count <= 0 {
+            return Err(MerkleError.new(MkTamperedSnapshot, "cannot merge empty Merkle DAG snapshot"))
+        }
+        discard a.verify_integrity(require_comparator, require_strict, allow_axioms)?
+        discard b.verify_integrity(require_comparator, require_strict, allow_axioms)?
+        let (merged_leaves, dedup_count) = MerkleTree.merge_verified_leaves(a.leaves, b.leaves)?
+        var merged_ax List[Text] = []
+        var i = 0
+        while i < a.allowed_axioms.len()
+            invariant i >= 0 && i <= a.allowed_axioms.len()
+        {
+            merged_ax.push(a.allowed_axioms[i])
+            i = i + 1
+        }
+        var j = 0
+        while j < b.allowed_axioms.len()
+            invariant j >= 0 && j <= b.allowed_axioms.len()
+        {
+            merged_ax.push(b.allowed_axioms[j])
+            j = j + 1
+        }
+        let merged_strict = a.strict_mode && b.strict_mode
+        let merged_cmp = a.comparator_verified && b.comparator_verified
+        let (snap, tree) = MerkleDagSnapshot.sealed(merged_leaves, merged_strict, merged_cmp, merged_ax)?
+        Ok((snap, tree, dedup_count))
+    }
+}
+
+// =========================================================================
+// 3. Incremental `O(diff)` Verifier & Structured Report
+// =========================================================================
+
+pub record IncrementalOptions {
+    pub strict_mode            Bool
+    pub explicit_strict        Bool
+    pub allow_axioms           List[Text]
+    pub roots                  List[Text]
+    pub threads                Int
+    pub comparator_enabled     Bool
+    pub recheck_changed_proofs Bool
+}
+
+impl IncrementalOptions {
+    pub pure fn strict() IncrementalOptions {
+        IncrementalOptions {
+            strict_mode = true,
+            explicit_strict = false,
+            allow_axioms = [],
+            roots = [],
+            threads = 1,
+            comparator_enabled = true,
+            recheck_changed_proofs = false,
+        }
+    }
+
+    pub pure fn with_threads(self, threads Int) IncrementalOptions {
+        let clamped = if threads < 1 { 1 } else if threads > 64 { 64 } else { threads }
+        IncrementalOptions {
+            strict_mode = self.strict_mode,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = self.allow_axioms,
+            roots = self.roots,
+            threads = clamped,
+            comparator_enabled = self.comparator_enabled,
+            recheck_changed_proofs = self.recheck_changed_proofs,
+        }
+    }
+
+    pub pure fn with_recheck_changed_proofs(self, recheck Bool) IncrementalOptions {
+        IncrementalOptions {
+            strict_mode = self.strict_mode,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = self.allow_axioms,
+            roots = self.roots,
+            threads = self.threads,
+            comparator_enabled = self.comparator_enabled,
+            recheck_changed_proofs = recheck,
+        }
+    }
+
+    pub pure fn with_comparator(self, enabled Bool) IncrementalOptions {
+        IncrementalOptions {
+            strict_mode = self.strict_mode,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = self.allow_axioms,
+            roots = self.roots,
+            threads = self.threads,
+            comparator_enabled = enabled,
+            recheck_changed_proofs = self.recheck_changed_proofs,
+        }
+    }
+
+    pub pure fn with_allow_axioms(self, allow_axioms List[Text]) IncrementalOptions
+        ensures result.threads == self.threads && result.comparator_enabled == self.comparator_enabled
+    {
+        let strict_m = allow_axioms.len() == 0 && self.strict_mode
+        IncrementalOptions {
+            strict_mode = strict_m,
+            explicit_strict = self.explicit_strict,
+            allow_axioms,
+            roots = self.roots,
+            threads = self.threads,
+            comparator_enabled = self.comparator_enabled,
+            recheck_changed_proofs = self.recheck_changed_proofs,
+        }
+    }
+
+    pub pure fn with_roots(self, roots List[Text]) IncrementalOptions {
+        IncrementalOptions {
+            strict_mode = self.strict_mode,
+            explicit_strict = self.explicit_strict,
+            allow_axioms = self.allow_axioms,
+            roots,
+            threads = self.threads,
+            comparator_enabled = self.comparator_enabled,
+            recheck_changed_proofs = self.recheck_changed_proofs,
+        }
+    }
+}
+
+pub record IncrementalReport {
+    pub verdict                 Text
+    pub format_version          Text
+    pub records_parsed          Int
+    pub total_leaves            Int
+    pub checked_decls           Int
+    pub skipped_decls           Int
+    pub comparator_checked_thms Int
+    pub merkle_root             Text
+    pub snapshot_sha256         Text
+    pub union_axioms            List[Text]
+    pub comparator_verified     Bool
+    pub used_base_cache         Bool
+    pub err_kind                Option[MerkleErrKind]
+    pub detail                  Text
+    pub snapshot                Option[MerkleDagSnapshot]
+    pub tree                    Option[MerkleTree]
+}
+
+impl IncrementalReport {
+    pub pure fn is_accepted(self) Bool {
+        self.verdict == "VERIFIED"
+    }
+
+    pub pure fn rejected(
+        err MerkleError,
+        fmt_ver Text,
+        records Int,
+        used_base Bool,
+    ) IncrementalReport
+        ensures result.total_leaves == 0
+    {
+        IncrementalReport {
+            verdict = "REJECTED",
+            format_version = fmt_ver,
+            records_parsed = records,
+            total_leaves = 0,
+            checked_decls = 0,
+            skipped_decls = 0,
+            comparator_checked_thms = 0,
+            merkle_root = "",
+            snapshot_sha256 = "",
+            union_axioms = [],
+            comparator_verified = false,
+            used_base_cache = used_base,
+            err_kind = Some(err.kind),
+            detail = err.format(),
+            snapshot = None,
+            tree = None,
+        }
+    }
+
+    pub pure fn verified(
+        fmt_ver Text,
+        records Int,
+        total_leaves Int,
+        checked_decls Int,
+        skipped_decls Int,
+        comparator_checked_thms Int,
+        merkle_root Text,
+        snapshot_sha256 Text,
+        union_axioms List[Text],
+        comparator_verified Bool,
+        used_base_cache Bool,
+        snapshot MerkleDagSnapshot,
+        tree MerkleTree,
+    ) IncrementalReport
+        ensures result.total_leaves >= 0
+    {
+        let tl = if total_leaves >= 0 { total_leaves } else { 0 }
+        let cd = if checked_decls >= 0 { checked_decls } else { 0 }
+        let sd = if skipped_decls >= 0 { skipped_decls } else { 0 }
+        let cc = if comparator_checked_thms >= 0 { comparator_checked_thms } else { 0 }
+        IncrementalReport {
+            verdict = "VERIFIED",
+            format_version = fmt_ver,
+            records_parsed = records,
+            total_leaves = tl,
+            checked_decls = cd,
+            skipped_decls = sd,
+            comparator_checked_thms = cc,
+            merkle_root,
+            snapshot_sha256,
+            union_axioms,
+            comparator_verified,
+            used_base_cache,
+            err_kind = None,
+            detail = "merkle DAG verified",
+            snapshot = Some(snapshot),
+            tree = Some(tree),
+        }
+    }
+
+    pure fn to_json_inner(self) Text {
+        let ek = match self.err_kind {
+            Some(k) => MerkleError.new(k, "").kind_name()
+            None => ""
+        }
+        let tb = text.TextBuilder.new()
+        tb.push("{\"verdict\":")
+        tb.push(pkg_json_escape(self.verdict))
+        tb.push(",\"format_version\":")
+        tb.push(pkg_json_escape(self.format_version))
+        tb.push(",\"records_parsed\":")
+        tb.push_int(self.records_parsed)
+        tb.push(",\"total_leaves\":")
+        tb.push_int(self.total_leaves)
+        tb.push(",\"checked_decls\":")
+        tb.push_int(self.checked_decls)
+        tb.push(",\"skipped_decls\":")
+        tb.push_int(self.skipped_decls)
+        tb.push(",\"comparator_checked_thms\":")
+        tb.push_int(self.comparator_checked_thms)
+        tb.push(",\"merkle_root\":")
+        tb.push(pkg_json_escape(self.merkle_root))
+        tb.push(",\"snapshot_sha256\":")
+        tb.push(pkg_json_escape(self.snapshot_sha256))
+        tb.push(",\"union_axioms\":")
+        tb.push(pkg_json_str_list(self.union_axioms))
+        tb.push(",\"comparator_verified\":")
+        tb.push(if self.comparator_verified { "true" } else { "false" })
+        tb.push(",\"used_base_cache\":")
+        tb.push(if self.used_base_cache { "true" } else { "false" })
+        tb.push(",\"error_kind\":")
+        tb.push(pkg_json_escape(ek))
+        tb.push(",\"detail\":")
+        tb.push(pkg_json_escape(self.detail))
+        tb.push("}")
+        tb.finish()
+    }
+
+    pub pure fn to_json(self) Text {
+        self.to_json_inner()
+    }
+
+    pub pure fn format_summary(self) Text {
+        if self.is_accepted() {
+            "VERIFIED [merkle-dag " ++ self.format_version
+                ++ ", cache=" ++ (if self.used_base_cache { "incremental" } else { "cold" })
+                ++ ", comparator=" ++ (if self.comparator_verified { "on" } else { "bypassed" })
+                ++ "] leaves=" ++ text.from_int(self.total_leaves)
+                ++ " checked=" ++ text.from_int(self.checked_decls)
+                ++ " skipped=" ++ text.from_int(self.skipped_decls)
+                ++ " cmp_thms=" ++ text.from_int(self.comparator_checked_thms)
+                ++ " merkle_root=" ++ self.merkle_root
+        } else {
+            "REJECTED [merkle-dag] " ++ self.detail
+        }
+    }
+}
+
+pub record IncrementalVerifier {
+    pub opts IncrementalOptions
+}
+
+pure fn check_core_origins_in_env(inout ks KernelState) Result[Bool, MerkleError] {
+    let core_names List[Text] = ["Nat", "Eq", "False", "True", "Int", "OfNat", "OfNat.ofNat", "Zero", "One"]
+    var i = 0
+    while i < core_names.len()
+        invariant i >= 0 && i <= core_names.len()
+    {
+        let nm = core_names[i]
+        let nid = ks.names.intern_dotted(nm)
+        let didx = ks.env.lookup_idx(nid)
+        if didx >= 0 {
+            match check_kernel_core_origin(ks, nm, didx) {
+                Ok(_) => {}
+                Err(ce) => return Err(MerkleError.new(MkComparatorRejected, ce.format()))
+            }
+        }
+        i = i + 1
+    }
+    Ok(true)
+}
+
+/// Verifies a single non-skipped kernel-checked theorem directly by its exact `NameId`
+/// (preserving numeric `Name.num` components such as `_private.Init.Prelude.0.*`) using
+/// the exact same Comparator security invariants as `Comparator.verify_kernel_decl`.
+pure fn verify_kernel_thm_comparator_by_id(
+    inout ks KernelState,
+    nid NameId,
+    lean_name Text,
+    axioms List[Text],
+    strict_axioms Bool,
+    allow_axioms List[Text],
+) Result[Bool, MerkleError] {
+    let didx = ks.env.lookup_idx(nid)
+    if didx < 0 || didx >= ks.env.decl_kinds.len() {
+        return Err(MerkleError.new(
+                MkComparatorRejected,
+                "[CmpMissingTarget] target theorem `" ++ lean_name ++ "` missing from proof kernel environment",
+        ))
+    }
+    if ks.env.decl_kinds[didx] != DK_THM {
+        return Err(MerkleError.new(
+                MkComparatorRejected,
+                "[CmpKernelRejected] declaration `" ++ lean_name ++ "` is not a kernel-verified theorem",
+        ))
+    }
+    let decl = ks.env.get_decl(didx)
+    if decl.is_unsafe || decl.safety != SafetySafe {
+        return Err(MerkleError.new(
+                MkComparatorRejected,
+                "[CmpUnsafeOrTaint] theorem `" ++ lean_name ++ "` is marked unsafe/partial",
+        ))
+    }
+    var vis_ty List[Int] = []
+    match check_kernel_expr_canonical_rec(ks, decl.ty, 0, vis_ty) {
+        Ok(_) => {}
+        Err(ce) => return Err(MerkleError.new(MkComparatorRejected, ce.format()))
+    }
+    if decl.has_val {
+        var vis_val List[Int] = []
+        match check_kernel_value_safe_rec(ks, decl.val, 0, vis_val) {
+            Ok(_) => {}
+            Err(ce) => return Err(MerkleError.new(MkComparatorRejected, ce.format()))
+        }
+    }
+    let extra_ax = if strict_axioms { [] } else { allow_axioms }
+    match validate_comparator_axioms(extra_ax, axioms, lean_name) {
+        Ok(_) => {}
+        Err(ce) => return Err(MerkleError.new(MkComparatorRejected, ce.format()))
+    }
+    let p_sexp = decl_type_to_sexp(ks, decl)
+    match sexp_has_vacuous_premise(p_sexp) {
+        Ok(vac) => if vac {
+            return Err(MerkleError.new(
+                    MkComparatorRejected,
+                    "[CmpVacuousPremise] theorem `" ++ lean_name ++ "` contains a logically vacuous premise",
+            ))
+        }
+        Err(ce) => return Err(MerkleError.new(MkComparatorRejected, ce.format()))
+    }
+    Ok(true)
+}
+
+impl IncrementalVerifier {
+    pub pure fn new(opts IncrementalOptions) IncrementalVerifier {
+        IncrementalVerifier { opts }
+    }
+
+    /// Runs fail-closed incremental `O(diff)` verification directly on parsed `(raw_decls, raw_inds)`
+    /// atop an optional persistent `base_snapshot`.
+    pub fn verify_parsed(
+        self,
+        inout ks KernelState,
+        fmt_ver Text,
+        records Int,
+        raw_decls List[RawDecl],
+        raw_inds List[RawIndBlock],
+        base_snapshot Option[MerkleDagSnapshot],
+    ) IncrementalReport
+        ensures result.total_leaves >= 0
+    {
+        let req_strict = self.opts.strict_mode || self.opts.explicit_strict
+        let eff_allow = if self.opts.explicit_strict { [] } else { self.opts.allow_axioms }
+        let check_opts = CheckOptions {
+            strict_mode = req_strict,
+            explicit_strict = self.opts.explicit_strict,
+            allow_axioms = eff_allow,
+            roots = self.opts.roots,
+        }
+        ks.configure_options(check_opts)
+
+        var base_authenticated = false
+        var base_tree_opt Option[MerkleTree] = None
+        match base_snapshot {
+            Some(bs) => {
+                match bs.verify_integrity(self.opts.comparator_enabled, req_strict, eff_allow) {
+                    Ok(bt) => {
+                        base_authenticated = true
+                        base_tree_opt = Some(bt)
+                    }
+                    Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, true)
+                }
+            }
+            None => {}
+        }
+
+        // Phase A: Bottom-up Content-Addressed DeclAddr + Transitive AxiomSetDigest + Fail-Closed Skip Plan.
+        var hasher = MerkleDagHasher.new(ks.names.len(), ks.levels.len(), ks.exprs.len())
+        var new_leaves List[MerkleDeclLeaf] = []
+        var skip_raw_flags List[UInt8] = []
+        var non_skipped_thm_ids List[NameId] = []
+        var non_skipped_thm_names List[Text] = []
+        var non_skipped_thm_axioms List[List[Text]] = []
+        var non_pending_checked = 0
+        let n_raw = raw_decls.len()
+        var i = 0
+        while i < n_raw
+            invariant i >= 0 && i <= n_raw && non_pending_checked >= 0
+        {
+            let raw = raw_decls[i]
+            let kt = raw.kind.tag()
+            if kt == DK_IND {
+                let ind_i = raw.ind_idx
+                if ind_i < 0 || ind_i >= raw_inds.len() {
+                    return IncrementalReport.rejected(
+                        MerkleError.new(MkKernelRejected, "inductive block index out of bounds"),
+                        fmt_ver,
+                        records,
+                        base_authenticated,
+                    )
+                }
+                let blk = raw_inds[ind_i]
+                let blk_leaves = match hasher.compute_ind_block(ks, blk) {
+                    Ok(ls) => ls
+                    Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+                }
+                // Inductive blocks are NEVER skipped by kernel, but unchanged members propagate
+                // `decl_matched = 1u8` so unchanged downstream defs/thms can safely reuse cache!
+                var bi = 0
+                while bi < blk_leaves.len()
+                    invariant bi >= 0 && bi <= blk_leaves.len()
+                {
+                    let lf = blk_leaves[bi]
+                    new_leaves.push(lf)
+                    match base_tree_opt {
+                        Some(bt) => match bt.find_leaf(lf.name) {
+                            Some(bl) => if bl.matches_content(lf) {
+                                let nid = ks.names.intern_dotted(lf.name).raw()
+                                hasher.ensure_name_cap(nid)
+                                if nid >= 0 && nid < hasher.decl_matched.len() {
+                                    hasher.decl_matched[nid] = 1u8
+                                }
+                            }
+                            None => {}
+                        }
+                        None => {}
+                    }
+                    bi = bi + 1
+                }
+                skip_raw_flags.push(0u8)
+                non_pending_checked = if blk_leaves.len() < 2147483647 - non_pending_checked {
+                    non_pending_checked + blk_leaves.len()
+                } else {
+                    non_pending_checked
+                }
+            } else {
+                let has_val = kt.match(DK_DEF | DK_THM | DK_OPAQUE)
+                let eager_proof_h = kt == DK_THM && (!base_authenticated || self.opts.recheck_changed_proofs)
+                let (mut_leaf, all_deps_matched) = match hasher.compute_non_ind_decl(
+                    ks,
+                    raw.kind,
+                    raw.name,
+                    raw.level_params,
+                    raw.ty,
+                    raw.val,
+                    has_val,
+                    raw.quot_kind.tag().as(Int),
+                    eager_proof_h,
+                    base_authenticated,
+                ) {
+                    Ok(v) => v
+                    Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+                }
+                var leaf = mut_leaf
+                var has_base_match = false
+                var addr_matches = false
+                var ax_matches = false
+                var proof_matches = false
+                var base_proof_h = ""
+                match base_tree_opt {
+                    Some(bt) => match bt.find_leaf(leaf.name) {
+                        Some(bl) => {
+                            has_base_match = true
+                            addr_matches = bl.kind_tag == leaf.kind_tag && bl.decl_addr == leaf.decl_addr
+                            ax_matches = bl.axiom_set_digest == leaf.axiom_set_digest
+                            base_proof_h = bl.proof_hash
+                            proof_matches = leaf.proof_hash.len() > 0 && bl.proof_hash == leaf.proof_hash
+                        }
+                        None => {}
+                    }
+                    None => {}
+                }
+                let is_sorry_nm = leaf.name == "sorryAx" || leaf.name.ends_with(".sorryAx")
+                let skip_it = can_skip_decl_check(
+                    base_authenticated,
+                    raw.kind,
+                    raw.is_unsafe,
+                    raw.safety,
+                    has_base_match,
+                    all_deps_matched,
+                    addr_matches,
+                    ax_matches,
+                    proof_matches,
+                    self.opts.recheck_changed_proofs,
+                    is_sorry_nm,
+                )
+                let nid = raw.name.raw()
+                hasher.ensure_name_cap(nid)
+                if skip_it {
+                    // Retain last kernel-verified proof_hash so a later `--recheck-changed-proofs`
+                    // run still catches proof-body edits!
+                    if kt == DK_THM && leaf.proof_hash.len() == 0 && base_proof_h.len() > 0 {
+                        leaf = MerkleDeclLeaf {
+                            name = leaf.name,
+                            kind_tag = leaf.kind_tag,
+                            decl_addr = leaf.decl_addr,
+                            axiom_set_digest = leaf.axiom_set_digest,
+                            axioms = leaf.axioms,
+                            proof_hash = base_proof_h,
+                        }
+                    }
+                    skip_raw_flags.push(1u8)
+                    if nid >= 0 && nid < hasher.decl_matched.len() {
+                        hasher.decl_matched[nid] = 1u8
+                    }
+                } else {
+                    // Compute proof_hash for non-skipped theorems that weren't hashed eagerly.
+                    if kt == DK_THM && has_val && leaf.proof_hash.len() == 0 {
+                        let ph = match hasher.hash_expr(ks, raw.val, true) {
+                            Ok(h) => h
+                            Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+                        }
+                        leaf = MerkleDeclLeaf {
+                            name = leaf.name,
+                            kind_tag = leaf.kind_tag,
+                            decl_addr = leaf.decl_addr,
+                            axiom_set_digest = leaf.axiom_set_digest,
+                            axioms = leaf.axioms,
+                            proof_hash = ph,
+                        }
+                    }
+                    skip_raw_flags.push(0u8)
+                    // Unchanged Axiom / Quot propagates `decl_matched = 1u8` after kernel checks it.
+                    if (kt == DK_AXIOM || kt == DK_QUOT) && has_base_match && addr_matches && ax_matches {
+                        if nid >= 0 && nid < hasher.decl_matched.len() {
+                            hasher.decl_matched[nid] = 1u8
+                        }
+                    }
+                    if kt == DK_THM {
+                        non_skipped_thm_ids.push(raw.name)
+                        non_skipped_thm_names.push(leaf.name)
+                        non_skipped_thm_axioms.push(leaf.axioms)
+                    } else if kt == DK_AXIOM || kt == DK_QUOT {
+                        non_pending_checked = if non_pending_checked < 2147483647 {
+                            non_pending_checked + 1
+                        } else {
+                            non_pending_checked
+                        }
+                    }
+                }
+                new_leaves.push(leaf)
+            }
+            i = i + 1
+        }
+
+        // Phase B: Incremental `O(diff)` CIC kernel typechecking.
+        let (checked_pending, skipped_pending) = match ks.verify_parsed_decls_incremental(
+            raw_decls,
+            raw_inds,
+            skip_raw_flags,
+            self.opts.threads,
+        ) {
+            Ok(p) => p
+            Err(ke) => {
+                let ek = if ke.kind == UnpermittedAxiom { MkAxiomViolation } else { MkKernelRejected }
+                return IncrementalReport.rejected(
+                    MerkleError.new(ek, ke.format()),
+                    fmt_ver,
+                    records,
+                    base_authenticated
+                )
+            }
+        }
+
+        // Phase C: Transitive Axiom Budget Audit across kernel environment.
+        let ax_rep = match ks.audit_axioms(self.opts.roots) {
+            Ok(r) => r
+            Err(ke) => {
+                let ek = if ke.kind == UnpermittedAxiom { MkAxiomViolation } else { MkKernelRejected }
+                return IncrementalReport.rejected(
+                    MerkleError.new(ek, ke.format()),
+                    fmt_ver,
+                    records,
+                    base_authenticated
+                )
+            }
+        }
+        // Validate every emitted leaf's axiom set against policy as well (catches hidden proof axioms!).
+        var li = 0
+        while li < new_leaves.len()
+            invariant li >= 0 && li <= new_leaves.len()
+        {
+            match validate_merkle_axioms(new_leaves[li].axioms, req_strict, eff_allow, new_leaves[li].name) {
+                Ok(_) => {}
+                Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+            }
+            li = li + 1
+        }
+
+        // Phase D: Default-ON Comparator canonical-origin checks + verification of every non-skipped theorem!
+        var cmp_checked = 0
+        if self.opts.comparator_enabled {
+            match check_core_origins_in_env(ks) {
+                Ok(_) => {}
+                Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+            }
+            var ti = 0
+            while ti < non_skipped_thm_ids.len()
+                && ti < non_skipped_thm_names.len()
+                && ti < non_skipped_thm_axioms.len()
+                invariant ti >= 0 && ti <= non_skipped_thm_ids.len() && ti <= non_skipped_thm_names.len()
+                && ti <= non_skipped_thm_axioms.len()
+            {
+                match verify_kernel_thm_comparator_by_id(
+                    ks,
+                    non_skipped_thm_ids[ti],
+                    non_skipped_thm_names[ti],
+                    non_skipped_thm_axioms[ti],
+                    req_strict,
+                    eff_allow,
+                ) {
+                    Ok(_) => { cmp_checked = if cmp_checked < 2147483647 { cmp_checked + 1 } else { cmp_checked } }
+                    Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+                }
+                ti = ti + 1
+            }
+        }
+
+        // Phase E: Seal canonical MerkleTree & MerkleDagSnapshot (`--threads 1 == 4 == 8` bit-exact!).
+        let (snap, tree) = match MerkleDagSnapshot.sealed(
+            new_leaves,
+            req_strict,
+            self.opts.comparator_enabled,
+            eff_allow,
+        ) {
+            Ok(st) => st
+            Err(e) => return IncrementalReport.rejected(e, fmt_ver, records, base_authenticated)
+        }
+        let total_checked = wrapping { checked_pending + non_pending_checked }
+        IncrementalReport.verified(
+            fmt_ver,
+            records,
+            snap.leaf_count,
+            total_checked,
+            skipped_pending,
+            cmp_checked,
+            snap.merkle_root,
+            snap.snapshot_sha256,
+            ax_rep.union_axioms,
+            self.opts.comparator_enabled,
+            base_authenticated,
+            snap,
+            tree,
+        )
+    }
+
+    /// End-to-end incremental verification directly over raw UTF-8 NDJSON export bytes.
+    pub fn verify_ndjson_bytes(
+        self,
+        data Bytes,
+        base_snapshot Option[MerkleDagSnapshot],
+    ) IncrementalReport
+        ensures result.total_leaves >= 0
+    {
+        match validate_utf8_bytes(data) {
+            Ok(_) => {}
+            Err(msg) => return IncrementalReport.rejected(
+                MerkleError.new(MkMalformedJson, msg),
+                "",
+                0,
+                match base_snapshot { Some(_) => true, None => false },
+            )
+        }
+        var ks = KernelState.new()
+        var loader = BundleStreamLoader.new()
+        match loader.feed_validated_bytes_chunk(ks, data) {
+            Ok(_) => {}
+            Err(ke) => return IncrementalReport.rejected(
+                MerkleError.new(MkKernelRejected, ke.format()),
+                "",
+                0,
+                match base_snapshot { Some(_) => true, None => false },
+            )
+        }
+        let (fmt_ver, records, raw_decls, raw_inds) = match loader.finish(ks) {
+            Ok(v) => v
+            Err(ke) => return IncrementalReport.rejected(
+                MerkleError.new(MkKernelRejected, ke.format()),
+                "",
+                0,
+                match base_snapshot { Some(_) => true, None => false },
+            )
+        }
+        self.verify_parsed(ks, fmt_ver, records, raw_decls, raw_inds, base_snapshot)
+    }
+}

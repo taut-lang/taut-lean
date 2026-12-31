@@ -1,0 +1,923 @@
+// tests/merkle_dag_test.taut
+// Comprehensive Unit, Adversarial Negative-Control, & Determinism Suite for
+// Content-Addressed Declaration Merkle DAG & Incremental `O(diff)` Proof Verification (`live=0`).
+
+import std.testing
+import std.text
+import taut_lean.formal_base.fast_sha256_hex
+import taut_lean.lean_kernel.{KernelState, DeclKind, DeclAxiom, DeclDef, DeclThm, DeclOpaque, DeclInd, DeclCtor, DeclRec, DeclQuot}
+import taut_lean.lean_pkg.{
+    Sha256Ctx, MerkleErrKind, MerkleError, MerkleDeclLeaf, MerkleProofStep,
+    MerkleInclusionProof, MerkleTree, MerkleDagSnapshot,
+    IncrementalOptions, IncrementalReport, IncrementalVerifier,
+    MkTamperedSnapshot, MkInvalidProof, MkAxiomViolation, MkMergeConflict, MkComparatorRejected,
+    decl_kind_addr_tag, decl_kind_from_addr_tag, compute_axiom_set_digest, validate_merkle_axioms,
+    can_skip_decl_check,
+}
+
+// =========================================================================
+// 1. Minimal Self-Contained Lean Export 3.1.0 NDJSON Builder
+// =========================================================================
+
+record MkNdjsonBuilder {
+    tb      text.TextBuilder
+    next_in Int
+    next_il Int
+    next_ie Int
+    in_keys List[Text]
+    in_ids  List[Int]
+}
+
+impl MkNdjsonBuilder {
+    pure fn new() MkNdjsonBuilder {
+        let tb = text.TextBuilder.new()
+        tb.push_line("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}")
+        MkNdjsonBuilder { tb, next_in = 1, next_il = 1, next_ie = 0, in_keys = [], in_ids = [] }
+    }
+
+    pure fn find_name(self, key Text) Option[Int] {
+        var i = 0
+        while i < self.in_keys.len() {
+            if self.in_keys[i] == key { return Some(self.in_ids[i]) }
+            i = wrapping { i + 1 }
+        }
+        None
+    }
+
+    pure fn name(inout self, dotted Text) Int {
+        match self.find_name(dotted) {
+            Some(id) => return id
+            None => {}
+        }
+        var pre = 0
+        var prefix = ""
+        let n = dotted.len()
+        var start = 0
+        var i = 0
+        while i <= n {
+            if i == n || dotted.byte_at(i) == 46 {
+                let seg = dotted[start..i]
+                let cur_key = if prefix.len() == 0 { seg } else { prefix ++ "." ++ seg }
+                match self.find_name(cur_key) {
+                    Some(id) => { pre = id }
+                    None => {
+                        let nid = self.next_in
+                        self.next_in = wrapping { nid + 1 }
+                        self.tb.push_line(
+                            "{\"in\":" ++ text.from_int(nid)
+                            ++ ",\"str\":{\"pre\":" ++ text.from_int(pre)
+                            ++ ",\"str\":\"" ++ seg ++ "\"}}",
+                        )
+                        self.in_keys.push(cur_key)
+                        self.in_ids.push(nid)
+                        pre = nid
+                    }
+                }
+                prefix = cur_key
+                start = wrapping { i + 1 }
+            }
+            i = wrapping { i + 1 }
+        }
+        pre
+    }
+
+    pure fn lvl_succ(inout self, u Int) Int {
+        let id = self.next_il
+        self.next_il = wrapping { id + 1 }
+        self.tb.push_line("{\"il\":" ++ text.from_int(id) ++ ",\"succ\":" ++ text.from_int(u) ++ "}")
+        id
+    }
+
+    pure fn lvl_param(inout self, nm Int) Int {
+        let id = self.next_il
+        self.next_il = wrapping { id + 1 }
+        self.tb.push_line("{\"il\":" ++ text.from_int(id) ++ ",\"param\":" ++ text.from_int(nm) ++ "}")
+        id
+    }
+
+    pure fn bvar(inout self, idx Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"ie\":" ++ text.from_int(id) ++ ",\"bvar\":" ++ text.from_int(idx) ++ "}")
+        id
+    }
+
+    pure fn sort(inout self, lvl Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"ie\":" ++ text.from_int(id) ++ ",\"sort\":" ++ text.from_int(lvl) ++ "}")
+        id
+    }
+
+    pure fn nat_val(inout self, s Text) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line("{\"ie\":" ++ text.from_int(id) ++ ",\"natVal\":\"" ++ s ++ "\"}")
+        id
+    }
+
+    pure fn cnst(inout self, nm Int, us List[Int]) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        let utb = text.TextBuilder.new()
+        utb.push("[")
+        var i = 0
+        while i < us.len() {
+            if i > 0 { utb.push(",") }
+            utb.push_int(us[i])
+            i = wrapping { i + 1 }
+        }
+        utb.push("]")
+        self.tb.push_line(
+            "{\"ie\":" ++ text.from_int(id) ++ ",\"const\":{\"name\":" ++ text.from_int(nm)
+            ++ ",\"us\":" ++ utb.finish() ++ "}}",
+        )
+        id
+    }
+
+    pure fn app(inout self, f Int, a Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line(
+            "{\"ie\":" ++ text.from_int(id) ++ ",\"app\":{\"fn\":" ++ text.from_int(f)
+            ++ ",\"arg\":" ++ text.from_int(a) ++ "}}",
+        )
+        id
+    }
+
+    pure fn apps(inout self, f Int, args List[Int]) Int {
+        var cur = f
+        var i = 0
+        while i < args.len() {
+            cur = self.app(cur, args[i])
+            i = wrapping { i + 1 }
+        }
+        cur
+    }
+
+    pure fn proj(inout self, sname Int, idx Int, e Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line(
+            "{\"ie\":" ++ text.from_int(id) ++ ",\"proj\":{\"typeName\":" ++ text.from_int(sname)
+            ++ ",\"idx\":" ++ text.from_int(idx) ++ ",\"struct\":" ++ text.from_int(e) ++ "}}",
+        )
+        id
+    }
+
+    pure fn forall_e(inout self, nm Int, ty Int, body Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line(
+            "{\"ie\":" ++ text.from_int(id) ++ ",\"forallE\":{\"name\":" ++ text.from_int(nm)
+            ++ ",\"type\":" ++ text.from_int(ty) ++ ",\"body\":" ++ text.from_int(body)
+            ++ ",\"binderInfo\":\"default\"}}",
+        )
+        id
+    }
+
+    pure fn lam(inout self, nm Int, ty Int, body Int) Int {
+        let id = self.next_ie
+        self.next_ie = wrapping { id + 1 }
+        self.tb.push_line(
+            "{\"ie\":" ++ text.from_int(id) ++ ",\"lam\":{\"name\":" ++ text.from_int(nm)
+            ++ ",\"type\":" ++ text.from_int(ty) ++ ",\"body\":" ++ text.from_int(body)
+            ++ ",\"binderInfo\":\"default\"}}",
+        )
+        id
+    }
+
+    pure fn emit_axiom(inout self, nm Int, lps List[Int], ty Int) {
+        let ltb = text.TextBuilder.new()
+        ltb.push("[")
+        var i = 0
+        while i < lps.len() {
+            if i > 0 { ltb.push(",") }
+            ltb.push_int(lps[i])
+            i = wrapping { i + 1 }
+        }
+        ltb.push("]")
+        self.tb.push_line(
+            "{\"axiom\":{\"name\":" ++ text.from_int(nm) ++ ",\"levelParams\":" ++ ltb.finish()
+            ++ ",\"type\":" ++ text.from_int(ty) ++ ",\"isUnsafe\":false}}",
+        )
+    }
+
+    pure fn emit_def(inout self, nm Int, lps List[Int], ty Int, val Int) {
+        let ltb = text.TextBuilder.new()
+        ltb.push("[")
+        var i = 0
+        while i < lps.len() {
+            if i > 0 { ltb.push(",") }
+            ltb.push_int(lps[i])
+            i = wrapping { i + 1 }
+        }
+        ltb.push("]")
+        self.tb.push_line(
+            "{\"def\":{\"name\":" ++ text.from_int(nm) ++ ",\"levelParams\":" ++ ltb.finish()
+            ++ ",\"type\":" ++ text.from_int(ty) ++ ",\"value\":" ++ text.from_int(val)
+            ++ ",\"hints\":{\"regular\":1},\"safety\":\"safe\"}}",
+        )
+    }
+
+    pure fn emit_thm(inout self, nm Int, lps List[Int], ty Int, val Int) {
+        let ltb = text.TextBuilder.new()
+        ltb.push("[")
+        var i = 0
+        while i < lps.len() {
+            if i > 0 { ltb.push(",") }
+            ltb.push_int(lps[i])
+            i = wrapping { i + 1 }
+        }
+        ltb.push("]")
+        self.tb.push_line(
+            "{\"thm\":{\"name\":" ++ text.from_int(nm) ++ ",\"levelParams\":" ++ ltb.finish()
+            ++ ",\"type\":" ++ text.from_int(ty) ++ ",\"value\":" ++ text.from_int(val) ++ "}}",
+        )
+    }
+
+    pure fn emit_prelude(inout self) (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) {
+        let l1 = self.lvl_succ(0)
+        let l2 = self.lvl_succ(l1)
+        let n_u = self.name("u")
+        let lu = self.lvl_param(n_u)
+        let l_su = self.lvl_succ(lu)
+        let n_m = self.name("motive")
+        let n_a = self.name("a")
+        let n_b = self.name("b")
+        let n_x = self.name("x")
+        let n_n = self.name("n")
+        let n_v = self.name("v")
+        let n_t = self.name("t")
+        let n_self = self.name("self")
+
+        let e_prop = self.sort(0)
+        let e_type0 = self.sort(l1)
+        let e_sort_u = self.sort(lu)
+        let e_sort_su = self.sort(l_su)
+        let b0 = self.bvar(0)
+        let b1 = self.bvar(1)
+        let b2 = self.bvar(2)
+        let b3 = self.bvar(3)
+        let b4 = self.bvar(4)
+
+        // 1. Canonical Nat
+        let n_nat = self.name("Nat")
+        let n_zero = self.name("Nat.zero")
+        let n_succ = self.name("Nat.succ")
+        let n_nat_rec = self.name("Nat.rec")
+        let e_nat = self.cnst(n_nat, [])
+        let e_zero = self.cnst(n_zero, [])
+        let e_succ = self.cnst(n_succ, [])
+        let e_nat_to_nat = self.forall_e(n_n, e_nat, e_nat)
+        let nat_motive_ty = self.forall_e(n_t, e_nat, e_sort_u)
+        let e_m_z = self.app(b0, e_zero)
+        let e_succ_b1 = self.app(e_succ, b1)
+        let e_m_sb1 = self.app(b3, e_succ_b1)
+        let e_m_b0_2 = self.app(b2, b0)
+        let e_step_inner = self.forall_e(n_x, e_m_b0_2, e_m_sb1)
+        let nat_succ_step = self.forall_e(n_n, e_nat, e_step_inner)
+        let e_m_b0_3 = self.app(b3, b0)
+        let nat_rec_4 = self.forall_e(n_t, e_nat, e_m_b0_3)
+        let nat_rec_3 = self.forall_e(n_v, nat_succ_step, nat_rec_4)
+        let nat_rec_2 = self.forall_e(n_x, e_m_z, nat_rec_3)
+        let nat_rec_ty = self.forall_e(n_m, nat_motive_ty, nat_rec_2)
+        let nat_rhs_z_3 = self.lam(n_v, nat_succ_step, b1)
+        let nat_rhs_z_2 = self.lam(n_x, e_m_z, nat_rhs_z_3)
+        let nat_rhs_z = self.lam(n_m, nat_motive_ty, nat_rhs_z_2)
+        let nat_rec_self = self.cnst(n_nat_rec, [lu])
+        let rec_call = self.apps(nat_rec_self, [b3, b2, b1, b0])
+        let rhs_s_body = self.apps(b1, [b0, rec_call])
+        let nat_rhs_s_4 = self.lam(n_n, e_nat, rhs_s_body)
+        let nat_rhs_s_3 = self.lam(n_v, nat_succ_step, nat_rhs_s_4)
+        let nat_rhs_s_2 = self.lam(n_x, e_m_z, nat_rhs_s_3)
+        let nat_rhs_s = self.lam(n_m, nat_motive_ty, nat_rhs_s_2)
+        self.tb.push_line(
+            "{\"inductive\":{\"types\":[{\"name\":" ++ text.from_int(n_nat) ++ ",\"levelParams\":[],\"type\":" ++ text.from_int(e_type0)
+            ++ ",\"numParams\":0,\"numIndices\":0,\"all\":[" ++ text.from_int(n_nat) ++ "],\"ctors\":["
+            ++ text.from_int(n_zero) ++ "," ++ text.from_int(n_succ) ++ "],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false}],"
+            ++ "\"ctors\":[{\"name\":" ++ text.from_int(n_zero) ++ ",\"levelParams\":[],\"type\":" ++ text.from_int(e_nat)
+            ++ ",\"induct\":" ++ text.from_int(n_nat) ++ ",\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},"
+            ++ "{\"name\":" ++ text.from_int(n_succ) ++ ",\"levelParams\":[],\"type\":" ++ text.from_int(e_nat_to_nat)
+            ++ ",\"induct\":" ++ text.from_int(n_nat) ++ ",\"cidx\":1,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],"
+            ++ "\"recs\":[{\"name\":" ++ text.from_int(n_nat_rec) ++ ",\"levelParams\":[" ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(nat_rec_ty) ++ ",\"all\":[" ++ text.from_int(n_nat)
+            ++ "],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":2,\"rules\":[{\"ctor\":"
+            ++ text.from_int(n_zero) ++ ",\"nfields\":0,\"rhs\":" ++ text.from_int(nat_rhs_z) ++ "},{\"ctor\":"
+            ++ text.from_int(n_succ) ++ ",\"nfields\":1,\"rhs\":" ++ text.from_int(nat_rhs_s) ++ "}],\"k\":false,\"isUnsafe\":false}]}}",
+        )
+
+        // 2. Canonical Eq
+        let n_eq = self.name("Eq")
+        let n_eq_refl = self.name("Eq.refl")
+        let n_eq_rec = self.name("Eq.rec")
+        let n_v_lvl = self.name("v")
+        let lv = self.lvl_param(n_v_lvl)
+        let e_sort_v = self.sort(lv)
+        let e_eq_u = self.cnst(n_eq, [lu])
+        let e_eq_refl_u = self.cnst(n_eq_refl, [lu])
+        let eq_ty_2 = self.forall_e(n_b, b1, e_prop)
+        let eq_ty_1 = self.forall_e(n_x, b0, eq_ty_2)
+        let eq_ty = self.forall_e(n_a, e_sort_u, eq_ty_1)
+        let eq_refl_body = self.apps(e_eq_u, [b1, b0, b0])
+        let eq_refl_1 = self.forall_e(n_x, b0, eq_refl_body)
+        let eq_refl_ty = self.forall_e(n_a, e_sort_u, eq_refl_1)
+        let eq_m_eq = self.apps(e_eq_u, [b2, b1, b0])
+        let eq_m_inner = self.forall_e(n_t, eq_m_eq, e_sort_v)
+        let eq_motive_ty = self.forall_e(n_b, b1, eq_m_inner)
+        let eq_r_refl = self.apps(e_eq_refl_u, [b2, b1])
+        let eq_r_minor_ty = self.apps(b0, [b1, eq_r_refl])
+        let eq_r_hyp_ty = self.apps(e_eq_u, [b4, b3, b0])
+        let eq_r_ret = self.apps(b3, [b1, b0])
+        let eq_r_6 = self.forall_e(n_t, eq_r_hyp_ty, eq_r_ret)
+        let eq_r_5 = self.forall_e(n_b, b3, eq_r_6)
+        let eq_r_4 = self.forall_e(n_v, eq_r_minor_ty, eq_r_5)
+        let eq_r_3 = self.forall_e(n_m, eq_motive_ty, eq_r_4)
+        let eq_r_2 = self.forall_e(n_x, b0, eq_r_3)
+        let eq_rec_ty = self.forall_e(n_a, e_sort_u, eq_r_2)
+        let eq_rhs_4 = self.lam(n_v, eq_r_minor_ty, b0)
+        let eq_rhs_3 = self.lam(n_m, eq_motive_ty, eq_rhs_4)
+        let eq_rhs_2 = self.lam(n_x, b0, eq_rhs_3)
+        let eq_rhs = self.lam(n_a, e_sort_u, eq_rhs_2)
+        self.tb.push_line(
+            "{\"inductive\":{\"types\":[{\"name\":" ++ text.from_int(n_eq) ++ ",\"levelParams\":[" ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(eq_ty) ++ ",\"numParams\":2,\"numIndices\":1,\"all\":[" ++ text.from_int(n_eq)
+            ++ "],\"ctors\":[" ++ text.from_int(n_eq_refl) ++ "],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false}],"
+            ++ "\"ctors\":[{\"name\":" ++ text.from_int(n_eq_refl) ++ ",\"levelParams\":[" ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(eq_refl_ty) ++ ",\"induct\":" ++ text.from_int(n_eq)
+            ++ ",\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}],"
+            ++ "\"recs\":[{\"name\":" ++ text.from_int(n_eq_rec) ++ ",\"levelParams\":[" ++ text.from_int(n_v_lvl) ++ "," ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(eq_rec_ty) ++ ",\"all\":[" ++ text.from_int(n_eq)
+            ++ "],\"numParams\":2,\"numIndices\":1,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":"
+            ++ text.from_int(n_eq_refl) ++ ",\"nfields\":0,\"rhs\":" ++ text.from_int(eq_rhs) ++ "}],\"k\":true,\"isUnsafe\":false}]}}",
+        )
+
+        // 3. Canonical OfNat + OfNat.ofNat + instOfNatNat
+        let n_ofnat = self.name("OfNat")
+        let n_ofnat_mk = self.name("OfNat.mk")
+        let n_ofnat_rec = self.name("OfNat.rec")
+        let n_ofnat_fn = self.name("OfNat.ofNat")
+        let e_ofnat_u = self.cnst(n_ofnat, [lu])
+        let e_ofnat_mk_u = self.cnst(n_ofnat_mk, [lu])
+        let ofnat_ty_1 = self.forall_e(n_n, e_nat, e_sort_su)
+        let ofnat_ty = self.forall_e(n_a, e_sort_su, ofnat_ty_1)
+        let ofnat_mk_ret = self.apps(e_ofnat_u, [b2, b1])
+        let ofnat_mk_2 = self.forall_e(n_v, b1, ofnat_mk_ret)
+        let ofnat_mk_1 = self.forall_e(n_n, e_nat, ofnat_mk_2)
+        let ofnat_mk_ty = self.forall_e(n_a, e_sort_su, ofnat_mk_1)
+        let ofnat_m_dom = self.apps(e_ofnat_u, [b1, b0])
+        let ofnat_motive = self.forall_e(n_t, ofnat_m_dom, e_sort_v)
+        let ofnat_mk_app = self.apps(e_ofnat_mk_u, [b3, b2, b0])
+        let ofnat_minor_ret = self.app(b1, ofnat_mk_app)
+        let ofnat_minor = self.forall_e(n_v, b2, ofnat_minor_ret)
+        let ofnat_r_dom = self.apps(e_ofnat_u, [b3, b2])
+        let ofnat_r_ret = self.app(b2, b0)
+        let ofnat_r_5 = self.forall_e(n_t, ofnat_r_dom, ofnat_r_ret)
+        let ofnat_r_4 = self.forall_e(n_x, ofnat_minor, ofnat_r_5)
+        let ofnat_r_3 = self.forall_e(n_m, ofnat_motive, ofnat_r_4)
+        let ofnat_r_2 = self.forall_e(n_n, e_nat, ofnat_r_3)
+        let ofnat_rec_ty = self.forall_e(n_a, e_sort_su, ofnat_r_2)
+        let ofnat_rhs_body = self.app(b1, b0)
+        let ofnat_rhs_5 = self.lam(n_v, b3, ofnat_rhs_body)
+        let ofnat_rhs_4 = self.lam(n_x, ofnat_minor, ofnat_rhs_5)
+        let ofnat_rhs_3 = self.lam(n_m, ofnat_motive, ofnat_rhs_4)
+        let ofnat_rhs_2 = self.lam(n_n, e_nat, ofnat_rhs_3)
+        let ofnat_rhs = self.lam(n_a, e_sort_su, ofnat_rhs_2)
+        self.tb.push_line(
+            "{\"inductive\":{\"types\":[{\"name\":" ++ text.from_int(n_ofnat) ++ ",\"levelParams\":[" ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(ofnat_ty) ++ ",\"numParams\":2,\"numIndices\":0,\"all\":[" ++ text.from_int(n_ofnat)
+            ++ "],\"ctors\":[" ++ text.from_int(n_ofnat_mk) ++ "],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false}],"
+            ++ "\"ctors\":[{\"name\":" ++ text.from_int(n_ofnat_mk) ++ ",\"levelParams\":[" ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(ofnat_mk_ty) ++ ",\"induct\":" ++ text.from_int(n_ofnat)
+            ++ ",\"cidx\":0,\"numParams\":2,\"numFields\":1,\"isUnsafe\":false}],"
+            ++ "\"recs\":[{\"name\":" ++ text.from_int(n_ofnat_rec) ++ ",\"levelParams\":[" ++ text.from_int(n_v_lvl) ++ "," ++ text.from_int(n_u)
+            ++ "],\"type\":" ++ text.from_int(ofnat_rec_ty) ++ ",\"all\":[" ++ text.from_int(n_ofnat)
+            ++ "],\"numParams\":2,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":"
+            ++ text.from_int(n_ofnat_mk) ++ ",\"nfields\":1,\"rhs\":" ++ text.from_int(ofnat_rhs) ++ "}],\"k\":false,\"isUnsafe\":false}]}}",
+        )
+        let ofnat_fn_dom = self.apps(e_ofnat_u, [b1, b0])
+        let ofnat_fn_ty_2 = self.forall_e(n_self, ofnat_fn_dom, b2)
+        let ofnat_fn_ty_1 = self.forall_e(n_n, e_nat, ofnat_fn_ty_2)
+        let ofnat_fn_ty = self.forall_e(n_a, e_sort_su, ofnat_fn_ty_1)
+        let ofnat_proj = self.proj(n_ofnat, 0, b0)
+        let ofnat_fn_val_2 = self.lam(n_self, ofnat_fn_dom, ofnat_proj)
+        let ofnat_fn_val_1 = self.lam(n_n, e_nat, ofnat_fn_val_2)
+        let ofnat_fn_val = self.lam(n_a, e_sort_su, ofnat_fn_val_1)
+        self.emit_def(n_ofnat_fn, [n_u], ofnat_fn_ty, ofnat_fn_val)
+
+        let n_inst = self.name("instOfNatNat")
+        let e_ofnat_0 = self.cnst(n_ofnat, [0])
+        let e_ofnat_mk_0 = self.cnst(n_ofnat_mk, [0])
+        let inst_ty_body = self.apps(e_ofnat_0, [e_nat, b0])
+        let inst_ty = self.forall_e(n_n, e_nat, inst_ty_body)
+        let inst_val_body = self.apps(e_ofnat_mk_0, [e_nat, b0, b0])
+        let inst_val = self.lam(n_n, e_nat, inst_val_body)
+        self.emit_def(n_inst, [], inst_ty, inst_val)
+
+        let e_eq_1 = self.cnst(n_eq, [l1])
+        let e_eq_refl_1 = self.cnst(n_eq_refl, [l1])
+        let e_ofnat_fn_0 = self.cnst(n_ofnat_fn, [0])
+        let e_inst = self.cnst(n_inst, [])
+        (e_nat, e_zero, e_succ, e_eq_1, e_eq_refl_1, e_ofnat_0, e_ofnat_mk_0, e_ofnat_fn_0, e_inst, l2)
+    }
+
+    pure fn finish(self) Bytes {
+        Bytes.from_text(self.tb.finish())
+    }
+}
+
+// =========================================================================
+// 2. Unit Tests: Sha256Ctx Parity, Tag Bijection & RFC-6962 Merkle Tree
+// =========================================================================
+
+@test
+fn test_sha256_ctx_matches_fast_sha256_hex() {
+    var ctx = Sha256Ctx.new()
+    let samples List[Text] = [
+        "",
+        "abc",
+        "0123456789012345678901234567890123456789012345678901234",
+        "01234567890123456789012345678901234567890123456789012345",
+        "012345678901234567890123456789012345678901234567890123456789012",
+        "0123456789012345678901234567890123456789012345678901234567890123",
+        "01234567890123456789012345678901234567890123456789012345678901234",
+        "TAUT-LEAN-MERKLE-LEAF-V1\nThe quick brown fox jumps over the lazy dog repeatedly to span multiple 64-byte SHA-256 blocks cleanly!",
+    ]
+    var i = 0
+    while i < samples.len() {
+        let got = ctx.hash_text(samples[i])
+        let want = fast_sha256_hex(samples[i])
+        testing.assert_eq(got, want, "assert L450")
+        i = i + 1
+    }
+    // Verify all 8 DeclKind tags round-trip cleanly.
+    let kinds List[DeclKind] = [DeclAxiom, DeclDef, DeclThm, DeclOpaque, DeclQuot, DeclInd, DeclCtor, DeclRec]
+    var ki = 0
+    while ki < kinds.len() {
+        let tag = decl_kind_addr_tag(kinds[ki])
+        match decl_kind_from_addr_tag(tag) {
+            Ok(rt) => testing.assert_true(rt == kinds[ki], "assert L459")
+            Err(_) => testing.assert_true(false, "assert L460")
+        }
+        ki = ki + 1
+    }
+    match decl_kind_from_addr_tag("BOGUS") {
+        Ok(_) => testing.assert_true(false, "assert L465")
+        Err(_) => testing.assert_true(true, "assert L466")
+    }
+}
+
+@test
+fn test_merkle_tree_inclusion_proofs_and_adversarial_negative_controls() {
+    let sizes List[Int] = [1, 2, 3, 4, 5, 7, 8, 15, 16, 17]
+    var si = 0
+    while si < sizes.len() {
+        let n = sizes[si]
+        var leaves List[MerkleDeclLeaf] = []
+        var i = 0
+        while i < n {
+            // Insert in reverse order to test canonical O(N log N) merge-sort determinism.
+            let idx = n - 1 - i
+            let nm = "Demo.thm_" ++ (if idx < 10 { "0" } else { "" }) ++ text.from_int(idx)
+            let addr = fast_sha256_hex("addr:" ++ nm)
+            leaves.push(MerkleDeclLeaf.create(nm, "THM", addr, ["propext"], fast_sha256_hex("prf:" ++ nm)))
+            i = i + 1
+        }
+        let tree = match MerkleTree.from_leaves(leaves) {
+            Ok(t) => t
+            Err(_) => {
+                testing.assert_true(false, "assert L488")
+                return
+            }
+        }
+        // Every leaf must produce a valid JSON-roundtripping inclusion proof & claim verification.
+        var li = 0
+        while li < tree.leaves.len() {
+            let nm = tree.leaves[li].name
+            let prf = match tree.build_inclusion_proof(nm) {
+                Ok(p) => p
+                Err(_) => {
+                    testing.assert_true(false, "assert L496")
+                    return
+                }
+            }
+            let rt = match MerkleInclusionProof.parse_json(prf.to_json()) {
+                Ok(p) => p
+                Err(_) => {
+                    testing.assert_true(false, "assert L500")
+                    return
+                }
+            }
+            match rt.verify_claim(nm, tree.leaves[li].decl_addr, tree.root, true, []) {
+                Ok(_) => {}
+                Err(_) => testing.assert_true(false, "assert L504")
+            }
+            li = li + 1
+        }
+        // Adversarial negative controls on size 7 tree:
+        if n == 7 {
+            let prf = match tree.build_inclusion_proof("Demo.thm_03") {
+                Ok(p) => p
+                Err(_) => {
+                    testing.assert_true(false, "assert L512")
+                    return
+                }
+            }
+            // 1. Tampered expected root -> REJECTED
+            let bad_root = fast_sha256_hex("forged-root")
+            match prf.verify(bad_root) {
+                Ok(_) => testing.assert_true(false, "assert L517")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L518")
+            }
+            // 2. Tampered sibling hash -> REJECTED
+            var bad_steps = prf.steps
+            bad_steps[0] = MerkleProofStep { sibling_hash = fast_sha256_hex("evil-sib"), is_right = bad_steps[0].is_right }
+            let prf_bad_sib = MerkleInclusionProof {
+                schema_version = prf.schema_version,
+                merkle_root = prf.merkle_root,
+                leaf_index = prf.leaf_index,
+                leaf_count = prf.leaf_count,
+                leaf = prf.leaf,
+                steps = bad_steps,
+            }
+            match prf_bad_sib.verify(tree.root) {
+                Ok(_) => testing.assert_true(false, "assert L532")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L533")
+            }
+            // 3. Flipped direction `is_right` -> REJECTED
+            var flip_steps = prf.steps
+            flip_steps[0] = MerkleProofStep { sibling_hash = flip_steps[0].sibling_hash, is_right = !flip_steps[0].is_right }
+            let prf_flip = MerkleInclusionProof {
+                schema_version = prf.schema_version,
+                merkle_root = prf.merkle_root,
+                leaf_index = prf.leaf_index,
+                leaf_count = prf.leaf_count,
+                leaf = prf.leaf,
+                steps = flip_steps,
+            }
+            match prf_flip.verify(tree.root) {
+                Ok(_) => testing.assert_true(false, "assert L547")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L548")
+            }
+            // 4. Truncated path -> REJECTED
+            let prf_trunc = MerkleInclusionProof {
+                schema_version = prf.schema_version,
+                merkle_root = prf.merkle_root,
+                leaf_index = prf.leaf_index,
+                leaf_count = prf.leaf_count,
+                leaf = prf.leaf,
+                steps = [prf.steps[0]],
+            }
+            match prf_trunc.verify(tree.root) {
+                Ok(_) => testing.assert_true(false, "assert L560")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L561")
+            }
+            // 5. Padded path -> REJECTED
+            var pad_steps = prf.steps
+            pad_steps.push(MerkleProofStep { sibling_hash = fast_sha256_hex("extra"), is_right = true })
+            let prf_pad = MerkleInclusionProof {
+                schema_version = prf.schema_version,
+                merkle_root = prf.merkle_root,
+                leaf_index = prf.leaf_index,
+                leaf_count = prf.leaf_count,
+                leaf = prf.leaf,
+                steps = pad_steps,
+            }
+            match prf_pad.verify(tree.root) {
+                Ok(_) => testing.assert_true(false, "assert L575")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L576")
+            }
+            // 6. Forged axiom list mismatching `axiom_set_digest` -> REJECTED
+            let forged_leaf = MerkleDeclLeaf {
+                name = prf.leaf.name,
+                kind_tag = prf.leaf.kind_tag,
+                decl_addr = prf.leaf.decl_addr,
+                axiom_set_digest = prf.leaf.axiom_set_digest,
+                axioms = [],
+                proof_hash = prf.leaf.proof_hash,
+            }
+            let prf_forged_ax = MerkleInclusionProof {
+                schema_version = prf.schema_version,
+                merkle_root = prf.merkle_root,
+                leaf_index = prf.leaf_index,
+                leaf_count = prf.leaf_count,
+                leaf = forged_leaf,
+                steps = prf.steps,
+            }
+            match prf_forged_ax.verify(tree.root) {
+                Ok(_) => testing.assert_true(false, "assert L596")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L597")
+            }
+            // 7. Claim with wrong expected DeclAddr -> REJECTED
+            match prf.verify_claim("Demo.thm_03", fast_sha256_hex("wrong-addr"), tree.root, true, []) {
+                Ok(_) => testing.assert_true(false, "assert L601")
+                Err(e) => testing.assert_true(e.kind == MkInvalidProof, "assert L602")
+            }
+        }
+        si = si + 1
+    }
+}
+
+// =========================================================================
+// 3. Proof Irrelevance, Def-Body Cascade, & Incremental `O(diff)` Reuse
+// =========================================================================
+
+pure fn build_demo_export(base_is_succ Bool, alt_proof Bool, add_extra_thm Bool) Bytes {
+    var b = MkNdjsonBuilder.new()
+    let (e_nat, e_zero, e_succ, e_eq_1, e_eq_refl_1, _, _, _, _, _) = b.emit_prelude()
+    let e_one = b.app(e_succ, e_zero)
+
+    // `Demo.base_val : Nat := Nat.zero` (or `Nat.succ Nat.zero` when mutated)
+    let n_base = b.name("Demo.base_val")
+    b.emit_def(n_base, [], e_nat, if base_is_succ { e_one } else { e_zero })
+    let e_base = b.cnst(n_base, [])
+
+    // `Demo.downstream : Eq Nat Demo.base_val Demo.base_val` (depends on Demo.base_val!)
+    let n_down = b.name("Demo.downstream")
+    let down_ty = b.apps(e_eq_1, [e_nat, e_base, e_base])
+    let down_prf_v1 = b.apps(e_eq_refl_1, [e_nat, e_base])
+    let down_prf = if alt_proof {
+        // Distinct valid beta-reducible proof term `(fun (h : down_ty) => h) (Eq.refl Nat Demo.base_val)`!
+        let n_h = b.name("h")
+        let id_b0 = b.bvar(0)
+        let id_fn = b.lam(n_h, down_ty, id_b0)
+        b.app(id_fn, down_prf_v1)
+    } else {
+        down_prf_v1
+    }
+    b.emit_thm(n_down, [], down_ty, down_prf)
+
+    // `Demo.unrelated : Eq Nat Nat.zero Nat.zero` (does NOT depend on Demo.base_val)
+    let n_unrel = b.name("Demo.unrelated")
+    let unrel_ty = b.apps(e_eq_1, [e_nat, e_zero, e_zero])
+    let unrel_prf = b.apps(e_eq_refl_1, [e_nat, e_zero])
+    b.emit_thm(n_unrel, [], unrel_ty, unrel_prf)
+
+    if add_extra_thm {
+        let n_extra = b.name("Demo.new_leaf")
+        let extra_ty = b.apps(e_eq_1, [e_nat, e_one, e_one])
+        let extra_prf = b.apps(e_eq_refl_1, [e_nat, e_one])
+        b.emit_thm(n_extra, [], extra_ty, extra_prf)
+    }
+    b.finish()
+}
+
+@test
+fn test_proof_irrelevance_def_cascade_and_incremental_diff() {
+    let verifier = IncrementalVerifier.new(IncrementalOptions.strict())
+    // 1. Cold check v1 (`base_val = 0`, `proof = v1`)
+    let rep1 = verifier.verify_ndjson_bytes(build_demo_export(false, false, false), None)
+    testing.assert_true(rep1.is_accepted(), "assert L658")
+    testing.assert_true(rep1.comparator_verified, "assert L659")
+    testing.assert_eq(rep1.skipped_decls, 0, "assert L660")
+    let snap1 = match rep1.snapshot { Some(s) => s, None => { testing.assert_true(false, "assert L661"); return } }
+    let tree1 = match rep1.tree { Some(t) => t, None => { testing.assert_true(false, "assert L662"); return } }
+
+    // 2. Proof-body rewrite (`alt_proof = true`): theorem `Demo.downstream` has IDENTICAL `DeclAddr`!
+    let rep_alt_cold = verifier.verify_ndjson_bytes(build_demo_export(false, true, false), None)
+    testing.assert_true(rep_alt_cold.is_accepted(), "assert L666")
+    let tree_alt = match rep_alt_cold.tree { Some(t) => t, None => { testing.assert_true(false, "assert L667"); return } }
+    let leaf_v1 = match tree1.find_leaf("Demo.downstream") { Some(l) => l, None => { testing.assert_true(false, "assert L668"); return } }
+    let leaf_v2 = match tree_alt.find_leaf("Demo.downstream") { Some(l) => l, None => { testing.assert_true(false, "assert L669"); return } }
+    testing.assert_eq(leaf_v1.decl_addr, leaf_v2.decl_addr, "assert L670")
+    testing.assert_true(leaf_v1.proof_hash != leaf_v2.proof_hash, "assert L671")
+    // Entire MerkleRoot is ALSO identical under proof irrelevance!
+    testing.assert_eq(rep1.merkle_root, rep_alt_cold.merkle_root, "assert L673")
+
+    // Default incremental skips `Demo.downstream` (proof-irrelevant), while `--recheck-changed-proofs` re-checks it!
+    let rep_alt_inc = verifier.verify_ndjson_bytes(build_demo_export(false, true, false), Some(snap1))
+    testing.assert_true(rep_alt_inc.is_accepted(), "assert L677")
+    testing.assert_eq(rep_alt_inc.skipped_decls, 5, "assert L678") // OfNat.ofNat, instOfNatNat, base_val, downstream, unrelated
+    let recheck_v = IncrementalVerifier.new(IncrementalOptions.strict().with_recheck_changed_proofs(true))
+    let rep_alt_recheck = recheck_v.verify_ndjson_bytes(build_demo_export(false, true, false), Some(snap1))
+    testing.assert_true(rep_alt_recheck.is_accepted(), "assert L681")
+    testing.assert_eq(rep_alt_recheck.skipped_decls, 4, "assert L682") // Demo.downstream re-checked because proof_hash changed!
+
+    // 3. Append 1 new leaf theorem (`Demo.new_leaf`): skips all 5 base DEF/THMs, checks ONLY 1 new theorem!
+    let rep_add = verifier.verify_ndjson_bytes(build_demo_export(false, false, true), Some(snap1))
+    testing.assert_true(rep_add.is_accepted(), "assert L686")
+    testing.assert_eq(rep_add.skipped_decls, 5, "assert L687")
+    testing.assert_eq(rep_add.comparator_checked_thms, 1, "assert L688") // Only Demo.new_leaf re-checked by Comparator!
+
+    // 4. Mutate `Demo.base_val` body (`0 -> 1`): cascades `DeclAddr` to `Demo.downstream`, skips `Demo.unrelated`!
+    let rep_mut = verifier.verify_ndjson_bytes(build_demo_export(true, false, false), Some(snap1))
+    testing.assert_true(rep_mut.is_accepted(), "assert L692")
+    let tree_mut = match rep_mut.tree { Some(t) => t, None => { testing.assert_true(false, "assert L693"); return } }
+    let base_old = match tree1.find_leaf("Demo.base_val") { Some(l) => l, None => { testing.assert_true(false, "assert L694"); return } }
+    let base_new = match tree_mut.find_leaf("Demo.base_val") { Some(l) => l, None => { testing.assert_true(false, "assert L695"); return } }
+    let down_new = match tree_mut.find_leaf("Demo.downstream") { Some(l) => l, None => { testing.assert_true(false, "assert L696"); return } }
+    let unrel_old = match tree1.find_leaf("Demo.unrelated") { Some(l) => l, None => { testing.assert_true(false, "assert L697"); return } }
+    let unrel_new = match tree_mut.find_leaf("Demo.unrelated") { Some(l) => l, None => { testing.assert_true(false, "assert L698"); return } }
+    testing.assert_true(base_old.decl_addr != base_new.decl_addr, "assert L699")
+    testing.assert_true(leaf_v1.decl_addr != down_new.decl_addr, "assert L700")
+    testing.assert_eq(unrel_old.decl_addr, unrel_new.decl_addr, "assert L701")
+    // Skipped = OfNat.ofNat + instOfNatNat + Demo.unrelated (3); rechecked pending = base_val + downstream (2)!
+    testing.assert_eq(rep_mut.skipped_decls, 3, "assert L703")
+    testing.assert_eq(rep_mut.comparator_checked_thms, 1, "assert L704") // Only Demo.downstream re-checked!
+}
+
+// =========================================================================
+// 4. Adversarial Attacks: Hidden `sorryAx`, Local `OfNat` `0=1` Hijack, Tampered Snapshot
+// =========================================================================
+
+@test
+fn test_adversarial_hidden_sorry_ax_and_ofnat_hijack_and_tampered_snapshot() {
+    // Attack A: Hidden `sorryAx` inside theorem proof body (NOT in statement type!).
+    var bs = MkNdjsonBuilder.new()
+    let (e_nat, e_zero, _, e_eq_1, _, _, _, _, _, _) = bs.emit_prelude()
+    let n_u = bs.name("u")
+    let lu = bs.lvl_param(n_u)
+    let n_alpha = bs.name("alpha")
+    let n_synth = bs.name("synthetic")
+    let n_sorry = bs.name("sorryAx")
+    // `axiom sorryAx.{u} : (alpha : Sort u) -> (synthetic : Nat) -> alpha`
+    let s_sort_u = bs.sort(lu)
+    let s_b1 = bs.bvar(1)
+    let s_inner = bs.forall_e(n_synth, e_nat, s_b1)
+    let sorry_ty = bs.forall_e(n_alpha, s_sort_u, s_inner)
+    bs.emit_axiom(n_sorry, [n_u], sorry_ty)
+    let e_sorry_0 = bs.cnst(n_sorry, [0])
+    let stmt_ty = bs.apps(e_eq_1, [e_nat, e_zero, e_zero])
+    let sorry_prf = bs.apps(e_sorry_0, [stmt_ty, e_zero])
+    let n_sneaky = bs.name("Demo.sneaky_sorry")
+    bs.emit_thm(n_sneaky, [], stmt_ty, sorry_prf)
+    let sorry_bytes = bs.finish()
+
+    // Strict mode MUST reject fail-closed!
+    let strict_v = IncrementalVerifier.new(IncrementalOptions.strict())
+    let rep_strict = strict_v.verify_ndjson_bytes(sorry_bytes, None)
+    testing.assert_true(!rep_strict.is_accepted(), "assert L734")
+    match rep_strict.err_kind {
+        Some(k) => testing.assert_true(k == MkAxiomViolation, "assert L736")
+        None => testing.assert_true(false, "assert L737")
+    }
+
+    // Even if explicitly allowed in compatible mode, `AxiomSetDigest` MUST bind `sorryAx`
+    // and strict `verify_claim` MUST reject it fail-closed!
+    let compat_v = IncrementalVerifier.new(
+        IncrementalOptions.strict().with_allow_axioms(["sorryAx"]).with_comparator(false),
+    )
+    let rep_compat = compat_v.verify_ndjson_bytes(sorry_bytes, None)
+    testing.assert_true(rep_compat.is_accepted(), "assert L746")
+    let tree_sorry = match rep_compat.tree { Some(t) => t, None => { testing.assert_true(false, "assert L747"); return } }
+    let lf_sorry = match tree_sorry.find_leaf("Demo.sneaky_sorry") { Some(l) => l, None => { testing.assert_true(false, "assert L748"); return } }
+    testing.assert_eq(lf_sorry.axioms.len(), 1, "assert L749")
+    testing.assert_eq(lf_sorry.axioms[0], "sorryAx", "assert L750")
+    testing.assert_true(lf_sorry.axiom_set_digest != compute_axiom_set_digest([]), "assert L751")
+    let prf_sorry = match tree_sorry.build_inclusion_proof("Demo.sneaky_sorry") {
+        Ok(p) => p
+        Err(_) => {
+            testing.assert_true(false, "assert L754")
+            return
+        }
+    }
+    match prf_sorry.verify_claim("Demo.sneaky_sorry", lf_sorry.decl_addr, tree_sorry.root, true, []) {
+        Ok(_) => testing.assert_true(false, "assert L757")
+        Err(e) => testing.assert_true(e.kind == MkAxiomViolation, "assert L758")
+    }
+
+    // Attack B: Local `OfNat` `0 = 1` Hijack — changes `DeclAddr` AND blocked by Default-ON Comparator!
+    var bh = MkNdjsonBuilder.new()
+    let (h_nat, h_zero, _, h_eq_1, h_eq_refl_1, h_ofnat_0, h_ofnat_mk_0, h_ofnat_fn_0, h_inst, _) = bh.emit_prelude()
+    let h_nat_0 = bh.nat_val("0")
+    let h_nat_1 = bh.nat_val("1")
+    // Hijacked `instEvil1 : OfNat Nat 1 := OfNat.mk Nat 1 Nat.zero`!
+    let n_evil = bh.name("instEvil1")
+    let evil_ty = bh.apps(h_ofnat_0, [h_nat, h_nat_1])
+    let evil_val = bh.apps(h_ofnat_mk_0, [h_nat, h_nat_1, h_zero])
+    bh.emit_def(n_evil, [], evil_ty, evil_val)
+    let e_evil = bh.cnst(n_evil, [])
+    let inst_0 = bh.app(h_inst, h_nat_0)
+    let lhs0 = bh.apps(h_ofnat_fn_0, [h_nat, h_nat_0, inst_0])
+    let rhs1_hijacked = bh.apps(h_ofnat_fn_0, [h_nat, h_nat_1, e_evil])
+    let hijacked_ty = bh.apps(h_eq_1, [h_nat, lhs0, rhs1_hijacked])
+    let hijacked_prf = bh.apps(h_eq_refl_1, [h_nat, h_zero])
+    let n_z1 = bh.name("Demo.zero_eq_one")
+    bh.emit_thm(n_z1, [], hijacked_ty, hijacked_prf)
+    let rep_hijack = strict_v.verify_ndjson_bytes(bh.finish(), None)
+    testing.assert_true(!rep_hijack.is_accepted(), "assert L778")
+    match rep_hijack.err_kind {
+        Some(k) => testing.assert_true(k == MkComparatorRejected, "assert L780")
+        None => testing.assert_true(false, "assert L781")
+    }
+
+    // Attack C: Tampered persistent snapshot (corrupted seal, root, and comparator flag) -> REJECTED FAIL-CLOSED!
+    let rep_ok = strict_v.verify_ndjson_bytes(build_demo_export(false, false, false), None)
+    testing.assert_true(rep_ok.is_accepted(), "assert L786")
+    let snap = match rep_ok.snapshot { Some(s) => s, None => { testing.assert_true(false, "assert L787"); return } }
+    // Roundtrip NDJSON serialization must pass integrity cleanly.
+    let parsed_ok = match MerkleDagSnapshot.parse_ndjson_text(snap.to_ndjson_text()) {
+        Ok(s) => s
+        Err(_) => {
+            testing.assert_true(false, "assert L791")
+            return
+        }
+    }
+    match parsed_ok.verify_integrity(true, true, []) {
+        Ok(tr) => testing.assert_eq(tr.root, snap.merkle_root, "assert L794")
+        Err(_) => testing.assert_true(false, "assert L795")
+    }
+    // Tamper `snapshot_sha256` -> rejected fail-closed!
+    let bad_seal = MerkleDagSnapshot {
+        schema_version = snap.schema_version,
+        format_tag = snap.format_tag,
+        kernel_abi_version = snap.kernel_abi_version,
+        strict_mode = snap.strict_mode,
+        comparator_verified = snap.comparator_verified,
+        allowed_axioms = snap.allowed_axioms,
+        leaf_count = snap.leaf_count,
+        merkle_root = snap.merkle_root,
+        snapshot_sha256 = fast_sha256_hex("forged-seal"),
+        leaves = snap.leaves,
+    }
+    let rep_bad_snap = strict_v.verify_ndjson_bytes(build_demo_export(false, false, false), Some(bad_seal))
+    testing.assert_true(!rep_bad_snap.is_accepted(), "assert L811")
+    match rep_bad_snap.err_kind {
+        Some(k) => testing.assert_true(k == MkTamperedSnapshot, "assert L813")
+        None => testing.assert_true(false, "assert L814")
+    }
+}
+
+// =========================================================================
+// 5. Verified DAG Merge Deduplication & Cross-Thread Determinism (`1 == 4 == 8`)
+// =========================================================================
+
+@test
+fn test_dag_merge_dedup_and_cross_thread_determinism() {
+    let v1 = IncrementalVerifier.new(IncrementalOptions.strict().with_threads(1))
+    let v4 = IncrementalVerifier.new(IncrementalOptions.strict().with_threads(4))
+    let v8 = IncrementalVerifier.new(IncrementalOptions.strict().with_threads(8))
+
+    // Export A has prelude + Demo.base_val + Demo.downstream + Demo.unrelated
+    let bytes_a = build_demo_export(false, false, false)
+    // Export B has prelude + Demo.base_val + Demo.downstream + Demo.unrelated + Demo.new_leaf
+    let bytes_b = build_demo_export(false, false, true)
+    // Export C has mutated Demo.base_val (conflict with A!)
+    let bytes_c = build_demo_export(true, false, false)
+
+    // Cross-thread determinism: `--threads 1 == 4 == 8` MUST be bit-for-bit identical!
+    let r1 = v1.verify_ndjson_bytes(bytes_b, None)
+    let r4 = v4.verify_ndjson_bytes(bytes_b, None)
+    let r8 = v8.verify_ndjson_bytes(bytes_b, None)
+    testing.assert_true(r1.is_accepted() && r4.is_accepted() && r8.is_accepted(), "assert L839")
+    testing.assert_eq(r1.merkle_root, r4.merkle_root, "assert L840")
+    testing.assert_eq(r1.merkle_root, r8.merkle_root, "assert L841")
+    testing.assert_eq(r1.snapshot_sha256, r4.snapshot_sha256, "assert L842")
+    testing.assert_eq(r1.snapshot_sha256, r8.snapshot_sha256, "assert L843")
+
+    let snap_a = match v1.verify_ndjson_bytes(bytes_a, None).snapshot {
+        Some(s) => s
+        None => {
+            testing.assert_true(false, "assert L847")
+            return
+        }
+    }
+    let snap_b = match r1.snapshot { Some(s) => s, None => { testing.assert_true(false, "assert L849"); return } }
+    let snap_c = match v1.verify_ndjson_bytes(bytes_c, None).snapshot {
+        Some(s) => s
+        None => {
+            testing.assert_true(false, "assert L852")
+            return
+        }
+    }
+
+    // Merge(A, B) deduplicates ALL shared leaves of A (`dedup == snap_a.leaf_count`)!
+    let (m_ab, _, dedup_ab) = match MerkleDagSnapshot.merge_verified_dags(snap_a, snap_b, true, true, []) {
+        Ok(v) => v
+        Err(_) => {
+            testing.assert_true(false, "assert L858")
+            return
+        }
+    }
+    testing.assert_eq(dedup_ab, snap_a.leaf_count, "assert L860")
+    testing.assert_eq(m_ab.leaf_count, snap_b.leaf_count, "assert L861")
+    testing.assert_eq(m_ab.merkle_root, snap_b.merkle_root, "assert L862")
+
+    // Commutativity: Merge(B, A) produces bit-identical MerkleRoot!
+    let (m_ba, _, dedup_ba) = match MerkleDagSnapshot.merge_verified_dags(snap_b, snap_a, true, true, []) {
+        Ok(v) => v
+        Err(_) => {
+            testing.assert_true(false, "assert L867")
+            return
+        }
+    }
+    testing.assert_eq(dedup_ab, dedup_ba, "assert L869")
+    testing.assert_eq(m_ab.merkle_root, m_ba.merkle_root, "assert L870")
+
+    // Idempotence: Merge(A, A) == A!
+    let (m_aa, _, dedup_aa) = match MerkleDagSnapshot.merge_verified_dags(snap_a, snap_a, true, true, []) {
+        Ok(v) => v
+        Err(_) => {
+            testing.assert_true(false, "assert L875")
+            return
+        }
+    }
+    testing.assert_eq(dedup_aa, snap_a.leaf_count, "assert L877")
+    testing.assert_eq(m_aa.merkle_root, snap_a.merkle_root, "assert L878")
+
+    // Conflict detection: Merge(A, C) rejects conflicting `Demo.base_val` fail-closed (`MkMergeConflict`)!
+    match MerkleDagSnapshot.merge_verified_dags(snap_a, snap_c, true, true, []) {
+        Ok(_) => testing.assert_true(false, "assert L882")
+        Err(e) => testing.assert_true(e.kind == MkMergeConflict, "assert L883")
+    }
+}

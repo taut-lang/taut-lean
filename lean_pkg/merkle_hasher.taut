@@ -1,0 +1,902 @@
+// lean_pkg/merkle_hasher.taut
+// Content-Addressed Expression & Declaration DAG Hasher (`O(|Expr|)` iterative postorder,
+// 2-pass mutual inductive block sealing, proof-body-irrelevant theorem `DeclAddr`, and
+// transitive type+body `AxiomSetDigest` collector; Pure Taut, zero unsafe blocks, LOCKED_100).
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId}
+import taut_lean.lean_kernel.{
+    KernelState, DeclKind, RawIndBlock, RawIndType, RawCtor, RawRec,
+    DK_AXIOM, DK_DEF, DK_THM, DK_OPAQUE, DK_QUOT, DK_IND, DK_CTOR, DK_REC,
+    TAG_BVAR, TAG_FVAR, TAG_SORT, TAG_CONST, TAG_APP, TAG_LAM, TAG_FORALL,
+    TAG_LET, TAG_PROJ, TAG_NAT_VAL, TAG_STR_VAL, TAG_BYTE_ARRAY_VAL,
+}
+
+// =========================================================================
+// 6. Content-Addressed Expression & Declaration DAG Hasher (`O(|Expr|)`)
+// =========================================================================
+
+pub record MerkleDagHasher {
+    pub dep_addrs       List[Text]
+    self_tags           List[Text]
+    lvl_memo            List[Text]
+    sha                 Sha256Ctx
+    pub ax_names        List[Text]
+    dep_ax_mask         List[Int]
+    dep_ax_extra        List[List[Text]]
+    expr_visit_gen      List[Int]
+    cur_gen             Int
+    local_visit_gen     List[Int]
+    local_slot          List[Int]
+    local_cur_gen       Int
+    dep_visit_gen       List[Int]
+    dep_local_id        List[Int]
+    dep_cur_gen         Int
+    pub decl_matched    List[UInt8]
+}
+
+impl MerkleDagHasher {
+    pure fn new_inner(n_names Int, n_levels Int, n_exprs Int) MerkleDagHasher {
+        let nn = if n_names > 0 { n_names } else { 1 }
+        let nl = if n_levels > 0 { n_levels } else { 1 }
+        let ne = if n_exprs > 0 { n_exprs } else { 1 }
+        let empty_ax List[Text] = []
+        MerkleDagHasher {
+            dep_addrs = List.filled(nn, ""),
+            self_tags = List.filled(nn, ""),
+            lvl_memo = List.filled(nl, ""),
+            sha = Sha256Ctx.new(),
+            ax_names = [],
+            dep_ax_mask = List.filled(nn, 0),
+            dep_ax_extra = List.filled(nn, empty_ax),
+            expr_visit_gen = List.filled(ne, 0),
+            cur_gen = 0,
+            local_visit_gen = List.filled(ne, 0),
+            local_slot = List.filled(ne, -1),
+            local_cur_gen = 0,
+            dep_visit_gen = List.filled(nn, 0),
+            dep_local_id = List.filled(nn, -1),
+            dep_cur_gen = 0,
+            decl_matched = List.filled(nn, 0u8),
+        }
+    }
+
+    pub pure fn new(n_names Int, n_levels Int, n_exprs Int) MerkleDagHasher {
+        MerkleDagHasher.new_inner(n_names, n_levels, n_exprs)
+    }
+
+    pure fn ensure_name_cap(inout self, nid Int) {
+        let empty_ax List[Text] = []
+        while self.dep_addrs.len() <= nid
+            invariant self.dep_addrs.len() >= 0
+        {
+            self.dep_addrs.push("")
+        }
+        while self.self_tags.len() <= nid
+            invariant self.self_tags.len() >= 0
+        {
+            self.self_tags.push("")
+        }
+        while self.dep_ax_mask.len() <= nid
+            invariant self.dep_ax_mask.len() >= 0
+        {
+            self.dep_ax_mask.push(0)
+        }
+        while self.dep_ax_extra.len() <= nid
+            invariant self.dep_ax_extra.len() >= 0
+        {
+            self.dep_ax_extra.push(empty_ax)
+        }
+        while self.dep_visit_gen.len() <= nid
+            invariant self.dep_visit_gen.len() >= 0
+        {
+            self.dep_visit_gen.push(0)
+        }
+        while self.dep_local_id.len() <= nid
+            invariant self.dep_local_id.len() >= 0
+        {
+            self.dep_local_id.push(-1)
+        }
+        while self.decl_matched.len() <= nid
+            invariant self.decl_matched.len() >= 0
+        {
+            self.decl_matched.push(0u8)
+        }
+    }
+
+    pure fn ensure_expr_cap(inout self, eid Int) {
+        while self.expr_visit_gen.len() <= eid
+            invariant self.expr_visit_gen.len() >= 0
+        {
+            self.expr_visit_gen.push(0)
+        }
+        while self.local_visit_gen.len() <= eid
+            invariant self.local_visit_gen.len() >= 0
+        {
+            self.local_visit_gen.push(0)
+        }
+        while self.local_slot.len() <= eid
+            invariant self.local_slot.len() >= 0
+        {
+            self.local_slot.push(-1)
+        }
+    }
+
+    pure fn hash_level(inout self, ks KernelState, lid LevelId) Text {
+        let idx = lid.raw()
+        if idx < self.lvl_memo.len() && self.lvl_memo[idx].len() > 0 {
+            return self.lvl_memo[idx]
+        }
+        let s = ks.levels.format(lid, ks.names)
+        while self.lvl_memo.len() <= idx
+            invariant self.lvl_memo.len() >= 0
+        {
+            self.lvl_memo.push("")
+        }
+        self.lvl_memo[idx] = s
+        s
+    }
+
+    pure fn register_axiom_bit(inout self, ax_name Text) Int {
+        var i = 0
+        while i < self.ax_names.len()
+            invariant i >= 0 && i <= self.ax_names.len()
+        {
+            if self.ax_names[i] == ax_name { return i }
+            i = i + 1
+        }
+        let idx = self.ax_names.len()
+        self.ax_names.push(ax_name)
+        idx
+    }
+
+    pure fn expand_axiom_set(self, mask Int, extra List[Text]) List[Text] {
+        var out List[Text] = []
+        let lim = if self.ax_names.len() < 62 { self.ax_names.len() } else { 62 }
+        var bit = 0
+        while bit < lim && bit < self.ax_names.len()
+            invariant bit >= 0 && bit <= lim && bit <= self.ax_names.len()
+        {
+            if (mask & wrapping { 1 << bit }) != 0 {
+                out.push(self.ax_names[bit])
+            }
+            bit = bit + 1
+        }
+        var ei = 0
+        while ei < extra.len()
+            invariant ei >= 0 && ei <= extra.len()
+        {
+            out.push(extra[ei])
+            ei = ei + 1
+        }
+        sort_dedup_pkg_texts(out)
+    }
+
+    /// Iterative `O(|reachable Expr DAG|)` canonical preorder content-hash of `root` using
+    /// a single FIPS 180-4 SHA-256 digest per expression, embedding every referenced constant's
+    /// finalized `DeclAddr` (or intra-block `"SELF:..."` during Pass 1 of inductives) with
+    /// deterministic `0, 1, 2, ...` DFS preorder DAG backreferences (`R<id>;` / `c<dep_id>`).
+    pure fn hash_expr(
+        inout self,
+        ks KernelState,
+        root ExprId,
+        _allow_global_memo Bool,
+    ) Result[Text, MerkleError] {
+        let ridx = root.raw()
+        if ridx < 0 || ridx >= ks.exprs.len() {
+            return Err(MerkleError.new(MkUnresolvedDep, "expression id out of bounds"))
+        }
+        self.local_cur_gen = wrapping { self.local_cur_gen + 1 }
+        let lgen = self.local_cur_gen
+        self.dep_cur_gen = wrapping { self.dep_cur_gen + 1 }
+        let dgen = self.dep_cur_gen
+        var next_eid = 0
+        var next_dep = 0
+        let tb = text.TextBuilder.new()
+        tb.push("TAUT-LEAN-EXPRDAG-V1\n")
+        var stack List[Int] = [ridx]
+        while stack.len() > 0
+            invariant stack.len() >= 0
+        {
+            let eid = stack[stack.len() - 1]
+            discard stack.pop()
+            if eid < 0 || eid >= ks.exprs.len() {
+                return Err(MerkleError.new(MkUnresolvedDep, "child expression id out of bounds"))
+            }
+            let e = ExprId.from(eid)
+            let tag = ks.exprs.tag_code(e)
+            if tag == TAG_BVAR {
+                tb.push("B")
+                tb.push_int(ks.exprs.field_a(e))
+                tb.push_byte(59)
+                continue
+            }
+            if tag == TAG_FVAR {
+                tb.push("V")
+                tb.push_int(ks.exprs.field_a(e))
+                tb.push_byte(59)
+                continue
+            }
+            if tag == TAG_SORT {
+                tb.push("S")
+                tb.push(self.hash_level(ks, LevelId.from(ks.exprs.field_a(e))))
+                tb.push_byte(59)
+                continue
+            }
+            if tag == TAG_NAT_VAL {
+                tb.push("N")
+                tb.push(ks.exprs.nat_val(e).to_decimal())
+                tb.push_byte(59)
+                continue
+            }
+            if tag == TAG_STR_VAL {
+                tb.push("T")
+                push_framed(tb, ks.exprs.str_val(e))
+                continue
+            }
+            if tag == TAG_BYTE_ARRAY_VAL {
+                tb.push("X")
+                push_framed(tb, bytes_to_lower_hex(ks.exprs.byte_array_val(e)))
+                continue
+            }
+            self.ensure_expr_cap(eid)
+            if eid >= 0 && eid < self.local_visit_gen.len() && eid < self.local_slot.len() {
+                if self.local_visit_gen[eid] == lgen {
+                    tb.push("R")
+                    tb.push_int(self.local_slot[eid])
+                    tb.push_byte(59)
+                    continue
+                }
+                self.local_visit_gen[eid] = lgen
+                self.local_slot[eid] = next_eid
+                next_eid = wrapping { next_eid + 1 }
+            }
+            if tag == TAG_CONST {
+                let nid = ks.exprs.field_a(e)
+                self.ensure_name_cap(nid)
+                if nid >= 0 && nid < self.dep_visit_gen.len() && nid < self.dep_local_id.len()
+                    && self.dep_visit_gen[nid] == dgen
+                {
+                    tb.push("c")
+                    tb.push_int(self.dep_local_id[nid])
+                } else {
+                    let stag = if nid >= 0 && nid < self.self_tags.len() { self.self_tags[nid] } else { "" }
+                    let dep_h = if stag.len() > 0 {
+                        stag
+                    } else if nid >= 0 && nid < self.dep_addrs.len() && self.dep_addrs[nid].len() > 0 {
+                        self.dep_addrs[nid]
+                    } else {
+                        return Err(MerkleError.new(
+                                MkUnresolvedDep,
+                                "unresolved constant dependency `" ++ ks.names.format(NameId.from(nid)) ++ "` during DeclAddr hashing",
+                        ))
+                    }
+                    if nid >= 0 && nid < self.dep_visit_gen.len() && nid < self.dep_local_id.len() {
+                        self.dep_visit_gen[nid] = dgen
+                        self.dep_local_id[nid] = next_dep
+                        next_dep = wrapping { next_dep + 1 }
+                    }
+                    tb.push("C")
+                    tb.push(dep_h)
+                }
+                let off = ks.exprs.const_lv_off(e)
+                let nlv = ks.exprs.const_lv_len(e)
+                tb.push(":L")
+                tb.push_int(nlv)
+                var li = 0
+                while li < nlv
+                    invariant li >= 0 && li <= nlv
+                {
+                    tb.push_byte(44)
+                    tb.push(self.hash_level(ks, ks.exprs.lv_at(wrapping { off + li })))
+                    li = li + 1
+                }
+                tb.push_byte(59)
+            } else if tag == TAG_APP {
+                tb.push("A;")
+                stack.push(ks.exprs.field_b(e))
+                stack.push(ks.exprs.field_a(e))
+            } else if tag == TAG_LAM || tag == TAG_FORALL {
+                // ExprArena layout: field_a = ty, field_b = body, field_c = binder_name
+                tb.push(if tag == TAG_LAM { "L" } else { "F" })
+                tb.push_int(ks.exprs.binder_info(e).tag().as(Int))
+                tb.push_byte(59)
+                stack.push(ks.exprs.field_b(e))
+                stack.push(ks.exprs.field_a(e))
+            } else if tag == TAG_LET {
+                // ExprArena layout: field_a = ty, field_b = val, field_c = body, field_d = name
+                tb.push(if ks.exprs.is_nondep(e) { "E1;" } else { "E0;" })
+                stack.push(ks.exprs.field_c(e))
+                stack.push(ks.exprs.field_b(e))
+                stack.push(ks.exprs.field_a(e))
+            } else if tag == TAG_PROJ {
+                // ExprArena layout: field_a = struct_expr, field_b = type_name, field_c = idx
+                let nid = ks.exprs.field_b(e)
+                let pidx = ks.exprs.field_c(e)
+                self.ensure_name_cap(nid)
+                if nid >= 0 && nid < self.dep_visit_gen.len() && nid < self.dep_local_id.len()
+                    && self.dep_visit_gen[nid] == dgen
+                {
+                    tb.push("p")
+                    tb.push_int(self.dep_local_id[nid])
+                } else {
+                    let stag = if nid >= 0 && nid < self.self_tags.len() { self.self_tags[nid] } else { "" }
+                    let dep_h = if stag.len() > 0 {
+                        stag
+                    } else if nid >= 0 && nid < self.dep_addrs.len() && self.dep_addrs[nid].len() > 0 {
+                        self.dep_addrs[nid]
+                    } else {
+                        return Err(MerkleError.new(
+                                MkUnresolvedDep,
+                                "unresolved projection structure `" ++ ks.names.format(NameId.from(nid)) ++ "`",
+                        ))
+                    }
+                    if nid >= 0 && nid < self.dep_visit_gen.len() && nid < self.dep_local_id.len() {
+                        self.dep_visit_gen[nid] = dgen
+                        self.dep_local_id[nid] = next_dep
+                        next_dep = wrapping { next_dep + 1 }
+                    }
+                    tb.push("P")
+                    tb.push(dep_h)
+                }
+                tb.push_byte(58)
+                tb.push_int(pidx)
+                tb.push_byte(59)
+                stack.push(ks.exprs.field_a(e))
+            } else {
+                return Err(MerkleError.new(MkBadSchema, "unsupported expression tag in DeclAddr hasher"))
+            }
+        }
+        Ok(self.sha.hash_text(tb.finish()))
+    }
+
+    /// Walks an expression DAG iteratively collecting transitive axioms (`mask`, `extra`) AND
+    /// checking whether every referenced constant has `decl_matched[nid] == 1u8`.
+    pure fn collect_expr_axioms_and_deps(
+        inout self,
+        ks KernelState,
+        roots List[ExprId],
+        check_matched Bool,
+    ) (Int, List[Text], Bool) {
+        self.cur_gen = wrapping { self.cur_gen + 1 }
+        let gen = self.cur_gen
+        var mask = 0
+        var extra List[Text] = []
+        var all_matched = true
+        var stack List[Int] = []
+        var ri = 0
+        while ri < roots.len()
+            invariant ri >= 0 && ri <= roots.len()
+        {
+            let r = roots[ri].raw()
+            if r >= 0 && r < ks.exprs.len() {
+                stack.push(r)
+            }
+            ri = ri + 1
+        }
+        while stack.len() > 0
+            invariant stack.len() >= 0
+        {
+            let eid = stack[stack.len() - 1]
+            discard stack.pop()
+            if eid < 0 || eid >= ks.exprs.len() { continue }
+            self.ensure_expr_cap(eid)
+            if eid < 0 || eid >= self.expr_visit_gen.len() { continue }
+            if self.expr_visit_gen[eid] == gen { continue }
+            self.expr_visit_gen[eid] = gen
+            let e = ExprId.from(eid)
+            let tag = ks.exprs.tag_code(e)
+            if tag == TAG_CONST {
+                let nid = ks.exprs.field_a(e)
+                self.ensure_name_cap(nid)
+                if nid >= 0 && nid < self.dep_ax_mask.len() && nid < self.dep_ax_extra.len()
+                    && nid < self.self_tags.len() && nid < self.decl_matched.len()
+                {
+                    mask = mask | self.dep_ax_mask[nid]
+                    let ex = self.dep_ax_extra[nid]
+                    var ei = 0
+                    while ei < ex.len()
+                        invariant ei >= 0 && ei <= ex.len()
+                    {
+                        extra.push(ex[ei])
+                        ei = ei + 1
+                    }
+                    if check_matched && self.self_tags[nid].len() == 0 && self.decl_matched[nid] == 0u8 {
+                        all_matched = false
+                    }
+                } else if check_matched {
+                    all_matched = false
+                }
+            } else if tag.match(TAG_APP | TAG_LAM | TAG_FORALL) {
+                // ExprArena: App(fn=a, arg=b); Lam/ForallE(ty=a, body=b, name=c)
+                stack.push(ks.exprs.field_a(e))
+                stack.push(ks.exprs.field_b(e))
+            } else if tag == TAG_LET {
+                // ExprArena: LetE(ty=a, val=b, body=c, name=d)
+                stack.push(ks.exprs.field_a(e))
+                stack.push(ks.exprs.field_b(e))
+                stack.push(ks.exprs.field_c(e))
+            } else if tag == TAG_PROJ {
+                // ExprArena: Proj(struct=a, type_name=b, idx=c)
+                let nid = ks.exprs.field_b(e)
+                self.ensure_name_cap(nid)
+                if nid >= 0 && nid < self.dep_ax_mask.len() && nid < self.dep_ax_extra.len()
+                    && nid < self.self_tags.len() && nid < self.decl_matched.len()
+                {
+                    mask = mask | self.dep_ax_mask[nid]
+                    let ex = self.dep_ax_extra[nid]
+                    var ei = 0
+                    while ei < ex.len()
+                        invariant ei >= 0 && ei <= ex.len()
+                    {
+                        extra.push(ex[ei])
+                        ei = ei + 1
+                    }
+                    if check_matched && self.self_tags[nid].len() == 0 && self.decl_matched[nid] == 0u8 {
+                        all_matched = false
+                    }
+                } else if check_matched {
+                    all_matched = false
+                }
+                stack.push(ks.exprs.field_a(e))
+            }
+        }
+        (mask, extra, all_matched)
+    }
+
+    pure fn format_level_params(ks KernelState, lps List[NameId]) Text {
+        let tb = text.TextBuilder.new()
+        tb.push_int(lps.len())
+        tb.push_byte(10)
+        var i = 0
+        while i < lps.len()
+            invariant i >= 0 && i <= lps.len()
+        {
+            push_framed(tb, ks.names.format(lps[i]))
+            i = i + 1
+        }
+        tb.finish()
+    }
+
+    /// Computes content-addressed `MerkleDeclLeaf` and `all_deps_matched` for a non-inductive
+    /// declaration (`DeclAxiom`, `DeclDef`, `DeclThm`, `DeclOpaque`, `DeclQuot`).
+    ///   - `DeclThm`: `DeclAddr` is **proof-body-irrelevant** (`THM || name || lparams || ty_hash`),
+    ///     while `AxiomSetDigest` walks BOTH `ty` AND `val` (catching hidden `sorryAx`!).
+    ///   - `DeclDef` / `DeclOpaque`: `DeclAddr` binds BOTH `ty_hash` AND `val_hash`!
+    ///   - `DeclAxiom`: `DeclAddr` binds `ty_hash` and includes singleton `{name}` in its axiom set!
+    pure fn compute_non_ind_decl(
+        inout self,
+        ks KernelState,
+        kind DeclKind,
+        name NameId,
+        lps List[NameId],
+        ty ExprId,
+        val ExprId,
+        has_val Bool,
+        quot_kind_tag Int,
+        compute_proof_hash Bool,
+        check_matched Bool,
+    ) Result[(MerkleDeclLeaf, Bool), MerkleError] {
+        let nm_str = ks.names.format(name)
+        let ktag = decl_kind_addr_tag(kind)
+        let lp_str = MerkleDagHasher.format_level_params(ks, lps)
+        let ty_h = self.hash_expr(ks, ty, true)?
+        let kt = kind.tag()
+        var body_h = ""
+        var proof_h = ""
+        if kt == DK_DEF || kt == DK_OPAQUE {
+            if has_val {
+                body_h = self.hash_expr(ks, val, true)?
+            }
+        } else if kt == DK_THM && has_val && compute_proof_hash {
+            proof_h = self.hash_expr(ks, val, true)?
+        }
+        let ab = text.TextBuilder.new()
+        ab.push("TAUT-LEAN-DECLADDR-V1\n")
+        push_framed(ab, ktag)
+        push_framed(ab, nm_str)
+        push_framed(ab, lp_str)
+        push_framed(ab, ty_h)
+        if kt == DK_DEF || kt == DK_OPAQUE {
+            push_framed(ab, body_h)
+        } else if kt == DK_QUOT {
+            ab.push("QK:")
+            ab.push_int(quot_kind_tag)
+            ab.push_byte(10)
+        }
+        let decl_addr = self.sha.hash_text(ab.finish())
+
+        var ax_roots List[ExprId] = [ty]
+        if has_val && kt.match(DK_DEF | DK_THM | DK_OPAQUE) {
+            ax_roots.push(val)
+        }
+        var (ax_mask, ax_extra, all_deps_ok) = self.collect_expr_axioms_and_deps(ks, ax_roots, check_matched)
+        if kt == DK_AXIOM {
+            let bit = self.register_axiom_bit(nm_str)
+            if bit >= 0 && bit < 62 {
+                ax_mask = ax_mask | wrapping { 1 << bit }
+            } else {
+                ax_extra.push(nm_str)
+            }
+        }
+        let sorted_ax = self.expand_axiom_set(ax_mask, ax_extra)
+        let ax_digest = self.sha.hash_axiom_set_sorted(sorted_ax)
+
+        let nid = name.raw()
+        self.ensure_name_cap(nid)
+        if nid >= 0 && nid < self.dep_addrs.len() && nid < self.dep_ax_mask.len() && nid < self.dep_ax_extra.len() {
+            self.dep_addrs[nid] = decl_addr
+            self.dep_ax_mask[nid] = ax_mask
+            self.dep_ax_extra[nid] = ax_extra
+        }
+        Ok((MerkleDeclLeaf {
+                    name = nm_str,
+                    kind_tag = ktag,
+                    decl_addr,
+                    axiom_set_digest = ax_digest,
+                    axioms = sorted_ax,
+                    proof_hash = proof_h,
+                }, all_deps_ok))
+    }
+
+    /// 2-pass content-addressing for a mutual inductive block (`Ind`/`Ctor`/`Rec`):
+    /// binds EVERY inductive type, constructor, and recursor rule into `block_addr` so tampering
+    /// any constructor or recursor rule of `Nat`/`Eq`/`False` changes every `DeclAddr` in the block!
+    pure fn compute_ind_block(
+        inout self,
+        ks KernelState,
+        blk RawIndBlock,
+    ) Result[List[MerkleDeclLeaf], MerkleError] {
+        // Pass 1: register intra-block `"SELF:..."` tags without polluting global `expr_memo`.
+        var ti = 0
+        while ti < blk.types.len()
+            invariant ti >= 0 && ti <= blk.types.len()
+        {
+            let nid = blk.types[ti].name.raw()
+            self.ensure_name_cap(nid)
+            if nid >= 0 && nid < self.self_tags.len() {
+                self.self_tags[nid] = "SELF:IND:" ++ ks.names.format(blk.types[ti].name)
+            }
+            ti = ti + 1
+        }
+        var ci = 0
+        while ci < blk.ctors.len()
+            invariant ci >= 0 && ci <= blk.ctors.len()
+        {
+            let nid = blk.ctors[ci].name.raw()
+            self.ensure_name_cap(nid)
+            if nid >= 0 && nid < self.self_tags.len() {
+                self.self_tags[nid] = "SELF:CTR:" ++ ks.names.format(blk.ctors[ci].name)
+            }
+            ci = ci + 1
+        }
+        var ri = 0
+        while ri < blk.recs.len()
+            invariant ri >= 0 && ri <= blk.recs.len()
+        {
+            let nid = blk.recs[ri].name.raw()
+            self.ensure_name_cap(nid)
+            if nid >= 0 && nid < self.self_tags.len() {
+                self.self_tags[nid] = "SELF:REC:" ++ ks.names.format(blk.recs[ri].name)
+            }
+            ri = ri + 1
+        }
+
+        let bb = text.TextBuilder.new()
+        bb.push("TAUT-LEAN-INDBLK-V1\n")
+        var ind_ty_hashes List[Text] = []
+        var ax_roots List[ExprId] = []
+        ti = 0
+        while ti < blk.types.len()
+            invariant ti >= 0 && ti <= blk.types.len()
+        {
+            let it = blk.types[ti]
+            let th = self.hash_expr(ks, it.ty, false)?
+            ind_ty_hashes.push(th)
+            ax_roots.push(it.ty)
+            bb.push("T:")
+            push_framed(bb, ks.names.format(it.name))
+            push_framed(bb, MerkleDagHasher.format_level_params(ks, it.level_params))
+            push_framed(bb, th)
+            bb.push_int(it.num_params)
+            bb.push(",")
+            bb.push_int(it.num_indices)
+            bb.push(",")
+            bb.push_int(it.num_nested)
+            bb.push(if it.is_rec { ",1," } else { ",0," })
+            bb.push(if it.is_reflexive { "1\n" } else { "0\n" })
+            ti = ti + 1
+        }
+        var ctor_ty_hashes List[Text] = []
+        ci = 0
+        while ci < blk.ctors.len()
+            invariant ci >= 0 && ci <= blk.ctors.len()
+        {
+            let ct = blk.ctors[ci]
+            let th = self.hash_expr(ks, ct.ty, false)?
+            ctor_ty_hashes.push(th)
+            ax_roots.push(ct.ty)
+            bb.push("C:")
+            push_framed(bb, ks.names.format(ct.name))
+            push_framed(bb, MerkleDagHasher.format_level_params(ks, ct.level_params))
+            push_framed(bb, th)
+            push_framed(bb, ks.names.format(ct.induct))
+            bb.push_int(ct.cidx)
+            bb.push(",")
+            bb.push_int(ct.num_params)
+            bb.push(",")
+            bb.push_int(ct.num_fields)
+            bb.push_byte(10)
+            ci = ci + 1
+        }
+        var rec_ty_hashes List[Text] = []
+        ri = 0
+        while ri < blk.recs.len()
+            invariant ri >= 0 && ri <= blk.recs.len()
+        {
+            let rc = blk.recs[ri]
+            let th = self.hash_expr(ks, rc.ty, false)?
+            rec_ty_hashes.push(th)
+            ax_roots.push(rc.ty)
+            bb.push("R:")
+            push_framed(bb, ks.names.format(rc.name))
+            push_framed(bb, MerkleDagHasher.format_level_params(ks, rc.level_params))
+            push_framed(bb, th)
+            bb.push_int(rc.num_params)
+            bb.push(",")
+            bb.push_int(rc.num_indices)
+            bb.push(",")
+            bb.push_int(rc.num_motives)
+            bb.push(",")
+            bb.push_int(rc.num_minors)
+            bb.push(if rc.k { ",1," } else { ",0," })
+            bb.push_int(rc.rules.len())
+            bb.push_byte(10)
+            var rri = 0
+            while rri < rc.rules.len()
+                invariant rri >= 0 && rri <= rc.rules.len()
+            {
+                let rl = rc.rules[rri]
+                let rh = self.hash_expr(ks, rl.rhs, false)?
+                ax_roots.push(rl.rhs)
+                bb.push("RL:")
+                push_framed(bb, ks.names.format(rl.ctor))
+                bb.push_int(rl.nfields)
+                bb.push(":")
+                push_framed(bb, rh)
+                rri = rri + 1
+            }
+            ri = ri + 1
+        }
+        let block_addr = self.sha.hash_text(bb.finish())
+        let (ax_mask, ax_extra, _) = self.collect_expr_axioms_and_deps(ks, ax_roots, false)
+        let sorted_ax = self.expand_axiom_set(ax_mask, ax_extra)
+        let ax_digest = self.sha.hash_axiom_set_sorted(sorted_ax)
+
+        // Clear intra-block self tags & publish finalized `DeclAddr`s for all members.
+        var leaves List[MerkleDeclLeaf] = []
+        ti = 0
+        while ti < blk.types.len() && ti < ind_ty_hashes.len()
+            invariant ti >= 0 && ti <= blk.types.len() && ti <= ind_ty_hashes.len()
+        {
+            let it = blk.types[ti]
+            let nid = it.name.raw()
+            let nm_str = ks.names.format(it.name)
+            let ab = text.TextBuilder.new()
+            ab.push("TAUT-LEAN-DECLADDR-V1\n")
+            push_framed(ab, "IND")
+            push_framed(ab, nm_str)
+            push_framed(ab, MerkleDagHasher.format_level_params(ks, it.level_params))
+            push_framed(ab, ind_ty_hashes[ti])
+            push_framed(ab, block_addr)
+            let da = self.sha.hash_text(ab.finish())
+            if nid >= 0 && nid < self.self_tags.len() && nid < self.dep_addrs.len()
+                && nid < self.dep_ax_mask.len() && nid < self.dep_ax_extra.len()
+            {
+                self.self_tags[nid] = ""
+                self.dep_addrs[nid] = da
+                self.dep_ax_mask[nid] = ax_mask
+                self.dep_ax_extra[nid] = ax_extra
+            }
+            leaves.push(MerkleDeclLeaf {
+                    name = nm_str,
+                    kind_tag = "IND",
+                    decl_addr = da,
+                    axiom_set_digest = ax_digest,
+                    axioms = sorted_ax,
+                    proof_hash = "",
+            })
+            ti = ti + 1
+        }
+        ci = 0
+        while ci < blk.ctors.len() && ci < ctor_ty_hashes.len()
+            invariant ci >= 0 && ci <= blk.ctors.len() && ci <= ctor_ty_hashes.len()
+        {
+            let ct = blk.ctors[ci]
+            let nid = ct.name.raw()
+            let nm_str = ks.names.format(ct.name)
+            let ab = text.TextBuilder.new()
+            ab.push("TAUT-LEAN-DECLADDR-V1\n")
+            push_framed(ab, "CTR")
+            push_framed(ab, nm_str)
+            push_framed(ab, MerkleDagHasher.format_level_params(ks, ct.level_params))
+            push_framed(ab, ctor_ty_hashes[ci])
+            push_framed(ab, block_addr)
+            let da = self.sha.hash_text(ab.finish())
+            if nid >= 0 && nid < self.self_tags.len() && nid < self.dep_addrs.len()
+                && nid < self.dep_ax_mask.len() && nid < self.dep_ax_extra.len()
+            {
+                self.self_tags[nid] = ""
+                self.dep_addrs[nid] = da
+                self.dep_ax_mask[nid] = ax_mask
+                self.dep_ax_extra[nid] = ax_extra
+            }
+            leaves.push(MerkleDeclLeaf {
+                    name = nm_str,
+                    kind_tag = "CTR",
+                    decl_addr = da,
+                    axiom_set_digest = ax_digest,
+                    axioms = sorted_ax,
+                    proof_hash = "",
+            })
+            ci = ci + 1
+        }
+        ri = 0
+        while ri < blk.recs.len() && ri < rec_ty_hashes.len()
+            invariant ri >= 0 && ri <= blk.recs.len() && ri <= rec_ty_hashes.len()
+        {
+            let rc = blk.recs[ri]
+            let nid = rc.name.raw()
+            let nm_str = ks.names.format(rc.name)
+            let ab = text.TextBuilder.new()
+            ab.push("TAUT-LEAN-DECLADDR-V1\n")
+            push_framed(ab, "REC")
+            push_framed(ab, nm_str)
+            push_framed(ab, MerkleDagHasher.format_level_params(ks, rc.level_params))
+            push_framed(ab, rec_ty_hashes[ri])
+            push_framed(ab, block_addr)
+            let da = self.sha.hash_text(ab.finish())
+            if nid >= 0 && nid < self.self_tags.len() && nid < self.dep_addrs.len()
+                && nid < self.dep_ax_mask.len() && nid < self.dep_ax_extra.len()
+            {
+                self.self_tags[nid] = ""
+                self.dep_addrs[nid] = da
+                self.dep_ax_mask[nid] = ax_mask
+                self.dep_ax_extra[nid] = ax_extra
+            }
+            leaves.push(MerkleDeclLeaf {
+                    name = nm_str,
+                    kind_tag = "REC",
+                    decl_addr = da,
+                    axiom_set_digest = ax_digest,
+                    axioms = sorted_ax,
+                    proof_hash = "",
+            })
+            ri = ri + 1
+        }
+        Ok(leaves)
+    }
+
+    pure fn build_tree_from_kernel_state_inner(ks KernelState) Result[MerkleTree, MerkleError] {
+        var hasher = MerkleDagHasher.new(ks.names.len(), ks.levels.len(), ks.exprs.len())
+        var leaves List[MerkleDeclLeaf] = []
+        let n_decls = ks.env.decls.len()
+        var i = 0
+        while i < n_decls
+            invariant i >= 0
+        {
+            let d = ks.env.get_decl(i)
+            let kt = d.kind.tag()
+            if kt == DK_IND {
+                // Reconstruct the exact mutual inductive block `(types, ctors, recs)` stored consecutively.
+                var types List[RawIndType] = []
+                var ctors List[RawCtor] = []
+                var recs List[RawRec] = []
+                var j = i
+                while j < n_decls && ks.env.get_decl(j).kind.tag() == DK_IND
+                    invariant j >= 0 && j >= i && j <= n_decls
+                {
+                    let td = ks.env.get_decl(j)
+                    let aux = td.aux_idx
+                    if aux >= 0 && aux < ks.env.ind_infos.len() {
+                        let ii = ks.env.ind_infos[aux]
+                        if types.len() > 0 && ii.all.len() > 0 && ii.all[0] != types[0].name {
+                            break
+                        }
+                        types.push(RawIndType {
+                                name = td.name,
+                                level_params = td.level_params,
+                                ty = td.ty,
+                                num_params = ii.num_params,
+                                num_indices = ii.num_indices,
+                                num_nested = ii.num_nested,
+                                is_rec = ii.is_rec,
+                                is_reflexive = ii.is_reflexive,
+                                is_unsafe = td.is_unsafe,
+                                ctors = ii.ctors,
+                                all = ii.all,
+                        })
+                    }
+                    j = j + 1
+                }
+                while j < n_decls && ks.env.get_decl(j).kind.tag() == DK_CTOR
+                    invariant j >= 0 && j >= i && j <= n_decls
+                {
+                    let cd = ks.env.get_decl(j)
+                    let aux = cd.aux_idx
+                    if aux >= 0 && aux < ks.env.ctor_infos.len() {
+                        let ci = ks.env.ctor_infos[aux]
+                        ctors.push(RawCtor {
+                                name = cd.name,
+                                level_params = cd.level_params,
+                                ty = cd.ty,
+                                induct = ci.induct,
+                                cidx = ci.cidx,
+                                num_params = ci.num_params,
+                                num_fields = ci.num_fields,
+                                is_unsafe = cd.is_unsafe,
+                        })
+                    }
+                    j = j + 1
+                }
+                while j < n_decls && ks.env.get_decl(j).kind.tag() == DK_REC
+                    invariant j >= 0 && j >= i && j <= n_decls
+                {
+                    let rd = ks.env.get_decl(j)
+                    let aux = rd.aux_idx
+                    if aux >= 0 && aux < ks.env.rec_infos.len() {
+                        let ri = ks.env.rec_infos[aux]
+                        recs.push(RawRec {
+                                name = rd.name,
+                                level_params = rd.level_params,
+                                ty = rd.ty,
+                                all = ri.all,
+                                num_params = ri.num_params,
+                                num_indices = ri.num_indices,
+                                num_motives = ri.num_motives,
+                                num_minors = ri.num_minors,
+                                k = ri.k,
+                                is_unsafe = rd.is_unsafe,
+                                rules = ri.rules,
+                        })
+                    }
+                    j = j + 1
+                }
+                let blk_leaves = hasher.compute_ind_block(ks, RawIndBlock { types, ctors, recs })?
+                var bi = 0
+                while bi < blk_leaves.len()
+                    invariant bi >= 0 && bi <= blk_leaves.len()
+                {
+                    leaves.push(blk_leaves[bi])
+                    bi = bi + 1
+                }
+                if j > i && j <= n_decls {
+                    i = j
+                } else {
+                    i = i + 1
+                }
+            } else {
+                let (leaf, _) = hasher.compute_non_ind_decl(
+                    ks,
+                    d.kind,
+                    d.name,
+                    d.level_params,
+                    d.ty,
+                    d.val,
+                    d.has_val,
+                    d.quot_kind.tag().as(Int),
+                    true,
+                    false,
+                )?
+                leaves.push(leaf)
+                i = i + 1
+            }
+        }
+        MerkleTree.from_leaves(leaves)
+    }
+
+    /// Builds a canonical `MerkleTree` directly from a verified `KernelState.env`.
+    pub pure fn build_tree_from_kernel_state(ks KernelState) Result[MerkleTree, MerkleError] {
+        MerkleDagHasher.build_tree_from_kernel_state_inner(ks)
+    }
+}

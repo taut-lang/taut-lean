@@ -5,7 +5,7 @@
 // rollback shrinking, and dynamic L2-to-L3 `hc_table` growth (`16K -> 1M`, pinned to
 // `proofs/lean4/ArenaMathlibCedarSoundness.lean`).
 
-import taut_lean.formal_base.{LevelId, ExprId, BigNat, swar_hash_text, swar_hash_bytes}
+import taut_lean.formal_base.{NameId, LevelId, ExprId, BinderInfo, BigNat, LevelArena, swar_hash_text, swar_hash_bytes}
 
 pure fn slab_read_bank(bank List[Int], loc Int, off Int, def_val Int) Int {
     if loc < 0 || loc >= EXPR_BANK_SIZE || off < 0 || off >= 4 {
@@ -155,11 +155,14 @@ impl ExprArena {
     /// (`thm_hc_grow_doubles_pow2`).
     pure fn hc_grow(inout self) {
         let old_cap Int = self.hc_table.len()
-        if old_cap < 16 || old_cap >= HC_MAX_CAP {
+        let hmax = if self.hc_max_cap >= 16 && self.hc_max_cap <= HC_MAX_CAP { self.hc_max_cap } else { HC_MAX_CAP }
+        if old_cap < 16 || old_cap >= hmax {
+            self.hc_grow_at = EXPR_MASK_GEN
             return
         }
         let new_cap Int = old_cap * 2
-        if new_cap <= 0 || new_cap > HC_MAX_CAP {
+        if new_cap <= 0 || new_cap > hmax {
+            self.hc_grow_at = EXPR_MASK_GEN
             return
         }
         let new_mask Int = new_cap - 1
@@ -203,18 +206,20 @@ impl ExprArena {
         self.hc_table = nt
         self.hc_mask = new_mask
         self.hc_count = kept
-        self.hc_grow_at = if new_cap >= HC_MAX_CAP { EXPR_MASK_GEN } else { (new_cap * 7) / 10 }
+        self.hc_grow_at = if new_cap >= hmax { EXPR_MASK_GEN } else { (new_cap * 7) / 10 }
     }
 
     /// Resets transient hash-cons state in O(1) on rollback, shrinking oversized tables
-    /// (`> HC_RETAIN_CAP`) back to `HC_INIT_CAP`.
+    /// (`> HC_RETAIN_CAP`) back to `HC_PAR_INIT_CAP` (parallel) or `HC_INIT_CAP` (1T).
     pure fn hc_reset_after_rollback(inout self) {
         self.hc_count = 0
         if self.hc_table.len() > HC_RETAIN_CAP {
-            self.hc_table = List.filled(HC_INIT_CAP, 0)
-            self.hc_mask = wrapping { HC_INIT_CAP - 1 }
+            let rcap = if self.hc_max_cap <= HC_PAR_MAX_CAP { HC_PAR_INIT_CAP } else { HC_INIT_CAP }
+            let rgrow = if self.hc_max_cap <= HC_PAR_MAX_CAP { HC_PAR_INIT_GROW_AT } else { HC_INIT_GROW_AT }
+            self.hc_table = List.filled(rcap, 0)
+            self.hc_mask = wrapping { rcap - 1 }
             self.hc_gen = 1
-            self.hc_grow_at = HC_INIT_GROW_AT
+            self.hc_grow_at = rgrow
             return
         }
         self.hc_gen = wrapping { self.hc_gen + 1 }
@@ -231,11 +236,21 @@ impl ExprArena {
         }
     }
 
-    /// Releases oversized transient overlay slabs on `rollback_to_base` so 8 parallel workers
-    /// stay under `~64 MiB` warm steady-state RSS instead of retaining 1.8 GiB/worker
-    /// (`thm_split_paged_rollback_caps_warm_rss`).
+    /// Caps hash-cons table & transient overlay retention for parallel Worker-0 execution
+    /// so all `workers` threads share the same bounded L2/RSS budget without shrink churn.
+    pure fn set_parallel_caps(inout self) {
+        self.hc_max_cap = HC_PAR_MAX_CAP
+        self.ext_retain_words = EXPR_EXT_PAR_RETAIN_WORDS
+        if self.hc_table.len() >= HC_PAR_MAX_CAP {
+            self.hc_grow_at = EXPR_MASK_GEN
+        }
+    }
+
+    /// Releases oversized transient overlay slabs and oversized `memo_tbl` on `rollback_to_base`
+    /// so 8 parallel workers stay under bounded warm steady-state RSS
+    /// (`TautLeanArenaVelocitySoundness.thm_tight_worker_rss_ceiling_8t`).
     pure fn shrink_ext_after_rollback(inout self) {
-        if self.ext_raw.len() > EXPR_EXT_RETAIN_WORDS {
+        if self.ext_raw.len() > self.ext_retain_words {
             self.ext_raw = []
         }
         if self.ext_b1.len() > 0 { self.ext_b1 = [] }
@@ -244,6 +259,15 @@ impl ExprArena {
         if self.ext_overflow.len() > 0 { self.ext_overflow = [] }
         if self.ext_lvs.len() > 65536 {
             self.ext_lvs = []
+        }
+        if self.memo_cap > MEMO_RETAIN_CAP {
+            let m_cap = MEMO_INIT_CAP
+            self.memo_tbl = List.filled(wrapping { m_cap << 1 }, 0)
+            self.memo_cap = m_cap
+            self.memo_mask = wrapping { m_cap - 1 }
+            self.memo_gen = 1
+            self.memo_count = 0
+            self.memo_work = 0
         }
     }
 
@@ -323,8 +347,8 @@ impl ExprArena {
         base_strs List[Text],
         base_bytes List[Bytes],
     ) ExprArena {
-        let hc_cap = HC_INIT_CAP
-        let m_cap = 2048
+        let hc_cap = HC_PAR_INIT_CAP
+        let m_cap = MEMO_INIT_CAP
         let empty_ov List[List[Int]] = []
         ExprArena {
             nodes_raw = base_nodes,
@@ -336,7 +360,7 @@ impl ExprArena {
             nodes_b6 = base_b6,
             nodes_b7 = base_b7,
             nodes_overflow = base_overflow,
-            ext_raw = [],
+            ext_raw = List.filled(16384, 0),
             ext_b1 = [],
             ext_b2 = [],
             ext_b3 = [],
@@ -367,7 +391,9 @@ impl ExprArena {
             hc_mask = wrapping { hc_cap - 1 },
             hc_gen = 1,
             hc_count = 0,
-            hc_grow_at = HC_INIT_GROW_AT,
+            hc_grow_at = HC_PAR_INIT_GROW_AT,
+            hc_max_cap = HC_PAR_MAX_CAP,
+            ext_retain_words = EXPR_EXT_PAR_RETAIN_WORDS,
             memo_tbl = List.filled(wrapping { m_cap << 1 }, 0),
             memo_cap = m_cap,
             memo_mask = wrapping { m_cap - 1 },
@@ -419,7 +445,8 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let want_hi_shr = wrapping { (gen << 16) | ((h >> 32) & 65535) }
+            let want_hi = wrapping { want_hi_shr << 28 }
             let bmask = wrapping { mask - 3 }
             let base_slot = (h ^ (h >> 17)) & bmask
             let cur_n = self.num_nodes
@@ -433,7 +460,7 @@ impl ExprArena {
                 if (entry >> 44) != gen {
                     break
                 }
-                if (entry & HC_HI_MASK) == want_hi {
+                if (entry >> 28) == want_hi_shr {
                     let cand Int = entry & HC_ID_MASK
                     if cand >= 0 && cand < cur_n && self.raw_at(cand, 3) == h
                         && (self.raw_at(cand, 0) & 255) == TAG_NAT_VAL
@@ -470,7 +497,8 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let want_hi_shr = wrapping { (gen << 16) | ((h >> 32) & 65535) }
+            let want_hi = wrapping { want_hi_shr << 28 }
             let bmask = wrapping { mask - 3 }
             let base_slot = (h ^ (h >> 17)) & bmask
             let cur_n = self.num_nodes
@@ -484,7 +512,7 @@ impl ExprArena {
                 if (entry >> 44) != gen {
                     break
                 }
-                if (entry & HC_HI_MASK) == want_hi {
+                if (entry >> 28) == want_hi_shr {
                     let cand Int = entry & HC_ID_MASK
                     if cand >= 0 && cand < cur_n && self.raw_at(cand, 3) == h
                         && (self.raw_at(cand, 0) & 255) == TAG_STR_VAL
@@ -545,7 +573,8 @@ impl ExprArena {
         if self.hc_enabled {
             let mask = self.hc_mask
             let gen = self.hc_gen
-            let want_hi = wrapping { (gen << 44) | (((h >> 32) & 65535) << 28) }
+            let want_hi_shr = wrapping { (gen << 16) | ((h >> 32) & 65535) }
+            let want_hi = wrapping { want_hi_shr << 28 }
             let bmask = wrapping { mask - 3 }
             let base_slot = (h ^ (h >> 17)) & bmask
             let cur_n = self.num_nodes
@@ -559,7 +588,7 @@ impl ExprArena {
                 if (entry >> 44) != gen {
                     break
                 }
-                if (entry & HC_HI_MASK) == want_hi {
+                if (entry >> 28) == want_hi_shr {
                     let cand Int = entry & HC_ID_MASK
                     if cand >= 0 && cand < cur_n && self.raw_at(cand, 3) == h
                         && (self.raw_at(cand, 0) & 255) == TAG_BYTE_ARRAY_VAL
@@ -588,4 +617,342 @@ impl ExprArena {
     }
 
     pub pure fn mk_byte_array_val(inout self, bs Bytes) ExprId { self.mk_byte_array_val_inner(bs) }
+
+    pure fn mk_const1_inner(inout self, nm NameId, u0 LevelId, levels LevelArena) ExprId {
+        let nr = nm.raw()
+        let fl = if levels.has_param(u0) { FLAG_HAS_LPARAM_I } else { 0 }
+        let m = pack_meta(TAG_CONST, fl, 0)
+        let h = hash_expr4(TAG_CONST, nr, 1, u0.raw())
+        if self.hc_enabled {
+            let mask = self.hc_mask
+            let gen = self.hc_gen
+            let want_hi_shr = wrapping { (gen << 16) | ((h >> 32) & 65535) }
+            let want_hi = wrapping { want_hi_shr << 28 }
+            let bmask = wrapping { mask - 3 }
+            let base_slot = (h ^ (h >> 17)) & bmask
+            let cur_n = self.num_nodes
+            var probe = 0
+            while probe < 2
+                invariant probe >= 0 && probe <= 2
+            {
+                let slot Int = wrapping { base_slot + probe } & mask
+                if slot < 0 || slot >= self.hc_table.len() { break }
+                let entry = self.hc_table[slot]
+                if (entry >> 44) != gen {
+                    break
+                }
+                if (entry >> 28) == want_hi_shr {
+                    let cand Int = entry & HC_ID_MASK
+                    if cand >= 0 && cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_CONST
+                        && (self.raw_at(cand, 1) & EXPR_MASK_U32) == nr
+                        && (self.raw_at(cand, 2) & EXPR_MASK_U32) == 1
+                    {
+                        let off0 = (self.raw_at(cand, 1) >> 32) & EXPR_MASK_U32
+                        if self.lv_at_inner(off0) == u0 {
+                            return ExprId.from(cand)
+                        }
+                    }
+                }
+                probe = probe + 1
+            }
+            let off = self.num_lvs
+            self.push_lv(u0)
+            let id = self.push_node(m, pack_pair(nr, off), pack_pair(1, 0), h)
+            if id <= HC_ID_MASK {
+                let slot Int = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                if slot >= 0 && slot < self.hc_table.len() {
+                    if (self.hc_table[slot] >> 44) != gen {
+                        self.hc_count = wrapping { self.hc_count + 1 }
+                    }
+                    self.hc_table[slot] = wrapping { want_hi | id }
+                }
+            }
+            return ExprId.from(id)
+        }
+        let off = self.num_lvs
+        self.push_lv(u0)
+        ExprId.from(self.push_node(m, pack_pair(nr, off), pack_pair(1, 0), h))
+    }
+
+    pub pure fn mk_const1(inout self, nm NameId, u0 LevelId, levels LevelArena) ExprId {
+        self.mk_const1_inner(nm, u0, levels)
+    }
+
+    pure fn mk_const_inner(inout self, nm NameId, us List[LevelId], levels LevelArena) ExprId {
+        let n = us.len()
+        if n == 0 {
+            return self.mk_const0_inner(nm)
+        }
+        if n == 1 {
+            return self.mk_const1_inner(nm, us[0], levels)
+        }
+        let nr = nm.raw()
+        var fl = 0
+        var h = hash_expr3(TAG_CONST, nr, n)
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+        {
+            let u = us[i]
+            if levels.has_param(u) {
+                fl = FLAG_HAS_LPARAM_I
+            }
+            h = wrapping { (h ^ u.raw()) * 1099511628211 }
+            i = i + 1
+        }
+        let m = pack_meta(TAG_CONST, fl, 0)
+        if self.hc_enabled {
+            let mask = self.hc_mask
+            let gen = self.hc_gen
+            let want_hi_shr = wrapping { (gen << 16) | ((h >> 32) & 65535) }
+            let want_hi = wrapping { want_hi_shr << 28 }
+            let bmask = wrapping { mask - 3 }
+            let base_slot = (h ^ (h >> 17)) & bmask
+            let cur_n = self.num_nodes
+            var probe = 0
+            while probe < 2
+                invariant probe >= 0 && probe <= 2
+            {
+                let slot Int = wrapping { base_slot + probe } & mask
+                if slot < 0 || slot >= self.hc_table.len() { break }
+                let entry = self.hc_table[slot]
+                if (entry >> 44) != gen {
+                    break
+                }
+                if (entry >> 28) == want_hi_shr {
+                    let cand Int = entry & HC_ID_MASK
+                    if cand >= 0 && cand < cur_n && self.raw_at(cand, 3) == h
+                        && (self.raw_at(cand, 0) & 255) == TAG_CONST
+                        && (self.raw_at(cand, 1) & EXPR_MASK_U32) == nr
+                        && (self.raw_at(cand, 2) & EXPR_MASK_U32) == n
+                    {
+                        let off0 = (self.raw_at(cand, 1) >> 32) & EXPR_MASK_U32
+                        var eq = true
+                        var k = 0
+                        while k < n
+                            invariant k >= 0 && k <= n
+                        {
+                            if self.lv_at_inner(wrapping { off0 + k }) != us[k] {
+                                eq = false
+                                break
+                            }
+                            k = k + 1
+                        }
+                        if eq {
+                            return ExprId.from(cand)
+                        }
+                    }
+                }
+                probe = probe + 1
+            }
+            let off = self.num_lvs
+            i = 0
+            while i < n
+                invariant i >= 0 && i <= n
+            {
+                self.push_lv(us[i])
+                i = i + 1
+            }
+            let id = self.push_node(m, pack_pair(nr, off), pack_pair(n, 0), h)
+            if id <= HC_ID_MASK {
+                let slot Int = wrapping { base_slot + (if probe < 2 { probe } else { 0 }) } & mask
+                if slot >= 0 && slot < self.hc_table.len() {
+                    if (self.hc_table[slot] >> 44) != gen {
+                        self.hc_count = wrapping { self.hc_count + 1 }
+                    }
+                    self.hc_table[slot] = wrapping { want_hi | id }
+                }
+            }
+            return ExprId.from(id)
+        }
+        let off = self.num_lvs
+        i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+        {
+            self.push_lv(us[i])
+            i = i + 1
+        }
+        ExprId.from(self.push_node(m, pack_pair(nr, off), pack_pair(n, 0), h))
+    }
+
+    pub pure fn mk_const(inout self, nm NameId, us List[LevelId], levels LevelArena) ExprId {
+        self.mk_const_inner(nm, us, levels)
+    }
+
+    /// Zero-allocation 2-argument De Bruijn instantiation kernel with inline base + `ext_raw`
+    /// `lbr <= offset` & `TAG_BVAR` fast paths for `App` children.
+    pure fn inst2_rec_raw(inout self, e ExprId, offset Int, a0 ExprId, a1 ExprId, depth Int) Int
+        ensures result >= 0
+    {
+        if depth >= 32 {
+            return self.inst_slice_iter(e, offset, [a0, a1], 0, 2).raw()
+        }
+        let ei = e.raw()
+        var m = 0
+        var p = 0
+        let sp = self.split_nodes
+        if ei >= 0 && ei < sp {
+            let base Int = wrapping { ei << 2 }
+            if base >= 0 && base + 1 < self.nodes_raw.len() {
+                m = self.nodes_raw[base]
+                if ((m >> 16) & EXPR_MASK_U32) <= offset { return ei }
+                p = self.nodes_raw[base + 1]
+            } else {
+                m = self.raw_at_slow(ei, 0, TAG_SORT)
+                if ((m >> 16) & EXPR_MASK_U32) <= offset { return ei }
+                p = self.raw_at_slow(ei, 1, 0)
+            }
+        } else if ei >= sp {
+            let base Int = wrapping { (ei - sp) << 2 }
+            if base >= 0 && base + 1 < self.ext_raw.len() {
+                m = self.ext_raw[base]
+                if ((m >> 16) & EXPR_MASK_U32) <= offset { return ei }
+                p = self.ext_raw[base + 1]
+            } else {
+                m = self.raw_at_slow(ei, 0, TAG_SORT)
+                if ((m >> 16) & EXPR_MASK_U32) <= offset { return ei }
+                p = self.raw_at_slow(ei, 1, 0)
+            }
+        } else {
+            return ei
+        }
+        let tag = m & 255
+        if tag == TAG_BVAR {
+            let idx = p & EXPR_MASK_U32
+            let rel = wrapping { idx - offset }
+            if rel == 0 { return a1.raw() }
+            if rel == 1 { return a0.raw() }
+            let shifted = wrapping { idx - 2 }
+            return self.mk_bvar_inner(if shifted >= 0 { shifted } else { 0 }).raw()
+        }
+        let mkey = wrapping { (offset << 32) | ei }
+        let mw = self.memo_work
+        if mw >= 24 {
+            let cached Int = self.memo_get(mkey)
+            if cached >= 0 { return cached }
+        } else if mw == 23 {
+            self.memo_clear()
+            self.memo_work = 24
+        } else {
+            self.memo_work = wrapping { mw + 1 }
+        }
+        let d1 = wrapping { depth + 1 }
+        let res = if tag == TAG_APP {
+            let f = ExprId.from(p & EXPR_MASK_U32)
+            let a = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let fi = f.raw()
+            var nf = f
+            var nf_done = false
+            if fi >= 0 && fi < sp {
+                let fb Int = wrapping { fi << 2 }
+                if fb >= 0 && fb < self.nodes_raw.len()
+                    && ((self.nodes_raw[fb] >> 16) & EXPR_MASK_U32) <= offset
+                {
+                    nf_done = true
+                }
+            } else if fi >= sp {
+                let fb Int = wrapping { (fi - sp) << 2 }
+                if fb >= 0 && fb < self.ext_raw.len()
+                    && ((self.ext_raw[fb] >> 16) & EXPR_MASK_U32) <= offset
+                {
+                    nf_done = true
+                }
+            }
+            if !nf_done {
+                nf = raw_to_expr(self.inst2_rec_raw(f, offset, a0, a1, d1))
+            }
+            let ai = a.raw()
+            var na = a
+            var na_done = false
+            if ai >= 0 && ai < sp {
+                let ab_idx Int = wrapping { ai << 2 }
+                if ab_idx >= 0 && ab_idx + 1 < self.nodes_raw.len() {
+                    let am = self.nodes_raw[ab_idx]
+                    if ((am >> 16) & EXPR_MASK_U32) <= offset {
+                        na_done = true
+                    } else if (am & 255) == TAG_BVAR {
+                        let bidx = self.nodes_raw[ab_idx + 1] & EXPR_MASK_U32
+                        let rel = wrapping { bidx - offset }
+                        if rel == 0 { na = a1 }
+                        else if rel == 1 { na = a0 }
+                        else {
+                            let sh = wrapping { bidx - 2 }
+                            na = self.mk_bvar_inner(if sh >= 0 { sh } else { 0 })
+                        }
+                        na_done = true
+                    }
+                }
+            } else if ai >= sp {
+                let ab_idx Int = wrapping { (ai - sp) << 2 }
+                if ab_idx >= 0 && ab_idx + 1 < self.ext_raw.len() {
+                    let am = self.ext_raw[ab_idx]
+                    if ((am >> 16) & EXPR_MASK_U32) <= offset {
+                        na_done = true
+                    } else if (am & 255) == TAG_BVAR {
+                        let bidx = self.ext_raw[ab_idx + 1] & EXPR_MASK_U32
+                        let rel = wrapping { bidx - offset }
+                        if rel == 0 { na = a1 }
+                        else if rel == 1 { na = a0 }
+                        else {
+                            let sh = wrapping { bidx - 2 }
+                            na = self.mk_bvar_inner(if sh >= 0 { sh } else { 0 })
+                        }
+                        na_done = true
+                    }
+                }
+            }
+            if !na_done {
+                na = raw_to_expr(self.inst2_rec_raw(a, offset, a0, a1, d1))
+            }
+            if nf == f && na == a { e } else { self.mk_app_inner(nf, na) }
+        } else if tag == TAG_LAM {
+            let q = self.cd_of_inner(e)
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = raw_to_expr(self.inst2_rec_raw(ty, offset, a0, a1, d1))
+            let nbody = raw_to_expr(self.inst2_rec_raw(body, wrapping { offset + 1 }, a0, a1, d1))
+            if nty == ty && nbody == body { e } else { self.mk_lam_inner(nm, nty, nbody, bi) }
+        } else if tag == TAG_FORALL {
+            let q = self.cd_of_inner(e)
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let body = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let nm = NameId.from(q & EXPR_MASK_U32)
+            let bi = BinderInfo.from_u8(((m >> 11) & 3).wrapping_as(UInt8))
+            let nty = raw_to_expr(self.inst2_rec_raw(ty, offset, a0, a1, d1))
+            let nbody = raw_to_expr(self.inst2_rec_raw(body, wrapping { offset + 1 }, a0, a1, d1))
+            if nty == ty && nbody == body { e } else { self.mk_forall_inner(nm, nty, nbody, bi) }
+        } else if tag == TAG_LET {
+            let q = self.cd_of_inner(e)
+            let ty = ExprId.from(p & EXPR_MASK_U32)
+            let lv = ExprId.from((p >> 32) & EXPR_MASK_U32)
+            let body = ExprId.from(q & EXPR_MASK_U32)
+            let nm = NameId.from((q >> 32) & EXPR_MASK_U32)
+            let nondep = ((m >> 8) & FLAG_NONDEP_I) != 0
+            let nty = raw_to_expr(self.inst2_rec_raw(ty, offset, a0, a1, d1))
+            let nval = raw_to_expr(self.inst2_rec_raw(lv, offset, a0, a1, d1))
+            let nbody = raw_to_expr(self.inst2_rec_raw(body, wrapping { offset + 1 }, a0, a1, d1))
+            if nty == ty && nval == lv && nbody == body {
+                e
+            } else {
+                self.mk_let_inner(nm, nty, nval, nbody, nondep)
+            }
+        } else if tag == TAG_PROJ {
+            let q = self.cd_of_inner(e)
+            let s = ExprId.from(p & EXPR_MASK_U32)
+            let tn = NameId.from((p >> 32) & EXPR_MASK_U32)
+            let pidx = q & EXPR_MASK_U32
+            let ns = raw_to_expr(self.inst2_rec_raw(s, offset, a0, a1, d1))
+            if ns == s { e } else { self.mk_proj_inner(tn, pidx, ns) }
+        } else {
+            e
+        }
+        if self.memo_work >= 24 {
+            self.memo_set(mkey, res.raw())
+        }
+        res.raw()
+    }
 }

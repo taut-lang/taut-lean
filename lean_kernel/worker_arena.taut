@@ -1,0 +1,616 @@
+// lean_kernel/worker_arena.taut
+// Tier-3C Reusable Per-Worker Linear Scratch Arena (`WorkerScratchArena`),
+// Flat SoA `WhnfFrame` Stack Helpers (zero boxed `WhnfFrame`/`Option` allocs),
+// 12-Tier O(N) Radix-LPT Cost Scheduler (`radix_lpt_bucket`, `build_radix_lpt_schedule`),
+// and Guided Dynamic Work-Stealing Batch Sizing (`guided_chunk_size`).
+//
+// Formally verified in `proofs/lean4/TautLeanTier3cSchedulerArenaSoundness.lean` (`0 sorry`).
+
+import taut_lean.formal_base.{ExprId, BigNat}
+
+// @allow(prefer_ffi_repr_enum: flat SoA Int stack tags mirroring WhnfFrameKind)
+const WF_TAG_DELTA       Int = 0
+const WF_TAG_CACHE_CORE  Int = 1
+const WF_TAG_APP_HEAD    Int = 2
+const WF_TAG_PROJ        Int = 3
+const WF_TAG_REC_MAJOR   Int = 4
+const WF_TAG_QUOT_MAJOR  Int = 5
+const WF_TAG_NAT_ARG0    Int = 6
+const WF_TAG_NAT_ARG1    Int = 7
+const WF_TAG_BA_SIZE_ARG Int = 8
+const WF_TAG_BA_GET_ARG0 Int = 9
+const WF_TAG_BA_GET_ARG1 Int = 10
+
+const SCRATCH_RETAIN_WORDS Int = 4096
+const SCRATCH_RETAIN_ELEMS Int = 512
+
+/// Reusable per-worker linear scratch buffers & bounded epoch-reset `struct_eq_seen` cache.
+/// All buffers use zero-alloc sentinel swap-out/swap-back (`take_*` / `put_*` with `*_depth`
+/// re-entrancy counters) so steady-state calls allocate **0** heap headers (`0 taut_rc_alloc`,
+/// `0 taut_rc_free_slow`), mutate in-place at `RC == 1`, and isolate nested re-entrant calls
+/// (`TautLeanTier3cSchedulerArenaSoundness.thm_scratch_swap_reentrant_isolated`).
+pub record WorkerScratchArena {
+    pub struct_eq_seen FastPairCache
+    pub se_wl_a        List[ExprId]
+    pub se_wl_b        List[ExprId]
+    pub beta_env_hdr   List[Int]
+    pub beta_bind_data List[Int]
+    pub beta_sp        List[Int]
+    pub wf_words       List[Int]
+    pub wf_args_pool   List[List[ExprId]]
+    pub wf_nat_vals    List[Option[BigNat]]
+    pub deq_wl_a       List[ExprId]
+    pub deq_wl_b       List[ExprId]
+    pub deq_pk1        List[Int]
+    pub deq_pk2        List[Int]
+    empty_ints         List[Int]
+    empty_exprs        List[ExprId]
+    empty_args_pool    List[List[ExprId]]
+    empty_nat_vals     List[Option[BigNat]]
+    se_a_depth         Int
+    se_b_depth         Int
+    beta_hdr_depth     Int
+    beta_bd_depth      Int
+    beta_sp_depth      Int
+    wf_w_depth         Int
+    wf_ap_depth        Int
+    wf_nv_depth        Int
+    deq_a_depth        Int
+    deq_b_depth        Int
+    deq_p1_depth       Int
+    deq_p2_depth       Int
+}
+
+impl WorkerScratchArena {
+    pure fn new_inner() WorkerScratchArena {
+        let empty_e1 List[ExprId] = []
+        let empty_e2 List[ExprId] = []
+        let empty_e3 List[ExprId] = []
+        let empty_e4 List[ExprId] = []
+        let empty_i1 List[Int] = []
+        let empty_i2 List[Int] = []
+        let empty_i3 List[Int] = []
+        let empty_i4 List[Int] = []
+        let empty_i5 List[Int] = []
+        let empty_i6 List[Int] = []
+        let empty_ap List[List[ExprId]] = []
+        let empty_nv List[Option[BigNat]] = []
+        let sent_i List[Int] = []
+        let sent_e List[ExprId] = []
+        let sent_ap List[List[ExprId]] = []
+        let sent_nv List[Option[BigNat]] = []
+        WorkerScratchArena {
+            struct_eq_seen = FastPairCache.empty_shell(),
+            se_wl_a = empty_e1,
+            se_wl_b = empty_e2,
+            beta_env_hdr = empty_i1,
+            beta_bind_data = empty_i2,
+            beta_sp = empty_i3,
+            wf_words = empty_i4,
+            wf_args_pool = empty_ap,
+            wf_nat_vals = empty_nv,
+            deq_wl_a = empty_e3,
+            deq_wl_b = empty_e4,
+            deq_pk1 = empty_i5,
+            deq_pk2 = empty_i6,
+            empty_ints = sent_i,
+            empty_exprs = sent_e,
+            empty_args_pool = sent_ap,
+            empty_nat_vals = sent_nv,
+            se_a_depth = 0,
+            se_b_depth = 0,
+            beta_hdr_depth = 0,
+            beta_bd_depth = 0,
+            beta_sp_depth = 0,
+            wf_w_depth = 0,
+            wf_ap_depth = 0,
+            wf_nv_depth = 0,
+            deq_a_depth = 0,
+            deq_b_depth = 0,
+            deq_p1_depth = 0,
+            deq_p2_depth = 0,
+        }
+    }
+
+    pub pure fn new() WorkerScratchArena {
+        WorkerScratchArena.new_inner()
+    }
+
+    /// Bounded per-declaration reset: O(1) epoch bump + oversized shrink on `struct_eq_seen`
+    /// and cap release on any scratch buffer that spiked during a mega-declaration.
+    pure fn reset_per_decl_inner(inout self) {
+        if self.struct_eq_seen.capacity() > 0 {
+            self.struct_eq_seen.shrink_if_oversized(4096, 64)
+            self.struct_eq_seen.clear()
+        }
+        if self.se_wl_a.len() > SCRATCH_RETAIN_ELEMS { self.se_wl_a = [] }
+        if self.se_wl_b.len() > SCRATCH_RETAIN_ELEMS { self.se_wl_b = [] }
+        if self.beta_env_hdr.len() > SCRATCH_RETAIN_WORDS { self.beta_env_hdr = [] }
+        if self.beta_bind_data.len() > SCRATCH_RETAIN_WORDS { self.beta_bind_data = [] }
+        if self.beta_sp.len() > SCRATCH_RETAIN_WORDS { self.beta_sp = [] }
+        if self.wf_words.len() > SCRATCH_RETAIN_WORDS { self.wf_words = [] }
+        if self.wf_args_pool.len() > 0 { self.wf_args_pool = [] }
+        if self.wf_nat_vals.len() > 0 { self.wf_nat_vals = [] }
+        if self.deq_wl_a.len() > SCRATCH_RETAIN_ELEMS { self.deq_wl_a = [] }
+        if self.deq_wl_b.len() > SCRATCH_RETAIN_ELEMS { self.deq_wl_b = [] }
+        if self.deq_pk1.len() > SCRATCH_RETAIN_ELEMS { self.deq_pk1 = [] }
+        if self.deq_pk2.len() > SCRATCH_RETAIN_ELEMS { self.deq_pk2 = [] }
+    }
+
+    pub pure fn reset_per_decl(inout self) {
+        self.reset_per_decl_inner()
+    }
+
+    pure fn take_struct_eq_seen(inout self) FastPairCache {
+        let out = self.struct_eq_seen
+        self.struct_eq_seen = FastPairCache.empty_shell()
+        if out.capacity() == 0 {
+            return FastPairCache.with_cap(64, 131072)
+        }
+        out
+    }
+
+    pure fn put_struct_eq_seen(inout self, c FastPairCache) {
+        if c.capacity() > 0 && c.capacity() <= 8192 {
+            self.struct_eq_seen = c
+        }
+    }
+
+    @inline
+    pure fn take_se_wl_a(inout self) List[ExprId] {
+        let d = self.se_a_depth
+        self.se_a_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.se_wl_a
+        self.se_wl_a = self.empty_exprs
+        out
+    }
+
+    @inline
+    pure fn put_se_wl_a(inout self, buf List[ExprId]) {
+        let d = wrapping { self.se_a_depth - 1 }
+        self.se_a_depth = if d > 0 { d } else { 0 }
+        if self.se_a_depth == 0 {
+            self.se_wl_a = if buf.len() <= SCRATCH_RETAIN_ELEMS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_se_wl_b(inout self) List[ExprId] {
+        let d = self.se_b_depth
+        self.se_b_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.se_wl_b
+        self.se_wl_b = self.empty_exprs
+        out
+    }
+
+    @inline
+    pure fn put_se_wl_b(inout self, buf List[ExprId]) {
+        let d = wrapping { self.se_b_depth - 1 }
+        self.se_b_depth = if d > 0 { d } else { 0 }
+        if self.se_b_depth == 0 {
+            self.se_wl_b = if buf.len() <= SCRATCH_RETAIN_ELEMS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_beta_env_hdr(inout self) List[Int] {
+        let d = self.beta_hdr_depth
+        self.beta_hdr_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.beta_env_hdr
+        self.beta_env_hdr = self.empty_ints
+        out
+    }
+
+    @inline
+    pure fn put_beta_env_hdr(inout self, buf List[Int]) {
+        let d = wrapping { self.beta_hdr_depth - 1 }
+        self.beta_hdr_depth = if d > 0 { d } else { 0 }
+        if self.beta_hdr_depth == 0 {
+            self.beta_env_hdr = if buf.len() <= SCRATCH_RETAIN_WORDS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_beta_bind_data(inout self) List[Int] {
+        let d = self.beta_bd_depth
+        self.beta_bd_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.beta_bind_data
+        self.beta_bind_data = self.empty_ints
+        out
+    }
+
+    @inline
+    pure fn put_beta_bind_data(inout self, buf List[Int]) {
+        let d = wrapping { self.beta_bd_depth - 1 }
+        self.beta_bd_depth = if d > 0 { d } else { 0 }
+        if self.beta_bd_depth == 0 {
+            self.beta_bind_data = if buf.len() <= SCRATCH_RETAIN_WORDS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_beta_sp(inout self) List[Int] {
+        let d = self.beta_sp_depth
+        self.beta_sp_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.beta_sp
+        self.beta_sp = self.empty_ints
+        out
+    }
+
+    @inline
+    pure fn put_beta_sp(inout self, buf List[Int]) {
+        let d = wrapping { self.beta_sp_depth - 1 }
+        self.beta_sp_depth = if d > 0 { d } else { 0 }
+        if self.beta_sp_depth == 0 {
+            self.beta_sp = if buf.len() <= SCRATCH_RETAIN_WORDS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_wf_words(inout self) List[Int] {
+        let d = self.wf_w_depth
+        self.wf_w_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.wf_words
+        self.wf_words = self.empty_ints
+        out
+    }
+
+    @inline
+    pure fn put_wf_words(inout self, buf List[Int]) {
+        let d = wrapping { self.wf_w_depth - 1 }
+        self.wf_w_depth = if d > 0 { d } else { 0 }
+        if self.wf_w_depth == 0 {
+            self.wf_words = if buf.len() <= SCRATCH_RETAIN_WORDS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_wf_args_pool(inout self) List[List[ExprId]] {
+        let d = self.wf_ap_depth
+        self.wf_ap_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.wf_args_pool
+        self.wf_args_pool = self.empty_args_pool
+        out
+    }
+
+    @inline
+    pure fn put_wf_args_pool(inout self, mut_buf List[List[ExprId]]) {
+        let d = wrapping { self.wf_ap_depth - 1 }
+        self.wf_ap_depth = if d > 0 { d } else { 0 }
+        if self.wf_ap_depth == 0 {
+            var b = mut_buf
+            let prev_len = b.len()
+            if prev_len <= 64 {
+                if prev_len > 0 { b.clear() }
+                self.wf_args_pool = b
+            } else {
+                self.wf_args_pool = []
+            }
+        }
+    }
+
+    @inline
+    pure fn take_wf_nat_vals(inout self) List[Option[BigNat]] {
+        let d = self.wf_nv_depth
+        self.wf_nv_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.wf_nat_vals
+        self.wf_nat_vals = self.empty_nat_vals
+        out
+    }
+
+    @inline
+    pure fn put_wf_nat_vals(inout self, mut_buf List[Option[BigNat]]) {
+        let d = wrapping { self.wf_nv_depth - 1 }
+        self.wf_nv_depth = if d > 0 { d } else { 0 }
+        if self.wf_nv_depth == 0 {
+            var b = mut_buf
+            let prev_len = b.len()
+            if prev_len <= 64 {
+                if prev_len > 0 { b.clear() }
+                self.wf_nat_vals = b
+            } else {
+                self.wf_nat_vals = []
+            }
+        }
+    }
+
+    @inline
+    pure fn take_deq_wl_a(inout self) List[ExprId] {
+        let d = self.deq_a_depth
+        self.deq_a_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.deq_wl_a
+        self.deq_wl_a = self.empty_exprs
+        out
+    }
+
+    @inline
+    pure fn put_deq_wl_a(inout self, buf List[ExprId]) {
+        let d = wrapping { self.deq_a_depth - 1 }
+        self.deq_a_depth = if d > 0 { d } else { 0 }
+        if self.deq_a_depth == 0 {
+            self.deq_wl_a = if buf.len() <= SCRATCH_RETAIN_ELEMS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_deq_wl_b(inout self) List[ExprId] {
+        let d = self.deq_b_depth
+        self.deq_b_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.deq_wl_b
+        self.deq_wl_b = self.empty_exprs
+        out
+    }
+
+    @inline
+    pure fn put_deq_wl_b(inout self, buf List[ExprId]) {
+        let d = wrapping { self.deq_b_depth - 1 }
+        self.deq_b_depth = if d > 0 { d } else { 0 }
+        if self.deq_b_depth == 0 {
+            self.deq_wl_b = if buf.len() <= SCRATCH_RETAIN_ELEMS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_deq_pk1(inout self) List[Int] {
+        let d = self.deq_p1_depth
+        self.deq_p1_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.deq_pk1
+        self.deq_pk1 = self.empty_ints
+        out
+    }
+
+    @inline
+    pure fn put_deq_pk1(inout self, buf List[Int]) {
+        let d = wrapping { self.deq_p1_depth - 1 }
+        self.deq_p1_depth = if d > 0 { d } else { 0 }
+        if self.deq_p1_depth == 0 {
+            self.deq_pk1 = if buf.len() <= SCRATCH_RETAIN_ELEMS { buf } else { [] }
+        }
+    }
+
+    @inline
+    pure fn take_deq_pk2(inout self) List[Int] {
+        let d = self.deq_p2_depth
+        self.deq_p2_depth = wrapping { d + 1 }
+        if d > 0 { return [] }
+        let out = self.deq_pk2
+        self.deq_pk2 = self.empty_ints
+        out
+    }
+
+    @inline
+    pure fn put_deq_pk2(inout self, buf List[Int]) {
+        let d = wrapping { self.deq_p2_depth - 1 }
+        self.deq_p2_depth = if d > 0 { d } else { 0 }
+        if self.deq_p2_depth == 0 {
+            self.deq_pk2 = if buf.len() <= SCRATCH_RETAIN_ELEMS { buf } else { [] }
+        }
+    }
+}
+
+/// Overwrites or appends an `Int` at logical top `top` of a reusable worklist buffer.
+@inline
+pure fn int_wl_push_at(inout wl List[Int], top Int, v Int) Int
+    ensures result >= 0
+{
+    let t = if top >= 0 { top } else { 0 }
+    if t < wl.len() {
+        wl[t] = v
+    } else {
+        wl.push(v)
+    }
+    let next = wrapping { t + 1 }
+    if next >= 0 { next } else { 0 }
+}
+
+/// Overwrites or appends an `ExprId` at logical top `top` of a reusable worklist buffer
+/// (zero `List.pop()` `Option` boxing, zero per-call heap churn).
+@inline
+pure fn expr_wl_push_at(inout wl List[ExprId], top Int, e ExprId) Int
+    ensures result >= 0
+{
+    let t = if top >= 0 { top } else { 0 }
+    if t < wl.len() {
+        wl[t] = e
+    } else {
+        wl.push(e)
+    }
+    let next = wrapping { t + 1 }
+    if next >= 0 { next } else { 0 }
+}
+
+/// Pushes an 8-word flat SoA `WhnfFrame` at logical frame index `ftop` into `words`
+/// (zero `WhnfFrame` record allocation, zero `Option[WhnfFrame]` pop boxing;
+/// pinned to `TautLeanTier3cSchedulerArenaSoundness.thm_wfPush_reads_top_exact`).
+@inline
+pure fn wf_push_slot(
+    inout words List[Int],
+    ftop Int,
+    kind Int,
+    orig Int,
+    head Int,
+    head0 Int,
+    name_id Int,
+    aux_int Int,
+    aux2 Int,
+    args_idx Int,
+) Int
+    ensures result >= 0
+{
+    let t = if ftop >= 0 { ftop } else { 0 }
+    let base Int = wrapping { t << 3 }
+    if base >= 0 && base <= 1073741800 && base + 7 < words.len() {
+        words[base] = kind
+        words[base + 1] = orig
+        words[base + 2] = head
+        words[base + 3] = head0
+        words[base + 4] = name_id
+        words[base + 5] = aux_int
+        words[base + 6] = aux2
+        words[base + 7] = args_idx
+    } else {
+        words.push(kind)
+        words.push(orig)
+        words.push(head)
+        words.push(head0)
+        words.push(name_id)
+        words.push(aux_int)
+        words.push(aux2)
+        words.push(args_idx)
+    }
+    let next = wrapping { t + 1 }
+    if next >= 0 { next } else { 0 }
+}
+
+@inline
+pure fn wf_word_at(words List[Int], idx Int) Int {
+    if idx >= 0 && idx < words.len() { words[idx] } else { 0 }
+}
+
+@inline
+pure fn wf_nn_at(words List[Int], idx Int) Int
+    ensures result >= 0
+{
+    let v = if idx >= 0 && idx < words.len() { words[idx] } else { 0 }
+    if v >= 0 { v } else { 0 }
+}
+
+@inline
+pure fn wf_args_at(pool List[List[ExprId]], idx Int) List[ExprId] {
+    if idx >= 0 && idx < pool.len() { pool[idx] } else { [] }
+}
+
+/// 12-tier log2 radix-LPT cost bucket classifier (`0` = heaviest `>= 32768`, `11` = lightest `< 32`).
+/// Strictly anti-monotone in estimated proof size (`TautLeanTier3cSchedulerArenaSoundness.thm_radix_lpt_bucket_antitone`),
+/// preventing `66,890`-node mega-theorems from hiding behind `512`-node theorems in coarse buckets.
+pub pure fn radix_lpt_bucket(est Int) Int
+    ensures result >= 0 && result < 12
+{
+    if est >= 32768 { return 0 }
+    if est >= 16384 { return 1 }
+    if est >= 8192 { return 2 }
+    if est >= 4096 { return 3 }
+    if est >= 2048 { return 4 }
+    if est >= 1024 { return 5 }
+    if est >= 512 { return 6 }
+    if est >= 256 { return 7 }
+    if est >= 128 { return 8 }
+    if est >= 64 { return 9 }
+    if est >= 32 { return 10 }
+    11
+}
+
+/// Guided dynamic work-stealing chunk size (`1..=16`):
+///   - Heavy tiers (`slot < heavy_end`, `est >= 512`): `1` (zero head-of-line blocking).
+///   - Medium tiers (`slot < med_end`, `est >= 64`): `2` when `rem >= 8 * workers`, else `1`.
+///   - Light tiers (`slot >= med_end`): guided taper `clamp(rem / (4 * workers), 1, 16)`
+///     amortizing atomic `fetch_add` contention mid-run while tapering to `1` at the tail
+///     (`TautLeanTier3cSchedulerArenaSoundness.thm_guided_chunk_pos`, `thm_guided_chunk_tail_tapers_to_one`).
+pub pure fn guided_chunk_size(
+    slot Int,
+    total Int,
+    heavy_end Int,
+    med_end Int,
+    workers Int,
+) Int
+    ensures result >= 1 && result <= 16
+{
+    if slot < heavy_end {
+        return 1
+    }
+    let rem = if total > slot { wrapping { total - slot } } else { 0 }
+    let w_clamped = if workers >= 1 && workers <= 64 { workers } else { 1 }
+    let denom Int = w_clamped * 4
+    let g Int = if rem > 0 { rem / denom } else { 0 }
+    if slot < med_end {
+        return if g >= 2 { 2 } else { 1 }
+    }
+    if g >= 16 { return 16 }
+    if g >= 1 { return g }
+    1
+}
+
+pure fn append_bucket_rev(inout out List[Int], bucket List[Int]) {
+    let n = bucket.len()
+    if n > 0 {
+        var k Int = n - 1
+        while k >= 0
+            invariant k >= -1 && k < n
+        {
+            out.push(bucket[k])
+            k = k - 1
+        }
+    }
+}
+
+/// Builds an exact O(N) 12-tier radix-LPT permutation of `0..pending.len()-1`
+/// together with `(heavy_end, med_end)` tier watermarks
+/// (`TautLeanTier3cSchedulerArenaSoundness.thm_radix_lpt_order_perm`).
+pure fn build_radix_lpt_schedule(pending List[PendingCheck]) (List[Int], Int, Int) {
+    let n_items = pending.len()
+    var b0 List[Int] = []
+    var b1 List[Int] = []
+    var b2 List[Int] = []
+    var b3 List[Int] = []
+    var b4 List[Int] = []
+    var b5 List[Int] = []
+    var b6 List[Int] = []
+    var b7 List[Int] = []
+    var b8 List[Int] = []
+    var b9 List[Int] = []
+    var b10 List[Int] = []
+    var b11 List[Int] = []
+    var prev_max = 0
+    var si = 0
+    while si < n_items
+        invariant si >= 0 && si <= n_items
+    {
+        let it = pending[si]
+        let hi = if it.val.raw() >= it.ty.raw() { it.val.raw() } else { it.ty.raw() }
+        let est = if hi > prev_max { wrapping { hi - prev_max } } else { 0 }
+        if hi > prev_max {
+            prev_max = hi
+        }
+        let bk = radix_lpt_bucket(est)
+        if bk == 0 { b0.push(si) }
+        else if bk == 1 { b1.push(si) }
+        else if bk == 2 { b2.push(si) }
+        else if bk == 3 { b3.push(si) }
+        else if bk == 4 { b4.push(si) }
+        else if bk == 5 { b5.push(si) }
+        else if bk == 6 { b6.push(si) }
+        else if bk == 7 { b7.push(si) }
+        else if bk == 8 { b8.push(si) }
+        else if bk == 9 { b9.push(si) }
+        else if bk == 10 { b10.push(si) }
+        else { b11.push(si) }
+        si = si + 1
+    }
+    var order List[Int] = []
+    append_bucket_rev(order, b0)
+    append_bucket_rev(order, b1)
+    append_bucket_rev(order, b2)
+    append_bucket_rev(order, b3)
+    append_bucket_rev(order, b4)
+    append_bucket_rev(order, b5)
+    append_bucket_rev(order, b6)
+    let heavy_end = order.len()
+    append_bucket_rev(order, b7)
+    append_bucket_rev(order, b8)
+    append_bucket_rev(order, b9)
+    let med_end = order.len()
+    append_bucket_rev(order, b10)
+    append_bucket_rev(order, b11)
+    (order, heavy_end, med_end)
+}
