@@ -1,0 +1,341 @@
+// lean_front/tactic_conv_congr.taut
+// `conv` Proof-Irrelevant Equality & Congruence Execution Engine.
+
+import std.text
+import taut_lean.formal_base.{NameId, LevelId, ExprId}
+import taut_lean.lean_meta.{MetaLocalCtx, TacticState, TacticSnapshot, InstanceSynth}
+
+impl Elaborator {
+    /// Structural equality up to proof-irrelevance (`Prop` terms) for `conv` auto-`rfl` (`conv2.lean`).
+    pub pure fn conv_eq_up_to_proof_irrel(
+        inout self,
+        inout ts TacticState,
+        a ExprId,
+        b ExprId,
+        depth int,
+    ) bool {
+        if depth > 32 { return false }
+        if front_expr_eq(self.ks, a, b, 0) { return true }
+        let ta = match ts.mctx.infer_type_meta(self.ks, a) { Ok(t) => t Err(_) => ExprId.from(0) }
+        if ta.raw() > 0 {
+            let is_prop_a = self.simp_is_prop(ts, ta)
+            let is_dec_a = {
+                let taw = ts.mctx.whnf_meta_core(self.ks, ta, 0)
+                let (tah, _) = self.ks.exprs.unwind_app(taw)
+                let tand = self.ks.exprs.node(tah)
+                tand.tag == Const && self.ks.names.format(NameId.from(tand.a.as(int))) == "Decidable"
+            }
+            if is_prop_a || is_dec_a {
+                let tb = match ts.mctx.infer_type_meta(self.ks, b) { Ok(t) => t Err(_) => ExprId.from(0) }
+                if tb.raw() > 0 {
+                    if is_prop_a && self.simp_is_prop(ts, tb) { return true }
+                    if is_dec_a {
+                        let tbw = ts.mctx.whnf_meta_core(self.ks, tb, 0)
+                        let (tbh, _) = self.ks.exprs.unwind_app(tbw)
+                        let tbnd = self.ks.exprs.node(tbh)
+                        if tbnd.tag == Const && self.ks.names.format(NameId.from(tbnd.a.as(int))) == "Decidable" {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        let (ha, aa) = self.ks.exprs.unwind_app(a)
+        let (hb, ab) = self.ks.exprs.unwind_app(b)
+        if aa.len() == 0 || aa.len() != ab.len() || !front_expr_eq(self.ks, ha, hb, 0) { return false }
+        for i, ai in aa {
+            if !self.conv_eq_up_to_proof_irrel(ts, ai, ab[i], wrapping { depth + 1 }) { return false }
+        }
+        true
+    }
+
+    /// 0-axiom `conv => congr` congruence splitter supporting non-dependent args (`1118.lean`) and
+    /// dependent `Prop` / `Decidable` args (`conv2.lean`) via `Eq.rec` + `Subsingleton.elim`.
+    pub pure fn conv_exec_congr(
+        inout self,
+        arena AstArena,
+        conv_lctx MetaLocalCtx,
+        cur_e ExprId,
+        rem_steps List[ConvStep],
+        inout ts TacticState,
+        snap TacticSnapshot,
+        line int,
+        col int,
+    ) Result[Option[(ExprId, ExprId)], FrontError] {
+        // 1. Partition `rem_steps` into per-argument branches on `CvNextBranch` bullets
+        var branches List[List[ConvStep]] = []
+        var cur_br List[ConvStep] = []
+        var saw_bullet = false
+        for _, st in rem_steps {
+            if st.kind == CvNextBranch {
+                var all_skip = !saw_bullet && cur_br.len() > 0
+                if all_skip {
+                    for _, cs in cur_br {
+                        if cs.kind != CvSkip {
+                            all_skip = false
+                            break
+                        }
+                    }
+                }
+                if (saw_bullet || cur_br.len() > 0) && !all_skip { branches.push(cur_br) }
+                cur_br = []
+                saw_bullet = true
+            } else {
+                cur_br.push(st)
+            }
+        }
+        if saw_bullet || cur_br.len() > 0 { branches.push(cur_br) }
+        if branches.len() == 0 { return Ok(None) }
+
+        let target0 = ts.mctx.instantiate_mvars(self.ks, cur_e)
+        let (hd, orig_args) = self.ks.exprs.unwind_app(target0)
+        if orig_args.len() == 0 {
+            ts.restore(snap)
+            return Err(FrontError.new(FrontTacticError, "conv congr: target is not an application", line, col))
+        }
+        let hd_nd = self.ks.exprs.node(hd)
+        let is_eq_hd = hd_nd.tag == Const && NameId.from(hd_nd.a.as(int)) == self.ks.wk.eq_ty && orig_args.len() == 3
+
+        // 2. Collect visible (explicit, non-proof, non-Type-param) argument indices
+        var vis_idxs List[int] = []
+        if is_eq_hd {
+            vis_idxs = [1, 2]
+        } else {
+            var fty = match ts.mctx.infer_type_meta(self.ks, hd) {
+                Ok(t) => t
+                Err(me) => {
+                    ts.restore(snap)
+                    return Err(FrontError.from_meta(me))
+                }
+            }
+            for ai, a in orig_args {
+                let fw = ts.mctx.whnf_meta(self.ks, fty)
+                let fnd = self.ks.exprs.node(fw)
+                if fnd.tag != ForallE { break }
+                let dom = ExprId.from(fnd.a.as(int))
+                let bod = ExprId.from(fnd.b.as(int))
+                let bi = self.ks.exprs.binder_info(fw)
+                let dw = ts.mctx.whnf_meta_core(self.ks, dom, 0)
+                let dnd = self.ks.exprs.node(dw)
+                let is_type_sort = dnd.tag == Sort && {
+                    let dlv = self.ks.levels.normalize(LevelId.from(dnd.a.as(int)))
+                    !self.ks.levels.is_zero(dlv)
+                }
+                if bi == Default && !self.simp_is_prop(ts, dom) && !is_type_sort {
+                    vis_idxs.push(ai)
+                }
+                fty = self.ks.exprs.instantiate1(bod, a)
+            }
+        }
+        if vis_idxs.len() == 0 {
+            ts.restore(snap)
+            return Err(FrontError.new(FrontTacticError, "conv congr: no congruence arguments", line, col))
+        }
+
+        // 3. Run each branch on its corresponding visible argument and lift left-to-right!
+        var cur_args = orig_args
+        var cur_app = target0
+        var acc_pf Option[ExprId] = None
+        let anon = self.ks.names.anon()
+        for bi, br in branches {
+            if bi >= vis_idxs.len() { break }
+            let vi = vis_idxs[bi]
+            let orig_a = cur_args[vi]
+            var sub_lctx = conv_lctx
+            var sub_frames List[ConvFrame] = []
+            var sub_e = orig_a
+            var sub_pf Option[ExprId] = None
+            var sub_rew = false
+            discard self.conv_exec_step_list(arena, br, sub_lctx, sub_frames, sub_e, sub_pf, sub_rew, ts, snap)?
+            if !sub_rew { continue }
+            let leaf_sub = match sub_pf {
+                Some(p) => p
+                None => {
+                    let st = match ts.mctx.infer_type_meta(self.ks, sub_e) {
+                        Ok(t) => t
+                        Err(me) => {
+                            ts.restore(snap)
+                            return Err(FrontError.from_meta(me))
+                        }
+                    }
+                    let u_s = match ts.mctx.ensure_sort_meta(self.ks, st) { Ok(u) => u Err(_) => self.ks.levels.mk_nat(1) }
+                    let rc = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_s], self.ks.levels)
+                    self.ks.exprs.mk_apps(rc, [st, sub_e])
+                }
+            }
+            let (new_a, pf_a) = self.conv_unwind_frames(ts, sub_frames, sub_e, leaf_sub, line, col)?
+            if front_expr_eq(self.ks, orig_a, new_a, 0) { continue }
+
+            // Check whether any later argument `j > vi` has a type depending on `vi`
+            let a_ty = match ts.mctx.infer_type_meta(self.ks, orig_a) {
+                Ok(t) => t
+                Err(me) => {
+                    ts.restore(snap)
+                    return Err(FrontError.from_meta(me))
+                }
+            }
+            let z_fv = self.ks.lctx.push_decl(a_ty)
+            let z_e = self.ks.exprs.mk_fvar(z_fv)
+            var dep_doms List[Option[ExprId]] = []
+            var any_dep = false
+            var pty = match ts.mctx.infer_type_meta(self.ks, hd) { Ok(t) => t Err(_) => ExprId.from(0) }
+            if pty.raw() > 0 {
+                for j, aj in cur_args {
+                    let pw = ts.mctx.whnf_meta(self.ks, pty)
+                    let pnd = self.ks.exprs.node(pw)
+                    if pnd.tag != ForallE {
+                        dep_doms.push(None)
+                        continue
+                    }
+                    let d_j = ExprId.from(pnd.a.as(int))
+                    let b_j = ExprId.from(pnd.b.as(int))
+                    if j > vi && expr_mentions_fvar(self.ks, d_j, z_fv, 0) {
+                        dep_doms.push(Some(d_j))
+                        any_dep = true
+                    } else {
+                        dep_doms.push(None)
+                    }
+                    pty = self.ks.exprs.instantiate1(b_j, if j == vi { z_e } else { aj })
+                }
+            }
+            if !any_dep {
+                var nargs List[ExprId] = []
+                for j, aj in cur_args { nargs.push(if j == vi { z_e } else { aj }) }
+                let body = self.ks.exprs.mk_apps(hd, nargs)
+                let abs_b = self.ks.exprs.abstract_fvars(body, [z_fv])
+                let fn_e = self.ks.exprs.mk_lam(anon, a_ty, abs_b, Default)
+                match self.simp_congr_arg(ts, fn_e, orig_a, new_a, pf_a) {
+                    Some(step_pf) => {
+                        cur_args[vi] = new_a
+                        let next_app = self.ks.exprs.mk_apps(hd, cur_args)
+                        acc_pf = self.simp_chain_eq(ts, cur_app, next_app, acc_pf, step_pf)
+                        cur_app = next_app
+                    }
+                    None => {
+                        ts.restore(snap)
+                        return Err(FrontError.new(FrontTacticError, "conv congr: failed to lift congruence", line, col))
+                    }
+                }
+            } else {
+                // Dependent later args (`Prop` / `Decidable`): transport each dependent arg via 0-axiom `Eq.rec`!
+                let u_a = match ts.mctx.ensure_sort_meta(self.ks, a_ty) { Ok(u) => u Err(_) => self.ks.levels.mk_nat(1) }
+                let eq_a = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_a], self.ks.levels)
+                let hz_ty = self.ks.exprs.mk_apps(eq_a, [a_ty, orig_a, z_e])
+                let hz_fv = self.ks.lctx.push_decl(hz_ty)
+                let hz_e = self.ks.exprs.mk_fvar(hz_fv)
+                var z_args List[ExprId] = []
+                var fin_args List[ExprId] = []
+                var dec_fix List[(int, ExprId)] = []
+                for j, aj in cur_args {
+                    if j == vi {
+                        z_args.push(z_e)
+                        fin_args.push(new_a)
+                    } else {
+                        match dep_doms[j] {
+                            Some(dj_z) => {
+                                let dj_abs = self.ks.exprs.abstract_fvars(dj_z, [z_fv])
+                                let dj_orig = self.ks.exprs.instantiate1(dj_abs, orig_a)
+                                let dj_fin = self.ks.exprs.instantiate1(dj_abs, new_a)
+                                let u_dj = match ts.mctx.ensure_sort_meta(self.ks, dj_orig) { Ok(u) => u Err(_) => self.ks.levels.zero() }
+                                let rec_dj = self.ks.exprs.mk_const(
+                                    self.ks.names.intern_dotted("Eq.rec"),
+                                    [u_dj, u_a],
+                                    self.ks.levels
+                                )
+                                let p_in = self.ks.exprs.mk_lam(anon, hz_ty, dj_z, Default)
+                                let p_abs = self.ks.exprs.abstract_fvars(p_in, [z_fv])
+                                let p_mot = self.ks.exprs.mk_lam(anon, a_ty, p_abs, Default)
+                                z_args.push(self.ks.exprs.mk_apps(rec_dj, [a_ty, orig_a, p_mot, aj, z_e, hz_e]))
+                                fin_args.push(self.ks.exprs.mk_apps(rec_dj, [a_ty, orig_a, p_mot, aj, new_a, pf_a]))
+                                let (dh, _) = self.ks.exprs.unwind_app(dj_fin)
+                                let dhnd = self.ks.exprs.node(dh)
+                                if dhnd.tag == Const
+                                    && self.ks.names.format(NameId.from(dhnd.a.as(int))) == "Decidable" {
+                                    dec_fix.push((j, dj_fin))
+                                }
+                            }
+                            None => {
+                                z_args.push(aj)
+                                fin_args.push(aj)
+                            }
+                        }
+                    }
+                }
+                let app_ty = match ts.mctx.infer_type_meta(self.ks, cur_app) {
+                    Ok(t) => t
+                    Err(me) => {
+                        ts.restore(snap)
+                        return Err(FrontError.from_meta(me))
+                    }
+                }
+                let u_res = match ts.mctx.ensure_sort_meta(self.ks, app_ty) { Ok(u) => u Err(_) => self.ks.levels.mk_nat(1) }
+                let eq_res = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_res], self.ks.levels)
+                let app_z = self.ks.exprs.mk_apps(hd, z_args)
+                let mot_bod = self.ks.exprs.mk_apps(eq_res, [app_ty, cur_app, app_z])
+                let abs_hz = self.ks.exprs.abstract_fvars(mot_bod, [hz_fv])
+                let mot_in = self.ks.exprs.mk_lam(anon, hz_ty, abs_hz, Default)
+                let abs_z = self.ks.exprs.abstract_fvars(mot_in, [z_fv])
+                let mot = self.ks.exprs.mk_lam(anon, a_ty, abs_z, Default)
+                let refl_c = self.ks.exprs.mk_const(self.ks.wk.eq_refl, [u_res], self.ks.levels)
+                let refl_pf = self.ks.exprs.mk_apps(refl_c, [app_ty, cur_app])
+                let rec_0 = self.ks.exprs.mk_const(
+                    self.ks.names.intern_dotted("Eq.rec"),
+                    [self.ks.levels.zero(), u_a],
+                    self.ks.levels
+                )
+                let step_pf = self.ks.exprs.mk_apps(rec_0, [a_ty, orig_a, mot, refl_pf, new_a, pf_a])
+                cur_args = fin_args
+                let next_app = self.ks.exprs.mk_apps(hd, cur_args)
+                acc_pf = self.simp_chain_eq(ts, cur_app, next_app, acc_pf, step_pf)
+                cur_app = next_app
+
+                // Reconcile transported `Decidable p'` instances with canonical synthesized `inst : Decidable p'` via 0-axiom `Subsingleton.elim`!
+                for _, df in dec_fix {
+                    let (dj_idx, dj_ty) = df
+                    var synth = InstanceSynth.default()
+                    match synth.synth(self.tc_env, ts.mctx, self.ks, conv_lctx, dj_ty) {
+                        Ok(fresh_inst) => {
+                            let (dh, da) = self.ks.exprs.unwind_app(dj_ty)
+                            let dhnd = self.ks.exprs.node(dh)
+                            if dhnd.tag == Const && da.len() == 1
+                                && self.ks.env.has_decl(self.ks.names.intern_dotted("Subsingleton.elim"))
+                                && self.ks.env.has_decl(self.ks.names.intern_dotted("instSubsingletonDecidable"))
+                            {
+                                let l1 = self.ks.levels.mk_nat(1)
+                                let ss_e = self.ks.exprs.mk_const(
+                                    self.ks.names.intern_dotted("Subsingleton.elim"),
+                                    [l1],
+                                    self.ks.levels
+                                )
+                                let ss_d = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("instSubsingletonDecidable"))
+                                let ss_i = self.ks.exprs.mk_app(ss_d, da[0])
+                                let d_eq = self.ks.exprs.mk_apps(ss_e, [dj_ty, ss_i, cur_args[dj_idx], fresh_inst])
+                                let dfv = self.ks.lctx.push_decl(dj_ty)
+                                let dfe = self.ks.exprs.mk_fvar(dfv)
+                                var dargs List[ExprId] = []
+                                for k, ak in cur_args { dargs.push(if k == dj_idx { dfe } else { ak }) }
+                                let dbod = self.ks.exprs.mk_apps(hd, dargs)
+                                let dbod_abs = self.ks.exprs.abstract_fvars(dbod, [dfv])
+                                let dfn = self.ks.exprs.mk_lam(anon, dj_ty, dbod_abs, Default)
+                                match self.simp_congr_arg(ts, dfn, cur_args[dj_idx], fresh_inst, d_eq) {
+                                    Some(dpf) => {
+                                        cur_args[dj_idx] = fresh_inst
+                                        let next_app2 = self.ks.exprs.mk_apps(hd, cur_args)
+                                        acc_pf = self.simp_chain_eq(ts, cur_app, next_app2, acc_pf, dpf)
+                                        cur_app = next_app2
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        match acc_pf {
+            Some(p) => Ok(Some((cur_app, p)))
+            None => Ok(None)
+        }
+    }
+}

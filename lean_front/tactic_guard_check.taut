@@ -1,0 +1,203 @@
+// lean_front/tactic_guard_check.taut
+// `fun_induction`/`fun_cases`, `guard_expr`, and `#check_simp` Tactics/Commands.
+
+import std.text
+import taut_lean.formal_base.{NameId, ExprId, FVarId, BinderInfo}
+import taut_lean.lean_meta.{MVarId, TacticState, Unifier}
+
+impl Elaborator {
+    /// `fun_induction f x1 ... xn [generalizing ...] [with ...]` and `fun_cases`:
+    /// locates the inductive/Nat/List argument of `f` and runs `induction`/`cases` + `dsimp [f]`.
+    pub pure fn tac_fun_induction(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        is_cases bool,
+        inout ts TacticState,
+    ) Result[bool, FrontError] {
+        // Collect call head and positional argument terms from `nd.term`
+        var cur = nd.term
+        var rev_args List[TermId] = []
+        while arena.term(cur).kind == TmApp {
+            rev_args.push(arena.term(cur).b)
+            cur = arena.term(cur).a
+        }
+        var args List[TermId] = []
+        var ai = wrapping { rev_args.len() - 1 }
+        while ai >= 0 {
+            args.push(rev_args[ai])
+            ai = wrapping { ai - 1 }
+        }
+        if args.len() == 0 {
+            return Err(FrontError.new(FrontTacticError, "fun_induction: expected function application with arguments", nd.line, nd.col))
+        }
+        // Pick the last FVar argument whose type is an inductive (e.g. `Nat`, `List`, `Option`, user inductive)
+        var picked_tid = args[wrapping { args.len() - 1 }]
+        var found_ind = false
+        var idx = wrapping { args.len() - 1 }
+        while idx >= 0 {
+            let at = args[idx]
+            let snap_p = ts.save()
+            match self.elab_term_in_goal(arena, at, ts, None) {
+                Ok((_, aty)) => {
+                    let aw = ts.mctx.whnf_meta(self.ks, aty)
+                    let (ah, _) = self.ks.exprs.unwind_app(aw)
+                    let ahnd = self.ks.exprs.node(ah)
+                    if ahnd.tag == Const {
+                        let didx = self.ks.env.lookup_idx(NameId.from(ahnd.a.as(int)))
+                        if didx >= 0 && self.ks.env.get_decl(didx).kind == DeclInd {
+                            picked_tid = at
+                            found_ind = true
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            ts.restore(snap_p)
+            if found_ind { break }
+            idx = wrapping { idx - 1 }
+        }
+        var sub_nd = AstArena.mk_tac_base(if is_cases { TcCases } else { TcInduction }, nd.line, nd.col)
+        sub_nd.term = picked_tid
+        sub_nd.names = nd.names
+        sub_nd.case_alts = nd.case_alts
+        self.tac_cases_or_induction(arena, sub_nd, !is_cases, ts)
+    }
+
+    /// `guard_expr lhs (= | =ₛ | == | ==ₛ) rhs`: fail-closed expression equality check.
+    pub pure fn tac_guard_expr(
+        inout self,
+        arena AstArena,
+        nd TacNode,
+        inout ts TacticState,
+    ) Result[bool, FrontError] {
+        let lhs_lit = arena.term(nd.term).kind == TmNatLit
+        let rhs_asc = arena.term(nd.term2).kind == TmAscribe
+        let (lhs0, rhs0) = if lhs_lit && rhs_asc {
+            let (r0, rty0) = self.elab_term_in_goal(arena, nd.term2, ts, None)?
+            let (l0, _) = self.elab_term_in_goal(arena, nd.term, ts, Some(rty0))?
+            (l0, r0)
+        } else {
+            let (l0, lty0) = self.elab_term_in_goal(arena, nd.term, ts, None)?
+            let (r0, _) = self.elab_term_in_goal(arena, nd.term2, ts, Some(lty0))?
+            (l0, r0)
+        }
+        let lhs = ts.mctx.instantiate_mvars(self.ks, lhs0)
+        let rhs = ts.mctx.instantiate_mvars(self.ks, rhs0)
+        if nd.flag {
+            if front_expr_eq(self.ks, lhs, rhs, 0) { return Ok(true) }
+            return Err(FrontError.new(FrontTacticError, "guard_expr: expressions are not syntactically equal", nd.line, nd.col))
+        }
+        let snap = ts.save()
+        var u = Unifier.default()
+        match u.is_def_eq_meta(ts.mctx, self.ks, lhs, rhs) {
+            Ok(true) => {
+                ts.restore(snap)
+                Ok(true)
+            }
+            _ => {
+                ts.restore(snap)
+                Err(FrontError.new(FrontTacticError, "guard_expr: expressions are not definitionally equal", nd.line, nd.col))
+            }
+        }
+    }
+
+    /// `#check_simp lhs ~> rhs` (or `#check_simp lhs !~>`): elaborates `lhs` (and `rhs`),
+    /// runs 0-axiom `simp`, and fails closed if `lhs` does not match the assertion.
+    pub pure fn elab_hash_check_simp(inout self, arena AstArena, dn DeclNode) Result[bool, FrontError] {
+        self.reset_decl_state()
+        self.active_lparams = self.collect_decl_lparams_for(arena, dn)
+        var cfvs List[FVarId] = []
+        var cnms List[NameId] = []
+        var ctys List[ExprId] = []
+        var cbis List[BinderInfo] = []
+        self.push_scope_vars_for_decl(arena, dn, cfvs, cnms, ctys, cbis)
+        var c_unann List[MVarId] = []
+        self.push_header_auto_implicits(arena, dn, [], c_unann, cfvs, cnms, ctys, cbis)
+        let (lhs0, lty0) = self.elab_term(arena, dn.ty, None)?
+        discard self.solve_pending_insts()?
+        // Negative check `#check_simp lhs !~>`: verify `lhs` elaborates and `simp` makes no change
+        if dn.is_erase_simp {
+            discard self.default_pending_ofnat_insts()?
+            self.default_unann_binder_mvars(c_unann)
+            self.finalize_all_lmvars()
+            let lhs = self.mctx.instantiate_mvars(self.ks, lhs0)
+            let lty = self.mctx.instantiate_mvars(self.ks, lty0)
+            let lctx = self.build_lctx_named()
+            let (root_mv, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, lty)
+            var ts = TacticState {
+                mctx = self.mctx,
+                root_mvar = root_mv,
+                goal_type = lty,
+                level_params = self.active_lparams,
+                goals = [root_mv],
+                tc_env = self.tc_env,
+                certs = [],
+            }
+            let (rules, unfold_nms) = self.simp_collect_rules(arena, false, false, false, [], ts)
+            let ridx = SimpRuleIndex.build(self.ks, rules)
+            var nf_cache = SimpCache.new(64)
+            let empty_ridx = SimpRuleIndex.build(self.ks, [])
+            var nf_canon = SimpCache.new(32)
+            let lhs_canon = match self.simp_eq_term(
+                arena,
+                ts,
+                lctx,
+                empty_ridx,
+                [],
+                -1,
+                lhs,
+                false,
+                None,
+                nf_canon,
+                0
+            ) {
+                Some((ce, _)) => ce
+                None => lhs
+            }
+            match self.simp_eq_term(arena, ts, lctx, ridx, unfold_nms, -1, lhs, true, None, nf_cache, 0) {
+                Some((next_e, _)) => if !front_expr_eq(self.ks, next_e, lhs, 0)
+                    && !front_expr_eq(self.ks, next_e, lhs_canon, 0)
+                {
+                    return Err(FrontError.new(FrontTacticError, "#check_simp !~>: LHS unexpectedly simplified", dn.line, dn.col))
+                }
+                None => {}
+            }
+            return Ok(true)
+        }
+        let (rhs0, _) = self.elab_term(arena, dn.val, Some(lty0))?
+        discard self.solve_pending_insts()?
+        discard self.default_pending_ofnat_insts()?
+        self.default_unann_binder_mvars(c_unann)
+        self.finalize_all_lmvars()
+        let lhs = self.mctx.instantiate_mvars(self.ks, lhs0)
+        let rhs = self.mctx.instantiate_mvars(self.ks, rhs0)
+        let lty = self.mctx.instantiate_mvars(self.ks, lty0)
+        let u_ty = self.ensure_sort_u(lty)?
+        let u_norm = self.ks.levels.normalize(u_ty)
+        let goal_ty = if self.ks.levels.is_zero(u_norm) {
+            let iff_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Iff"))
+            self.ks.exprs.mk_apps(iff_c, [lhs, rhs])
+        } else {
+            let eq_c = self.ks.exprs.mk_const(self.ks.wk.eq_ty, [u_norm], self.ks.levels)
+            self.ks.exprs.mk_apps(eq_c, [lty, lhs, rhs])
+        }
+        let lctx = self.build_lctx_named()
+        let (root_mv, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, goal_ty)
+        var ts = TacticState {
+            mctx = self.mctx,
+            root_mvar = root_mv,
+            goal_type = goal_ty,
+            level_params = self.active_lparams,
+            goals = [root_mv],
+            tc_env = self.tc_env,
+            certs = [],
+        }
+        if ts.rfl(self.ks).is_ok() { return Ok(true) }
+        discard self.tac_simp_main(arena, false, false, [], "", None, dn.line, dn.col, ts)
+        if ts.goals.len() == 0 || ts.rfl(self.ks).is_ok() {
+            return Ok(true)
+        }
+        Err(FrontError.new(FrontTacticError, "#check_simp: simplified LHS did not match expected RHS", dn.line, dn.col))
+    }
+}
