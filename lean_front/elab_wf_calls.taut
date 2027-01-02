@@ -1,0 +1,157 @@
+// lean_front/elab_wf_calls.taut
+// Well-Founded Recursion Decrease Obligation Prover & Recursive Call Elaboration.
+
+import std.text
+import taut_lean.formal_base.{ExprId}
+import taut_lean.lean_meta.{MetavarContext, TacticState}
+
+impl Elaborator {
+    /// Discharges a `termination_by` decrease obligation (`M[a/p] < k`) using user `decreasing_by`
+    /// tactic when present, or 0-axiom `omega` by default; always fails closed if any goal remains!
+    pure fn prove_wf_measure_lt(
+        inout self,
+        arena AstArena,
+        goal_ty ExprId,
+        line int,
+        col int
+    ) Result[ExprId, FrontError] {
+        discard self.ensure_lin_prelude()?
+        let gt = self.mctx.instantiate_mvars(self.ks, goal_ty)
+        let lctx = self.build_lctx_named()
+        let (root_mvar, _) = self.mctx.mk_mvar(self.ks, self.ks.names.anon(), lctx, gt)
+        var ts = TacticState {
+            mctx = self.mctx,
+            root_mvar,
+            goal_type = gt,
+            level_params = self.active_lparams,
+            goals = [root_mvar],
+            tc_env = self.tc_env,
+            certs = [],
+        }
+        if self.wf_rec_has_dec_by {
+            let saved_wf = self.wf_rec_active
+            self.wf_rec_active = false
+            // Try user `decreasing_by` directly on `M' < k`, OR on Lean 4's `M' < M` chained with `_wf_bound : M < k + 1`!
+            let snap_dec = ts.save()
+            let direct_ok = self.exec_tactic(arena, self.wf_rec_dec_by, ts).is_ok() && ts.goals.len() == 0
+            if !direct_ok {
+                ts.restore(snap_dec)
+                var bridged = false
+                match self.find_local("_wf_bound") {
+                    Some(blv) => {
+                        let bty = self.mctx.instantiate_mvars(self.ks, blv.ty)
+                        let (bh, ba) = self.ks.exprs.unwind_app(bty)
+                        let (gh, ga) = self.ks.exprs.unwind_app(gt)
+                        if ba.len() == 2 && ga.len() == 2 {
+                            // `bty = Nat.lt M (k + 1)`, `gt = Nat.lt M' k` -> prove `Nat.lt M' M` via user `decreasing_by`
+                            let m_cur = ba[0]
+                            let m_next = ga[0]
+                            let lt_c = self.ks.exprs.mk_const0(self.ks.names.intern_dotted("Nat.lt"))
+                            let step_goal = self.ks.exprs.mk_apps(lt_c, [m_next, m_cur])
+                            let snap_br = ts.save()
+                            if ts.have_stmt(self.ks, "_wf_step_dec", step_goal).is_ok() && ts.goals.len() >= 2 {
+                                let g0 = ts.goals[0]
+                                let g1 = ts.goals[1]
+                                ts.goals = [g0]
+                                if self.exec_tactic(arena, self.wf_rec_dec_by, ts).is_ok() && ts.goals.len() == 0 {
+                                    ts.goals = [g1]
+                                    if self.tac_omega_ext(ts, line, col, 0).is_ok() && ts.goals.len() == 0 {
+                                        bridged = true
+                                    }
+                                }
+                            }
+                            if !bridged { ts.restore(snap_br) }
+                        }
+                    }
+                    None => {}
+                }
+                if !bridged {
+                    self.wf_rec_active = saved_wf
+                    return Err(FrontError.new(FrontTacticError, "failed to prove `termination_by` decrease obligation", line, col))
+                }
+            }
+            self.wf_rec_active = saved_wf
+        } else {
+            let snap_om = ts.save()
+            if self.tac_omega_ext(ts, line, col, 0).is_err() {
+                ts.restore(snap_om)
+                // Zeta-unfold local `let` definitions (`issue7408.lean`: `let n := cur / 3 - 2`) & unfold
+                // `SizeOf.sizeOf` / `List.length_cons` (`unfoldLemma.lean`, `issue11211.lean`, `bubble.lean`)!
+                var wf_sa = AstArena.new()
+                var wf_rules List[RwRule] = []
+                for _, rnm_s in ["SizeOf.sizeOf", "List.length_cons", "List.length_nil"] {
+                    if self.ks.env.has_decl(self.ks.names.intern_dotted(rnm_s)) {
+                        var rn = AstArena.mk_term_base(TmIdent, line, col)
+                        rn.text_val = rnm_s
+                        wf_rules.push(RwRule { reverse = false, is_star = false, is_erase = false, term = wf_sa.add_term(rn) })
+                    }
+                }
+                let saved_zd = self.simp_zeta_delta
+                self.simp_zeta_delta = true
+                discard self.tac_simp_core(wf_sa, true, false, wf_rules, "*", None, true, ts)
+                self.simp_zeta_delta = saved_zd
+                if ts.goals.len() > 0 {
+                    discard self.tac_omega_ext(ts, line, col, 0)?
+                }
+            }
+        }
+        if ts.goals.len() > 0 {
+            return Err(FrontError.new(FrontTacticError, "failed to prove `termination_by` decrease obligation", line, col))
+        }
+        self.mctx = ts.mctx
+        let root_e = MetavarContext.mk_mvar_expr(self.ks, ts.root_mvar)
+        Ok(self.mctx.instantiate_mvars(self.ks, root_e))
+    }
+
+    /// Intercepts recursive calls inside a `termination_by` body, applying `_wf_ih` to all arguments
+    /// and discharging the final measure-decrease obligation `M[a/p] < k` automatically via 0-axiom `omega`.
+    pub pure fn try_elab_wf_rec_call(
+        inout self,
+        arena AstArena,
+        fn_name_str Text,
+        line int,
+        col int,
+        args List[TermId],
+        expected Option[ExprId],
+    ) Result[Option[(ExprId, ExprId)], FrontError] {
+        if !self.wf_rec_active || !Elaborator.rec_fn_name_matches(self.wf_rec_name, fn_name_str) {
+            return Ok(None)
+        }
+        if self.wf_rec_is_lex2 {
+            let pair = self.try_elab_wf_lex2_call(arena, line, col, args, expected)?
+            return Ok(Some(pair))
+        }
+        var cur_e = match self.find_local("_wf_ih") {
+            Some(lv) => self.ks.exprs.mk_fvar(lv.fv)
+            None => self.wf_rec_ih
+        }
+        var cur_ty = self.infer_type(cur_e)?
+        for _, arg_tid in args {
+            let lctx = self.build_lctx_named()
+            let (ce, ct) = self.insert_implicits(cur_e, cur_ty, lctx)
+            cur_e = ce
+            cur_ty = self.mctx.whnf_meta(self.ks, ct)
+            let fnd = self.ks.exprs.node(cur_ty)
+            if fnd.tag != ForallE {
+                return Err(FrontError.new(FrontTypeMismatch, "too many arguments in `termination_by` recursive call", line, col))
+            }
+            let dom = ExprId.from(fnd.a.as(int))
+            let body = ExprId.from(fnd.b.as(int))
+            let (ae, _) = self.elab_term(arena, arg_tid, Some(dom))?
+            cur_e = self.ks.exprs.mk_app(cur_e, ae)
+            cur_ty = self.ks.exprs.instantiate1(body, ae)
+        }
+        cur_ty = self.mctx.whnf_meta(self.ks, cur_ty)
+        let dnd = self.ks.exprs.node(cur_ty)
+        if dnd.tag != ForallE {
+            return Err(FrontError.new(FrontElabError, "`termination_by` recursive call missing measure bound binder", line, col))
+        }
+        let dec_ty = ExprId.from(dnd.a.as(int))
+        let ret_bod = ExprId.from(dnd.b.as(int))
+        let dec_pf = self.prove_wf_measure_lt(arena, dec_ty, line, col)?
+        cur_e = self.ks.exprs.mk_app(cur_e, dec_pf)
+        cur_ty = self.ks.exprs.instantiate1(ret_bod, dec_pf)
+        let res = self.coerce_to_expected(cur_e, cur_ty, expected, line, col)?
+        Ok(Some(res))
+    }
+}
